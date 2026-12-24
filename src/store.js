@@ -1,0 +1,513 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const profileModel = require('./profile');
+
+const DEFAULT_SETTINGS = Object.freeze({
+  portal: 'standard',
+  watchMinSeconds: 20,
+  watchMaxSeconds: 30,
+  rushActionGapMs: 0,
+  autoConfirm: true,
+  autoPickExperiment: false,
+  dryRun: true,
+  maxAttempts: 8,
+  baseBackoffMs: 1000,
+  batchDeadlineAt: null,
+});
+
+const DEFAULT_STATE = {
+  settings: { ...DEFAULT_SETTINGS },
+  courses: [],
+  completed: [],
+};
+
+function normalizePortalId(portal) {
+  return portal === 'freshman' ? 'graduate' : portal;
+}
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function normalizeSettings(savedSettings) {
+  const source = savedSettings && typeof savedSettings === 'object' && !Array.isArray(savedSettings) ? savedSettings : {};
+  const settings = { ...DEFAULT_SETTINGS, ...source };
+  settings.portal = ['standard', 'graduate'].includes(normalizePortalId(source.portal))
+    ? normalizePortalId(source.portal)
+    : DEFAULT_SETTINGS.portal;
+  const min = Number(source.watchMinSeconds);
+  const max = Number(source.watchMaxSeconds);
+  settings.watchMinSeconds = Number.isFinite(min) && min > 0 ? min : DEFAULT_SETTINGS.watchMinSeconds;
+  settings.watchMaxSeconds = Number.isFinite(max) && max >= settings.watchMinSeconds ? max : DEFAULT_SETTINGS.watchMaxSeconds;
+  settings.rushActionGapMs = Math.max(0, Number(source.rushActionGapMs) || 0);
+  settings.autoConfirm = typeof source.autoConfirm === 'boolean' ? source.autoConfirm : DEFAULT_SETTINGS.autoConfirm;
+  settings.autoPickExperiment = typeof source.autoPickExperiment === 'boolean' ? source.autoPickExperiment : DEFAULT_SETTINGS.autoPickExperiment;
+  settings.dryRun = typeof source.dryRun === 'boolean' ? source.dryRun : DEFAULT_SETTINGS.dryRun;
+  const attempts = Number(source.maxAttempts);
+  settings.maxAttempts = Number.isInteger(attempts) && attempts >= 1 && attempts <= 100 ? attempts : DEFAULT_SETTINGS.maxAttempts;
+  const backoff = Number(source.baseBackoffMs);
+  settings.baseBackoffMs = Number.isFinite(backoff) && backoff >= 0 ? backoff : DEFAULT_SETTINGS.baseBackoffMs;
+  settings.batchDeadlineAt = source.batchDeadlineAt === undefined ? DEFAULT_SETTINGS.batchDeadlineAt : source.batchDeadlineAt;
+  return settings;
+}
+
+function normalizeCourseForLoad(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const course = { ...raw };
+  const startMs = course.mode === 'rush' && course.startAt ? new Date(course.startAt).getTime() : NaN;
+  if (course.status === 'checking' || course.status === 'verifying' || course.submissionInFlight === true) {
+    // A crash/restart during a check may have happened after a submission was sent.
+    // Park it conservatively; it must be verified before any resubmission.
+    if (!course.pausedFromStatus) course.pausedFromStatus = 'checking';
+    course.status = 'paused';
+    course.needsVerification = true;
+    if (!course.needsVerificationReason) course.needsVerificationReason = '上次检查中断，需先核验结果';
+    if (!course.pendingVerification) {
+      course.pendingVerification = {
+        reason: course.needsVerificationReason,
+        updatedAt: new Date().toISOString(),
+        term: course.term || '',
+        batchCode: course.batchCode || '',
+        teachingClassId: course.teachingClassId || '',
+        testTeachingClassId: course.testTeachingClassId || '',
+      };
+    }
+    course.nextCheckAt = 0;
+  } else if (course.status === 'paused') {
+    course.nextCheckAt = 0;
+  } else {
+    let nextCheckAt = Number.isFinite(startMs) ? Math.max(Date.now(), startMs) : 0;
+    const persistedNext = Number(course.nextCheckAt);
+    if (['retry-wait', 'full', 'pending-verification'].includes(course.status) && Number.isFinite(persistedNext)) {
+      nextCheckAt = Math.max(nextCheckAt, persistedNext);
+    }
+    course.nextCheckAt = nextCheckAt;
+  }
+  return course;
+}
+
+function normalizeState(saved) {
+  const source = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+  const state = {};
+  for (const key of Object.keys(source)) {
+    if (!['settings', 'courses', 'completed'].includes(key)) state[key] = source[key];
+  }
+  state.settings = normalizeSettings(source.settings);
+  state.courses = (Array.isArray(source.courses) ? source.courses : []).map(normalizeCourseForLoad).filter(Boolean);
+  state.completed = Array.isArray(source.completed) ? source.completed.slice(0, 100) : [];
+  return state;
+}
+
+function pendingKey(entry) {
+  return [entry.term, entry.batchCode, entry.teachingClassId, entry.testTeachingClassId || ''].join('\u0001');
+}
+
+function mergePendingVerifications(existingList, incomingList) {
+  const result = (Array.isArray(existingList) ? existingList : []).map(clone);
+  const seen = new Set(result.map(pendingKey));
+  for (const entry of (Array.isArray(incomingList) ? incomingList : [])) {
+    const key = pendingKey(entry);
+    if (!seen.has(key)) {
+      result.push(clone(entry));
+      seen.add(key);
+    }
+  }
+  return result;
+}
+
+function pendingSummary(existingList, incomingList) {
+  const existing = Array.isArray(existingList) ? existingList : [];
+  const incoming = Array.isArray(incomingList) ? incomingList : [];
+  const merged = mergePendingVerifications(existing, incoming);
+  return {
+    existing: existing.length,
+    incoming: incoming.length,
+    merged: merged.length,
+    addedFromIncoming: merged.length - existing.length,
+    keptExisting: existing.length,
+  };
+}
+
+function describeCourse(course) {
+  return { name: course.name, credits: course.credits, status: course.status };
+}
+
+function diffProfiles(existing, incoming) {
+  const oldCourses = existing ? existing.courses : [];
+  const newCourses = incoming.courses;
+  const oldMap = new Map(oldCourses.map((course) => [profileModel.courseKey(course.name, course.credits), course]));
+  const newMap = new Map(newCourses.map((course) => [profileModel.courseKey(course.name, course.credits), course]));
+  const added = [];
+  const changed = [];
+  let unchanged = 0;
+  for (const course of newCourses) {
+    const key = profileModel.courseKey(course.name, course.credits);
+    const old = oldMap.get(key);
+    if (!old) added.push(describeCourse(course));
+    else if (old.category !== course.category || old.group !== course.group || old.status !== course.status) {
+      changed.push(describeCourse(course));
+    } else unchanged += 1;
+  }
+  const removed = oldCourses.filter((course) => !newMap.has(profileModel.courseKey(course.name, course.credits))).map(describeCourse);
+  const identity = existing ? {
+    displayName: existing.displayName !== incoming.displayName ? { before: existing.displayName, after: incoming.displayName } : null,
+    school: existing.school !== incoming.school ? { before: existing.school, after: incoming.school } : null,
+    accountId: existing.accountId !== incoming.accountId ? { beforeUnmasked: true, afterUnmasked: true } : null,
+  } : null;
+  return {
+    displayName: identity ? identity.displayName : null,
+    school: identity ? identity.school : null,
+    accountIdChanged: identity ? identity.accountId !== null : false,
+    courses: { added, removed, changed, unchanged },
+    plans: { before: existing ? existing.plans.length : 0, after: incoming.plans.length },
+  };
+}
+
+function summarizeProfile(profile, updatedAt) {
+  return {
+    profileId: profile.profileId,
+    displayName: profile.displayName,
+    school: profile.school,
+    maskedAccountId: profileModel.maskAccountId(profile.accountId),
+    courseCount: profile.courses.length,
+    planCount: profile.plans.length,
+    updatedAt: updatedAt || null,
+  };
+}
+
+class Store {
+  constructor(filePath, options = {}) {
+    this.filePath = filePath;
+    this.runtimeDir = path.dirname(filePath);
+    this.profilesDir = options.profilesDir || path.join(this.runtimeDir, 'profiles');
+    this.activeFile = path.join(this.runtimeDir, 'active-profile.json');
+    this.activeProfileId = null;
+    this.profile = null;
+    this.state = normalizeState(null);
+    this.load();
+  }
+
+  _safeProfileId(profileId) {
+    return typeof profileId === 'string' && profileModel.UUID_RE.test(profileId);
+  }
+
+  _workspacePath(profileId) {
+    if (!profileId) return this.filePath;
+    if (!this._safeProfileId(profileId)) throw new Error('profileId 必须是 UUID');
+    return path.join(this.profilesDir, profileId, 'state.json');
+  }
+
+  _profilePath(profileId) {
+    if (!this._safeProfileId(profileId)) throw new Error('profileId 必须是 UUID');
+    return path.join(this.profilesDir, profileId, 'profile.json');
+  }
+
+  _loadWorkspace(filePath) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      return normalizeState(raw);
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.warn(`无法读取状态文件，将使用默认值: ${error.message}`);
+      return normalizeState(null);
+    }
+  }
+
+  _readProfile(profileId) {
+    if (!this._safeProfileId(profileId)) return null;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this._profilePath(profileId), 'utf8'));
+      const checked = profileModel.validateProfile(raw);
+      if (!checked.ok) {
+        console.warn(`档案文件无效，已忽略 ${profileId}: ${checked.errors.join('；')}`);
+        return null;
+      }
+      return checked.profile;
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.warn(`无法读取档案 ${profileId}: ${error.message}`);
+      return null;
+    }
+  }
+
+  load() {
+    let pointerId = null;
+    try {
+      const pointer = JSON.parse(fs.readFileSync(this.activeFile, 'utf8'));
+      if (pointer && (pointer.profileId === null || typeof pointer.profileId === 'string')) pointerId = pointer.profileId;
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.warn(`无法读取当前档案指针，将使用默认工作区: ${error.message}`);
+    }
+    if (pointerId) {
+      const profile = this._readProfile(pointerId);
+      if (profile) {
+        this.activeProfileId = profile.profileId;
+        this.profile = profile;
+        this.state = this._loadWorkspace(this._workspacePath(profile.profileId));
+        this.state.profileId = profile.profileId;
+        return;
+      }
+      console.warn(`当前档案不存在或已损坏，回到默认工作区: ${pointerId}`);
+    }
+    this.activeProfileId = null;
+    this.profile = null;
+    this.state = this._loadWorkspace(this.filePath);
+  }
+
+  _writeAtomic(filePath, text) {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tempPath, text, 'utf8');
+    try {
+      fs.renameSync(tempPath, filePath);
+    } catch (error) {
+      if (!['EXDEV', 'EPERM', 'EACCES', 'EBUSY', 'EEXIST'].includes(error.code)) throw error;
+      try {
+        fs.copyFileSync(tempPath, filePath);
+        fs.unlinkSync(tempPath);
+      } catch (fallbackError) {
+        fallbackError.message = `无法保存任务状态（${fallbackError.code || 'UNKNOWN'}）：${fallbackError.message}`;
+        throw fallbackError;
+      }
+    }
+  }
+
+  save() {
+    this._writeAtomic(this._workspacePath(this.activeProfileId), `${JSON.stringify(this.state, null, 2)}\n`);
+  }
+
+  snapshot() {
+    return clone(this.state);
+  }
+
+  listProfiles() {
+    const entries = [];
+    try {
+      for (const name of fs.readdirSync(this.profilesDir)) {
+        if (!this._safeProfileId(name)) continue;
+        const profile = this._readProfile(name);
+        if (!profile) continue;
+        let updatedAt = null;
+        try { updatedAt = fs.statSync(this._profilePath(name)).mtime.toISOString(); } catch (_) {}
+        entries.push(summarizeProfile(profile, updatedAt));
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.warn(`无法读取档案目录: ${error.message}`);
+    }
+    entries.sort((a, b) => (Date.parse(b.updatedAt || 0) || 0) - (Date.parse(a.updatedAt || 0) || 0) || a.displayName.localeCompare(b.displayName));
+    return entries;
+  }
+
+  getProfile(profileId) {
+    return this._readProfile(profileId);
+  }
+
+  _writeProfile(profile) {
+    const checked = profileModel.validateProfile(profile);
+    if (!checked.ok) throw new Error(`档案无法保存：${checked.errors.join('；')}`);
+    const clean = checked.profile;
+    this._writeAtomic(this._profilePath(clean.profileId), profileModel.serializeProfile(clean));
+    return clean;
+  }
+
+  createProfile(input = {}) {
+    const opts = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+    for (const key of ['displayName', 'school', 'accountId']) {
+      if (opts[key] !== undefined && typeof opts[key] !== 'string') {
+        const error = new Error(`${key} 必须是字符串`);
+        error.statusCode = 400;
+        throw error;
+      }
+    }
+    let draft;
+    try {
+      draft = profileModel.createBlankProfile(opts);
+    } catch (error) {
+      error.statusCode = 400;
+      throw error;
+    }
+    let checked = profileModel.validateProfile(draft);
+    if (!checked.ok) {
+      const error = new Error(checked.errors.join('；'));
+      error.statusCode = 400;
+      throw error;
+    }
+    while (fs.existsSync(path.dirname(this._profilePath(checked.profile.profileId)))) {
+      checked = profileModel.validateProfile(profileModel.createBlankProfile(opts));
+    }
+    const saved = this._writeProfile(checked.profile);
+    const emptyState = normalizeState(null);
+    if (!fs.existsSync(this._workspacePath(saved.profileId))) {
+      this._writeAtomic(this._workspacePath(saved.profileId), `${JSON.stringify(emptyState, null, 2)}\n`);
+    }
+    return saved;
+  }
+
+  activateProfile(profileId) {
+    const targetId = (profileId === undefined || profileId === 'default') ? null : profileId;
+    if (targetId !== null && !this._safeProfileId(targetId)) {
+      const error = new Error('profileId 必须是 UUID 或 default');
+      error.statusCode = 400;
+      throw error;
+    }
+    if (targetId === this.activeProfileId) return this.profile;
+    let nextProfile = null;
+    if (targetId) {
+      nextProfile = this._readProfile(targetId);
+      if (!nextProfile) {
+        const error = new Error(`档案不存在: ${targetId}`);
+        error.statusCode = 404;
+        throw error;
+      }
+    }
+    this.save();
+    const workspace = this._loadWorkspace(this._workspacePath(targetId));
+    if (targetId) workspace.profileId = targetId;
+    this._writeAtomic(this.activeFile, JSON.stringify({ profileId: targetId }, null, 2) + '\n');
+    this.activeProfileId = targetId;
+    this.profile = nextProfile;
+    this.state = workspace;
+    return nextProfile;
+  }
+
+  previewProfileImport(rawProfile) {
+    const checked = profileModel.validateProfile(rawProfile);
+    if (!checked.ok) return { ok: false, status: 400, errors: checked.errors };
+    const incoming = checked.profile;
+    const existing = this._readProfile(incoming.profileId);
+    const common = {
+      profileId: incoming.profileId,
+      profile: summarizeProfile(incoming, null),
+      changes: diffProfiles(existing, incoming),
+    };
+    if (!existing) {
+      return {
+        ok: true,
+        action: 'create',
+        ...common,
+        baseFingerprint: null,
+        pending: pendingSummary([], incoming.pendingVerifications || []),
+      };
+    }
+    if (existing.school !== incoming.school || existing.accountId !== incoming.accountId) {
+      return { ok: false, status: 409, errors: ['profileId 相同但身份不一致（school/accountId 不同），拒绝覆盖；请作为新档案导入或核对文件'] };
+    }
+    return {
+      ok: true,
+      action: 'update',
+      ...common,
+      existing: summarizeProfile(existing, null),
+      baseFingerprint: profileModel.profileFingerprint(existing),
+      pending: pendingSummary(existing.pendingVerifications || [], incoming.pendingVerifications || []),
+    };
+  }
+
+  applyProfileImport(rawProfile, opts = {}) {
+    const preview = this.previewProfileImport(rawProfile);
+    if (!preview.ok) return preview;
+    if (opts.confirmed !== true) return { ok: false, status: 400, errors: ['导入档案必须经本人确认预览与身份'] };
+    const checked = profileModel.validateProfile(rawProfile);
+    const incoming = checked.profile;
+    const existing = this._readProfile(incoming.profileId);
+    let saved;
+    if (existing) {
+      if (!opts.baseFingerprint) return { ok: false, status: 400, errors: ['缺少预览指纹 baseFingerprint，请先预览差异'] };
+      if (opts.baseFingerprint !== preview.baseFingerprint) {
+        return { ok: false, status: 409, errors: ['当前档案已变化，请重新预览差异后再确认导入'] };
+      }
+      const merged = clone(existing);
+      merged.displayName = incoming.displayName;
+      merged.courses = clone(incoming.courses);
+      merged.plans = clone(incoming.plans);
+      const pending = mergePendingVerifications(existing.pendingVerifications || [], incoming.pendingVerifications || []);
+      if (pending.length) merged.pendingVerifications = pending;
+      else delete merged.pendingVerifications;
+      saved = this._writeProfile(merged);
+      if (this.activeProfileId === saved.profileId) this.profile = saved;
+    } else {
+      saved = this._writeProfile(incoming);
+    }
+    return { ok: true, action: existing ? 'update' : 'create', profile: saved };
+  }
+
+  resolveProfileId(value) {
+    if (value === 'active') return this.activeProfileId;
+    return typeof value === 'string' && this._safeProfileId(value) ? value : null;
+  }
+
+  previewCourseListImport(profileId, payload) {
+    const targetId = this.resolveProfileId(profileId);
+    if (!targetId) {
+      return { ok: false, status: profileId === 'active' ? 409 : 404, errors: [profileId === 'active' ? '当前没有正在使用的档案；请先新建或导入档案' : '档案不存在'] };
+    }
+    const profile = this._readProfile(targetId);
+    if (!profile) return { ok: false, status: 404, errors: ['档案不存在'] };
+    return profileModel.previewCourseListImport(profile, payload);
+  }
+
+  applyCourseListImport(profileId, payload, opts = {}) {
+    const targetId = this.resolveProfileId(profileId);
+    if (!targetId) {
+      return { ok: false, status: profileId === 'active' ? 409 : 404, errors: [profileId === 'active' ? '当前没有正在使用的档案；请先新建或导入档案' : '档案不存在'] };
+    }
+    const profile = this._readProfile(targetId);
+    if (!profile) return { ok: false, status: 404, errors: ['档案不存在'] };
+    const preview = profileModel.previewCourseListImport(profile, payload);
+    if (!preview.ok) return { ok: false, status: 400, errors: preview.errors || ['清单无效'] };
+    if (opts.confirmed !== true) {
+      return { ok: false, status: 400, errors: ['导入课程清单必须经本人确认差异预览与当前档案'] };
+    }
+    if (!opts.baseFingerprint) return { ok: false, status: 400, errors: ['缺少预览指纹 baseFingerprint，请先预览差异'] };
+    if (opts.baseFingerprint !== preview.baseFingerprint) {
+      return { ok: false, status: 409, errors: ['当前档案已变化，请重新预览差异后再确认导入'] };
+    }
+    let next;
+    try {
+      next = profileModel.applyCourseListImport(profile, preview, { confirmed: true });
+    } catch (error) {
+      return { ok: false, status: 409, errors: [error.message] };
+    }
+    const saved = this._writeProfile(next);
+    if (this.activeProfileId === saved.profileId) this.profile = saved;
+    return { ok: true, profile: saved, preview };
+  }
+
+  queryCompleted(filters = {}) {
+    const all = Array.isArray(this.state.completed) ? this.state.completed : [];
+    const q = typeof filters.q === 'string' ? filters.q.trim().toLowerCase() : '';
+    const mode = filters.mode;
+    const status = filters.status;
+    const fromMs = filters.fromMs;
+    const toMs = filters.toMs;
+    const limitRaw = Number.isFinite(filters.limit) ? Math.trunc(filters.limit) : 50;
+    const limit = Math.min(200, Math.max(1, limitRaw));
+    const offset = Number.isFinite(filters.offset) ? Math.max(0, Math.trunc(filters.offset)) : 0;
+    const filtered = all.filter((entry) => {
+      if (!entry || typeof entry !== 'object') return false;
+      if (mode && mode !== 'all' && entry.mode !== mode) return false;
+      const already = entry.result && entry.result.alreadySelected === true;
+      if (status === 'selected' && already) return false;
+      if (status === 'alreadySelected' && !already) return false;
+      if (q) {
+        const haystack = [entry.courseNumber, entry.courseName, entry.teachingClassId,
+          entry.result && entry.result.courseName, entry.result && entry.result.teachingClassId,
+          entry.result && entry.result.teacher].filter(Boolean).join(' ').toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      const at = Date.parse(entry.selectedAt || entry.createdAt || '');
+      if (Number.isFinite(fromMs) && (!Number.isFinite(at) || at < fromMs)) return false;
+      if (Number.isFinite(toMs) && (!Number.isFinite(at) || at > toMs)) return false;
+      return true;
+    });
+    return { total: filtered.length, items: clone(filtered.slice(offset, offset + limit)), limit, offset };
+  }
+}
+
+module.exports = {
+  Store,
+  DEFAULT_STATE,
+  DEFAULT_SETTINGS,
+  normalizeState,
+  normalizeSettings,
+  normalizeCourseForLoad,
+  mergePendingVerifications,
+  summarizeProfile,
+};

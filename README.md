@@ -1,0 +1,183 @@
+# 暨大选课工作台（JNU-course-grab）
+
+面向暨南大学选课系统（`jwxk.jnu.edu.cn`，另有研究生系统入口）的 Windows 助手：本地网页工作台 + Electron 桌面窗口，支持按个人档案管理清单、只读课程目录、选课预设、蹲课、定时抢课和应用内单次预约。新档案默认演练（0 提交），登录认证由本人在受控浏览器中完成。
+
+> 本项目不是暨南大学官方产品，与学校及选课系统开发方无隶属关系。请先确认学校规则允许自动化辅助，并自行核对课程、教师、时间冲突与教学班。真实选退课需要本人在软件中明确关闭演练并确认。
+
+## 版本
+
+- 当前版本：**0.1.0**（独立发布）。
+- 数据格式：`course-list`、`course-catalog`、`selection-preset` 均为 v1（`schemaVersion:1`）；本地路由与 SSE 覆盖档案、目录、预设、预约、任务与诊断。
+- 运行数据：个人档案、快照、预设、预约、完成历史与浏览器数据都在本机 `%APPDATA%\JNU-course\grab\runtime`（可用 `JNU_RUNTIME_DIR` 覆盖），不随仓库/安装包分发；与其他工具共享的课程 JSON 放在 `%APPDATA%\JNU-course\exchange`。
+
+## 功能总览
+
+- 个人档案：新建/导入预览确认/导出/切换；任务、完成历史、目录快照、预设、预约按 `profileId` 隔离；切换档案前先停止旧任务。
+- 114 计划清单：导入 planner 的 `course-list` v1（也接受 `credit-plan` v1），预览后确认；课程号/名称/学分/类别/组/状态五字段。
+- 课程目录：登录后只读读取当前学期/批次/校区/课型的教学班列表；按页并发读取、完整性校验、秒级时间戳保存快照；支持导入预览确认、导出、删除与跨快照勾选。
+- 选课预设：把选中的具体教学班（含明确实验班）按顺序保存为预设；支持新建、编辑排序、另存、删除、导入预览确认、导出，并应用到任务表。
+- 应用内单日预约：为当前档案绑定一部分任务与执行设置，在未来某一北京时间点自动启动引擎一次；支持取消、改约、过期后人工确认。
+- 任务管理：蹲课（watch）与定时抢课（rush）；暂停/恢复、批量删除/停用/恢复、同课互斥、按 `order` 顺序调度、待核验（`pendingVerification`）保护。
+- 已完成历史：按关键字、模式、结果类型、时间区间筛选，分页返回；可导出或清空。
+- 诊断与日志：浏览器、登录、页面、课程返回的脱敏诊断；可展开日志、复制不含凭据的诊断信息。
+- 启动/分发方式：最终用户运行 `JNU-course-grab-Setup-<版本>-x64.exe` 安装（创建「暨大选课工作台」桌面快捷方式，安装目录内主程序 `JNU-course-grab.exe`）；开发时可用 `npm start` 打开 Electron 窗口或 `npm run build:win` 打包。`start-web.vbs`/`stop-web.vbs`/`start-web.cmd` 仅为本地开发辅助，已列入 `.gitignore`，不随仓库/发行包发布。
+
+## 快速开始（Windows 10/11）
+
+系统要求：Windows 10/11，已安装 Microsoft Edge / Chrome 或其他受支持的 Chromium（Playwright 只控制系统浏览器，不改日常浏览器配置）。仅源码开发需要 Node.js 20+。
+
+### 最终用户：安装 Setup（推荐）
+
+1. 从发布页（GitHub Releases）下载 `JNU-course-grab-Setup-<版本>-x64.exe`；
+2. 运行安装器，可选择安装目录；安装后创建桌面/开始菜单快捷方式「暨大选课工作台」，实际主程序为安装目录中的 `JNU-course-grab.exe`；
+3. 双击桌面快捷方式即可打开桌面窗口（Electron 内置本地服务与前端，无需 Node.js/npm/VBS）；
+4. 可选便携版 `JNU-course-grab-Portable-<版本>-x64.exe`（单文件自解压到临时目录后运行，启动较慢，仅备用）；
+5. 当前构建未做代码签名，Windows SmartScreen 可能提示未知发布者（需点「更多信息 → 仍要运行」）。
+
+> 仓库只保存源码，不提交 EXE/Setup；安装包由构建产出并作为 Release 资产发布，不要提交进 Git。
+
+### 本地数据目录与多程序协作
+
+- Grab 私有数据：`%APPDATA%\JNU-course\grab\runtime`（Electron `userData` 下 `grab\runtime`；含 `profiles\` 个人档案及导入的 114 清单 `courses`、任务、完成历史、`catalogs\`、`presets\`、`browser-profile*`、`state.json`、`active-profile.json` 等）。
+- 共享交换目录：`%APPDATA%\JNU-course\exchange`（学分/清单工具与 grab 之间只通过版本化 JSON 交接：`course-list` v1 / `credit-plan` v1；生成方原子写入，grab 只读，导入需预览→本人确认→写入当前档案，不自动覆盖）。建议其他工具使用 `%APPDATA%\JNU-course\credits`、`%APPDATA%\JNU-course\planner` 各自私有目录，不共用同一个 `runtime`。
+- 导入/导出文件对话框默认打开 `%APPDATA%\JNU-course\`（Electron 原生对话框 `preload.js` + `ipcMain`；导出默认路径同样在 `%APPDATA%\JNU-course\`）。
+- 如需彻底清除登录状态：关闭程序后删除对应 `browser-profile*` 目录；个人档案/清单只在本地，不上传仓库或安装包。
+
+### 源码开发 / 自行打包
+
+```bat
+cd D:\dsh-data\code\repos\Hirmannye\JNU-course-grab
+npm ci                   :: 或 npm install（需要 electron/electron-builder 时会联网）
+npm start                :: 打开 Electron 桌面窗口（开发）
+npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
+```
+
+- 本机 `start-web.vbs` / `stop-web.vbs` / `start-web.cmd` 是开发用网页启动辅助，已在 `.gitignore` 中排除，不随仓库分发；网页开发模式默认运行时同样是 `%APPDATA%\JNU-course\grab\runtime`（或 `JNU_RUNTIME_DIR`）。
+- 打包产物命名：`dist\JNU-course-grab-Setup-<版本>-x64.exe`（发行主下载）与 `dist\JNU-course-grab-Portable-<版本>-x64.exe`（可选）。`build.files` 只打包 `electron-main.js`、`preload.js`、`src/**/*.js`、`public/**/*.js`、`public/index.html`、`public/style.css`、`public/icon.png`、`build/icon.png`、`package.json`，不会打包 `runtime/`、档案、快照或预设；应用图标为仓库 `build/icon.png`（暨大校徽样式）。
+
+## 典型使用流程
+
+1. **新建/导入个人档案**：顶部档案区新建或导入（需预览并确认）；当前档案名显示在顶部，账号脱敏显示。
+2. **导入 114 清单**：在独立的学分/planner 工具生成 `course-list` v1；回到工作台「导入清单 / 清单预览」，核对差异后确认。也可导入本地教学班目录 JSON（数组或带 `rows` 对象），编号一律按字符串保留前导零。
+3. **读取教务课程目录**：保持默认演练并点击「启动任务」，在受控浏览器中本人登录并进入选课系统；回到工作台打开「课程目录与选班」，选择学期/批次/类别（通识选修课、方案内课程、全校课程等），点击「从选课系统读取并保存」。读取结果按 `course-catalog` v1 保存在当前档案的 `catalogs/`，文件名 `catalog-YYYYMMDD-HHmmss.json`（北京时间，同秒加序号）。
+4. **筛选与勾选**：可勾「只看清单课程」按清单课程名+学分匹配，并叠加课程号/班号/课程名/教师筛选；同一课程下不同教师/时间的多个教学班各占一行，选择具体教学班；含实验班时需选定具体实验班（缺班号时跳过并提示）。
+5. **加入目标篮 → 预设或任务**：勾选跨快照的教学班加入底部目标篮，可拖动排序/上下移动，设置默认模式（watch/rush）、开抢时间与学期；可「按目标顺序加入任务表」或「生成选课预设草稿」。
+6. **选课预设**：编辑/命名/排序/另存/删除；可导入预览确认或导出 JSON。预设记录 `term`、`batchCode`、可选 `startAt`、有序 `targets`（含 `order`、mode、课程号、教学班号、实验班号、课型上下文等）。应用预设到任务表时保留默认演练与待核验记录。
+7. **预约**：可为选定任务创建一次性应用内预约（未来北京时间），显示所属档案、日期与倒计时；重启后预约信息保留，到点且程序在运行才触发。
+8. **运行任务**：点击「启动任务」后，受控浏览器打开，首次需本人完成统一认证；程序开始检查/提交。
+
+## 两种任务模式与实现方式（核心）
+
+### 1. 蹲课（watch）：页面模拟点击
+
+- 适合持续等待放出余量：默认每 20–30 秒随机检查一次（设置允许 15–180 秒）；每轮按课程号刷新/搜索最新数据。
+- 提交路径使用 Playwright 在受控页面模拟操作：找到目标行点击「选择」（`.cv-choice`）→ 确认弹窗「选择」（`.cv-sure`）→ 处理成功/失败提示；方案内课程按页面流程先选择教学班再确认；含实验班时点击实验班选择按钮（`#testCourse_choice_btn`）。
+- 演练模式下只读取/预检，**0 次提交**，不点击确认按钮；只有关闭演练且本人确认后才会点击。
+- 若返回的容量、可选标记、按钮状态相互矛盾，标记「返回结果无法可靠识别」并停止本轮自动点击。
+
+### 2. 定时抢课（rush）：页面内直连 HTTP 请求
+
+- 有课型上下文（`teachingClassType` / `queryType` / `submitType`，来自目录选班或预设）的任务，**不模拟点击**：在已登录的受控页面内用 `page.evaluate(fetch)` 直接向学校接口发请求（`src/enroll-api.js`）。
+- 提交：`POST /xsxkapp/sys/xsxkapp/elective/volunteer.do`，表单 `addParam = JSON.stringify({ data: { operationType: "1", studentCode, electiveBatchCode, teachingClassId, isMajor: "1", campus, teachingClassType, ... } })`。可选 `testTeachingClassID`（仅任务有明确实验班号时）；教材字段 `needBook` 默认不采集、不发送。
+- 受理与确认：`code === "1"` 只表示**已受理入队**，不等于最终成功。随后轮询 `POST /elective/studentstatus.do`（`code 1` 完成、`-1` 失败）与 `GET /elective/courseResult.do` 精确匹配（批次、教学班号、实验班号一致）后才算成功。
+- 无明确响应（超时 `TIMEOUT` / 网络错误 `NETWORK` / 非 JSON）：先做一次只读 `courseResult.do` 精确核验；查到即按成功确认；查不到则按可重试处理，在抢课窗口内按间隔继续重试（受尝试次数 `maxAttempts` 与批次截止约束）。
+- 已受理 `code=1` 但确认窗口内未看到精确结果：进入「待核验」，**只查询结果、不自动重发**；本人可在官网核对后点击核验/清除标记。
+- 类型不匹配：学校返回含「类型」+「不匹配」时，自动切换候选课型并写回任务后重试（支持方案内等多班场景的课型探测）。
+- 含实验班但拿不到 `testTeachingClassId`：任务停在 `manual` 跳过、不猜测；明确指定实验班号后才带该字段直发（该直发字段尚待实站验证）。
+- 无课型上下文的旧任务/手填任务：回退调用学校页面自带 `window.addVolunteer(window.buildAddVolunteerParam(tcId))`（仍是 JS 请求而非点击），并用页面结果函数确认。
+- `source` 只读页面会话：`token` 从页面 `sessionStorage` 读取，只用于页面内同源请求，不写入磁盘/日志、不打包。请求头包含 `token`、`language`、`X-Requested-With: XMLHttpRequest`、表单 `Content-Type`，同源 Cookie 由浏览器自动携带。
+- 抢课任务需要指定教学班号与启动时间（`startAt`）；同一学号同一时刻只应有一个提交/在队请求；引擎按 `order`（预设顺序）调度到期任务，同课程号任务互斥。
+
+> 说明：通识/全校与方案内课程直发均以学校当前实测为准；**方案内课程直发与实验班直发字段尚需实站验证**；未验证场景可先用蹲课页面点击流程。
+
+### 3. 只读目录读取（不提交）
+
+- 登录后在页面内调用 `GET /student/{code}.do?timestamp=...` 获取学生上下文（批次列表、当前批次、校区、服务器时间、当前课型提示）。
+- 课程列表按类别映射接口（POST 表单 `querySetting` JSON：`data{studentCode,campus,electiveBatchCode,isMajor,teachingClassType,checkConflict,checkCapacity,queryContent}` + `pageSize:"50"` + `pageNumber` 从 0 起 + `order:""`）：
+  - `TJKC` 推荐班：`recommendedCourse.do`（失败回退 `queryCourse.do`）；
+  - `XGXK` 通识选修：`publicCourse.do`（回退 `queryCourse.do`）；
+  - `QXKC` 全校：`publicCourse.do` 或 `queryCourse.do`（按 `sysParam.canSelectALLKC`，互为回退）；
+  - `FANKC/FAWKC/TYKC/CXKC/FXKC` 等方案内/其他：`programCourse.do`（回退 `queryCourse.do`）；`FXKC` 使用 `isMajor:"0"`，`FLQXKC` 归一为 `QXKC`。
+- 分页：每页 50 条，最多 20 页（1000 条）并 6 路并发；`totalCount` 缺失、页失败、重复行、被跳过的无效行、截断、数量不一致都写入 `incompleteReasons` 并令 `complete=false`；完整时 `total === rows.length`。
+- `tcList` 扁平化：同一课程下多个教学班各自成行，父级字段补齐缺失的课程号/课程名/教师/学分/院系；`testTeachingClassID` 字符串保留；`hasTest` 由接口标记、实验班号或 `testClasses` 推导；人数/容量明确 0 与未知分开（`peopleKnown` / `capacityKnown`）。
+- 读取结果保存为 `course-catalog` v1 快照（`runtime/profiles/<profileId>/catalogs/catalog-YYYYMMDD-HHmmss.json`，北京时间秒级防重名）。历史快照用于浏览与制定预设，执行前仍需重新核对当期课程信息。
+
+## 数据分层与本地存储
+
+| 数据 | kind | 内容 | 位置 |
+| --- | --- | --- | --- |
+| 个人档案 | `profile` v1 | 本人姓名/学校/账号、候选课程 `courses`、计划 `plans` | `%APPDATA%\JNU-course\grab\runtime\profiles\<profileId>\profile.json`（旧数据可在同目录 `state.json` 默认工作区） |
+| 计划课程清单 | `course-list` v1（也接受 `credit-plan` v1） | 114 输出的五字段课程（名称/学分/类别/组/状态） | 导入到当前档案 `courses`；跨工具交换放 `%APPDATA%\JNU-course\exchange` |
+| 获取到的课程列表 | `course-catalog` v1 | 学期/批次/校区/课型 + 教学班行 + 完整性 | `%APPDATA%\JNU-course\grab\runtime\profiles\<profileId>\catalogs\` |
+| 选课预设 | `selection-preset` v1 | 名称/term/batchCode/startAt/有序 targets | `%APPDATA%\JNU-course\grab\runtime\profiles\<profileId>\presets\<presetId>.json` |
+| 任务/完成/预约/设置 | 当前工作区 state | `courses`、`completed`、`appointment`、`settings` | `<runtime>\state.json` 或 `<runtime>\profiles\<profileId>\state.json` |
+| 浏览器数据 | Chromium profile | Cookie/登录状态 | `<runtime>\browser-profile*\`（按门户区分） |
+
+- 当前档案指针：`<runtime>\active-profile.json`（默认 `<runtime> = %APPDATA%\JNU-course\grab\runtime`）。切换档案先 `agent.stop()`，旧任务停止后才切换存储；切换后旧档案任务不会污染新档案。
+- 三份数据不混淆：计划清单管「学什么」；课程目录是学校某次读取的教学班快照（带秒级文件名、完整性、批次/类别）；预设管「按什么顺序抢哪些具体教学班/实验班、何时」。
+- 导入/导出全部走预览+本人确认；档案导入同 profileId 身份不一致 409；快照/预设指纹过期 409；导入不覆盖既有待核验记录，不改当前演练设置。
+- 所有个人数据不进 Git、不进安装包；`.gitignore` 忽略 `runtime/`、`profiles/`、`*.profile.json`、`start-web.vbs`、`stop-web.vbs`、`start-web.cmd`、`*.exe` 等。分享源码或 EXE 时不要附带 runtime。
+
+## 应用内单日预约（非 Windows 计划任务）
+
+- 预约绑定当前档案、任务范围 `taskIds` 与快照（任务内容 + 当前 `dryRun` + `portal`）；支持取消、过期后本人「重新确认/立即执行/改约/取消」。
+- 到点条件：程序服务仍在运行且电脑未休眠；当前档案仍是预约所属档案；引擎未在运行；绑定的任务/演练/门户设置未改动。满足时服务器定时器调用 `agent.start({ taskIds })` 自动启动引擎一次，状态置 `fired`。
+- 以下情况不会自动触发，而转为 `expired-pending-confirm` 等本人确认：到点前程序未运行/重启后已过期；切了档案；改了任务或演练/门户；到点时引擎已在运行。预约触发失败会记录 `failed`。
+- 预约只负责「到点启动引擎」，不会自动切换登录账号或绕过认证；到点后若浏览器会话失效/需要验证码，会停下等待人工登录。
+- 程序未运行或电脑关机时**不会**触发；本版本不注册 Windows 计划任务/开机自启。需要的话另行由用户授权配置。
+
+## 设置与默认值
+
+- 默认演练 `dryRun: true`、`autoConfirm: true`、`autoPickExperiment: false`；蹲课间隔 `watchMinSeconds: 20` / `watchMaxSeconds: 30`（允许 15–180）；`rushActionGapMs: 0`；`maxAttempts: 8`（任务或设置可配 1–100）；`baseBackoffMs: 1000`；`batchDeadlineAt: null`。
+- `PATCH /api/settings` 可改 `portal`、`watchMinSeconds`、`watchMaxSeconds`、`rushActionGapMs`、`autoConfirm`、`autoPickExperiment`、`dryRun`、`maxAttempts`、`baseBackoffMs`、`batchDeadlineAt`。
+- 任务字段：`courseNumber`、`teachingClassId`（字符串 1–64 位，保留前导零）、`testTeachingClassId`、`mode`（watch/rush）、`startAt`、`term`、`batchCode`、`courseName`、`teacher`、`place`、`teachingClassType/queryType/submitType/typeCode`、`confirmed`、`dryRun`、`maxAttempts`、`order`、`presetId` 等。
+
+## 任务状态与核验
+
+- 常见状态：`queued`、`scheduled`、`checking`、`verifying`、`preheated`、`dry-run-ok`、`available`、`full`、`retry-wait`、`pending-verification`、`not-found`、`paused`、`manual`、`error`、`permanent-failed`、`max-attempts`、`deadline`、`selected`。
+- 停止/重启恢复：`checking` 但未提交 → 恢复为 `queued`；存在在途提交/`pendingVerification` → 标记待核验先只读查询；`paused` 尊重用户停用。
+- 待核验：已受理但确认超时/在途提交未知/重启中断，进入 `pending-verification`；期间只查结果不重发；确认未选上后由本人点击清除标记（`POST /api/courses/:id/clear-pending`）或核验（`POST /api/courses/:id/verify`）。
+- 超时/断线策略见上文抢课实现；同课程号目标互斥，按任务顺序与到期时间执行。
+
+## 浏览器与登录
+
+- 受控浏览器优先系统默认 Chromium，无法可靠控制时回退 Microsoft Edge、Chrome 或其他 Chromium；使用独立 Profile，不接管日常浏览器标签。
+- 首次运行通常需在受控窗口完成统一认证；出现账号密码、验证码、短信时程序响铃并等待；Session 失效自动返回入口并尝试恢复；人工登录完成后自动继续任务。
+- 请保持受控浏览器窗口存在；程序坚持单浏览器、单 Session，避免并发操作互相覆盖。
+
+## 诊断与页面适配
+
+- 顶部显示引擎、登录、当前档案、预约状态；「展开日志/诊断」可看浏览器/登录/选课页面/课程返回分类（网络、人工认证、访问未授权、页面适配、课程数据、学校返回、本机程序）。
+- 「复制诊断信息」只含脱敏结构摘要，不含 Cookie/token/密码/学号；请勿提交原始凭据。
+- 原选课系统（`jwxk.jnu.edu.cn`）已按实际 DOM 适配；研究生系统（`yjsxk.jnu.edu.cn`）为尽力兼容的独立入口，未经研究生账号验证，**大概率不可用**，失败会显示 `graduate_page_unknown` 等脱敏诊断。
+
+## 本地路由与 API 概览
+
+- 保留原有 7 个本地路由与 SSE：`GET /api/state`、`GET /api/events`、`POST /api/courses`、`DELETE /api/courses/:id`、`PATCH /api/settings`、`POST /api/start`、`POST /api/stop`。
+- 档案：`GET/POST /api/profiles`、`POST /api/profiles/import/preview|import`、`POST /api/profiles/:profileId/activate`（`default` 回旧默认工作区）、`GET /api/profiles/:profileId/export`、`POST /api/profiles/:profileId/course-list/preview|apply`。
+- 目录：`GET /api/catalogs`、`GET /api/catalogs/:catalogId`、`GET /api/catalogs/:catalogId/export`、`DELETE /api/catalogs/:catalogId`、`POST /api/catalogs/import/preview|import`、`POST /api/catalogs/read`（登录后只读读取并保存）、`POST /api/catalogs/context`。
+- 预设：`GET /api/presets`、`POST /api/presets`、`PUT /api/presets/:id`、`DELETE /api/presets/:id`、`POST /api/presets/import/preview|import`、`GET /api/presets/:id/export`。
+- 任务：`POST /api/courses/batch-add`、`POST /api/courses/batch-delete`、`POST /api/courses/batch-status`（pause/resume）、`POST /api/courses/batch`、`PATCH /api/courses/:id {paused}`、`POST /api/courses/:id/verify`、`POST /api/courses/:id/clear-pending`。
+- 历史：`GET /api/completed?q=&mode=&status=&from=&to=&limit=&offset=`、`DELETE /api/completed`。
+- 预约：`GET/POST /api/appointment`、`POST /api/appointment/reconfirm`、`POST /api/appointment/cancel` 或 `DELETE /api/appointment`。
+- 所有接口只监听 `127.0.0.1`；`/api/state` 与 SSE `state` 事件包含 `activeProfileId`、`profile`（脱敏）、`profiles`、`catalogs`、`presets`、`appointment`、`pendingVerifications` 等；响应的 `logs` 保留最近日志。
+
+## 开发验证
+
+```bat
+npm run check
+npm test
+```
+
+- `check` 对 Electron 主进程、server、store、profile、course-agent、各库模块与 public 脚本做语法检查；`npm test` 全部使用虚构数据/模拟响应/无头浏览器离线验证，不访问真实教务账号、不做实站提交。
+- 真实选退课受学校开放时间、规则、网络与页面升级影响；实站验证范围目前确认到「读取课程列表」，直发/方案内/实验班等仍以用户实测为准。
+
+## 运行与打包注意
+
+- `npm start` 打开 Electron 桌面窗口（需先 `npm install` 安装 electron）；`npm run start:web` 仅开发调试本地页面；`npm run build:win` 生成 `dist\JNU-course-grab-Setup-<版本>-x64.exe` 与 `dist\JNU-course-grab-Portable-<版本>-x64.exe`。
+- 发布流程：构建产物放 GitHub Releases（本仓库 `Hirmannye/JNU-course-grab`），**不提交进 Git**；发布附件包含 Setup、Portable 与 `SHA256SUMS.txt`。
+- VPN 导致统一认证超时：关闭 VPN 或为 `*.jnu.edu.cn` 设 DIRECT。
+
+## License
+
+[MIT](LICENSE)

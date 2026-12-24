@@ -1,0 +1,82 @@
+'use strict';
+
+// Direct in-page enrollment requests for the JNU selection system.
+// These functions run inside the logged-in school page via Playwright page.evaluate().
+// They only send the school's own official add form; token stays in sessionStorage.
+
+function sstr(v) { return v === null || v === undefined ? '' : String(v); }
+function cleanMessage(value) { return sstr(value).replace(/\s+/g, ' ').trim().slice(0, 500); }
+
+async function submitVolunteerInPage(args) {
+  const a = args || {};
+  const base = sstr(a.pathPrefix) || '/xsxkapp/sys/xsxkapp';
+  let info = null;
+  try { info = JSON.parse(sessionStorage.getItem('studentInfo') || 'null'); } catch (e) { info = null; }
+  const token = sstr(sessionStorage.getItem('token'));
+  if (!info || !info.code) return { stage: 'prepare', code: 'AUTH', auth: true, message: '未检测到选课系统登录会话，请先登录' };
+  if (!token) return { stage: 'prepare', code: 'AUTH', auth: true, message: '尚未取得登录凭据，请完成登录' };
+  let cc = {};
+  try { cc = JSON.parse(sessionStorage.getItem('currentCampus') || '{}') || {}; } catch (e) { cc = {}; }
+  const campus = sstr(a.campus) || sstr(cc.code) || sstr(info.campus) || '2';
+  const data = {
+    operationType: '1',
+    studentCode: sstr(info.code),
+    electiveBatchCode: sstr(a.batchCode),
+    teachingClassId: sstr(a.teachingClassId),
+    isMajor: a.isMajor === undefined || a.isMajor === null || a.isMajor === '' ? '1' : sstr(a.isMajor),
+    campus,
+    teachingClassType: sstr(a.teachingClassType),
+  };
+  if (sstr(a.needBook) === '1' || sstr(a.needBook) === '0') data.needBook = sstr(a.needBook);
+  if (sstr(a.testTeachingClassId)) data.testTeachingClassID = sstr(a.testTeachingClassId);
+  const addParam = JSON.stringify({ data });
+  const timeoutMs = Math.max(200, Number(a.timeoutMs) || 1800);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(location.origin + base + '/elective/volunteer.do', {
+      method: 'POST',
+      headers: { token, language: sstr(sessionStorage.getItem('language')) || 'zh_cn', 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+      body: new URLSearchParams({ addParam }).toString(),
+      credentials: 'include', cache: 'no-store', redirect: 'manual', signal: ctrl.signal,
+    });
+    if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302 || res.status === 401) {
+      return { stage: 'submit', code: '302', auth: true, message: '登录状态失效（被重定向到统一认证）' };
+    }
+    const text = await res.text();
+    let obj;
+    try { obj = JSON.parse(text); } catch (e) { return { stage: 'submit', code: 'BAD_JSON', message: '接口返回非 JSON（HTTP ' + res.status + '）' }; }
+    return { stage: 'submit', code: sstr(obj && obj.code), message: cleanMessage(obj && (obj.msg !== undefined ? obj.msg : obj.message)) };
+  } catch (e) {
+    if (e && e.name === 'AbortError') return { stage: 'submit', code: 'TIMEOUT', message: '请求超时：选课服务器无响应' };
+    return { stage: 'submit', code: 'NETWORK', message: '网络错误：' + ((e && e.message) || sstr(e)) };
+  } finally { clearTimeout(timer); }
+}
+
+async function readStudentStatusInPage(args) {
+  const a = args || {};
+  const base = sstr(a.pathPrefix) || '/xsxkapp/sys/xsxkapp';
+  let info = null;
+  try { info = JSON.parse(sessionStorage.getItem('studentInfo') || 'null'); } catch (e) { info = null; }
+  const token = sstr(sessionStorage.getItem('token'));
+  if (!info || !info.code || !token) return { ok: false, auth: true, code: '302', message: '登录会话不可用' };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), Math.max(300, Number(a.timeoutMs) || 2000));
+  try {
+    const res = await fetch(location.origin + base + '/elective/studentstatus.do', {
+      method: 'POST',
+      headers: { token, language: sstr(sessionStorage.getItem('language')) || 'zh_cn', 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+      body: new URLSearchParams({ studentCode: sstr(info.code) }).toString(),
+      credentials: 'include', cache: 'no-store', redirect: 'manual', signal: ctrl.signal,
+    });
+    if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302 || res.status === 401) return { ok: false, auth: true, code: '302', message: '登录状态失效' };
+    const text = await res.text();
+    let obj;
+    try { obj = JSON.parse(text); } catch (e) { return { ok: false, code: 'BAD_JSON', message: '接口返回非 JSON' }; }
+    return { ok: true, code: sstr(obj && obj.code), message: cleanMessage(obj && (obj.msg !== undefined ? obj.msg : obj.message)) };
+  } catch (e) {
+    return { ok: false, code: e && e.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK', message: (e && e.message) || '状态查询失败' };
+  } finally { clearTimeout(timer); }
+}
+
+module.exports = { submitVolunteerInPage, readStudentStatusInPage };

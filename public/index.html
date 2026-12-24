@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f7fb">
+  <title>暨大选课工作台</title>
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/lib/course-rules.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <header class="topbar">
+      <div class="brand-group">
+        <img class="brand-mark" src="/icon.png" alt="暨大选课工作台图标">
+        <div class="brand-text">
+          <strong>暨大选课工作台</strong>
+          <small>JNU-course-grab 内核 · 仅本机运行</small>
+        </div>
+      </div>
+      <div class="status-chips" aria-label="运行与档案状态">
+        <span class="chip"><small>引擎</small><strong id="runtimeStatus">已停止</strong></span>
+        <span class="chip"><small>登录</small><strong id="loginStatus">未知</strong></span>
+        <span class="chip dry-chip" id="dryRunBadge" title="默认演练模式：只读核对与查询，0 次选课提交">演练 0 提交</span>
+        <span class="chip profile-chip" id="profileLabel">未启用个人档案（默认工作区）</span>
+        <button type="button" class="chip appt-chip" id="appointmentBadge" title="应用内单次预约：点击查看、取消或过期重确认">无预约</button>
+      </div>
+      <div class="top-actions">
+        <button type="button" class="btn primary" id="startButton">启动任务</button>
+        <button type="button" class="btn danger" id="stopButton" disabled>停止</button>
+        <button type="button" class="btn" id="settingsButton">参数设置</button>
+        <button type="button" class="btn ghost" id="toggleDrawerButton" aria-expanded="false" aria-controls="sideDrawer">展开日志/诊断</button>
+      </div>
+    </header>
+
+    <section class="toolbar" aria-label="档案、清单与批量操作工具栏">
+      <div class="toolbar-row">
+        <div class="group profile-group">
+          <label class="inline-field" for="profileSelect"><span>档案</span>
+            <select id="profileSelect"></select>
+          </label>
+          <button type="button" class="btn small" id="newProfileButton">新建</button>
+          <button type="button" class="btn small" id="importProfileButton">导入档案</button>
+          <input type="file" id="profileFileInput" accept=".json,application/json" class="hidden">
+          <button type="button" class="btn small" id="exportProfileButton" title="导出当前档案 JSON（本人显式导出）">导出档案</button>
+        </div>
+        <div class="group list-group">
+          <button type="button" class="btn primary-soft" id="importCourseListButton">导入清单 / 清单预览</button>
+          <input type="file" id="courseListFileInput" accept=".json,application/json" class="hidden">
+          <button type="button" class="btn primary" id="openCatalogsButton">课程目录与选班</button>
+          <button type="button" class="btn primary-soft" id="openPresetsButton">选课预设</button>
+          <button type="button" class="btn primary-soft" id="openAppointmentButton">预约</button>
+          <label class="check-label" title="默认演练只读核对，不提交选课">
+            <input type="checkbox" id="dryRunCheckbox" checked> 默认演练
+          </label>
+        </div>
+      </div>
+      <div class="toolbar-row batch-row">
+        <div class="group batch-actions">
+          <button type="button" class="btn small danger-soft" id="batchDeleteButton" disabled>批量删除 <span id="selectedCountLabel">0</span></button>
+          <button type="button" class="btn small" id="batchPauseButton" disabled>停用选中</button>
+          <button type="button" class="btn small" id="batchResumeButton" disabled>恢复选中</button>
+          <button type="button" class="btn small" id="quickAddButton">手动添加教学班</button>
+        </div>
+        <div class="group filter-group">
+          <input type="search" id="taskSearchInput" placeholder="搜索课程号 / 班号 / 教师" aria-label="搜索活动任务">
+          <select id="taskStatusFilter" aria-label="按状态筛选任务">
+            <option value="all">全部状态</option>
+            <option value="running">进行中 / 等待</option>
+            <option value="pending">待核验</option>
+            <option value="full">已满 / 不可选</option>
+            <option value="stopped">暂停 / 终态</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <main class="workbench">
+      <div class="task-column">
+        <section class="panel task-panel" aria-labelledby="taskPanelTitle">
+          <div class="panel-head">
+            <div class="panel-title">
+              <h2 id="taskPanelTitle">活动任务</h2>
+              <span class="count-badge" id="activeCountBadge">0</span>
+              <span class="hint-inline">课程号与班号分列；待核验任务只查结果不重发</span>
+            </div>
+            <label class="check-label compact-check"><input type="checkbox" id="selectAllCheckbox"> 全选</label>
+          </div>
+          <div class="table-scroll" id="taskTableScroll">
+            <table class="data-table" aria-label="活动任务表">
+              <thead>
+                <tr>
+                  <th class="col-check">选</th>
+                  <th>课程号</th>
+                  <th>班号 / 实验班</th>
+                  <th>模式 / 批次</th>
+                  <th>状态</th>
+                  <th>尝试</th>
+                  <th class="col-wide">最近结果 / 耗时</th>
+                  <th>下次</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="courseRows"></tbody>
+            </table>
+            <div class="empty-state" id="emptyState">暂无活动任务。可在上方「新建 / 导入档案」「导入清单 / 清单预览」或「手动添加教学班」添加已确认目标。</div>
+          </div>
+        </section>
+
+        <section class="panel history-panel" id="historyPanel" aria-labelledby="historyTitle">
+          <div class="panel-head">
+            <div class="panel-title">
+              <button type="button" class="link-btn" id="toggleHistoryButton" aria-expanded="true">已完成历史（点击折叠）</button>
+              <span class="count-badge ok-badge" id="completedCountBadge">0</span>
+            </div>
+            <div class="panel-head-actions">
+              <input type="search" id="completedSearchInput" class="compact-input" placeholder="筛选已完成" aria-label="筛选已完成历史">
+              <button type="button" class="btn tiny" id="exportCompletedButton">导出</button>
+              <button type="button" class="btn tiny danger-soft" id="clearCompletedButton">清空</button>
+            </div>
+          </div>
+          <div class="table-scroll history-scroll" id="historyTableScroll">
+            <table class="data-table compact-table" aria-label="已完成历史表">
+              <thead>
+                <tr><th>课程号</th><th>班号 / 实验班</th><th>课程 / 教师</th><th>结果类型</th><th>完成时间</th></tr>
+              </thead>
+              <tbody id="completedRows"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <aside class="side-drawer collapsed" id="sideDrawer" aria-label="日志与诊断面板">
+        <div class="drawer-head">
+          <strong>诊断与实时日志</strong>
+          <div class="panel-head-actions">
+            <button type="button" class="btn tiny" id="copyDiagnosticButton">复制诊断</button>
+            <button type="button" class="btn tiny" id="collapseDrawerInnerButton">收起</button>
+          </div>
+        </div>
+        <div class="diagnostic-card" id="diagnosticPanel" data-level="info">
+          <div class="diag-meta"><span class="pill" id="diagnosticSource">本机程序</span><strong id="diagnosticTitle">等待启动</strong></div>
+          <p class="diag-detail" id="diagnosticDetail">尚未执行网站检测。</p>
+          <p class="diag-action"><strong>建议：</strong><span id="diagnosticAction">添加已确认目标后启动演练。</span></p>
+          <div class="health-row" aria-label="运行链路健康状态">
+            <div class="health-cell" id="healthBrowser"><small>浏览器</small><b>未启动</b></div>
+            <div class="health-cell" id="healthLogin"><small>登录</small><b>未知</b></div>
+            <div class="health-cell" id="healthPage"><small>选课页</small><b>未进入</b></div>
+            <div class="health-cell" id="healthCourse"><small>结果</small><b>未检查</b></div>
+          </div>
+          <details class="tech-details" id="technicalDiagnosticDetails">
+            <summary>技术详情（脱敏）</summary>
+            <pre id="diagnosticTechnical">暂无</pre>
+          </details>
+        </div>
+        <div class="logs-head">
+          <span>实时事件</span>
+          <button type="button" class="link-btn" id="clearLogsButton">清空显示</button>
+        </div>
+        <div class="logs-box" id="logs" aria-live="polite"></div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- 通用模态框：内容全部由 JS 用安全 DOM 节点填充 -->
+  <div class="modal-backdrop hidden" id="modalBackdrop">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-head">
+        <h3 id="modalTitle">窗口</h3>
+        <button type="button" class="link-btn" id="catalogMaximize">最大化</button>
+        <button type="button" class="link-btn" id="modalCloseButton" aria-label="关闭窗口">关闭</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-foot" id="modalFoot"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

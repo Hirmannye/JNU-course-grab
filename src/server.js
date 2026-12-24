@@ -1,0 +1,917 @@
+const path = require('node:path');
+const crypto = require('node:crypto');
+const express = require('express');
+const { Store } = require('./store');
+const { CourseAgent } = require('./course-agent');
+const profileModel = require('./profile');
+const { createLibrary, instant, requireValue } = require('./plan-library');
+const { validateCatalog } = require('./catalog-schema');
+
+const ROOT = path.resolve(__dirname, '..');
+const PORT = Number(process.env.PORT || 3210);
+const RUNTIME_DIR = process.env.JNU_RUNTIME_DIR || path.join(ROOT, 'runtime');
+const store = new Store(path.join(RUNTIME_DIR, 'state.json'));
+const library = createLibrary(store);
+const clients = new Set();
+const logs = [];
+
+function profilePublic(profile) {
+  if (!profile) return null;
+  const copy = JSON.parse(JSON.stringify(profile));
+  copy.maskedAccountId = profileModel.maskAccountId(profile.accountId);
+  return copy;
+}
+
+function fullStatePayload() {
+  return {
+    ...agent.publicState(),
+    ...library.state(),
+    activeProfileId: store.activeProfileId,
+    profile: profilePublic(store.profile),
+    profiles: store.listProfiles(),
+  };
+}
+
+function broadcast(event, payload) {
+  if (event === 'log') {
+    logs.unshift(payload);
+    if (logs.length > 200) logs.length = 200;
+  }
+  let data = payload;
+  if (event === 'state') {
+    data = {
+      ...payload,
+      ...library.state(),
+      activeProfileId: store.activeProfileId,
+      profile: profilePublic(store.profile),
+      profiles: store.listProfiles(),
+    };
+  }
+  const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const response of clients) response.write(frame);
+}
+
+const agent = new CourseAgent({
+  store,
+  profileDir: path.join(RUNTIME_DIR, 'browser-profile'),
+  emit: broadcast,
+});
+
+const app = express();
+app.disable('x-powered-by');
+app.use((_request, response, next) => {
+  response.setHeader('Content-Security-Policy', "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'");
+  response.setHeader('X-Content-Type-Options', 'nosniff');
+  response.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
+app.use('/api/catalogs', express.json({ limit: '12mb' }));
+app.use(express.json({ limit: '512kb' }));
+app.use(express.static(path.join(ROOT, 'public')));
+
+app.use('/api', (request, response, next) => {
+  const origin = request.get('origin');
+  if (!origin) return next();
+  try {
+    const url = new URL(origin);
+    if (['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) && url.host === request.get('host')) return next();
+  } catch (_) {}
+  return response.status(403).json({ error: '拒绝来自外部网页的本地控制请求' });
+});
+
+function sendState(response) {
+  response.json({ ...fullStatePayload(), logs });
+}
+
+function sendResultError(response, result) {
+  const status = Number.isInteger(result && result.status) ? result.status : 400;
+  const errors = result && Array.isArray(result.errors) && result.errors.length ? result.errors : [result && result.error || '请求失败'];
+  response.status(status).json({ error: errors.join('；'), errors });
+}
+
+async function ensureStoppedForSwitch() {
+  if (agent.runtime.running || agent.loopPromise || agent.context || agent.page) {
+    await agent.stop();
+  }
+  if (agent.runtime.running || agent.loopPromise || agent.context || agent.page) {
+    const error = new Error('旧任务尚未停止，无法切换档案');
+    error.statusCode = 409;
+    throw error;
+  }
+}
+
+async function switchProfile(profileId) {
+  const targetId = (profileId === undefined || profileId === null || profileId === 'default') ? null : profileId;
+  if (targetId !== null && !profileModel.UUID_RE.test(String(targetId))) {
+    const error = new Error('profileId 必须是 UUID 或 default');
+    error.statusCode = 400;
+    throw error;
+  }
+  if (targetId !== null && !store.getProfile(targetId)) {
+    const error = new Error(`档案不存在: ${targetId}`);
+    error.statusCode = 404;
+    throw error;
+  }
+  const changed = targetId !== store.activeProfileId;
+  if (changed) {
+    await ensureStoppedForSwitch();
+    store.activateProfile(targetId);
+    restoreAppointment();
+    logs.length = 0;
+    agent.runtime.lastCheckAt = null;
+    agent.runtime.pageDiagnostic = null;
+    agent.graduateNetwork = [];
+    agent.knownSelectedRows = [];
+  }
+  return { changed };
+}
+
+function applyPause(course) {
+  if (course.status !== 'paused') {
+    course.pausedFromStatus = course.status;
+    course.status = 'paused';
+  }
+  course.nextCheckAt = 0;
+}
+
+function applyResume(course) {
+  if (course.status !== 'paused') return;
+  const startMs = course.mode === 'rush' && course.startAt ? new Date(course.startAt).getTime() : NaN;
+  if (Number.isFinite(startMs) && startMs > Date.now()) {
+    course.status = 'scheduled';
+    course.nextCheckAt = startMs;
+  } else {
+    course.status = 'queued';
+    course.nextCheckAt = 0;
+  }
+  delete course.pausedFromStatus;
+}
+
+function mutateCourses(ids, action) {
+  if (!Array.isArray(ids) || ids.length === 0 || !ids.every(id => typeof id === 'string' && id.trim())) {
+    return { ok: false, status: 400, error: 'ids 必须是非空字符串数组' };
+  }
+  if (!['delete', 'pause', 'resume'].includes(action)) {
+    return { ok: false, status: 400, error: 'action 必须为 delete / pause / resume' };
+  }
+  const unique = [...new Set(ids)];
+  const present = new Set(store.state.courses.map(item => item.id));
+  const missingIds = unique.filter(id => !present.has(id));
+  if (missingIds.length) {
+    return { ok: false, status: 404, error: '部分任务不存在，未修改任何任务', missingIds };
+  }
+  const previous = store.state.courses;
+  const idSet = new Set(unique);
+  const backups = new Map(previous.map(item => [item.id, JSON.parse(JSON.stringify(item))]));
+  if (action === 'delete') {
+    store.state.courses = previous.filter(item => !idSet.has(item.id));
+  } else {
+    for (const course of previous) {
+      if (!idSet.has(course.id)) continue;
+      if (action === 'pause') applyPause(course);
+      else applyResume(course);
+    }
+  }
+  try {
+    store.save();
+  } catch (error) {
+    if (action === 'delete') store.state.courses = previous;
+    else {
+      for (const course of previous) {
+        if (!idSet.has(course.id)) continue;
+        const backup = backups.get(course.id);
+        for (const key of Object.keys(course)) delete course[key];
+        Object.assign(course, backup);
+      }
+    }
+    throw error;
+  }
+  broadcast('state', agent.publicState());
+  return { ok: true };
+}
+
+function batchResponse(response, result) {
+  if (result.ok) return sendState(response);
+  response.status(result.status).json({ error: result.error, ...(result.missingIds ? { missingIds: result.missingIds } : {}) });
+}
+
+app.get('/api/state', (_request, response) => sendState(response));
+
+app.get('/api/events', (request, response) => {
+  response.setHeader('Content-Type', 'text/event-stream');
+  response.setHeader('Cache-Control', 'no-cache');
+  response.setHeader('Connection', 'keep-alive');
+  response.flushHeaders();
+  clients.add(response);
+  response.write(`event: state\ndata: ${JSON.stringify(fullStatePayload())}\n\n`);
+  request.on('close', () => clients.delete(response));
+});
+
+const COURSE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function buildTask(body) {
+  if (!body || typeof body !== 'object') {
+    throw Object.assign(new Error('任务必须为对象'), { statusCode: 400 });
+  }
+  if (typeof body.courseNumber !== 'string') {
+    throw Object.assign(new Error('课程号必须是 1–64 位字符串（按字符串保留前导零）'), { statusCode: 400 });
+  }
+  if (body.teachingClassId !== undefined && body.teachingClassId !== null && typeof body.teachingClassId !== 'string') {
+    throw Object.assign(new Error('教学班号必须是字符串（按字符串保留前导零）'), { statusCode: 400 });
+  }
+  const courseNumber = body.courseNumber.trim();
+  const teachingClassId = typeof body.teachingClassId === 'string' ? body.teachingClassId.trim() : '';
+  if (!['watch', 'rush'].includes(body.mode)) {
+    throw Object.assign(new Error('任务模式必须是蹲课或抢课'), { statusCode: 400 });
+  }
+  const mode = body.mode;
+  const startAtInput = String(body.startAt || '').trim();
+  const startAt = mode === 'rush' && startAtInput ? new Date(startAtInput) : null;
+  if (!COURSE_ID_RE.test(courseNumber)) {
+    throw Object.assign(new Error('课程号应为 1–64 位字母、数字、下划线或短横线'), { statusCode: 400 });
+  }
+  if (teachingClassId && !COURSE_ID_RE.test(teachingClassId)) {
+    throw Object.assign(new Error('教学班号格式不正确（1–64 位字母、数字、下划线或短横线）'), { statusCode: 400 });
+  }
+  if (mode === 'rush' && !teachingClassId) {
+    throw Object.assign(new Error('抢课任务必须同时填写课程号和教学班号'), { statusCode: 400 });
+  }
+  if (mode === 'rush' && (!startAt || Number.isNaN(startAt.getTime()))) {
+    throw Object.assign(new Error('抢课任务必须设置有效的启动时间'), { statusCode: 400 });
+  }
+  if (body.testTeachingClassId !== undefined && typeof body.testTeachingClassId !== 'string') {
+    throw Object.assign(new Error('实验班号必须是字符串'), { statusCode: 400 });
+  }
+  const testTeachingClassId = (body.testTeachingClassId || '').trim();
+  if (testTeachingClassId && !COURSE_ID_RE.test(testTeachingClassId)) {
+    throw Object.assign(new Error('实验班号格式不正确（1–64 位字母、数字、下划线或短横线）'), { statusCode: 400 });
+  }
+  const optionalStrings = ['term', 'batchCode', 'courseName', 'teacher', 'place', 'teachingClassType', 'queryType', 'submitType', 'typeCode'];
+  for (const key of optionalStrings) {
+    if (body[key] !== undefined && typeof body[key] !== 'string') {
+      throw Object.assign(new Error(`${key} 必须是字符串`), { statusCode: 400 });
+    }
+  }
+  const optionalBooleans = ['confirmed', 'timeUnparseable', 'dryRun', 'hasTest'];
+  for (const key of optionalBooleans) {
+    if (body[key] !== undefined && typeof body[key] !== 'boolean') {
+      throw Object.assign(new Error(`${key} 必须是布尔值`), { statusCode: 400 });
+    }
+  }
+  let maxAttempts;
+  if (body.maxAttempts !== undefined) {
+    maxAttempts = Number(body.maxAttempts);
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 100) {
+      throw Object.assign(new Error('maxAttempts 必须是 1–100 的整数'), { statusCode: 400 });
+    }
+  }
+  const scheduled = mode === 'rush' && startAt.getTime() > Date.now();
+  const task = {
+    id: crypto.randomUUID(),
+    courseNumber,
+    teachingClassId,
+    mode,
+    startAt: startAt ? startAt.toISOString() : null,
+    status: scheduled ? 'scheduled' : 'queued',
+    createdAt: new Date().toISOString(),
+    nextCheckAt: startAt ? startAt.getTime() : 0,
+    lastResult: null,
+    lastError: null,
+    testTeachingClassId,
+  };
+  for (const key of optionalStrings) {
+    if (typeof body[key] === 'string') task[key] = body[key];
+  }
+  for (const key of optionalBooleans) {
+    if (typeof body[key] === 'boolean') task[key] = body[key];
+  }
+  if (testTeachingClassId) task.hasTest = true;
+  if (body.credit !== undefined) {
+    requireValue(Number.isFinite(body.credit) && body.credit > 0, '学分必须为正数');
+    task.credit = body.credit;
+  }
+  if (task.place) task.teachingPlace = task.place;
+  if (body.order !== undefined) {
+    requireValue(Number.isSafeInteger(body.order) && body.order >= 1 && body.order <= 100000, 'order 必须为 1–100000 的整数');
+    task.order = body.order;
+  }
+  if (body.presetId !== undefined) {
+    requireValue(typeof body.presetId === 'string' && profileModel.UUID_RE.test(body.presetId), 'presetId 必须是 UUID');
+    task.presetId = body.presetId;
+  }
+  if (maxAttempts !== undefined) task.maxAttempts = maxAttempts;
+  return task;
+}
+
+function addCourses(request, response) {
+  const body = request.body || {};
+  const batch = request.path.endsWith('/batch-add');
+  if ((batch || body.profileId !== undefined) && body.profileId !== store.activeProfileId) {
+    return response.status(409).json({ error: '档案已切换，请重新核对目标' });
+  }
+  const items = batch ? body.tasks : [body];
+  if (!Array.isArray(items) || !items.length) {
+    return response.status(400).json({ error: '请选择要加入的教学班' });
+  }
+  const tasks = items.map(buildTask);
+  const previous = store.state.courses;
+  store.state.courses = previous.concat(tasks);
+  try {
+    store.save();
+  } catch (error) {
+    store.state.courses = previous;
+    throw error;
+  }
+  broadcast('state', agent.publicState());
+  sendState(response);
+}
+
+app.post('/api/courses', addCourses);
+app.post('/api/courses/batch-add', addCourses);
+
+app.post('/api/courses/batch-delete', (request, response) => {
+  batchResponse(response, mutateCourses(request.body && request.body.ids, 'delete'));
+});
+
+app.post('/api/courses/batch-status', (request, response) => {
+  const action = request.body && request.body.action;
+  if (!['pause', 'resume'].includes(action)) {
+    return response.status(400).json({ error: 'action 必须为 pause 或 resume' });
+  }
+  batchResponse(response, mutateCourses(request.body && request.body.ids, action));
+});
+
+app.post('/api/courses/batch', (request, response) => {
+  const body = request.body && typeof request.body === 'object' ? request.body : {};
+  batchResponse(response, mutateCourses(body.ids, body.action));
+});
+
+app.delete('/api/courses/:id', (request, response) => {
+  const index = store.state.courses.findIndex(item => item.id === request.params.id);
+  if (index < 0) return response.status(404).json({ error: '任务不存在' });
+  const previous = store.state.courses;
+  store.state.courses = previous.filter(item => item.id !== request.params.id);
+  try {
+    store.save();
+  } catch (error) {
+    store.state.courses = previous;
+    throw error;
+  }
+  broadcast('state', agent.publicState());
+  sendState(response);
+});
+
+function restoreCourse(course, backup) {
+  for (const key of Object.keys(course)) delete course[key];
+  Object.assign(course, backup);
+}
+
+app.patch('/api/courses/:id', (request, response) => {
+  const paused = request.body && request.body.paused;
+  if (typeof paused !== 'boolean') {
+    return response.status(400).json({ error: 'paused 必须是布尔值' });
+  }
+  const course = store.state.courses.find(item => item.id === request.params.id);
+  if (!course) return response.status(404).json({ error: '任务不存在' });
+  const backup = JSON.parse(JSON.stringify(course));
+  if (paused) applyPause(course);
+  else applyResume(course);
+  try {
+    store.save();
+  } catch (error) {
+    restoreCourse(course, backup);
+    throw error;
+  }
+  broadcast('state', agent.publicState());
+  sendState(response);
+});
+
+app.post('/api/courses/:id/verify', async (request, response, next) => {
+  try {
+    const course = store.state.courses.find(item => item.id === request.params.id);
+    if (!course) return response.status(404).json({ error: '任务不存在' });
+    if (typeof agent.verifyTaskNow !== 'function') {
+      return response.status(409).json({ error: '当前引擎不支持立即核验（verifyTaskNow 未实现）' });
+    }
+    await agent.verifyTaskNow(request.params.id);
+    sendState(response);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/courses/:id/clear-pending', async (request, response, next) => {
+  try {
+    const course = store.state.courses.find(item => item.id === request.params.id);
+    if (!course) return response.status(404).json({ error: '任务不存在' });
+    if (typeof agent.clearPendingVerification === 'function') {
+      await agent.clearPendingVerification(request.params.id);
+    } else {
+      const backup = JSON.parse(JSON.stringify(course));
+      delete course.pendingVerification;
+      delete course.needsVerification;
+      delete course.needsVerificationReason;
+      delete course.pausedFromStatus;
+      course.status = 'queued';
+      course.nextCheckAt = 0;
+      try {
+        store.save();
+      } catch (error) {
+        restoreCourse(course, backup);
+        throw error;
+      }
+      broadcast('state', agent.publicState());
+    }
+    sendState(response);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.patch('/api/settings', (request, response) => {
+  const requestedPortal = String(request.body.portal || 'standard');
+  const portal = requestedPortal === 'freshman' ? 'graduate' : requestedPortal;
+  const watchMinSeconds = Number(request.body.watchMinSeconds);
+  const watchMaxSeconds = Number(request.body.watchMaxSeconds);
+  const rushActionGapMs = Math.max(0, Number(request.body.rushActionGapMs) || 0);
+  if (!['standard', 'graduate'].includes(portal)) {
+    return response.status(400).json({ error: '请选择有效的选课系统入口' });
+  }
+  if (agent.runtime.running && portal !== store.state.settings.portal) {
+    return response.status(409).json({ error: '请先停止任务，再切换选课系统入口' });
+  }
+  if (!Number.isFinite(watchMinSeconds) || watchMinSeconds < 15 || watchMinSeconds > 180) {
+    return response.status(400).json({ error: '蹲课最短间隔必须为 15–180 秒' });
+  }
+  if (!Number.isFinite(watchMaxSeconds) || watchMaxSeconds < watchMinSeconds || watchMaxSeconds > 180) {
+    return response.status(400).json({ error: '蹲课最长间隔必须不小于最短间隔，且不超过 180 秒' });
+  }
+  const previousSettings = store.state.settings;
+  const body = request.body && typeof request.body === 'object' ? request.body : {};
+  const requestedDryRun = body.dryRun === undefined ? previousSettings.dryRun !== false : body.dryRun;
+  if (typeof requestedDryRun !== 'boolean') {
+    return response.status(400).json({ error: 'dryRun 必须是布尔值' });
+  }
+  if (previousSettings.dryRun !== false && requestedDryRun === false && body.realSubmissionConfirmed !== true) {
+    return response.status(409).json({ error: '关闭演练前必须由本人明确确认真实提交' });
+  }
+  const nextSettings = {
+    ...previousSettings,
+    portal,
+    watchMinSeconds,
+    watchMaxSeconds,
+    rushActionGapMs,
+    autoConfirm: body.autoConfirm !== false,
+    autoPickExperiment: body.autoPickExperiment === true,
+    dryRun: requestedDryRun,
+  };
+  if (typeof nextSettings.dryRun !== 'boolean') {
+    return response.status(400).json({ error: 'dryRun 必须是布尔值' });
+  }
+  if (body.maxAttempts !== undefined) {
+    const attempts = Number(body.maxAttempts);
+    if (!Number.isInteger(attempts) || attempts < 1 || attempts > 100) {
+      return response.status(400).json({ error: 'maxAttempts 必须是 1–100 的整数' });
+    }
+    nextSettings.maxAttempts = attempts;
+  }
+  if (body.baseBackoffMs !== undefined) {
+    const backoff = Number(body.baseBackoffMs);
+    if (!Number.isFinite(backoff) || backoff < 0) {
+      return response.status(400).json({ error: 'baseBackoffMs 必须是非负数字' });
+    }
+    nextSettings.baseBackoffMs = backoff;
+  }
+  if (body.batchDeadlineAt !== undefined) {
+    const value = body.batchDeadlineAt;
+    if (value === null || value === '') {
+      nextSettings.batchDeadlineAt = null;
+    } else if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      nextSettings.batchDeadlineAt = value;
+    } else if (typeof value === 'string' && Number.isFinite(Date.parse(value))) {
+      nextSettings.batchDeadlineAt = value;
+    } else {
+      return response.status(400).json({ error: 'batchDeadlineAt 必须是 null、毫秒时间戳或有效 ISO 时间字符串' });
+    }
+  }
+  store.state.settings = nextSettings;
+  try {
+    store.save();
+  } catch (error) {
+    store.state.settings = previousSettings;
+    throw error;
+  }
+  broadcast('state', agent.publicState());
+  sendState(response);
+});
+
+app.get('/api/profiles', (_request, response) => {
+  response.json({ activeProfileId: store.activeProfileId, profiles: store.listProfiles() });
+});
+
+app.post('/api/profiles', async (request, response, next) => {
+  try {
+    const body = request.body && typeof request.body === 'object' ? request.body : {};
+    for (const key of ['displayName', 'school', 'accountId']) {
+      if (body[key] !== undefined && typeof body[key] !== 'string') {
+        return response.status(400).json({ error: `${key} 必须是字符串` });
+      }
+    }
+    const created = store.createProfile({ displayName: body.displayName, school: body.school, accountId: body.accountId });
+    if (body.activate !== false) {
+      await switchProfile(created.profileId);
+    }
+    broadcast('state', agent.publicState());
+    sendState(response);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/profiles/import/preview', (request, response) => {
+  const result = store.previewProfileImport(request.body && request.body.profile);
+  if (!result.ok) return sendResultError(response, result);
+  response.json(result);
+});
+
+app.post('/api/profiles/import', async (request, response, next) => {
+  try {
+    const body = request.body && typeof request.body === 'object' ? request.body : {};
+    const result = store.applyProfileImport(body.profile, {
+      baseFingerprint: body.baseFingerprint,
+      confirmed: body.confirm === true || body.confirmed === true,
+    });
+    if (!result.ok) return sendResultError(response, result);
+    if (body.activate !== false) {
+      await switchProfile(result.profile.profileId);
+    }
+    broadcast('state', agent.publicState());
+    sendState(response);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/profiles/activate', async (request, response, next) => {
+  try {
+    const body = request.body && typeof request.body === 'object' ? request.body : {};
+    const target = body.profileId === undefined ? 'default' : body.profileId;
+    await switchProfile(target);
+    broadcast('state', agent.publicState());
+    sendState(response);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/profiles/:profileId/activate', async (request, response, next) => {
+  try {
+    await switchProfile(request.params.profileId === 'default' ? null : request.params.profileId);
+    broadcast('state', agent.publicState());
+    sendState(response);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/profiles/:profileId/export', (request, response) => {
+  const id = request.params.profileId;
+  if (!profileModel.UUID_RE.test(id)) return response.status(404).json({ error: '档案不存在' });
+  const profile = store.getProfile(id);
+  if (!profile) return response.status(404).json({ error: '档案不存在' });
+  response.json({ fileName: `${profile.profileId}.json`, profile });
+});
+
+function courseListTarget(request, response) {
+  const param = request.params.profileId;
+  const id = param === 'active' ? store.activeProfileId : param;
+  if (!id) {
+    response.status(409).json({ error: '当前没有正在使用的档案；请先新建或导入档案' });
+    return null;
+  }
+  if (!profileModel.UUID_RE.test(id)) {
+    response.status(400).json({ error: 'profileId 必须是 UUID 或 active' });
+    return null;
+  }
+  return id;
+}
+
+app.post('/api/profiles/:profileId/course-list/preview', (request, response) => {
+  const id = courseListTarget(request, response);
+  if (!id) return;
+  const body = request.body && typeof request.body === 'object' ? request.body : {};
+  const payload = body.payload !== undefined ? body.payload : body;
+  const result = store.previewCourseListImport(id, payload);
+  if (!result.ok) return sendResultError(response, result);
+  response.json(result);
+});
+
+app.post('/api/profiles/:profileId/course-list/apply', (request, response) => {
+  const id = courseListTarget(request, response);
+  if (!id) return;
+  const body = request.body && typeof request.body === 'object' ? request.body : {};
+  const payload = body.payload !== undefined ? body.payload : body;
+  const result = store.applyCourseListImport(id, payload, {
+    baseFingerprint: body.baseFingerprint,
+    confirmed: body.confirm === true || body.confirmed === true,
+  });
+  if (!result.ok) return sendResultError(response, result);
+  broadcast('state', agent.publicState());
+  sendState(response);
+});
+
+function parseTimeBound(value, isEnd) {
+  if (value === undefined || value === null || value === '') return { value: null };
+  const text = String(value).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    const [y, m, d] = text.split('-').map(Number);
+    const date = new Date(y, m - 1, d);
+    if (date.getFullYear() !== y || date.getMonth() !== m - 1 || date.getDate() !== d) {
+      return { error: `日期无效: ${text}` };
+    }
+    const start = date.getTime();
+    return { value: isEnd ? start + 24 * 3600 * 1000 - 1 : start };
+  }
+  const parsed = Date.parse(text);
+  if (!Number.isFinite(parsed)) return { error: `时间格式无效: ${text}` };
+  return { value: parsed };
+}
+
+app.get('/api/completed', (request, response) => {
+  const query = request.query || {};
+  const first = value => (Array.isArray(value) ? value[0] : value);
+  const q = first(query.q);
+  const modeRaw = first(query.mode);
+  const statusRaw = first(query.status);
+  const mode = modeRaw === undefined || modeRaw === '' || modeRaw === 'all' ? undefined : String(modeRaw);
+  if (mode && !['watch', 'rush'].includes(mode)) return response.status(400).json({ error: 'mode 必须为 watch / rush / all' });
+  const status = statusRaw === undefined || statusRaw === '' || statusRaw === 'all' ? undefined : String(statusRaw);
+  if (status && !['selected', 'alreadySelected'].includes(status)) return response.status(400).json({ error: 'status 必须为 selected / alreadySelected / all' });
+  const from = parseTimeBound(first(query.from), false);
+  if (from.error) return response.status(400).json({ error: from.error });
+  const to = parseTimeBound(first(query.to), true);
+  if (to.error) return response.status(400).json({ error: to.error });
+  if (from.value !== null && to.value !== null && from.value > to.value) return response.status(400).json({ error: 'from 不能晚于 to' });
+  let limit = 50;
+  let offset = 0;
+  const limitRaw = first(query.limit);
+  if (limitRaw !== undefined && limitRaw !== '') {
+    limit = Number(limitRaw);
+    if (!Number.isInteger(limit) || limit < 1) return response.status(400).json({ error: 'limit 必须为正整数' });
+  }
+  const offsetRaw = first(query.offset);
+  if (offsetRaw !== undefined && offsetRaw !== '') {
+    offset = Number(offsetRaw);
+    if (!Number.isInteger(offset) || offset < 0) return response.status(400).json({ error: 'offset 必须为非负整数' });
+  }
+  response.json(store.queryCompleted({ q: typeof q === 'string' ? q : '', mode, status, fromMs: from.value, toMs: to.value, limit, offset }));
+});
+
+app.delete('/api/completed', (_request, response) => {
+  const previous = store.state.completed;
+  store.state.completed = [];
+  try {
+    store.save();
+  } catch (error) {
+    store.state.completed = previous;
+    throw error;
+  }
+  broadcast('state', agent.publicState());
+  sendState(response);
+});
+
+app.post('/api/catalogs/context', async (request, response, next) => {
+  try {
+    if (!store.activeProfileId) return response.status(409).json({ error: '请先选择个人档案' });
+    const body = request.body && typeof request.body === 'object' ? request.body : {};
+    if (body.profileId !== store.activeProfileId) return response.status(409).json({ error: '档案已切换，请重新核对' });
+    if (typeof agent.readCatalogContext !== 'function') return response.status(409).json({ error: '当前引擎不支持读取选课系统目录' });
+    const result = await agent.readCatalogContext();
+    if (body.profileId !== store.activeProfileId) return response.status(409).json({ error: '档案已切换，请重新读取' });
+    if (!result || result.ok !== true) return response.status(409).json({ error: (result && result.error) || '读取选课系统信息失败' });
+    const ctx = result.context || {};
+    response.json({ ok: true, context: {
+      batches: Array.isArray(ctx.batches) ? ctx.batches : [], campus: ctx.campus || '', campusName: ctx.campusName || '',
+      currentBatchCode: ctx.currentBatchCode || '', currentTypeCode: ctx.currentTypeCode || '', currentTypeName: ctx.currentTypeName || '',
+      serverTime: ctx.serverTime || '', needBook: ctx.needBook || '', canSelectALLKC: ctx.canSelectALLKC || '',
+      termHint: ctx.termHint || '', hintType: ctx.hintType || '', url: ctx.url || '',
+    } });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/catalogs/read', async (request, response, next) => {
+  try {
+    const profileId = store.activeProfileId;
+    if (!profileId) return response.status(409).json({ error: '请先选择个人档案' });
+    const body = request.body && typeof request.body === 'object' ? request.body : {};
+    if (body.profileId !== profileId) return response.status(409).json({ error: '档案已切换，请重新核对' });
+    if (typeof agent.readCatalog !== 'function') return response.status(409).json({ error: '当前引擎不支持读取选课系统目录' });
+    const options = {};
+    for (const key of ['batchCode', 'teachingClassType', 'campus', 'term']) {
+      if (body[key] !== undefined && body[key] !== null) {
+        if (typeof body[key] !== 'string') return response.status(400).json({ error: key + ' 必须是字符串' });
+        options[key] = body[key].trim();
+      }
+    }
+    const result = await agent.readCatalog(options);
+    if (!result || result.ok !== true) return response.status(409).json({ error: (result && result.error) || '读取选课系统课程列表失败' });
+    if (store.activeProfileId !== profileId) return response.status(409).json({ error: '档案已切换，本次读取结果未保存，请重新读取' });
+    const checked = validateCatalog(result.catalog);
+    if (!checked.ok) return response.status(400).json({ error: checked.errors.join('；'), errors: checked.errors });
+    const saved = library.saveCatalog(checked.catalog);
+    broadcast('state', agent.publicState());
+    response.json({ ok: true, catalogId: saved.catalogId, fileName: saved.fileName, catalog: saved.catalog, items: saved.items });
+  } catch (error) { next(error); }
+});
+
+library.register(app, () => broadcast('state', agent.publicState()));
+
+let appointmentTimer;
+
+function saveAppointment(value) {
+  const previous = store.state.appointment;
+  store.state.appointment = value;
+  try {
+    store.save();
+  } catch (error) {
+    store.state.appointment = previous;
+    throw error;
+  }
+  clearTimeout(appointmentTimer);
+  broadcast('state', agent.publicState());
+}
+
+function appointmentSnapshot(taskIds) {
+  // nextCheckAt is recalculated on startup, even when the task itself is unchanged.
+  const tasks = store.state.courses.filter(task => taskIds.includes(task.id)).map(({ nextCheckAt, ...task }) => task);
+  return crypto.createHash('sha256').update(JSON.stringify({ tasks, dryRun: store.state.settings.dryRun, portal: store.state.settings.portal })).digest('hex');
+}
+
+async function fireAppointment(appointment) {
+  // Consume before handing off to the engine so a restart cannot fire it twice.
+  saveAppointment({ ...appointment, status: 'fired' });
+  try {
+    await agent.start({ taskIds: appointment.taskIds });
+  } catch (error) {
+    if (store.activeProfileId === appointment.profileId && store.state.appointment?.id === appointment.id) {
+      saveAppointment({ ...appointment, status: 'failed' });
+    }
+    throw error;
+  }
+}
+
+function armAppointment(appointment) {
+  const scheduledAt = appointment.scheduledAt || appointment.startAt;
+  const delay = Date.parse(scheduledAt) - Date.now();
+  appointmentTimer = setTimeout(async () => {
+    if (store.state.appointment !== appointment || appointment.profileId !== store.activeProfileId) return;
+    if (Date.now() < Date.parse(scheduledAt)) return armAppointment(appointment);
+    const currentIds = store.state.courses.map(task => task.id);
+    const validScope = Array.isArray(appointment.taskIds) && appointment.taskIds.length > 0 && appointment.taskIds.every(id => currentIds.includes(id));
+    const changed = !validScope || appointment.snapshot !== appointmentSnapshot(appointment.taskIds);
+    try {
+      if (changed || agent.running || agent.loopPromise) {
+        saveAppointment({ ...appointment, status: 'expired-pending-confirm' });
+        return;
+      }
+      await fireAppointment(appointment);
+    } catch {
+      console.warn('预约触发或状态保存失败');
+    }
+  }, Math.min(delay, 2_147_483_647));
+  appointmentTimer.unref();
+}
+
+function restoreAppointment() {
+  clearTimeout(appointmentTimer);
+  const appointment = store.state.appointment;
+  if (!appointment || appointment.status !== 'scheduled') return;
+  const scheduledAt = appointment.scheduledAt || appointment.startAt;
+  if (!store.activeProfileId || appointment.profileId !== store.activeProfileId || !(Date.parse(scheduledAt) > Date.now())) {
+    saveAppointment({ ...appointment, status: 'expired-pending-confirm', note: '预约已过期或所属档案已切换，请本人重新确认' });
+    return;
+  }
+  armAppointment(appointment);
+}
+
+app.get('/api/appointment', (_req, res) => res.json({ appointment: store.state.appointment || null }));
+async function createAppointment(req, res, isReconfirm = false) {
+  const { profileId, confirm } = req.body;
+  requireValue(profileId === store.activeProfileId, '档案已切换，请重新核对预约', 409);
+  requireValue(Boolean(profileId), '请先选择个人档案', 409);
+  requireValue(confirm === true, '请确认预约');
+  const previous = store.state.appointment;
+  if (req.body.appointmentId !== undefined || req.body.runNow === true) {
+    requireValue(previous && previous.id === req.body.appointmentId, '预约已变化，请重新打开', 409);
+  }
+  if (isReconfirm) {
+    requireValue(previous?.profileId === profileId && ['expired-pending-confirm', 'pending-confirm'].includes(previous.status), '当前没有待重新确认的预约', 409);
+    requireValue(Array.isArray(previous.taskIds) && previous.taskIds.length, '旧预约缺少绑定任务，请取消后重新创建', 409);
+    if (req.body.taskIds !== undefined) {
+      requireValue(JSON.stringify(req.body.taskIds) === JSON.stringify(previous.taskIds), '改约不能更换目标，请重新创建预约', 409);
+    }
+  }
+  requireValue(store.state.courses.length > 0, '请先添加任务');
+  requireValue(!agent.running && !agent.loopPromise, '请先停止运行中的任务', 409);
+  const { dryRun, portal } = store.state.settings;
+  let taskIds = store.state.courses.map(task => task.id);
+  const requestedTaskIds = isReconfirm ? previous.taskIds : req.body.taskIds;
+  if (requestedTaskIds !== undefined) {
+    requireValue(Array.isArray(requestedTaskIds) && requestedTaskIds.length > 0 && requestedTaskIds.every(id => typeof id === 'string'), '预约 taskIds 必须为非空字符串数组');
+    requireValue(new Set(requestedTaskIds).size === requestedTaskIds.length, '预约 taskIds 不能重复');
+    const found = new Set(taskIds);
+    requireValue(requestedTaskIds.every(id => found.has(id)), '预约目标已变化，请重新应用预设', 409);
+    taskIds = requestedTaskIds.slice();
+  }
+  const snapshot = appointmentSnapshot(taskIds);
+  if (isReconfirm && req.body.runNow === true) {
+    requireValue(previous.snapshot === snapshot, '任务或执行设置已变化，请核对后重新预约', 409);
+    await fireAppointment(previous);
+    return sendState(res);
+  }
+  const scheduledAt = instant(req.body.scheduledAt || req.body.startAt);
+  requireValue(Date.parse(scheduledAt) > Date.now(), '请指定未来的预约时间');
+  const appointment = { id: crypto.randomUUID(), profileId, scheduledAt, startAt: scheduledAt, status: 'scheduled', taskIds, dryRun, portal, snapshot };
+  saveAppointment(appointment);
+  armAppointment(appointment);
+  sendState(res);
+}
+app.post(['/api/appointment', '/api/appointment/reconfirm'], (req, res) => createAppointment(req, res, req.path.endsWith('/reconfirm')));
+function cancelAppointment(req, res) {
+  requireValue(req.body?.profileId === store.activeProfileId, '档案已切换，请重新核对预约', 409);
+  if (req.body.appointmentId !== undefined) requireValue(req.body.appointmentId === store.state.appointment?.id, '预约已变化，请重新打开', 409);
+  saveAppointment(null);
+  sendState(res);
+}
+app.delete('/api/appointment', cancelAppointment);
+app.post('/api/appointment/cancel', cancelAppointment);
+
+app.post('/api/start', async (_request, response, next) => {
+  try {
+    await agent.start();
+    sendState(response);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/stop', async (_request, response, next) => {
+  try {
+    await agent.stop();
+    sendState(response);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.use((error, _request, response, _next) => {
+  if (!error.statusCode || error.statusCode >= 500) console.error(error);
+  response.status(error.statusCode || 500).json({ error: error.message || '服务器错误' });
+});
+
+let server = null;
+
+function startServer(port = PORT) {
+  if (server) return Promise.resolve({ server, port: server.address().port, agent, store, shutdown });
+  return new Promise((resolve, reject) => {
+    const candidate = app.listen(port, '127.0.0.1');
+    candidate.once('error', reject);
+    candidate.once('listening', () => {
+      server = candidate;
+      const actualPort = server.address().port;
+      restoreAppointment();
+      console.log(`暨大选课工作台: http://127.0.0.1:${actualPort}`);
+      console.log('仅监听本机；打开页面后添加课程并点击“启动任务”。');
+      resolve({ server, port: actualPort, agent, store, shutdown });
+    });
+  });
+}
+
+async function shutdown({ exit = false } = {}) {
+  clearTimeout(appointmentTimer);
+  if (!server && !agent.runtime.running) return;
+  console.log('\n正在停止...');
+  await agent.stop().catch(() => {});
+  for (const client of clients) client.end();
+  clients.clear();
+  if (server) {
+    const closingServer = server;
+    closingServer.closeIdleConnections?.();
+    const closed = new Promise(resolve => closingServer.close(resolve));
+    closingServer.closeAllConnections?.();
+    await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 2_000))]);
+    server = null;
+  }
+  if (exit) process.exit(0);
+}
+
+if (require.main === module) {
+  startServer().catch(error => {
+    console.error(error);
+    process.exit(1);
+  });
+  process.on('SIGINT', () => shutdown({ exit: true }));
+  process.on('SIGTERM', () => shutdown({ exit: true }));
+}
+
+module.exports = { startServer, shutdown };

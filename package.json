@@ -1,0 +1,77 @@
+{
+  "name": "jnu-course-grab",
+  "productName": "暨大选课工作台",
+  "version": "0.1.0",
+  "private": true,
+  "description": "暨大选课工作台：暨南大学蹲课抢课桌面助手（JNU-course-grab）",
+  "author": "Hirmannye",
+  "license": "MIT",
+  "homepage": "https://github.com/Hirmannye/JNU-course-grab#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Hirmannye/JNU-course-grab.git"
+  },
+  "bugs": "https://github.com/Hirmannye/JNU-course-grab/issues",
+  "main": "electron-main.js",
+  "scripts": {
+    "start": "electron .",
+    "start:web": "node src/server.js",
+    "desktop": "electron .",
+    "build:win": "electron-builder --win nsis portable",
+    "check": "node --check electron-main.js && node --check preload.js && node --check scripts/start-web.js && node --check src/server.js && node --check src/course-agent.js && node --check src/store.js && node --check src/profile.js && node --check src/plan-library.js && node --check src/catalog-schema.js && node --check src/catalog-reader.js && node --check src/enroll-api.js && node --check public/lib/course-rules.js && node --check public/app.js",
+    "capture-ui": "node scripts/capture-ui.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "playwright-core": "^1.55.0"
+  },
+  "devDependencies": {
+    "electron": "^44.3.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "io.github.hirmannye.jnu-course-grab",
+    "productName": "暨大选课工作台",
+    "executableName": "JNU-course-grab",
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/playwright-core/**/*"
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "electron-main.js",
+      "preload.js",
+      "src/**/*.js",
+      "public/**/*.js",
+      "public/index.html",
+      "public/style.css",
+      "public/icon.png",
+      "build/icon.png",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "暨大选课工作台",
+      "artifactName": "JNU-course-grab-Setup-${version}-${arch}.${ext}"
+    },
+    "portable": {
+      "artifactName": "JNU-course-grab-Portable-${version}-${arch}.${ext}"
+    }
+  }
+}
