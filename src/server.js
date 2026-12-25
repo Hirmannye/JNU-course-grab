@@ -68,6 +68,10 @@ app.use((_request, response, next) => {
 });
 app.use('/api/catalogs', express.json({ limit: '12mb' }));
 app.use(express.json({ limit: '512kb' }));
+app.get('/icon.png', (_request, response) => {
+  response.setHeader('Cache-Control', 'public, max-age=3600');
+  response.sendFile(path.join(ROOT, 'build', 'icon.png'));
+});
 app.use(express.static(path.join(ROOT, 'public')));
 
 app.use('/api', (request, response, next) => {

@@ -4,6 +4,7 @@ const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 
 const APP_NAME = '暨大选课工作台';
 app.setName(APP_NAME);
+if (process.platform === 'win32') app.setAppUserModelId('io.github.hirmannye.jnu-course-grab');
 
 const appDataDir = app.getPath('appData');
 const familyDir = path.join(appDataDir, 'JNU-course');
