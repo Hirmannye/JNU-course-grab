@@ -28,8 +28,8 @@
         <button type="button" class="chip appt-chip" id="appointmentBadge" title="应用内单次预约：点击查看、取消或过期重确认">无预约</button>
       </div>
       <div class="top-actions">
-        <button type="button" class="btn primary" id="startButton">启动任务</button>
-        <button type="button" class="btn danger" id="stopButton" disabled>停止</button>
+        <button type="button" class="btn primary" id="startButton">启动全部</button>
+        <button type="button" class="btn danger" id="stopButton" disabled>停止全部</button>
         <button type="button" class="btn" id="settingsButton">参数设置</button>
         <button type="button" class="btn ghost" id="toggleDrawerButton" aria-expanded="false" aria-controls="sideDrawer">展开日志/诊断</button>
       </div>
@@ -87,6 +87,13 @@
               <span class="hint-inline">课程号与班号分列；待核验任务只查结果不重发</span>
             </div>
             <label class="check-label compact-check"><input type="checkbox" id="selectAllCheckbox"> 全选</label>
+          </div>
+          <div class="btn-bar mode-run-bar" role="group" aria-label="分模式运行控制">
+            <button type="button" class="btn small primary" id="startWatchButton">开始蹲课</button>
+            <button type="button" class="btn small danger" id="stopWatchButton" disabled>停止蹲课</button>
+            <button type="button" class="btn small primary" id="startRushButton">开始抢课</button>
+            <button type="button" class="btn small danger" id="stopRushButton" disabled>停止抢课</button>
+            <span class="hint-inline">蹲课/抢课可同时运行 · 单浏览器 · 单调度器 · 按模式过滤</span>
           </div>
           <div class="table-scroll" id="taskTableScroll">
             <table class="data-table" aria-label="活动任务表">

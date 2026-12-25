@@ -17,7 +17,7 @@
 - 课程目录：登录后只读读取当前学期/批次/校区/课型的教学班列表；按页并发读取、完整性校验、秒级时间戳保存快照；支持导入预览确认、导出、删除与跨快照勾选。
 - 选课预设：把选中的具体教学班（含明确实验班）按顺序保存为预设；支持新建、编辑排序、另存、删除、导入预览确认、导出，并应用到任务表。
 - 应用内单日预约：为当前档案绑定一部分任务与执行设置，在未来某一北京时间点自动启动引擎一次；支持取消、改约、过期后人工确认。
-- 任务管理：蹲课（watch）与定时抢课（rush）；暂停/恢复、批量删除/停用/恢复、同课互斥、按 `order` 顺序调度、待核验（`pendingVerification`）保护。
+- 任务管理：蹲课（watch）与定时抢课（rush）可同时存在、独立启动/停止、同时运行（共用单受控浏览器与单调度器，按 runningModes 过滤）；任务表行内可快速切换模式（切 rush 时校验/补 startAt，保留教学班/批次等字段）；暂停/恢复、批量删除/停用/恢复、同课互斥、按 `order` 顺序调度、待核验（`pendingVerification`）保护。
 - 已完成历史：按关键字、模式、结果类型、时间区间筛选，分页返回；可导出或清空。
 - 诊断与日志：浏览器、登录、页面、课程返回的脱敏诊断；可展开日志、复制不含凭据的诊断信息。
 - 启动/分发方式：最终用户运行 `JNU-course-grab-Setup-<版本>-x64.exe` 安装（创建「暨大选课工作台」桌面快捷方式，安装目录内主程序 `JNU-course-grab.exe`）；开发时可用 `npm start` 打开 Electron 窗口或 `npm run build:win` 打包。`start-web.vbs`/`stop-web.vbs`/`start-web.cmd` 仅为本地开发辅助，已列入 `.gitignore`，不随仓库/发行包发布。
@@ -59,12 +59,12 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 
 1. **新建/导入个人档案**：顶部档案区新建或导入（需预览并确认）；当前档案名显示在顶部，账号脱敏显示。
 2. **导入 114 清单**：在独立的学分/planner 工具生成 `course-list` v1；回到工作台「导入清单 / 清单预览」，核对差异后确认。也可导入本地教学班目录 JSON（数组或带 `rows` 对象），编号一律按字符串保留前导零。
-3. **读取教务课程目录**：保持默认演练并点击「启动任务」，在受控浏览器中本人登录并进入选课系统；回到工作台打开「课程目录与选班」，选择学期、批次和常用课型（推荐班/专业课 `TJKC`、通识选修 `XGXK`、方案内 `FANKC`、全校 `QXKC`），校区由批次与选课上下文自动带出（不提供手填跨校区入口），点击「从选课系统读取并保存」。读取结果按 `course-catalog` v1 保存在当前档案的 `catalogs/`，文件名 `catalog-YYYYMMDD-HHmmss.json`（北京时间，同秒加序号）。旧课型（如 `FXKC`）或旧快照/预设/任务中的类别仍可兼容读取与使用。
+3. **读取教务课程目录**：保持默认演练并点击「启动全部 / 开始蹲课 / 开始抢课」任一入口，在受控浏览器中本人登录并进入选课系统；回到工作台打开「课程目录与选班」，选择学期、批次和常用课型（推荐班/专业课 `TJKC`、通识选修 `XGXK`、方案内 `FANKC`、全校 `QXKC`），校区由批次与选课上下文自动带出（不提供手填跨校区入口），点击「从选课系统读取并保存」。读取结果按 `course-catalog` v1 保存在当前档案的 `catalogs/`，文件名 `catalog-YYYYMMDD-HHmmss.json`（北京时间，同秒加序号）。旧课型（如 `FXKC`）或旧快照/预设/任务中的类别仍可兼容读取与使用。
 4. **筛选与勾选**：可勾「只看清单课程」按清单课程名+学分匹配，并叠加课程号/班号/课程名/教师筛选；同一课程下不同教师/时间的多个教学班各占一行，选择具体教学班；含实验班时需选定具体实验班（缺班号时跳过并提示）。
 5. **加入目标篮 → 预设或任务**：勾选跨快照的教学班加入底部目标篮，可拖动排序/上下移动，设置默认模式（watch/rush）、开抢时间与学期；可「按目标顺序加入任务表」或「生成选课预设草稿」。
 6. **选课预设**：编辑/命名/排序/另存/删除；可导入预览确认或导出 JSON。预设记录 `term`、`batchCode`、可选 `startAt`、`campus`、`isMajor`（字符串）、`beginTime/endTime/serverTime`（带时区 ISO 或北京时间字符串，缺失为空串）与有序 `targets`（含 `order`、mode、课程号、教学班号、实验班号、课型上下文及同名字段）。预设 `startAt` 留空时按目标批次 `beginTime` 计算开抢时间（重启后仍生效）；应用预设到任务表时保留上述字段、默认演练与待核验记录，并对已选、不可选和时间冲突做预检。
 7. **预约**：可为选定任务创建一次性应用内预约（未来北京时间），显示所属档案、日期与倒计时；重启后预约信息保留，到点且程序在运行才触发。
-8. **运行任务**：点击「启动任务」后，受控浏览器打开，首次需本人完成统一认证；程序开始检查/提交。
+8. **运行任务**：点击「开始蹲课」「开始抢课」分别启动对应模式（顶部「启动全部」兼容旧行为）；两种模式复用同一受控浏览器与单调度器，可同时运行，各自停止不影响另一模式。首次需本人完成统一认证，程序开始检查/提交。
 
 ## 两种任务模式与实现方式（核心）
 
@@ -110,7 +110,8 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 | 计划课程清单 | `course-list` v1（也接受 `credit-plan` v1） | 114 输出的五字段课程（名称/学分/类别/组/状态） | 导入到当前档案 `courses`；跨工具交换放 `%APPDATA%\JNU-course\exchange` |
 | 获取到的课程列表 | `course-catalog` v1 | 学期/批次/校区/课型 + 教学班行 + 完整性 | `%APPDATA%\JNU-course\grab\runtime\profiles\<profileId>\catalogs\` |
 | 选课预设 | `selection-preset` v1 | 名称/term/batchCode/startAt/有序 targets | `%APPDATA%\JNU-course\grab\runtime\profiles\<profileId>\presets\<presetId>.json` |
-| 任务/完成/预约/设置 | 当前工作区 state | `courses`、`completed`、`appointment`、`settings` | `<runtime>\state.json` 或 `<runtime>\profiles\<profileId>\state.json` |
+| 任务（按模式分开） | 当前工作区模式文件 | watch/rush 任务数组（API/引擎仍聚合为 `courses`） | `<runtime>\watch-tasks.json`、`<runtime>\rush-tasks.json`（个人档案在其 `profiles\<profileId>\` 下） |
+| 完成/预约/设置 | 当前工作区 state | `completed`、`appointment`、`settings` 等（不再重复保存课程任务） | `<runtime>\state.json` 或 `<runtime>\profiles\<profileId>\state.json`；旧 state.json 中的 `courses` 仍可读取并迁移 |
 | 浏览器数据 | Chromium profile | Cookie/登录状态 | `<runtime>\browser-profile*\`（按门户区分） |
 
 - 当前档案指针：`<runtime>\active-profile.json`（默认 `<runtime> = %APPDATA%\JNU-course\grab\runtime`）。切换档案先 `agent.stop()`，旧任务停止后才切换存储；切换后旧档案任务不会污染新档案。
@@ -154,10 +155,11 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 ## 本地路由与 API 概览
 
 - 保留原有 7 个本地路由与 SSE：`GET /api/state`、`GET /api/events`、`POST /api/courses`、`DELETE /api/courses/:id`、`PATCH /api/settings`、`POST /api/start`、`POST /api/stop`。
+- 分模式运行：`POST /api/start {mode:'watch'|'rush'}`、`POST /api/stop {mode:'watch'|'rush'}`（也支持 query `?mode=`）；不传 mode 时保持旧行为（start 全部、stop 全部）。状态及 SSE 的 `runtime.runningModes`、`watchRunning`、`rushRunning`、`runtime.modes.watch/rush.running` 暴露独立运行状态。
 - 档案：`GET/POST /api/profiles`、`POST /api/profiles/import/preview|import`、`POST /api/profiles/:profileId/activate`（`default` 回旧默认工作区）、`GET /api/profiles/:profileId/export`、`POST /api/profiles/:profileId/course-list/preview|apply`。
 - 目录：`GET /api/catalogs`、`GET /api/catalogs/:catalogId`、`GET /api/catalogs/:catalogId/export`、`DELETE /api/catalogs/:catalogId`、`POST /api/catalogs/import/preview|import`、`POST /api/catalogs/read`（登录后只读读取并保存）、`POST /api/catalogs/context`。
 - 预设：`GET /api/presets`、`POST /api/presets`、`PUT /api/presets/:id`、`DELETE /api/presets/:id`、`POST /api/presets/import/preview|import`、`GET /api/presets/:id/export`。
-- 任务：`POST /api/courses/batch-add`、`POST /api/courses/batch-delete`、`POST /api/courses/batch-status`（pause/resume）、`POST /api/courses/batch`、`PATCH /api/courses/:id {paused}`、`POST /api/courses/:id/verify`、`POST /api/courses/:id/clear-pending`。
+- 任务：`POST /api/courses/batch-add`、`POST /api/courses/batch-delete`、`POST /api/courses/batch-status`（pause/resume）、`POST /api/courses/batch`、`PATCH /api/courses/:id {paused}` 或 `{mode:'watch'|'rush', startAt?}`（`PATCH /api/courses/:id/mode` 同义）、`POST /api/courses/:id/verify`、`POST /api/courses/:id/clear-pending`。切换 rush 必须已有具体教学班号且 startAt 有效（前端缺省/过期时补为约 5 分钟后北京时间）；切换保留课程号、教学班/实验班、批次、校区、课型、演练/确认等字段，不重置待核验/暂停保护。
 - 历史：`GET /api/completed?q=&mode=&status=&from=&to=&limit=&offset=`、`DELETE /api/completed`。
 - 预约：`GET/POST /api/appointment`、`POST /api/appointment/reconfirm`、`POST /api/appointment/cancel` 或 `DELETE /api/appointment`。
 - 所有接口只监听 `127.0.0.1`；`/api/state` 与 SSE `state` 事件包含 `activeProfileId`、`profile`（脱敏）、`profiles`、`catalogs`、`presets`、`appointment`、`pendingVerifications`、`selectedCourses`、`knownSelectedRows` 等；响应的 `logs` 保留最近日志。

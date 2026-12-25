@@ -47,8 +47,27 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
   // 桩掉真实浏览器启动/停止，仅模拟引擎运行标志，确保测试完全离线且不打开学校页面
   const origStart = service.agent.start.bind(service.agent);
   const origStop = service.agent.stop.bind(service.agent);
-  service.agent.start = async () => { service.agent.runtime.running = true; service.agent.updateRuntime({ running: true, message: '模拟运行中（测试桩，未开浏览器）' }); };
-  service.agent.stop = async () => { service.agent.runtime.running = false; service.agent.updateRuntime({ running: false, message: '已停止（测试桩）' }); };
+  service.agent.start = async ({ mode } = {}) => {
+    if (mode) service.agent.runningModes.add(mode);
+    else { service.agent.runningModes.add('watch'); service.agent.runningModes.add('rush'); }
+    service.agent.running = true;
+    service.agent.runtime.running = true;
+    service.agent.updateRuntime({ running: true, ...service.agent.runningModesPatch(), message: '模拟运行中（测试桩，未开浏览器）' });
+  };
+  service.agent.stop = async ({ mode } = {}) => {
+    if (mode) {
+      service.agent.runningModes.delete(mode);
+      if (service.agent.runningModes.size) {
+        service.agent.updateRuntime({ running: true, ...service.agent.runningModesPatch(), message: '模拟另一模式继续运行（测试桩）' });
+        return;
+      }
+    } else {
+      service.agent.runningModes.clear();
+    }
+    service.agent.running = false;
+    service.agent.runtime.running = false;
+    service.agent.updateRuntime({ running: false, ...service.agent.runningModesPatch(), message: '已停止（测试桩）' });
+  };
 
   const browser = await launchBrowser(t);
   if (!browser) { service.agent.start = origStart; service.agent.stop = origStop; await service.shutdown(); return; }
@@ -236,8 +255,27 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
   service.agent.store.state.courses = [];
   service.agent.store.state.completed = [];
   service.agent.store.save();
-  service.agent.start = async () => { service.agent.updateRuntime({ running: true }); };
-  service.agent.stop = async () => { service.agent.updateRuntime({ running: false }); };
+  service.agent.start = async ({ mode } = {}) => {
+    if (mode) service.agent.runningModes.add(mode);
+    else { service.agent.runningModes.add('watch'); service.agent.runningModes.add('rush'); }
+    service.agent.running = true;
+    service.agent.runtime.running = true;
+    service.agent.updateRuntime({ running: true, ...service.agent.runningModesPatch() });
+  };
+  service.agent.stop = async ({ mode } = {}) => {
+    if (mode) {
+      service.agent.runningModes.delete(mode);
+      if (service.agent.runningModes.size) {
+        service.agent.updateRuntime({ running: true, ...service.agent.runningModesPatch() });
+        return;
+      }
+    } else {
+      service.agent.runningModes.clear();
+    }
+    service.agent.running = false;
+    service.agent.runtime.running = false;
+    service.agent.updateRuntime({ running: false, ...service.agent.runningModesPatch() });
+  };
 
   const browser = await launchBrowser(t);
   if (!browser) { await service.shutdown(); return; }
@@ -361,6 +399,48 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await page.click('#stopButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.runtime.running === false);
     assert.equal(service.agent.submitCount || 0, 0);
+
+    // 分模式独立运行/停止按钮与任务行快速切换
+    for (const id of ['#startWatchButton', '#stopWatchButton', '#startRushButton', '#stopRushButton']) {
+      assert.equal(await page.locator(id).count(), 1, id + ' 必须存在');
+    }
+    await page.click('#startWatchButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.runtime.watchRunning === true && window.jnuWorkbench.state.runtime.rushRunning === false);
+    assert.equal(await page.locator('#stopWatchButton').isDisabled(), false);
+    assert.equal(await page.locator('#startRushButton').isDisabled(), false);
+    assert.equal(await page.locator('#stopRushButton').isDisabled(), true);
+    await page.click('#startRushButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.runtime.watchRunning && window.jnuWorkbench.state.runtime.rushRunning);
+    await page.click('#stopWatchButton');
+    await page.waitForFunction(() => !window.jnuWorkbench.state.runtime.watchRunning && window.jnuWorkbench.state.runtime.rushRunning);
+    assert.equal(await page.locator('#stopWatchButton').isDisabled(), true);
+    assert.equal(await page.locator('#stopRushButton').isDisabled(), false);
+    await page.click('#stopRushButton');
+    await page.waitForFunction(() => !window.jnuWorkbench.state.runtime.running);
+
+    const beforeSwitch = await page.evaluate(() => {
+      const c = window.jnuWorkbench.state.courses[0];
+      return { id: c.id, courseNumber: c.courseNumber, teachingClassId: c.teachingClassId, batchCode: c.batchCode };
+    });
+    await page.click(`[data-action="toggle-mode"][data-id="${beforeSwitch.id}"]`);
+    await page.waitForFunction(id => {
+      const c = window.jnuWorkbench.state.courses.find(x => x.id === id);
+      return c && c.mode === 'rush' && !!c.startAt;
+    }, beforeSwitch.id);
+    const switched = await page.evaluate(id => {
+      const c = window.jnuWorkbench.state.courses.find(x => x.id === id);
+      return { mode: c.mode, startAt: c.startAt, courseNumber: c.courseNumber, teachingClassId: c.teachingClassId, batchCode: c.batchCode };
+    }, beforeSwitch.id);
+    assert.equal(switched.mode, 'rush');
+    assert.ok(Number.isFinite(Date.parse(switched.startAt)));
+    assert.equal(switched.courseNumber, beforeSwitch.courseNumber);
+    assert.equal(switched.teachingClassId, beforeSwitch.teachingClassId);
+    assert.equal(switched.batchCode, beforeSwitch.batchCode);
+    await page.click(`[data-action="toggle-mode"][data-id="${beforeSwitch.id}"]`);
+    await page.waitForFunction(id => {
+      const c = window.jnuWorkbench.state.courses.find(x => x.id === id);
+      return c && c.mode === 'watch' && !c.startAt;
+    }, beforeSwitch.id);
 
     const firstDir = service.agent.activeProfileDir();
     assert.equal(service.agent.activeProfileInfo().profileId, st.activeProfileId);

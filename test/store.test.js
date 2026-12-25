@@ -21,7 +21,8 @@ test('falls back to copy when Windows reports EXDEV during state replacement', (
   } finally {
     fs.renameSync = originalRename;
   }
-  assert.equal(JSON.parse(fs.readFileSync(filePath, 'utf8')).courses[0].id, 'saved-course');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'watch-tasks.json'), 'utf8'))[0].id, 'saved-course');
+  assert.equal(JSON.parse(fs.readFileSync(filePath, 'utf8')).courses, undefined);
   assert.equal(fs.readdirSync(directory).some(name => name.endsWith('.tmp')), false);
   fs.rmSync(directory, { recursive: true, force: true });
 });
@@ -42,7 +43,7 @@ test('falls back to copy when Windows temporarily denies state replacement', () 
   } finally {
     fs.renameSync = originalRename;
   }
-  assert.equal(JSON.parse(fs.readFileSync(filePath, 'utf8')).courses[0].id, 'locked-course');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'watch-tasks.json'), 'utf8'))[0].id, 'locked-course');
   assert.equal(fs.readdirSync(directory).some(name => name.endsWith('.tmp')), false);
   fs.rmSync(directory, { recursive: true, force: true });
 });
@@ -63,7 +64,7 @@ test('uses safe defaults when the state file is malformed', () => {
   assert.equal(store.state.settings.watchMinSeconds, 20);
   assert.equal(store.state.settings.portal, 'standard');
   store.save();
-  assert.deepEqual(JSON.parse(fs.readFileSync(filePath, 'utf8')).courses, []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, 'watch-tasks.json'), 'utf8')), []);
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
@@ -85,5 +86,71 @@ test('migrates the legacy freshman portal to graduate', () => {
   assert.equal(store.state.settings.portal, 'graduate');
   store.save();
   assert.equal(JSON.parse(fs.readFileSync(filePath, 'utf8')).settings.portal, 'graduate');
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test('migrates legacy state.json tasks into separate watch-tasks.json and rush-tasks.json files', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-store-split-'));
+  const filePath = path.join(directory, 'state.json');
+  fs.writeFileSync(filePath, JSON.stringify({
+    settings: { portal: 'standard', dryRun: false },
+    courses: [
+      { id: 'legacy-watch-1', courseNumber: 'W100', mode: 'watch', status: 'queued' },
+      { id: 'legacy-rush-1', courseNumber: 'R100', mode: 'rush', startAt: new Date(Date.now() + 3600000).toISOString(), status: 'scheduled' },
+      { id: 'legacy-watch-2', courseNumber: 'W200', mode: 'watch', status: 'queued' },
+    ],
+    completed: [{ id: 'done-split', courseNumber: 'D100' }],
+  }), 'utf8');
+  const store = new Store(filePath);
+  try {
+    assert.deepEqual(store.state.courses.map(c => c.id), ['legacy-watch-1', 'legacy-rush-1', 'legacy-watch-2'], '旧 state.json 仍可迁移读取且保持聚合顺序');
+    store.save();
+    const watchSaved = JSON.parse(fs.readFileSync(path.join(directory, 'watch-tasks.json'), 'utf8'));
+    const rushSaved = JSON.parse(fs.readFileSync(path.join(directory, 'rush-tasks.json'), 'utf8'));
+    const stateSaved = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    assert.deepEqual(watchSaved.map(c => c.id), ['legacy-watch-1', 'legacy-watch-2']);
+    assert.deepEqual(rushSaved.map(c => c.id), ['legacy-rush-1']);
+    assert.equal(stateSaved.courses, undefined, '任务写入按 mode 分流，不再重复写进 state.json');
+    assert.equal(stateSaved.settings.dryRun, false);
+    assert.equal(stateSaved.completed[0].id, 'done-split');
+    const reopened = new Store(filePath);
+    assert.deepEqual(reopened.state.courses.map(c => c.id), ['legacy-watch-1', 'legacy-watch-2', 'legacy-rush-1']);
+    reopened.state.courses.find(c => c.id === 'legacy-rush-1').mode = 'watch';
+    reopened.save();
+    const movedWatch = JSON.parse(fs.readFileSync(path.join(directory, 'watch-tasks.json'), 'utf8'));
+    const movedRush = JSON.parse(fs.readFileSync(path.join(directory, 'rush-tasks.json'), 'utf8'));
+    assert.deepEqual(movedWatch.map(c => c.id).sort(), ['legacy-rush-1', 'legacy-watch-1', 'legacy-watch-2']);
+    assert.deepEqual(movedRush, []);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('rolls back already-written mode files when atomic split save fails midway', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-store-atomic-'));
+  const filePath = path.join(directory, 'state.json');
+  const store = new Store(filePath);
+  store.state.courses = [
+    { id: 'atomic-watch', courseNumber: 'AW100', mode: 'watch', status: 'queued' },
+    { id: 'atomic-rush', courseNumber: 'AR100', mode: 'rush', status: 'queued', startAt: null },
+  ];
+  store.save();
+  const watchBefore = fs.readFileSync(path.join(directory, 'watch-tasks.json'), 'utf8');
+  const rushBefore = fs.readFileSync(path.join(directory, 'rush-tasks.json'), 'utf8');
+  const stateBefore = fs.readFileSync(filePath, 'utf8');
+  const originalWrite = store._writeAtomic.bind(store);
+  store._writeAtomic = (target, text) => {
+    if (String(target).endsWith('rush-tasks.json')) throw new Error('disk full');
+    return originalWrite(target, text);
+  };
+  try {
+    store.state.courses[0].status = 'full';
+    assert.throws(() => store.save(), /disk full/);
+  } finally {
+    store._writeAtomic = originalWrite;
+  }
+  assert.equal(fs.readFileSync(path.join(directory, 'watch-tasks.json'), 'utf8'), watchBefore);
+  assert.equal(fs.readFileSync(path.join(directory, 'rush-tasks.json'), 'utf8'), rushBefore);
+  assert.equal(fs.readFileSync(filePath, 'utf8'), stateBefore);
   fs.rmSync(directory, { recursive: true, force: true });
 });

@@ -392,12 +392,17 @@ class CourseAgent {
     this.lastRushReadinessRefreshAt = 0;
     this.rushWarmups = new Map();
     this.runTaskIds = null;
+    this.runningModes = new Set();
     this.entryWarmupAttempts = new Map();
     this.selectionGeneration = 0;
     this.selectionReady = false;
     this.graduateNetwork = [];
     this.runtime = {
       running: false,
+      runningModes: [],
+      watchRunning: false,
+      rushRunning: false,
+      modes: { watch: { running: false }, rush: { running: false } },
       browser: 'closed',
       browserName: '',
       browserTabs: 0,
@@ -432,7 +437,27 @@ class CourseAgent {
       }));
     const lateResults = this.lateResults.filter(item => item.profileId === (this.store.activeProfileId || null));
     const knownSelectedRows = Array.isArray(this.knownSelectedRows) ? [...this.knownSelectedRows] : [];
-    return { ...snapshot, runtime: { ...this.runtime }, selectedCourses: [...knownSelectedRows], knownSelectedRows, pendingVerifications, lateResults: lateResults.slice(-20) };
+    const activeModes = ['watch', 'rush'].filter(mode => this.runningModes instanceof Set && this.runningModes.has(mode));
+    const running = activeModes.length > 0 || this.running === true || this.runtime.running === true;
+    const exposedModes = activeModes.length ? activeModes : (running ? ['watch', 'rush'] : []);
+    const runtime = {
+      ...this.runtime,
+      running,
+      runningModes: exposedModes,
+      watchRunning: exposedModes.includes('watch'),
+      rushRunning: exposedModes.includes('rush'),
+      modes: {
+        watch: { running: exposedModes.includes('watch') },
+        rush: { running: exposedModes.includes('rush') },
+      },
+    };
+    return {
+      ...snapshot, runtime,
+      runningModes: exposedModes,
+      watchRunning: exposedModes.includes('watch'),
+      rushRunning: exposedModes.includes('rush'),
+      selectedCourses: [...knownSelectedRows], knownSelectedRows, pendingVerifications, lateResults: lateResults.slice(-20),
+    };
   }
 
   portalConfig() {
@@ -600,11 +625,13 @@ class CourseAgent {
     });
   }
 
-  recoverInterruptedChecks(taskIds = null) {
+  recoverInterruptedChecks(taskIds = null, modes = null) {
     const courses = Array.isArray(this.store.state.courses) ? this.store.state.courses : [];
+    const modeSet = modes instanceof Set ? modes : (Array.isArray(modes) ? new Set(modes) : null);
     let changed = false;
     for (const course of courses) {
       if (taskIds && !taskIds.has(course.id)) continue;
+      if (modeSet && !modeSet.has(course.mode === 'rush' ? 'rush' : 'watch')) continue;
       if (course.status === 'paused') continue; // 尊重用户显式暂停；其 pendingVerification 在恢复或手动核验时处理
       const ambiguousInFlight = course.submissionInFlight === true || course.pendingVerification || course.status === 'pending-verification';
       const unknownCheckState = course.status === 'checking' || course.status === 'verifying';
@@ -635,13 +662,66 @@ class CourseAgent {
     }
   }
 
-  runCourses() {
-    const courses = Array.isArray(this.store.state.courses) ? this.store.state.courses : [];
-    return this.runTaskIds ? courses.filter(course => this.runTaskIds.has(course.id)) : courses;
+  _normalizeRunMode(mode) {
+    if (mode === undefined || mode === null || mode === '') return null;
+    const normalized = String(mode).trim().toLowerCase();
+    if (!['watch', 'rush'].includes(normalized)) {
+      throw Object.assign(new Error('mode 必须是 watch 或 rush'), { statusCode: 400 });
+    }
+    return normalized;
   }
 
-  async start({ taskIds } = {}) {
-    if (this.running) return;
+  modeOf(course) {
+    return course && course.mode === 'rush' ? 'rush' : 'watch';
+  }
+
+  modeRunning(mode) {
+    return this.runningModes instanceof Set && this.runningModes.has(mode);
+  }
+
+  runningModesList() {
+    return ['watch', 'rush'].filter(mode => this.modeRunning(mode));
+  }
+
+  runningModesPatch() {
+    const active = this.runningModesList();
+    return {
+      runningModes: active,
+      watchRunning: active.includes('watch'),
+      rushRunning: active.includes('rush'),
+      modes: {
+        watch: { running: active.includes('watch') },
+        rush: { running: active.includes('rush') },
+      },
+    };
+  }
+
+  runCourses() {
+    const courses = Array.isArray(this.store.state.courses) ? this.store.state.courses : [];
+    return courses.filter(course => {
+      if (this.runTaskIds && !this.runTaskIds.has(course.id)) return false;
+      return this.modeRunning(this.modeOf(course));
+    });
+  }
+
+  async start({ taskIds, mode } = {}) {
+    const startMode = this._normalizeRunMode(mode);
+    if (this.running) {
+      const added = [];
+      const requested = startMode ? [startMode] : ['watch', 'rush'];
+      for (const item of requested) {
+        if (!this.runningModes.has(item)) {
+          this.runningModes.add(item);
+          added.push(item);
+        }
+      }
+      if (added.length) {
+        this.recoverInterruptedChecks(this.runTaskIds, new Set(added));
+        const label = this.runningModesList().map(item => item === 'watch' ? '蹲课' : '抢课').join('+');
+        this.updateRuntime({ running: true, ...this.runningModesPatch(), message: `已启动${label}模式（复用同一受控浏览器与调度器）` });
+      }
+      return;
+    }
     if (taskIds !== undefined) {
       const currentIds = new Set((this.store.state.courses || []).map(course => course.id));
       if (!Array.isArray(taskIds) || !taskIds.length || taskIds.some(id => typeof id !== 'string') || new Set(taskIds).size !== taskIds.length || taskIds.some(id => !currentIds.has(id))) {
@@ -651,31 +731,51 @@ class CourseAgent {
     } else {
       this.runTaskIds = null;
     }
-    this.recoverInterruptedChecks(this.runTaskIds);
+    this.runningModes = new Set(startMode ? [startMode] : ['watch', 'rush']);
+    this.recoverInterruptedChecks(this.runTaskIds, startMode ? new Set([startMode]) : null);
     this.runSeq += 1;
     this.running = true;
     const dryRun = this.isDryRun();
-    this.updateRuntime({ running: true, message: dryRun ? '正在启动浏览器（默认演练模式，0 提交）' : '正在启动浏览器（非演练模式）', pageDiagnostic: null, diagnostic: makeDiagnostic('starting') });
+    this.updateRuntime({ running: true, ...this.runningModesPatch(), message: dryRun ? '正在启动浏览器（默认演练模式，0 提交）' : '正在启动浏览器（非演练模式）', pageDiagnostic: null, diagnostic: makeDiagnostic('starting') });
     this.loopPromise = this.runLoop().catch(error => {
       this.log('error', `主循环异常退出: ${error.message}`);
       this.running = false;
-      this.updateRuntime({ running: false, message: '异常停止', diagnostic: classifyError(error) });
+      this.runningModes.clear();
+      this.updateRuntime({ running: false, ...this.runningModesPatch(), message: '异常停止', diagnostic: classifyError(error) });
     }).finally(() => { this.loopPromise = null; this.runTaskIds = null; });
   }
 
-  async stop() {
+  async stop({ mode } = {}) {
+    const stopMode = this._normalizeRunMode(mode);
+    if (stopMode) {
+      if (!this.modeRunning(stopMode)) return;
+      this.runningModes.delete(stopMode);
+      for (const course of (this.store.state.courses || [])) {
+        if (this.modeOf(course) === stopMode) {
+          this.rushWarmups.delete(course.id);
+          this.entryWarmupAttempts.delete(course.id);
+        }
+      }
+      if (this.runningModes.size > 0) {
+        const label = stopMode === 'watch' ? '蹲课' : '抢课';
+        const remaining = this.runningModesList().map(item => item === 'watch' ? '蹲课' : '抢课').join('+');
+        this.updateRuntime({ running: true, ...this.runningModesPatch(), currentCourseId: null, message: `已停止${label}模式；${remaining}模式继续运行` });
+        return;
+      }
+    }
+    this.runningModes.clear();
     this.running = false;
     this.runSeq += 1; // 使停止前发出的在途请求回包失效，不触发重排或误写新工作区
     this.rushWarmups.clear();
     this.entryWarmupAttempts.clear();
     this.selectionReady = false;
-    this.updateRuntime({ running: false, currentCourseId: null, message: '正在停止' });
+    this.updateRuntime({ running: false, ...this.runningModesPatch(), currentCourseId: null, message: '正在停止' });
     await this.context?.close().catch(() => {});
     this.clearBrowserSessionRestore();
     this.context = null;
     this.page = null;
     if (this.loopPromise) await Promise.race([this.loopPromise, sleep(2_000)]).catch(() => {});
-    this.updateRuntime({ browser: 'closed', browserTabs: 0, login: 'unknown', page: 'unknown', message: '已停止', pageDiagnostic: null, diagnostic: makeDiagnostic('idle') });
+    this.updateRuntime({ running: false, ...this.runningModesPatch(), browser: 'closed', browserTabs: 0, login: 'unknown', page: 'unknown', message: '已停止', pageDiagnostic: null, diagnostic: makeDiagnostic('idle') });
   }
 
   isDryRun(course) {
@@ -745,9 +845,10 @@ class CourseAgent {
     course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message: msg, diagnostic: makeDiagnostic('identity_mismatch', msg) };
     const diagnostic = makeDiagnostic('identity_mismatch', msg);
     this.running = false;
+    this.runningModes.clear();
     this.runSeq += 1;
     this.persistAndEmit();
-    this.updateRuntime({ running: false, currentCourseId: null, message: diagnostic.title, diagnostic });
+    this.updateRuntime({ running: false, ...this.runningModesPatch(), currentCourseId: null, message: diagnostic.title, diagnostic });
     this.log('error', diagnostic.title, { detail: msg });
     return false;
   }
@@ -1106,10 +1207,12 @@ class CourseAgent {
 
   haltForAccessDenied(detail) {
     this.running = false;
+    this.runningModes.clear();
     this.markSelectionUnavailable('学校拒绝当前账号访问');
     const diagnostic = makeDiagnostic('access_denied', detail);
     this.updateRuntime({
       running: false,
+      ...this.runningModesPatch(),
       login: 'denied',
       page: 'access-denied',
       currentCourseId: null,
@@ -1204,9 +1307,11 @@ class CourseAgent {
       setTimeout(() => this.clearBrowserSessionRestore(activeProfileDir), 750);
       if (!this.running) return;
       this.running = false;
+      this.runningModes.clear();
       this.log('info', '检测到受控浏览器已关闭，任务自动停止');
       this.updateRuntime({
         running: false,
+        ...this.runningModesPatch(),
         browser: 'closed',
         browserTabs: 0,
         login: 'unknown',
@@ -2559,9 +2664,11 @@ class CourseAgent {
     };
     this.store.save();
     this.running = false;
+    this.runningModes.clear();
     this.log('error', `学校返回学分上限，已停止全部任务: ${detail}`);
     this.updateRuntime({
       running: false,
+      ...this.runningModesPatch(),
       currentCourseId: course.id,
       message: '已达到学分上限，任务已停止',
       diagnostic,
@@ -2582,7 +2689,7 @@ class CourseAgent {
         const notStoppedTask = course => course.status !== 'paused' && !['permanent-failed', 'max-attempts', 'deadline'].includes(course.status);
         let active = this.runCourses().filter(notStoppedTask);
         if (!active.length) {
-          if (this.runTaskIds) { this.running = false; break; }
+          if (this.runTaskIds) { this.running = false; this.runningModes.clear(); break; }
           this.updateRuntime({ currentCourseId: null, message: '等待添加课程（或所有目标已暂停/到达终态）' });
           await sleep(1_000);
           continue;
@@ -2590,7 +2697,7 @@ class CourseAgent {
         await this.preheatRushAfterEntry(active.filter(course => !course.pendingVerification && !this.isDryRun(course)));
         active = this.runCourses().filter(notStoppedTask);
         if (!active.length) {
-          if (this.runTaskIds) { this.running = false; break; }
+          if (this.runTaskIds) { this.running = false; this.runningModes.clear(); break; }
           this.updateRuntime({ currentCourseId: null, message: '等待添加课程' });
           await sleep(250);
           continue;
@@ -2614,6 +2721,7 @@ class CourseAgent {
         }
         for (const course of due) {
           if (!this.running || !this.store.state.courses.some(item => item.id === course.id)) break;
+          if (!this.modeRunning(this.modeOf(course))) continue;
           try {
             await this.checkCourse(course);
           } catch (error) {
@@ -2641,6 +2749,10 @@ class CourseAgent {
         this.log('error', `循环恢复中: ${error.message}`);
         await sleep(10_000);
       }
+    }
+    if (!this.running) {
+      this.runningModes.clear();
+      this.updateRuntime({ running: false, ...this.runningModesPatch(), currentCourseId: null, message: '已停止' });
     }
   }
 

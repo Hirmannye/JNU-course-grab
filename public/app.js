@@ -380,6 +380,21 @@
             this.toast('已停止；后续不再发起提交，迟到结果保留原档案待核验');
           } catch (e) { this.toast(e.message, true); }
         });
+        const bindModeButton = (id, path, mode, message) => {
+          const button = $(id);
+          if (!button) return;
+          button.addEventListener('click', async () => {
+            try {
+              const next = await api(path, 'POST', { mode });
+              this.renderState(next);
+              this.toast(message);
+            } catch (e) { this.toast(e.message, true); }
+          });
+        };
+        bindModeButton('startWatchButton', '/api/start', 'watch', '已开始蹲课（watch）任务');
+        bindModeButton('startRushButton', '/api/start', 'rush', '已开始定时抢课（rush）任务');
+        bindModeButton('stopWatchButton', '/api/stop', 'watch', '已停止蹲课任务；抢课任务不受影响');
+        bindModeButton('stopRushButton', '/api/stop', 'rush', '已停止抢课任务；蹲课任务不受影响');
 
         const setDrawer = collapsed => {
           $('sideDrawer').classList.toggle('collapsed', collapsed);
@@ -523,6 +538,8 @@
             } else if (action === 'clear-pending') {
               if (!confirmFn('请确认你已到官网核对过该目标未选上。清除待核验标记后任务将恢复排队执行。是否继续？')) return;
               this.renderState(await api(`/api/courses/${encodeURIComponent(id)}/clear-pending`, 'POST', {}));
+            } else if (action === 'toggle-mode') {
+              await this.toggleTaskMode(id);
             }
           } catch (e) { this.toast(e.message, true); }
         });
@@ -549,6 +566,26 @@
           this.toast(e.message, true);
           return null;
         }
+      },
+
+      async toggleTaskMode(id) {
+        const course = ((this.state && Array.isArray(this.state.courses)) ? this.state.courses : []).find(item => item.id === id);
+        if (!course) { this.toast('任务不存在或已被移除', true); return; }
+        const nextMode = course.mode === 'rush' ? 'watch' : 'rush';
+        const body = { mode: nextMode };
+        if (nextMode === 'rush') {
+          let startMs = Date.parse(course.startAt || '');
+          if (!Number.isFinite(startMs) || startMs <= Date.now()) {
+            const parsed = Rules.parseBeijingTime(defaultStartTime());
+            startMs = Number.isFinite(parsed) ? parsed : Date.now() + 5 * 60_000;
+          }
+          body.startAt = new Date(startMs).toISOString();
+        }
+        const next = await api(`/api/courses/${encodeURIComponent(id)}/mode`, 'PATCH', body);
+        this.renderState(next);
+        this.toast(nextMode === 'rush'
+          ? '已切换为定时抢课（已校验/补开抢时间，教学班与批次等字段保留）'
+          : '已切换为蹲课（教学班与批次等字段保留）');
       },
 
       renderState(next) {
@@ -584,10 +621,18 @@
         const runtime = next.runtime || {};
         const settings = next.settings || {};
 
-        $('runtimeStatus').textContent = runtime.running ? '运行中' : '已停止';
+        const runningModes = Array.isArray(runtime.runningModes) ? runtime.runningModes : (runtime.running ? ['watch', 'rush'] : []);
+        const watchRunning = runtime.watchRunning === true || runtime.modes?.watch?.running === true || runningModes.includes('watch');
+        const rushRunning = runtime.rushRunning === true || runtime.modes?.rush?.running === true || runningModes.includes('rush');
+        $('runtimeStatus').textContent = watchRunning && rushRunning ? '运行中（蹲课+抢课）' : (watchRunning ? '蹲课运行中' : (rushRunning ? '抢课运行中' : '已停止'));
         $('loginStatus').textContent = ({ ok: '正常', manual: '需人工', recovering: '恢复中', denied: '未授权', unknown: '未知' })[runtime.login] || runtime.login || '未知';
         $('startButton').disabled = !!runtime.running;
         $('stopButton').disabled = !runtime.running;
+        const setModeButtonDisabled = (id, disabled) => { const button = $(id); if (button) button.disabled = disabled; };
+        setModeButtonDisabled('startWatchButton', watchRunning);
+        setModeButtonDisabled('stopWatchButton', !watchRunning);
+        setModeButtonDisabled('startRushButton', rushRunning);
+        setModeButtonDisabled('stopRushButton', !rushRunning);
 
         const dry = settings.dryRun !== false;
         $('dryRunCheckbox').checked = dry;
@@ -673,6 +718,11 @@
           modeTd.appendChild(el('span', { className: 'cell-main', text: modeName + (c.dryRun || c.confirmed === false ? ' · 仅演练' : '') }));
           const details = [c.term, c.batchCode && '批次 ' + c.batchCode, c.startAt && formatDateTime(c.startAt)];
           modeTd.appendChild(el('span', { className: 'cell-sub', text: details.filter(Boolean).join(' · ') || '当前批次' }));
+          modeTd.appendChild(el('button', {
+            className: 'btn tiny', type: 'button', text: c.mode === 'rush' ? '改为蹲课' : '改为抢课',
+            title: '快速切换模式，保留教学班、批次等字段；切到抢课会校验/补开抢时间',
+            attrs: { 'data-action': 'toggle-mode', 'data-id': c.id },
+          }));
           tr.appendChild(modeTd);
 
           const stTd = el('td');

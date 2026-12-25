@@ -193,8 +193,18 @@ class Store {
 
   _workspacePath(profileId) {
     if (!profileId) return this.filePath;
+    return path.join(this._workspaceDir(profileId), 'state.json');
+  }
+
+  _workspaceDir(profileId) {
+    if (!profileId) return path.dirname(this.filePath);
     if (!this._safeProfileId(profileId)) throw new Error('profileId 必须是 UUID');
-    return path.join(this.profilesDir, profileId, 'state.json');
+    return path.join(this.profilesDir, profileId);
+  }
+
+  _modeTasksPath(profileId, mode) {
+    if (!['watch', 'rush'].includes(mode)) throw new Error('mode 必须是 watch 或 rush');
+    return path.join(this._workspaceDir(profileId), mode + '-tasks.json');
   }
 
   _profilePath(profileId) {
@@ -202,14 +212,51 @@ class Store {
     return path.join(this.profilesDir, profileId, 'profile.json');
   }
 
-  _loadWorkspace(filePath) {
+  _loadModeTasks(filePath, mode) {
+    let raw;
+    try {
+      raw = fs.readFileSync(filePath, 'utf8');
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.warn(`无法读取 ${mode} 任务文件，将尝试旧 state.json: ${error.message}`);
+      return { exists: false, tasks: [] };
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.tasks) ? parsed.tasks : null);
+      if (!list) throw new Error('任务文件必须是数组或 {tasks: []}');
+      const tasks = list.map(item => {
+        const course = normalizeCourseForLoad(item);
+        if (course) course.mode = mode;
+        return course;
+      }).filter(Boolean);
+      return { exists: true, tasks };
+    } catch (error) {
+      console.warn(`无法解析 ${mode} 任务文件，将尝试旧 state.json: ${error.message}`);
+      return { exists: false, tasks: [] };
+    }
+  }
+
+  _loadWorkspace(filePath, profileId = null) {
+    let state;
     try {
       const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      return normalizeState(raw);
+      state = normalizeState(raw);
     } catch (error) {
       if (error.code !== 'ENOENT') console.warn(`无法读取状态文件，将使用默认值: ${error.message}`);
-      return normalizeState(null);
+      state = normalizeState(null);
     }
+    const legacy = Array.isArray(state.courses) ? state.courses : [];
+    const watch = this._loadModeTasks(this._modeTasksPath(profileId, 'watch'), 'watch');
+    const rush = this._loadModeTasks(this._modeTasksPath(profileId, 'rush'), 'rush');
+    if (watch.exists || rush.exists) {
+      const legacyWatch = legacy.filter(course => (course.mode === 'rush' ? 'rush' : 'watch') === 'watch');
+      const legacyRush = legacy.filter(course => course.mode === 'rush');
+      state.courses = [
+        ...(watch.exists ? watch.tasks : legacyWatch),
+        ...(rush.exists ? rush.tasks : legacyRush),
+      ];
+    }
+    return state;
   }
 
   _readProfile(profileId) {
@@ -241,7 +288,7 @@ class Store {
       if (profile) {
         this.activeProfileId = profile.profileId;
         this.profile = profile;
-        this.state = this._loadWorkspace(this._workspacePath(profile.profileId));
+        this.state = this._loadWorkspace(this._workspacePath(profile.profileId), profile.profileId);
         this.state.profileId = profile.profileId;
         return;
       }
@@ -249,7 +296,7 @@ class Store {
     }
     this.activeProfileId = null;
     this.profile = null;
-    this.state = this._loadWorkspace(this.filePath);
+    this.state = this._loadWorkspace(this.filePath, null);
   }
 
   _writeAtomic(filePath, text) {
@@ -270,8 +317,43 @@ class Store {
     }
   }
 
+  _writeAtomically(files) {
+    const backups = files.map(file => {
+      try {
+        return { exists: true, content: fs.readFileSync(file.path) };
+      } catch (error) {
+        if (error.code === 'ENOENT') return { exists: false, content: null };
+        throw error;
+      }
+    });
+    const written = [];
+    try {
+      for (const file of files) {
+        this._writeAtomic(file.path, file.text);
+        written.push(file);
+      }
+    } catch (error) {
+      for (let index = written.length - 1; index >= 0; index -= 1) {
+        try {
+          if (backups[index].exists) this._writeAtomic(written[index].path, backups[index].content);
+          else if (fs.existsSync(written[index].path)) fs.unlinkSync(written[index].path);
+        } catch (_) {}
+      }
+      throw error;
+    }
+  }
+
   save() {
-    this._writeAtomic(this._workspacePath(this.activeProfileId), `${JSON.stringify(this.state, null, 2)}\n`);
+    const profileId = this.activeProfileId;
+    const tasks = Array.isArray(this.state.courses) ? this.state.courses : [];
+    const watchTasks = tasks.filter(course => (course.mode === 'rush' ? 'rush' : 'watch') === 'watch');
+    const rushTasks = tasks.filter(course => course.mode === 'rush');
+    const { courses: _courses, ...baseState } = this.state;
+    this._writeAtomically([
+      { path: this._modeTasksPath(profileId, 'watch'), text: `${JSON.stringify(watchTasks, null, 2)}\n` },
+      { path: this._modeTasksPath(profileId, 'rush'), text: `${JSON.stringify(rushTasks, null, 2)}\n` },
+      { path: this._workspacePath(profileId), text: `${JSON.stringify(baseState, null, 2)}\n` },
+    ]);
   }
 
   snapshot() {
@@ -359,7 +441,7 @@ class Store {
       }
     }
     this.save();
-    const workspace = this._loadWorkspace(this._workspacePath(targetId));
+    const workspace = this._loadWorkspace(this._workspacePath(targetId), targetId);
     if (targetId) workspace.profileId = targetId;
     this._writeAtomic(this.activeFile, JSON.stringify({ profileId: targetId }, null, 2) + '\n');
     this.activeProfileId = targetId;

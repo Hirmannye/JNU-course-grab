@@ -49,6 +49,8 @@ img.brand-mark { display: block; object-fit: contain; background: transparent; p
 .profile-chip { background: var(--teal-bg); color: var(--teal); max-width: 270px; overflow: hidden; text-overflow: ellipsis; }
 .top-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 
+.mode-run-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 0 0 6px; }
+
 .btn { border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 7px; padding: 6px 12px; font-weight: 600; font-size: 12px; white-space: nowrap; }
 .btn:hover:not(:disabled) { border-color: var(--blue); background: #f4f8ff; }
 .btn.primary { background: var(--teal); border-color: var(--teal); color: #fff; }

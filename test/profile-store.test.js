@@ -318,3 +318,33 @@ test('queryCompleted filters by text, mode, status, date range and pagination', 
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('profile workspace stores watch/rush tasks in separate mode files and reloads aggregated courses', () => {
+  const { directory, filePath } = tempStore();
+  try {
+    const store = new Store(filePath);
+    const alpha = store.createProfile({ displayName: '模式档案', accountId: '0020241999' });
+    store.activateProfile(alpha.profileId);
+    store.state.courses = [
+      { id: 'profile-watch', courseNumber: 'PW100', mode: 'watch', status: 'queued' },
+      { id: 'profile-rush', courseNumber: 'PR100', mode: 'rush', startAt: new Date(Date.now() + 3600000).toISOString(), status: 'scheduled' },
+    ];
+    store.save();
+    const workspace = path.join(directory, 'profiles', alpha.profileId);
+    const watchFile = path.join(workspace, 'watch-tasks.json');
+    const rushFile = path.join(workspace, 'rush-tasks.json');
+    assert.ok(fs.existsSync(watchFile));
+    assert.ok(fs.existsSync(rushFile));
+    assert.deepEqual(JSON.parse(fs.readFileSync(watchFile, 'utf8')).map(c => c.id), ['profile-watch']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(rushFile, 'utf8')).map(c => c.id), ['profile-rush']);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(workspace, 'state.json'), 'utf8')).courses, undefined);
+
+    const reopened = new Store(filePath);
+    assert.equal(reopened.activeProfileId, alpha.profileId);
+    assert.deepEqual(reopened.state.courses.map(c => c.id), ['profile-watch', 'profile-rush']);
+    reopened.activateProfile('default');
+    assert.deepEqual(reopened.state.courses, []);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

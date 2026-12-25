@@ -190,6 +190,50 @@ function mutateCourses(ids, action) {
   return { ok: true };
 }
 
+function parseModeInput(request) {
+  const raw = request.query && request.query.mode !== undefined
+    ? request.query.mode
+    : (request.body && request.body.mode);
+  if (raw === undefined || raw === null || raw === '') return null;
+  const mode = String(raw).trim().toLowerCase();
+  if (!['watch', 'rush'].includes(mode)) {
+    throw Object.assign(new Error('mode 必须是 watch 或 rush'), { statusCode: 400 });
+  }
+  return mode;
+}
+
+function applyCourseMode(course, body) {
+  const mode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : '';
+  if (!['watch', 'rush'].includes(mode)) {
+    throw Object.assign(new Error('mode 必须是 watch 或 rush'), { statusCode: 400 });
+  }
+  if (mode === 'rush') {
+    if (!String(course.teachingClassId || '').trim()) {
+      throw Object.assign(new Error('切换为抢课必须已有具体教学班号'), { statusCode: 400 });
+    }
+    const rawStart = body.startAt !== undefined ? String(body.startAt || '').trim() : String(course.startAt || '').trim();
+    const start = rawStart ? new Date(rawStart) : null;
+    if (!start || Number.isNaN(start.getTime())) {
+      throw Object.assign(new Error('切换为抢课必须提供有效的 startAt'), { statusCode: 400 });
+    }
+    const startMs = start.getTime();
+    course.mode = 'rush';
+    course.startAt = start.toISOString();
+    if (course.status !== 'paused' && !course.pendingVerification && course.status !== 'pending-verification') {
+      course.status = startMs > Date.now() ? 'scheduled' : 'queued';
+      course.nextCheckAt = startMs;
+    }
+  } else {
+    course.mode = 'watch';
+    course.startAt = null;
+    if (course.status !== 'paused' && !course.pendingVerification && course.status !== 'pending-verification') {
+      course.status = 'queued';
+      course.nextCheckAt = 0;
+    }
+  }
+  return course;
+}
+
 function batchResponse(response, result) {
   if (result.ok) return sendState(response);
   response.status(result.status).json({ error: result.error, ...(result.missingIds ? { missingIds: result.missingIds } : {}) });
@@ -366,17 +410,25 @@ function restoreCourse(course, backup) {
   Object.assign(course, backup);
 }
 
-app.patch('/api/courses/:id', (request, response) => {
-  const paused = request.body && request.body.paused;
-  if (typeof paused !== 'boolean') {
+function patchCourse(request, response) {
+  const body = request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : {};
+  const hasPaused = body.paused !== undefined;
+  const hasMode = body.mode !== undefined;
+  if (!hasPaused && !hasMode) {
+    return response.status(400).json({ error: 'paused 或 mode 必须提供' });
+  }
+  if (hasPaused && typeof body.paused !== 'boolean') {
     return response.status(400).json({ error: 'paused 必须是布尔值' });
   }
   const course = store.state.courses.find(item => item.id === request.params.id);
   if (!course) return response.status(404).json({ error: '任务不存在' });
   const backup = JSON.parse(JSON.stringify(course));
-  if (paused) applyPause(course);
-  else applyResume(course);
   try {
+    if (hasPaused) {
+      if (body.paused) applyPause(course);
+      else applyResume(course);
+    }
+    if (hasMode) applyCourseMode(course, body);
     store.save();
   } catch (error) {
     restoreCourse(course, backup);
@@ -384,7 +436,9 @@ app.patch('/api/courses/:id', (request, response) => {
   }
   broadcast('state', agent.publicState());
   sendState(response);
-});
+}
+app.patch('/api/courses/:id', patchCourse);
+app.patch('/api/courses/:id/mode', patchCourse);
 
 app.post('/api/courses/:id/verify', async (request, response, next) => {
   try {
@@ -847,18 +901,20 @@ function cancelAppointment(req, res) {
 app.delete('/api/appointment', cancelAppointment);
 app.post('/api/appointment/cancel', cancelAppointment);
 
-app.post('/api/start', async (_request, response, next) => {
+app.post('/api/start', async (request, response, next) => {
   try {
-    await agent.start();
+    const mode = parseModeInput(request);
+    await agent.start(mode ? { mode } : {});
     sendState(response);
   } catch (error) {
     next(error);
   }
 });
 
-app.post('/api/stop', async (_request, response, next) => {
+app.post('/api/stop', async (request, response, next) => {
   try {
-    await agent.stop();
+    const mode = parseModeInput(request);
+    await agent.stop(mode ? { mode } : {});
     sendState(response);
   } catch (error) {
     next(error);
