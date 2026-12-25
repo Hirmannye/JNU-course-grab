@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { isPlainObject, ID_RE, TYPE_RE, UUID_RE, validateCatalog, catalogFileName } = require('./catalog-schema');
+const { isPlainObject, ID_RE, TYPE_RE, UUID_RE, normalizeTimeString, validateCatalog, catalogFileName } = require('./catalog-schema');
 
 function requireValue(ok, message, statusCode = 400) {
   if (!ok) throw Object.assign(new Error(message), { statusCode });
@@ -22,12 +22,29 @@ function instant(value) {
   return text;
 }
 
+function optionalTextField(source, label, key) {
+  if (source[key] === undefined || source[key] === null) return '';
+  return readText(source[key], label + key, true);
+}
+
+function optionalTimeField(source, label, key) {
+  const value = optionalTextField(source, label, key);
+  if (!value) return '';
+  requireValue(Boolean(normalizeTimeString(value)), label + key + ' 必须是带时区 ISO 或北京时间字符串');
+  return value;
+}
+
 function normalizePreset(raw) {
   requireValue(isPlainObject(raw) && raw.schemaVersion === 1 && raw.kind === 'selection-preset', '需要 selection-preset v1');
   const name = readText(raw.name, '预设名称');
   const term = readText(raw.term, '学期');
   const batchCode = readText(raw.batchCode, '批次');
   const startAt = raw.startAt == null ? null : instant(raw.startAt);
+  const presetCampus = optionalTextField(raw, '预设', 'campus');
+  const presetIsMajor = optionalTextField(raw, '预设', 'isMajor');
+  const presetBeginTime = optionalTimeField(raw, '预设', 'beginTime');
+  const presetEndTime = optionalTimeField(raw, '预设', 'endTime');
+  const presetServerTime = optionalTimeField(raw, '预设', 'serverTime');
   requireValue(Array.isArray(raw.targets) && raw.targets.length > 0, '请至少选择一个教学班');
   const seen = new Set();
   const targets = raw.targets.map((item, index) => {
@@ -54,6 +71,19 @@ function normalizePreset(raw) {
     requireValue(Number.isFinite(credits) && credits > 0, label + '学分必须为正数');
     const order = item.order ?? index + 1;
     requireValue(Number.isSafeInteger(order) && order > 0, label + '顺序无效');
+    const campus = optionalTextField(item, label, 'campus');
+    const isMajor = optionalTextField(item, label, 'isMajor');
+    const beginTime = optionalTimeField(item, label, 'beginTime');
+    const endTime = optionalTimeField(item, label, 'endTime');
+    const serverTime = optionalTimeField(item, label, 'serverTime');
+    const flags = {};
+    for (const flag of ['canSelect', 'isConflict', 'catalogComplete', 'alreadySelected']) {
+      if (item[flag] !== undefined) {
+        const nullable = flag === 'canSelect' && item[flag] === null;
+        requireValue(nullable || typeof item[flag] === 'boolean', label + flag + ' 必须为布尔值');
+        flags[flag] = item[flag];
+      }
+    }
     return {
       order, mode: item.mode, courseNumber, teachingClassId, testTeachingClassId, credits,
       hasTest: Boolean(testTeachingClassId),
@@ -64,11 +94,17 @@ function normalizePreset(raw) {
       typeCode: readText(item.typeCode, 'typeCode', true),
       teacherName: readText(item.teacherName, 'teacherName', true),
       teachingPlace: readText(item.teachingPlace, 'teachingPlace', true),
+      campus, isMajor, beginTime, endTime, serverTime,
+      ...flags,
     };
   });
   targets.sort((a, b) => a.order - b.order);
   targets.forEach((target, i) => { target.order = i + 1; });
-  const preset = { schemaVersion: 1, kind: 'selection-preset', name, term, batchCode, startAt, targets };
+  const preset = {
+    schemaVersion: 1, kind: 'selection-preset', name, term, batchCode, startAt,
+    campus: presetCampus, isMajor: presetIsMajor, beginTime: presetBeginTime, endTime: presetEndTime, serverTime: presetServerTime,
+    targets,
+  };
   if (raw.presetId) {
     requireValue(typeof raw.presetId === 'string' && UUID_RE.test(raw.presetId), '预设 ID 无效');
     preset.presetId = raw.presetId;

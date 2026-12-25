@@ -2,7 +2,7 @@
 
 Windows 本地应用。网页和 Electron 共用一套 JavaScript 工作台与 Express 服务，Playwright 控制独立浏览器。学分计算与清单生成由独立工具负责。
 
-[使用与数据格式](README.md) · [运行、依赖与打包](package.json) · [发布流程](.github/workflows/release.yml) · [诊断样本规则](test/fixtures/README.md)
+[使用与数据格式](README.md) · [运行、依赖与打包](package.json) · [发布版本与附件](https://github.com/Hirmannye/JNU-course-grab/releases) · [诊断样本规则](test/fixtures/README.md)
 
 ## 开工前
 

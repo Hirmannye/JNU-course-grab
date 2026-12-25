@@ -8,12 +8,12 @@
 
 - 当前版本：**0.1.0**（独立发布）。
 - 数据格式：`course-list`、`course-catalog`、`selection-preset` 均为 v1（`schemaVersion:1`）；本地路由与 SSE 覆盖档案、目录、预设、预约、任务与诊断。
-- 运行数据：个人档案、快照、预设、预约、完成历史与浏览器数据都在本机 `%APPDATA%\JNU-course\grab\runtime`（可用 `JNU_RUNTIME_DIR` 覆盖），不随仓库/安装包分发；与其他工具共享的课程 JSON 放在 `%APPDATA%\JNU-course\exchange`。
+- 桌面端将个人档案、快照、预设、预约、完成历史和浏览器数据保存在 `%APPDATA%\JNU-course\grab\runtime`，跨工具交换的课程 JSON 放在 `%APPDATA%\JNU-course\exchange`。
 
 ## 功能总览
 
 - 个人档案：新建/导入预览确认/导出/切换；任务、完成历史、目录快照、预设、预约按 `profileId` 隔离；切换档案前先停止旧任务。
-- 114 计划清单：导入 planner 的 `course-list` v1（也接受 `credit-plan` v1），预览后确认；课程号/名称/学分/类别/组/状态五字段。
+- 114 计划清单：导入 planner 的 `course-list` v1，包含课程名、学分、类别、组和状态五个字段。也接受 `credit-plan` v1，跳过已通过课程。导入时先预览再确认。
 - 课程目录：登录后只读读取当前学期/批次/校区/课型的教学班列表；按页并发读取、完整性校验、秒级时间戳保存快照；支持导入预览确认、导出、删除与跨快照勾选。
 - 选课预设：把选中的具体教学班（含明确实验班）按顺序保存为预设；支持新建、编辑排序、另存、删除、导入预览确认、导出，并应用到任务表。
 - 应用内单日预约：为当前档案绑定一部分任务与执行设置，在未来某一北京时间点自动启动引擎一次；支持取消、改约、过期后人工确认。
@@ -52,17 +52,17 @@ npm start                :: 打开 Electron 桌面窗口（开发）
 npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 ```
 
-- 本机 `start-web.vbs` / `stop-web.vbs` / `start-web.cmd` 是开发用网页启动辅助，已在 `.gitignore` 中排除，不随仓库分发；网页开发模式默认运行时同样是 `%APPDATA%\JNU-course\grab\runtime`（或 `JNU_RUNTIME_DIR`）。
+- `npm run start:web` 默认使用仓库下的 `runtime/`。本机辅助脚本 `start-web.vbs` 和 `start-web.cmd` 默认使用 `%APPDATA%\JNU-course\grab\runtime`。两种网页启动方式均可在启动前设置 `JNU_RUNTIME_DIR` 指定数据目录。辅助脚本和 `stop-web.vbs` 仅供本地开发。
 - 打包产物命名：`dist\JNU-course-grab-Setup-<版本>-x64.exe`（发行主下载）与 `dist\JNU-course-grab-Portable-<版本>-x64.exe`（可选）。`build.files` 只打包 `electron-main.js`、`preload.js`、`src/**/*.js`、`public/**/*.js`、`public/index.html`、`public/style.css`、`public/icon.png`、`build/icon.png`、`package.json`，不会打包 `runtime/`、档案、快照或预设；应用图标为仓库 `build/icon.png`（暨大校徽样式）。
 
 ## 典型使用流程
 
 1. **新建/导入个人档案**：顶部档案区新建或导入（需预览并确认）；当前档案名显示在顶部，账号脱敏显示。
 2. **导入 114 清单**：在独立的学分/planner 工具生成 `course-list` v1；回到工作台「导入清单 / 清单预览」，核对差异后确认。也可导入本地教学班目录 JSON（数组或带 `rows` 对象），编号一律按字符串保留前导零。
-3. **读取教务课程目录**：保持默认演练并点击「启动任务」，在受控浏览器中本人登录并进入选课系统；回到工作台打开「课程目录与选班」，选择学期/批次/类别（通识选修课、方案内课程、全校课程等），点击「从选课系统读取并保存」。读取结果按 `course-catalog` v1 保存在当前档案的 `catalogs/`，文件名 `catalog-YYYYMMDD-HHmmss.json`（北京时间，同秒加序号）。
+3. **读取教务课程目录**：保持默认演练并点击「启动任务」，在受控浏览器中本人登录并进入选课系统；回到工作台打开「课程目录与选班」，选择学期、批次和常用课型（推荐班/专业课 `TJKC`、通识选修 `XGXK`、方案内 `FANKC`、全校 `QXKC`），校区由批次与选课上下文自动带出（不提供手填跨校区入口），点击「从选课系统读取并保存」。读取结果按 `course-catalog` v1 保存在当前档案的 `catalogs/`，文件名 `catalog-YYYYMMDD-HHmmss.json`（北京时间，同秒加序号）。旧课型（如 `FXKC`）或旧快照/预设/任务中的类别仍可兼容读取与使用。
 4. **筛选与勾选**：可勾「只看清单课程」按清单课程名+学分匹配，并叠加课程号/班号/课程名/教师筛选；同一课程下不同教师/时间的多个教学班各占一行，选择具体教学班；含实验班时需选定具体实验班（缺班号时跳过并提示）。
 5. **加入目标篮 → 预设或任务**：勾选跨快照的教学班加入底部目标篮，可拖动排序/上下移动，设置默认模式（watch/rush）、开抢时间与学期；可「按目标顺序加入任务表」或「生成选课预设草稿」。
-6. **选课预设**：编辑/命名/排序/另存/删除；可导入预览确认或导出 JSON。预设记录 `term`、`batchCode`、可选 `startAt`、有序 `targets`（含 `order`、mode、课程号、教学班号、实验班号、课型上下文等）。应用预设到任务表时保留默认演练与待核验记录。
+6. **选课预设**：编辑/命名/排序/另存/删除；可导入预览确认或导出 JSON。预设记录 `term`、`batchCode`、可选 `startAt`、`campus`、`isMajor`（字符串）、`beginTime/endTime/serverTime`（带时区 ISO 或北京时间字符串，缺失为空串）与有序 `targets`（含 `order`、mode、课程号、教学班号、实验班号、课型上下文及同名字段）。预设 `startAt` 留空时按目标批次 `beginTime` 计算开抢时间（重启后仍生效）；应用预设到任务表时保留上述字段、默认演练与待核验记录，并对已选、不可选和时间冲突做预检。
 7. **预约**：可为选定任务创建一次性应用内预约（未来北京时间），显示所属档案、日期与倒计时；重启后预约信息保留，到点且程序在运行才触发。
 8. **运行任务**：点击「启动任务」后，受控浏览器打开，首次需本人完成统一认证；程序开始检查/提交。
 
@@ -78,7 +78,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 ### 2. 定时抢课（rush）：页面内直连 HTTP 请求
 
 - 有课型上下文（`teachingClassType` / `queryType` / `submitType`，来自目录选班或预设）的任务，**不模拟点击**：在已登录的受控页面内用 `page.evaluate(fetch)` 直接向学校接口发请求（`src/enroll-api.js`）。
-- 提交：`POST /xsxkapp/sys/xsxkapp/elective/volunteer.do`，表单 `addParam = JSON.stringify({ data: { operationType: "1", studentCode, electiveBatchCode, teachingClassId, isMajor: "1", campus, teachingClassType, ... } })`。可选 `testTeachingClassID`（仅任务有明确实验班号时）；教材字段 `needBook` 默认不采集、不发送。
+- 提交：`POST /xsxkapp/sys/xsxkapp/elective/volunteer.do`，表单 `addParam = JSON.stringify({ data: { operationType: "1", studentCode, electiveBatchCode, teachingClassId, isMajor, campus, teachingClassType, ... } })`（其中 `isMajor` 取任务 `isMajor` 字符串、空时默认 `"1"`；`campus` 优先取任务 `campus`、空时回退页面当前校区）。可选 `testTeachingClassID`（仅任务有明确实验班号时）；教材字段 `needBook` 默认不采集、不发送。
 - 受理与确认：`code === "1"` 只表示**已受理入队**，不等于最终成功。随后轮询 `POST /elective/studentstatus.do`（`code 1` 完成、`-1` 失败）与 `GET /elective/courseResult.do` 精确匹配（批次、教学班号、实验班号一致）后才算成功。
 - 无明确响应（超时 `TIMEOUT` / 网络错误 `NETWORK` / 非 JSON）：先做一次只读 `courseResult.do` 精确核验；查到即按成功确认；查不到则按可重试处理，在抢课窗口内按间隔继续重试（受尝试次数 `maxAttempts` 与批次截止约束）。
 - 已受理 `code=1` 但确认窗口内未看到精确结果：进入「待核验」，**只查询结果、不自动重发**；本人可在官网核对后点击核验/清除标记。
@@ -115,7 +115,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 
 - 当前档案指针：`<runtime>\active-profile.json`（默认 `<runtime> = %APPDATA%\JNU-course\grab\runtime`）。切换档案先 `agent.stop()`，旧任务停止后才切换存储；切换后旧档案任务不会污染新档案。
 - 三份数据不混淆：计划清单管「学什么」；课程目录是学校某次读取的教学班快照（带秒级文件名、完整性、批次/类别）；预设管「按什么顺序抢哪些具体教学班/实验班、何时」。
-- 导入/导出全部走预览+本人确认；档案导入同 profileId 身份不一致 409；快照/预设指纹过期 409；导入不覆盖既有待核验记录，不改当前演练设置。
+- 导入前请核对预览并确认。档案身份不一致或清单预览已过期时，请重新核对当前档案并刷新预览。导入保留既有待核验记录和当前演练设置。导出时请核对所选档案与文件名。
 - 所有个人数据不进 Git、不进安装包；`.gitignore` 忽略 `runtime/`、`profiles/`、`*.profile.json`、`start-web.vbs`、`stop-web.vbs`、`start-web.cmd`、`*.exe` 等。分享源码或 EXE 时不要附带 runtime。
 
 ## 应用内单日预约（非 Windows 计划任务）
@@ -160,7 +160,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 - 任务：`POST /api/courses/batch-add`、`POST /api/courses/batch-delete`、`POST /api/courses/batch-status`（pause/resume）、`POST /api/courses/batch`、`PATCH /api/courses/:id {paused}`、`POST /api/courses/:id/verify`、`POST /api/courses/:id/clear-pending`。
 - 历史：`GET /api/completed?q=&mode=&status=&from=&to=&limit=&offset=`、`DELETE /api/completed`。
 - 预约：`GET/POST /api/appointment`、`POST /api/appointment/reconfirm`、`POST /api/appointment/cancel` 或 `DELETE /api/appointment`。
-- 所有接口只监听 `127.0.0.1`；`/api/state` 与 SSE `state` 事件包含 `activeProfileId`、`profile`（脱敏）、`profiles`、`catalogs`、`presets`、`appointment`、`pendingVerifications` 等；响应的 `logs` 保留最近日志。
+- 所有接口只监听 `127.0.0.1`；`/api/state` 与 SSE `state` 事件包含 `activeProfileId`、`profile`（脱敏）、`profiles`、`catalogs`、`presets`、`appointment`、`pendingVerifications`、`selectedCourses`、`knownSelectedRows` 等；响应的 `logs` 保留最近日志。
 
 ## 开发验证
 

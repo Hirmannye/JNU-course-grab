@@ -515,3 +515,23 @@ test('removes only browser tab restore records', () => {
   assert.equal(fs.readFileSync(path.join(profileDir, 'Default', 'Cookies'), 'utf8'), 'keep-cookie');
   fs.rmSync(profileDir, { recursive: true, force: true });
 });
+
+test('publicState exposes knownSelectedRows and selectedCourses as isolated copies', () => {
+  const store = {
+    state: { settings: { dryRun: true }, courses: [], completed: [] },
+    activeProfileId: '00000000-0000-4000-8000-0000000000aa',
+    snapshot: () => ({ settings: { dryRun: true }, courses: [], completed: [] }),
+    save: () => {},
+  };
+  const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
+  assert.deepEqual(agent.publicState().selectedCourses, []);
+  assert.deepEqual(agent.publicState().knownSelectedRows, []);
+
+  agent.knownSelectedRows = [{ teachingClassId: 'TC-SEL-1', courseNumber: 'CS1001', batchCode: 'B1' }];
+  const state = agent.publicState();
+  assert.equal(state.knownSelectedRows.length, 1);
+  assert.deepEqual(state.selectedCourses, state.knownSelectedRows);
+  state.knownSelectedRows.push({ teachingClassId: 'TC-OTHER' });
+  state.selectedCourses.length = 0;
+  assert.equal(agent.knownSelectedRows.length, 1, '返回数组副本不得改动引擎内部缓存');
+});

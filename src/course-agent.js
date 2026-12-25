@@ -361,6 +361,7 @@ class CourseAgent {
     this.now = nowFn || (() => Date.now());
     this.runSeq = 0;
     this.lateResults = [];
+    this.knownSelectedRows = [];
     this.verifyTimeoutMs = 8_000;
     this.verifyPollMs = 300;
     this.pendingRecheckMs = 30_000;
@@ -411,7 +412,8 @@ class CourseAgent {
         updatedAt: course.pendingVerification?.updatedAt || course.lastResult?.checkedAt || '',
       }));
     const lateResults = this.lateResults.filter(item => item.profileId === (this.store.activeProfileId || null));
-    return { ...snapshot, runtime: { ...this.runtime }, pendingVerifications, lateResults: lateResults.slice(-20) };
+    const knownSelectedRows = Array.isArray(this.knownSelectedRows) ? [...this.knownSelectedRows] : [];
+    return { ...snapshot, runtime: { ...this.runtime }, selectedCourses: [...knownSelectedRows], knownSelectedRows, pendingVerifications, lateResults: lateResults.slice(-20) };
   }
 
   portalConfig() {
@@ -735,40 +737,127 @@ class CourseAgent {
 
   async queryCourseResults(course) {
     if (typeof this.courseResultProvider === 'function') return this.courseResultProvider(course);
-    if (!this.page || typeof this.page.evaluate !== 'function') return { ok: false, rows: [] };
+    if (!this.page || typeof this.page.evaluate !== 'function') {
+      return { ok: false, rows: [], transient: true, code: 'NO_PAGE', message: '未连接选课页面，无法核验结果' };
+    }
     const prefix = this.portalConfig().id === 'graduate' ? '/yjsxkapp/sys/xsxkapp' : '/xsxkapp/sys/xsxkapp';
     try {
       return await this.page.evaluate(async ({ pathPrefix, batchCode }) => {
-        const info = JSON.parse(sessionStorage.getItem('studentInfo') || 'null');
+        const s = v => v === null || v === undefined ? '' : String(v);
+        let info = null;
+        try { info = JSON.parse(sessionStorage.getItem('studentInfo') || 'null'); } catch (_) { info = null; }
         const studentCode = info && info.code ? String(info.code) : '';
-        if (!studentCode) return { ok: false, rows: [] };
-        const qs = new URLSearchParams({ studentCode, electiveBatchCode: String(batchCode || ''), timestamp: String(Date.now()) });
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 8000);
-        try {
-          const res = await fetch(`${pathPrefix}/elective/courseResult.do?${qs.toString()}`, {
-            method: 'GET', credentials: 'include', cache: 'no-store',
-            headers: { token: sessionStorage.getItem('token') || '', language: sessionStorage.getItem('language') || 'zh_cn' },
-            signal: ctrl.signal,
+        const token = sessionStorage.getItem('token') || '';
+        const language = sessionStorage.getItem('language') || 'zh_cn';
+        if (!studentCode || !token) return { ok: false, rows: [], auth: true, code: '302', message: '登录状态失效' };
+        const PAGE = 50, MAX_PAGES = 100, REQ_TIMEOUT = 6000;
+        const origin = typeof location !== 'undefined' && location && location.origin ? location.origin : '';
+        const rows = [], seen = new Set(), incompleteReasons = [];
+        let fetchedCount = 0, total = null, pages = 0;
+        const firstFailure = (fields) => Object.assign({ ok: false, rows: [], complete: false }, fields);
+        for (let page = 0; page < MAX_PAGES; page++) {
+          const qs = new URLSearchParams({
+            studentCode, electiveBatchCode: s(batchCode),
+            pageSize: String(PAGE), pageNumber: String(page), timestamp: String(Date.now()),
           });
-          if (!res.ok) return { ok: false, rows: [] };
-          const json = await res.json();
-          if (String(json?.code) !== '1') return { ok: false, rows: [] };
-          return {
-            ok: true,
-            rows: (Array.isArray(json.dataList) ? json.dataList : []).map(r => ({
-              teachingClassId: String(r.teachingClassID ?? r.teachingClassId ?? ''),
-              testTeachingClassId: String(r.testTeachingClassID ?? r.testTeachingClassId ?? ''),
-              courseNumber: String(r.courseNumber ?? ''),
-              batchCode: String(r.batchCode || r.electiveBatchCode || batchCode || ''),
-            })),
-          };
-        } finally {
-          clearTimeout(timer);
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), REQ_TIMEOUT);
+          let res = null;
+          try {
+            res = await fetch(`${origin}${pathPrefix}/elective/courseResult.do?${qs.toString()}`, {
+              method: 'GET', credentials: 'include', cache: 'no-store', redirect: 'manual',
+              headers: { token, language, 'X-Requested-With': 'XMLHttpRequest' },
+              signal: ctrl.signal,
+            });
+            if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302 || res.status === 401) {
+              if (page === 0) return firstFailure({ auth: true, code: '302', message: '登录状态失效' });
+              return { ok: true, rows, complete: false, auth: true, code: '302', pages, incompleteReasons: ['第 ' + (page + 1) + ' 页查询登录失效'] };
+            }
+            if (!res.ok) {
+              const message = '结果查询 HTTP ' + res.status;
+              if (page === 0) return firstFailure({ transient: true, code: 'HTTP_' + res.status, message });
+              incompleteReasons.push('第 ' + (page + 1) + ' 页查询失败：' + message);
+              break;
+            }
+            const text = await res.text();
+            let json;
+            try { json = JSON.parse(text); } catch (_) {
+              const message = '结果查询返回非 JSON（HTTP ' + res.status + '）';
+              if (page === 0) return firstFailure({ transient: true, code: 'BAD_JSON', message });
+              incompleteReasons.push('第 ' + (page + 1) + ' 页返回非 JSON');
+              break;
+            }
+            if (json && (s(json.code) === '302' || json.loginURL)) {
+              if (page === 0) return firstFailure({ auth: true, code: '302', message: '登录状态失效' });
+              return { ok: true, rows, complete: false, auth: true, code: '302', pages, incompleteReasons: ['第 ' + (page + 1) + ' 页查询登录失效'] };
+            }
+            if (!json || s(json.code) !== '1') {
+              const message = (json && s(json.msg)) || ('结果查询返回 code=' + s(json && json.code));
+              if (page === 0) return firstFailure({ transient: true, code: s(json && json.code) || 'ERR', message });
+              incompleteReasons.push('第 ' + (page + 1) + ' 页查询失败：' + message);
+              break;
+            }
+            const root = (json.data && !Array.isArray(json.data) && (Array.isArray(json.data.dataList) || json.data.totalCount !== undefined)) ? json.data : json;
+            const dataList = Array.isArray(root.dataList) ? root.dataList : (Array.isArray(root.data) ? root.data : null);
+            if (!dataList) {
+              const message = '结果查询返回的 dataList 不是数组';
+              if (page === 0) return firstFailure({ transient: true, code: 'BAD_SHAPE', message });
+              incompleteReasons.push('第 ' + (page + 1) + ' 页返回格式异常');
+              break;
+            }
+            pages += 1;
+            fetchedCount += dataList.length;
+            let added = 0;
+            for (const r of dataList) {
+              if (!r || typeof r !== 'object') continue;
+              const row = {
+                teachingClassId: s(r.teachingClassID !== undefined ? r.teachingClassID : (r.teachingClassId !== undefined ? r.teachingClassId : r.id)),
+                testTeachingClassId: s(r.testTeachingClassID !== undefined ? r.testTeachingClassID : r.testTeachingClassId),
+                courseNumber: s(r.courseNumber),
+                courseName: s(r.courseName),
+                teacher: s(r.teacher !== undefined ? r.teacher : (r.teacherName !== undefined ? r.teacherName : '')),
+                credit: r.credit === undefined || r.credit === null ? null : r.credit,
+                batchCode: s(r.batchCode || r.electiveBatchCode || batchCode),
+              };
+              if (!row.teachingClassId) continue;
+              const key = row.batchCode + '|' + row.teachingClassId + '|' + row.testTeachingClassId;
+              if (seen.has(key)) continue;
+              seen.add(key); rows.push(row); added += 1;
+            }
+            const metaTotal = Number(root.totalCount !== undefined ? root.totalCount : (root.total !== undefined ? root.total : (root.totalRows !== undefined ? root.totalRows : NaN)));
+            if (Number.isFinite(metaTotal) && metaTotal >= 0) total = page === 0 ? metaTotal : Math.max(total === null ? 0 : total, metaTotal);
+            const metaPageSize = Number(root.pageSize !== undefined ? root.pageSize : (root.size !== undefined ? root.size : NaN));
+            const effectivePageSize = Number.isFinite(metaPageSize) && metaPageSize > 0 ? metaPageSize : PAGE;
+            if (dataList.length === 0) break;
+            if (total !== null) {
+              if (fetchedCount >= total) break;
+              if (added === 0) { incompleteReasons.push('第 ' + (page + 1) + ' 页无新增结果，分页参数可能被忽略'); break; }
+            } else {
+              if (dataList.length < effectivePageSize) break;
+              if (page > 0 && added === 0) break;
+            }
+          } catch (e) {
+            const timeout = e && e.name === 'AbortError';
+            const message = timeout ? '结果查询超时' : '结果查询网络错误：' + ((e && e.message) || s(e));
+            if (page === 0) return firstFailure({ transient: true, code: timeout ? 'TIMEOUT' : 'NETWORK', message });
+            incompleteReasons.push('第 ' + (page + 1) + ' 页查询失败：' + message);
+            break;
+          } finally {
+            clearTimeout(timer);
+          }
         }
+        if (total !== null && fetchedCount < total) incompleteReasons.push('结果分页未读全：已读取 ' + fetchedCount + '/' + total + ' 条');
+        if (pages >= MAX_PAGES && (total === null || fetchedCount < total)) {
+          if (!incompleteReasons.some(item => item.includes('上限'))) incompleteReasons.push('结果分页达到上限 ' + MAX_PAGES + ' 页，可能仍有未读结果');
+        }
+        const complete = incompleteReasons.length === 0;
+        return {
+          ok: true, rows, complete, pages,
+          ...(complete ? {} : { incompleteReasons }),
+        };
       }, { pathPrefix: prefix, batchCode: course.batchCode || '' });
-    } catch (_) {
-      return { ok: false, rows: [] };
+    } catch (e) {
+      return { ok: false, rows: [], transient: true, code: 'EVAL_ERROR', message: (e && e.message) || '结果查询失败' };
     }
   }
 

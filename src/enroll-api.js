@@ -8,6 +8,8 @@ function sstr(v) { return v === null || v === undefined ? '' : String(v); }
 function cleanMessage(value) { return sstr(value).replace(/\s+/g, ' ').trim().slice(0, 500); }
 
 async function submitVolunteerInPage(args) {
+  const sstr = v => v === null || v === undefined ? '' : String(v);
+  const cleanMessage = value => sstr(value).replace(/\s+/g, ' ').trim().slice(0, 500);
   const a = args || {};
   const base = sstr(a.pathPrefix) || '/xsxkapp/sys/xsxkapp';
   let info = null;
@@ -54,6 +56,8 @@ async function submitVolunteerInPage(args) {
 }
 
 async function readStudentStatusInPage(args) {
+  const sstr = v => v === null || v === undefined ? '' : String(v);
+  const cleanMessage = value => sstr(value).replace(/\s+/g, ' ').trim().slice(0, 500);
   const a = args || {};
   const base = sstr(a.pathPrefix) || '/xsxkapp/sys/xsxkapp';
   let info = null;

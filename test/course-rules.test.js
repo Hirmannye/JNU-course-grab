@@ -163,3 +163,70 @@ test('失败分类、退避计算（尊重服务端等待）与精确结果匹�
   assert.equal(R.isExactResultMatch({ teachingClassId: 'TC-1', testTeachingClassId: 'EX-2', batchCode: 'B1' }, target), false);
   assert.equal(R.isExactResultMatch({ teachingClassId: 'TC-1', testTeachingClassId: 'EX-1', batchCode: 'B2' }, target), false);
 });
+
+test('时间字段兼容带时区 ISO 与北京时间字符串，并处理缺失/非法值和 isMajor 字符串归一', () => {
+  const expected = Date.parse('2026-12-29T02:00:00.000Z');
+  assert.equal(R.parseBeijingTime('2026-12-29 10:00:00'), expected);
+  assert.equal(R.parseBeijingTime('2026-12-29T10:00:00+08:00'), expected);
+  assert.equal(R.parseBeijingTime('2026-12-29T02:00:00Z'), expected);
+  assert.equal(R.parseBeijingTime('2026-12-29T10:00:00.000+0800'), expected);
+  assert.equal(R.normalizeTimeString('2026-12-29T10:00:00+08:00'), '2026-12-29T02:00:00.000Z');
+  assert.equal(R.normalizeTimeString('2026-12-29 10:00'), '2026-12-29T02:00:00.000Z');
+  assert.ok(Number.isNaN(R.parseBeijingTime('')));
+  assert.ok(Number.isNaN(R.parseBeijingTime('2026-02-31 10:00:00')));
+  assert.ok(Number.isNaN(R.parseBeijingTime('2026-12-29T10:00:00+25:00')));
+  assert.equal(R.normalizeTimeString('not-a-time'), '');
+  assert.equal(R.normalizeIsMajor('', 'FXKC'), '0');
+  assert.equal(R.normalizeIsMajor('', 'TJKC'), '1');
+  assert.equal(R.normalizeIsMajor('0', 'TJKC'), '0');
+  assert.equal(R.normalizeIsMajor('', ''), '');
+  const missing = R.normalizeCandidateRow({ teachingClassId: 'T1', teachingClassType: 'TJKC' });
+  assert.equal(missing.campus, '');
+  assert.equal(missing.isMajor, '1');
+  assert.equal(missing.beginTime, '');
+  assert.equal(missing.endTime, '');
+  assert.equal(missing.serverTime, '');
+  const fx = R.normalizeCandidateRow({ teachingClassId: 'T2', teachingClassType: 'FXKC' });
+  assert.equal(fx.isMajor, '0');
+});
+
+test('目录候选中转 campus/isMajor/时间字段；已选、不可选和已选课程冲突预检均拦截', () => {
+  const catalog = {
+    schemaVersion: 1, kind: 'course-catalog', complete: true, term: 'T1', batchCode: 'B1',
+    teachingClassType: 'TJKC', campus: '2', campusName: '虚构校区', isMajor: '1',
+    beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00Z',
+    rows: [{
+      courseNumber: 'CN01', courseName: '虚构课', teachingClassId: 'TC01', testTeachingClassId: '',
+      batchCode: 'B1', teachingClassType: 'TJKC', teacherName: '虚构教师', credit: 2,
+      teachingPlace: '1-16周 星期一 第2节-第3节', testClasses: [], capacity: 40, capacityKnown: true,
+      people: 0, peopleKnown: true, selected: false, hasTest: false, isConflict: false, canSelect: true, isFull: false,
+    }],
+  };
+  const [cand] = R.parseCatalog(catalog);
+  assert.equal(cand.campus, '2');
+  assert.equal(cand.isMajor, '1');
+  assert.equal(cand.beginTime, '2026-12-29 10:00:00');
+  assert.equal(cand.endTime, '2026-12-29T12:00:00+08:00');
+  assert.equal(cand.serverTime, '2026-12-24T19:00:00Z');
+
+  const legacy = R.parseCatalog({ ...catalog, campus: '', isMajor: '', teachingClassType: 'FXKC', rows: [{ ...catalog.rows[0], teachingClassType: 'FXKC' }] });
+  assert.equal(legacy[0].campus, '');
+  assert.equal(legacy[0].isMajor, '0');
+
+  const target = { courseNumber: 'CN01', teachingClassId: 'TC01', courseName: '虚构课', teachingPlace: '1-16周 星期一 第2节-第3节', batchCode: 'B1' };
+  const conflict = R.preflightPlanTargets([target], { selectedCourses: [
+    { courseNumber: 'CN99', teachingClassId: 'TC99', teachingPlace: '1-16周 星期一 第2节-第3节' },
+  ] });
+  assert.equal(conflict.ok, false);
+  assert.ok(conflict.blockers.some(b => b.code === 'time_conflict'));
+  const selectedSame = R.preflightPlanTargets([target], { selectedCourses: [{ courseNumber: 'CN01', teachingClassId: 'TC99' }] });
+  assert.equal(selectedSame.ok, false);
+  assert.ok(selectedSame.blockers.some(b => b.code === 'course_already_selected'));
+  const flagged = R.preflightPlanTargets([{ ...target, alreadySelected: true, isConflict: true, canSelect: false }], {});
+  assert.equal(flagged.ok, false);
+  assert.ok(flagged.blockers.some(b => b.code === 'already_selected'));
+  assert.ok(flagged.blockers.filter(b => b.code === 'not_selectable').length >= 1);
+  const incomplete = R.preflightPlanTargets([target], { catalogComplete: false });
+  assert.equal(incomplete.ok, false);
+  assert.ok(incomplete.blockers.some(b => b.code === 'catalog_incomplete'));
+});

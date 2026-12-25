@@ -750,3 +750,67 @@ test('snapshot summary fields stay consistent through preview, save, restart and
   assert.equal(detailAfterRestartB.body.catalog.rows.length, 1000);
   assert.deepEqual(detailAfterRestartB.body.catalog.incompleteReasons, reasonsB);
 });
+
+test('course field closure round-trips campus/isMajor/times through context and batch-add and exposes selected state', async () => {
+  const created = await request('/api/profiles', { method: 'POST', body: { displayName: '字段闭环测试', accountId: '009911' } });
+  assert.equal(created.status, 200);
+  const profileId = created.body.profile.profileId;
+  assert.equal(service.agent.store.activeProfileId, profileId);
+
+  const origReadContext = service.agent.readCatalogContext;
+  service.agent.readCatalogContext = async () => ({
+    ok: true,
+    context: { batches: [{ code: 'B-FIELD', isMajor: '0' }], campus: '3', campusName: '虚构校区三', isMajor: '0', serverTime: '2026-12-24 19:00:00' },
+  });
+  try {
+    const ctx = await request('/api/catalogs/context', { method: 'POST', body: { profileId } });
+    assert.equal(ctx.status, 200);
+    assert.equal(ctx.body.context.isMajor, '0');
+    assert.equal(ctx.body.context.campus, '3');
+  } finally {
+    service.agent.readCatalogContext = origReadContext;
+  }
+
+  const fields = {
+    campus: '3', isMajor: '0',
+    beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00+08:00',
+  };
+  const beforeCount = service.agent.store.state.courses.length;
+  const bad = await request('/api/courses/batch-add', {
+    method: 'POST',
+    body: {
+      profileId,
+      tasks: [
+        { courseNumber: 'CF1001', teachingClassId: 'TCF-1', mode: 'watch', courseName: '字段课甲', ...fields },
+        { courseNumber: 'CF1002', teachingClassId: 'TCF-2', mode: 'watch', courseName: '字段课乙', isMajor: 0 },
+      ],
+    },
+  });
+  assert.equal(bad.status, 400, 'isMajor 非字符串必须拒绝');
+  assert.equal(service.agent.store.state.courses.length, beforeCount, '批量校验失败不得部分落盘');
+
+  const added = await request('/api/courses/batch-add', {
+    method: 'POST',
+    body: {
+      profileId,
+      tasks: [{ courseNumber: 'CF1001', teachingClassId: 'TCF-1', mode: 'watch', courseName: '字段课甲', ...fields, canSelect: true, isConflict: false, catalogComplete: true, alreadySelected: false }],
+    },
+  });
+  assert.equal(added.status, 200, JSON.stringify(added.body));
+  const stored = service.agent.store.state.courses.find(c => c.teachingClassId === 'TCF-1');
+  assert.ok(stored);
+  for (const [key, value] of Object.entries(fields)) assert.equal(stored[key], value, `任务持久化 ${key}`);
+  const stateRes = await request('/api/state');
+  const fromState = stateRes.body.courses.find(c => c.teachingClassId === 'TCF-1');
+  assert.ok(fromState);
+  for (const [key, value] of Object.entries(fields)) assert.equal(fromState[key], value, `state 返回 ${key}`);
+  assert.equal(fromState.hasOwnProperty('canSelect'), false, '仅预检布尔不写入任务');
+});
+
+test('course field closure rejects non-string campus on single add without side effects', async () => {
+  const stateBefore = await request('/api/state');
+  const count = stateBefore.body.courses.length;
+  const res = await request('/api/courses', { method: 'POST', body: { courseNumber: 'CF1002', teachingClassId: 'TCF-9', mode: 'watch', campus: 2 } });
+  assert.equal(res.status, 400);
+  assert.equal(service.agent.store.state.courses.length, count);
+});

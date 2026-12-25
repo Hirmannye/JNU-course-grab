@@ -15,14 +15,14 @@
 
   function formatTime(value) {
     if (!value) return '—';
-    const d = new Date(value);
-    return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' });
+    const ms = parseSchoolTimeMs(value);
+    return !Number.isFinite(ms) ? String(value) : new Date(ms).toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' });
   }
 
   function formatDateTime(value) {
     if (!value) return '—';
-    const d = new Date(value);
-    return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' });
+    const ms = parseSchoolTimeMs(value);
+    return !Number.isFinite(ms) ? String(value) : new Date(ms).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' });
   }
 
   function defaultStartTime() {
@@ -48,7 +48,7 @@
   }
 
   function formatBeijingFull(value) {
-    const ms = value instanceof Date ? value.getTime() : (typeof value === 'number' ? value : new Date(value).getTime());
+    const ms = value instanceof Date ? value.getTime() : (typeof value === 'number' ? value : parseSchoolTimeMs(value));
     if (!Number.isFinite(ms)) return '时间无效';
     return new Date(ms + 8 * 60 * 60_000).toISOString().slice(0, 19).replace('T', ' ') + '（北京时间）';
   }
@@ -61,13 +61,62 @@
     return `${h > 0 ? h + ' 小时 ' : ''}${m} 分 ${p(s)} 秒`;
   }
 
+  function parseSchoolTimeMs(value) {
+    if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : NaN;
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value !== 'string') return NaN;
+    const s = value.trim();
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(?:\s*(Z|[+-]\d{2}:?\d{2}))?$/i.exec(s);
+    if (!m) return NaN;
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]), h = Number(m[4]), mi = Number(m[5]);
+    const sec = m[6] ? Number(m[6]) : 0, millis = m[7] ? Number((m[7] + '00').slice(0, 3)) : 0;
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59) return NaN;
+    const check = new Date(Date.UTC(y, mo - 1, d));
+    if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return NaN;
+    let offsetMinutes = 480;
+    if (m[8]) {
+      const tz = m[8].toUpperCase();
+      if (tz === 'Z') offsetMinutes = 0;
+      else {
+        const digits = tz.slice(1).replace(':', '');
+        const oh = Number(digits.slice(0, 2)), om = Number(digits.slice(2, 4));
+        if (oh > 23 || om > 59) return NaN;
+        offsetMinutes = (tz[0] === '-' ? -1 : 1) * (oh * 60 + om);
+      }
+    }
+    return Date.UTC(y, mo - 1, d, h, mi, sec, millis) - offsetMinutes * 60000;
+  }
+
+  function normalizeSchoolTime(value) {
+    if (typeof value !== 'string') return '';
+    const text = value.trim();
+    return text && Number.isFinite(parseSchoolTimeMs(text)) ? text : '';
+  }
+
+  function normalizeIsMajorText(value, type) {
+    const raw = value === null || value === undefined ? '' : String(value).trim();
+    if (raw) return raw;
+    const t = type === null || type === undefined ? '' : String(type).trim().toUpperCase();
+    if (t) return t === 'FXKC' ? '0' : '1';
+    return '';
+  }
+
   function selectionContext(row) {
     const { teachingClassType, queryType, submitType, typeCode } = row;
-    return {
+    const out = {
       teachingClassType, queryType, submitType, typeCode,
       hasTest: Boolean(row.hasTest || row.testTeachingClassId),
       ...(row.dryRun === true ? { dryRun: true } : {}),
     };
+    const campus = row.campus === null || row.campus === undefined ? '' : String(row.campus).trim();
+    if (campus) out.campus = campus;
+    const isMajor = normalizeIsMajorText(row.isMajor, teachingClassType || queryType || submitType);
+    if (isMajor) out.isMajor = isMajor;
+    for (const key of ['beginTime', 'endTime', 'serverTime']) {
+      const t = normalizeSchoolTime(row[key]);
+      if (t) out[key] = t;
+    }
+    return out;
   }
 
   function batchLabel(name, code) {
@@ -97,6 +146,7 @@
         schemaVersion: 1, kind: 'course-catalog', catalogId: 'local-demo-catalog-a',
         fetchedAt: new Date().toISOString(), term: '2026-2027-2', batchCode: 'BATCH-A-SIM', batchName: '虚构预选批次 A',
         teachingClassType: 'TJKC', typeName: '推荐班/专业课（虚构）', campus: '2', campusName: '番禺校区（虚构）',
+        isMajor: '1', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00+08:00',
         complete: true, truncated: false, incompleteReasons: [], total: 3,
         rows: [
           { courseNumber: 'SIM1001', courseName: '示例课程', teachingClassId: 'SIM-A-101', testTeachingClassId: '', batchCode: 'BATCH-A-SIM', teachingClassType: 'TJKC', teacherName: '虚构教师甲', credit: 2, teachingPlace: '1-16周 星期一 第1节-第2节 A101', capacity: 60, capacityKnown: true, people: 12, peopleKnown: true, selected: false, isConflict: false, canSelect: true, isFull: false, testClasses: [] },
@@ -108,6 +158,7 @@
         schemaVersion: 1, kind: 'course-catalog', catalogId: 'local-demo-catalog-b',
         fetchedAt: new Date().toISOString(), term: '2026-2027-2', batchCode: 'BATCH-B-SIM', batchName: '虚构通识批次 B',
         teachingClassType: 'XGXK', typeName: '通识选修（虚构）', campus: '2', campusName: '番禺校区（虚构）',
+        isMajor: '1', beginTime: '2026-12-30 12:00:00', endTime: '2026-12-30T14:00:00+08:00', serverTime: '2026-12-24T19:00:00+08:00',
         complete: false, truncated: false, incompleteReasons: ['模拟第 2 页超时缺页（仅供快照浏览原因展示）'], total: 2,
         rows: [
           { courseNumber: 'SIM3003', courseName: '满额通识示例', teachingClassId: 'SIM-B-301', testTeachingClassId: '', batchCode: 'BATCH-B-SIM', teachingClassType: 'XGXK', teacherName: '虚构教师丁', credit: 2, teachingPlace: '1-16周 星期四 第7节-第8节 D101', capacity: 30, capacityKnown: true, people: 30, peopleKnown: true, selected: false, isConflict: false, canSelect: false, isFull: true, testClasses: [] },
@@ -1161,7 +1212,7 @@
             this.toast('所选教学班与填写的批次不一致', true);
             return;
           }
-          const preflight = Rules.preflightPlanTargets(targets, { selectedCourses: [] });
+          const preflight = Rules.preflightPlanTargets(targets, { selectedCourses: this.getSelectedCoursesFor(targets) });
           if (!preflight.ok) {
             blockersBox.appendChild(el('div', { className: 'banner-note bad' }, [
               el('strong', { text: '预检未通过（存在冲突或未满足条件，未加入任务）：' }),
@@ -1361,6 +1412,8 @@
             catalogId: c.catalogId, fileName: '本地演练-' + (c.batchCode || '') + '.json',
             fetchedAt: c.fetchedAt, term: c.term, batchCode: c.batchCode, batchName: c.batchName,
             teachingClassType: c.teachingClassType, typeName: c.typeName,
+            campus: c.campus, campusName: c.campusName, isMajor: c.isMajor,
+            beginTime: c.beginTime, endTime: c.endTime, serverTime: c.serverTime,
             complete: c.complete !== false, truncated: !!c.truncated, total: c.total ?? (c.rows || []).length,
             rowCount: (c.rows || []).length, incompleteReasons: c.incompleteReasons || [],
           }, true);
@@ -1414,17 +1467,17 @@
         const liveBatch = el('select', { id: 'liveCatalogBatchSelect', attrs: { 'aria-label': '选课批次' } });
         liveBatch.appendChild(el('option', { value: '', text: '批次（连接后加载）' }));
         const liveType = el('select', { id: 'liveCatalogTypeSelect', attrs: { 'aria-label': '课程类别' } });
-        for (const [code, label] of [['TJKC', '推荐班课程'], ['XGXK', '通识选修课'], ['FANKC', '方案内课程'], ['QXKC', '全校课程'], ['FXKC', '辅修课程'], ['CXKC', '重修课程'], ['FAWKC', '方案外课程'], ['TYKC', '体育课程']]) {
+        for (const [code, label] of [['TJKC', '推荐班课程'], ['XGXK', '通识选修课'], ['FANKC', '方案内课程'], ['QXKC', '全校课程']]) {
           liveType.appendChild(el('option', { value: code, text: label }));
         }
         liveType.value = 'XGXK';
-        const liveCampus = el('input', { id: 'liveCatalogCampusSelect', type: 'text', placeholder: '校区（留空=当前）', attrs: { 'aria-label': '校区代码' } });
+        const liveCampusInfo = el('span', { id: 'liveCatalogCampusInfo', className: 'muted live-campus-info', text: '校区：连接后从选课系统读取' });
         const liveBtn = el('button', { className: 'btn primary', type: 'button', text: '从选课系统读取并保存', attrs: { id: 'readLiveCatalogButton' } });
         liveBtn.addEventListener('click', () => this.readCatalogFromSchool());
         const liveStatus = el('span', { className: 'muted', id: 'liveCatalogStatus', text: '需先启动任务并登录选课系统' });
         liveBar.appendChild(liveBatch);
         liveBar.appendChild(liveType);
-        liveBar.appendChild(liveCampus);
+        liveBar.appendChild(liveCampusInfo);
         liveBar.appendChild(liveBtn);
         liveBar.appendChild(liveStatus);
 
@@ -1499,6 +1552,7 @@
           const res = await api('/api/catalogs/context', 'POST', { profileId });
           if (!status.isConnected || this.state?.activeProfileId !== profileId) return;
           const ctx = (res && res.context) || {};
+          this.liveCatalogContext = ctx;
           const batches = Array.isArray(ctx.batches) ? ctx.batches : [];
           batchSel.replaceChildren();
           if (!batches.length) {
@@ -1506,15 +1560,17 @@
           } else {
             for (const b of batches) {
               const stateText = b.typeCode === '01' ? '预选' : (b.typeCode === '02' ? '正选' : (b.typeCode || ''));
-              const label = `${batchLabel(b.name, b.code)}${stateText ? ' [' + stateText + ']' : ''}${b.beginTime ? ' · ' + b.beginTime : ''}`;
+              const label = `${batchLabel(b.name, b.code)}${stateText ? ' [' + stateText + ']' : ''}${b.beginTime ? ' · ' + formatDateTime(b.beginTime) : ''}`;
               batchSel.appendChild(el('option', { value: b.code, text: label }));
             }
             const prefer = batches.find(b => b.code === ctx.currentBatchCode) || batches[0];
             batchSel.value = prefer.code;
           }
-          const campusInput = $('liveCatalogCampusSelect');
-          if (campusInput && ctx.campus && !campusInput.value) campusInput.value = ctx.campus;
-          if (campusInput && ctx.campusName) campusInput.title = ctx.campusName;
+          const campusInfo = $('liveCatalogCampusInfo');
+          if (campusInfo) {
+            campusInfo.textContent = '校区：' + (ctx.campusName || (ctx.campus ? '校区 ' + ctx.campus : '待读取')) + (ctx.campus && ctx.campusName ? '（' + ctx.campus + '）' : '');
+            campusInfo.title = ctx.campusName || '';
+          }
           const typeSel = $('liveCatalogTypeSelect');
           if (typeSel && ctx.hintType && Array.from(typeSel.options).some(o => o.value === ctx.hintType)) typeSel.value = ctx.hintType;
           status.textContent = `已连接选课系统（${ctx.campusName || ('校区 ' + (ctx.campus || '—'))}），选择批次/类别后读取；默认演练不会提交选课。`;
@@ -1531,11 +1587,14 @@
         const profileId = this.state?.activeProfileId || null;
         try {
           if (!profileId) throw new Error('请先新建或选择个人档案');
+          const batchCode = ($('liveCatalogBatchSelect') && $('liveCatalogBatchSelect').value) || '';
+          const ctx = this.liveCatalogContext || {};
+          const batch = (Array.isArray(ctx.batches) ? ctx.batches : []).find(b => b && b.code === batchCode);
           const body = {
             profileId,
-            batchCode: ($('liveCatalogBatchSelect') && $('liveCatalogBatchSelect').value) || '',
+            batchCode,
             teachingClassType: ($('liveCatalogTypeSelect') && $('liveCatalogTypeSelect').value) || '',
-            campus: ($('liveCatalogCampusSelect') && $('liveCatalogCampusSelect').value.trim()) || '',
+            campus: (batch && batch.campus) || ctx.campus || '',
           };
           if (status) { status.classList.remove('red'); status.textContent = '正在读取选课系统课程列表（分页并发读取中）…'; }
           const res = await api('/api/catalogs/read', 'POST', body);
@@ -1691,14 +1750,19 @@
       },
 
       updateCatalogSelection(rows) {
-        const checked = rows.reduce((n, row) => n + Number(this.catalogCheckedKeys.has(row.key)), 0);
+        const selectable = rows.filter(({ cand }) => cand && !cand.alreadySelected);
+        const checked = selectable.reduce((n, row) => n + Number(this.catalogCheckedKeys.has(row.key)), 0);
         const all = $('catalogCheckAll');
-        all.disabled = !rows.length;
-        all.checked = rows.length > 0 && checked === rows.length;
-        all.indeterminate = checked > 0 && checked < rows.length;
+        all.disabled = !selectable.length;
+        all.checked = selectable.length > 0 && checked === selectable.length;
+        all.indeterminate = checked > 0 && checked < selectable.length;
         const hidden = this.catalogCheckedKeys.size - checked;
         $('catalogRowCount').textContent = `${rows.length} 行 · 已勾选 ${this.catalogCheckedKeys.size}${hidden ? '（筛选外 ' + hidden + '）' : ''}`;
-        $('addCheckedCatalogRowsButton').disabled = !this.catalogCheckedKeys.size;
+        const hasAddableChecked = Array.from(this.catalogCheckedKeys).some((key) => {
+          const meta = this._catKnownRows && this._catKnownRows.get(key);
+          return meta && meta.cand && !meta.cand.alreadySelected;
+        });
+        $('addCheckedCatalogRowsButton').disabled = !hasAddableChecked;
       },
 
       async renderCatalogRows() {
@@ -1764,13 +1828,22 @@
               ...r, canSelect: r.canSelect ?? undefined,
               teachingClassType: r.teachingClassType || r.queryType || cat.teachingClassType,
               typeCode: r.typeCode || cat.typeCode,
+              campus: r.campus || cat.campus || source.campus || '',
+              isMajor: r.isMajor !== undefined && r.isMajor !== null && r.isMajor !== '' ? r.isMajor : (cat.isMajor ?? source.isMajor),
+              beginTime: r.beginTime || cat.beginTime || cat.batchBeginTime || source.beginTime || '',
+              endTime: r.endTime || cat.endTime || source.endTime || '',
+              serverTime: r.serverTime || cat.serverTime || source.serverTime || '',
             });
             if (!cand.batchCode) cand.batchCode = r.batchCode || cat.batchCode || '';
             const ctxTerm = r.term || cat.term || source.term || '';
             const key = `${ctxTerm}|${cand.batchCode}|${cand.id}|${source.id}|${cand.testTeachingClassId}`;
             const testId = this._catKnownRows.get(key)?.testId || '';
-            const meta = { cand, cat, source, testId };
+            const meta = {
+              cand, cat, source, testId,
+              catalogComplete: !(cat.complete === false || cat.truncated || (Array.isArray(cat.incompleteReasons) && cat.incompleteReasons.length)),
+            };
             this._catKnownRows.set(key, meta);
+            if (cand.alreadySelected) this.catalogCheckedKeys.delete(key);
             if (plannedKeys && !plannedKeys.has(Rules.courseKey(cand.courseName, cand.creditNum))) continue;
             if (hideSel && cand.alreadySelected) continue;
             if (hideCon && cand.isConflict) continue;
@@ -1782,7 +1855,8 @@
 
         const selectAll = $('catalogCheckAll');
         const setChecked = checked => {
-          for (const { key } of rowsToRender) {
+          for (const { key, cand } of rowsToRender) {
+            if (cand.alreadySelected) { this.catalogCheckedKeys.delete(key); continue; }
             if (checked) this.catalogCheckedKeys.add(key);
             else this.catalogCheckedKeys.delete(key);
           }
@@ -1801,7 +1875,12 @@
         const renderRow = ({ key, cand, cat }) => {
           const tr = el('tr', { className: this.catalogCheckedKeys.has(key) ? 'row-selected' : '' });
           const cbTd = el('td');
-          const cb = el('input', { type: 'checkbox', checked: this.catalogCheckedKeys.has(key), attrs: { 'data-cat-row': key, 'aria-label': `选择 ${cand.courseName} ${cand.id} ${cand.testTeachingClassId}` } });
+          const cb = el('input', {
+            type: 'checkbox', checked: !cand.alreadySelected && this.catalogCheckedKeys.has(key),
+            disabled: !!cand.alreadySelected,
+            title: cand.alreadySelected ? '已选课程不可加入目标篮' : '',
+            attrs: { 'data-cat-row': key, 'aria-label': `选择 ${cand.courseName} ${cand.id} ${cand.testTeachingClassId}` },
+          });
           cb.addEventListener('change', () => {
             if (cb.checked) this.catalogCheckedKeys.add(key); else this.catalogCheckedKeys.delete(key);
             tr.classList.toggle('row-selected', cb.checked);
@@ -1884,12 +1963,22 @@
         for (const key of Array.from(this.catalogCheckedKeys)) {
           const meta = this._catKnownRows.get(key);
           if (!meta || !meta.cand) continue;
-          const { cand, cat, testId } = meta;
+          const { cand, cat, testId, source } = meta;
+          if (cand.alreadySelected) {
+            skipped.push(`已选课程不可加入：${cand.courseNumber || ''} ${cand.courseName || ''}（班 ${cand.id}）`);
+            continue;
+          }
           if (cand.hasTest && !testId) {
             skipped.push(`班号 ${cand.id} 含实验班但未选定具体实验班`);
             continue;
           }
           const batchCode = cand.batchCode || cat.batchCode || '';
+          const catalogComplete = !(cat.complete === false || cat.truncated || (Array.isArray(cat.incompleteReasons) && cat.incompleteReasons.length));
+          const campus = String(cand.campus || (source && source.campus) || cat.campus || '').trim();
+          const isMajor = cand.isMajor || normalizeIsMajorText('', cand.teachingClassType || cat.teachingClassType) || String(cat.isMajor || '').trim();
+          const beginTime = normalizeSchoolTime(cand.beginTime || cat.beginTime || cat.batchBeginTime || (source && source.beginTime) || '');
+          const endTime = normalizeSchoolTime(cand.endTime || cat.endTime || (source && source.endTime) || '');
+          const serverTime = normalizeSchoolTime(cand.serverTime || cat.serverTime || (source && source.serverTime) || '');
           const item = {
             courseNumber: cand.courseNumber,
             courseName: cand.courseName,
@@ -1901,7 +1990,13 @@
             batchName: cat.batchName,
             batchCode,
             term: knownTerm(cat.term) || knownTerm(cand.term),
-            ...selectionContext(cand),
+            campus,
+            isMajor,
+            beginTime,
+            endTime,
+            serverTime,
+            catalogComplete,
+            ...selectionContext({ ...cand, campus, isMajor, beginTime, endTime, serverTime }),
             dryRun: meta.source._local,
             canSelect: cand.canSelect,
             isConflict: !!cand.isConflict,
@@ -1919,10 +2014,72 @@
         else if (skipped.length) this.toast('所选行含未确认实验班的课程，未加入目标篮', true);
       },
 
+      getSelectedCoursesFor(targets = []) {
+        const out = [];
+        const seen = new Set();
+        const add = (raw) => {
+          if (!raw || typeof raw !== 'object') return;
+          const teachingClassId = String(raw.teachingClassId || raw.id || '').trim();
+          if (!teachingClassId) return;
+          const term = String(raw.term || '').trim();
+          const key = [term, teachingClassId, String(raw.testTeachingClassId || '')].join('|');
+          if (seen.has(key)) return;
+          seen.add(key);
+          out.push({ ...raw, teachingClassId, term });
+        };
+        const st = this.state || {};
+        const arrays = [
+          st.selectedCourses, st.knownSelectedRows,
+          st.runtime && st.runtime.selectedCourses, st.runtime && st.runtime.knownSelectedRows,
+          st.profile && st.profile.selectedCourses,
+        ];
+        for (const arr of arrays) if (Array.isArray(arr)) arr.forEach(add);
+        for (const c of (Array.isArray(st.completed) ? st.completed : [])) {
+          if (!c || typeof c !== 'object') continue;
+          if (!(c.status === 'selected' || c.status === 'alreadySelected' || c.selectedAt || c.alreadySelected === true || (c.result && c.result.alreadySelected === true))) continue;
+          add({
+            ...c, ...(c.result || {}),
+            teachingClassId: c.teachingClassId || (c.result && c.result.teachingClassId) || '',
+            courseNumber: c.courseNumber || '',
+            courseName: c.courseName || (c.result && c.result.courseName) || '',
+            teachingPlace: c.teachingPlace || c.place || (c.result && c.result.teachingPlace) || '',
+          });
+        }
+        const catalogs = [];
+        if (this.loadedCatalogs && typeof this.loadedCatalogs.values === 'function') catalogs.push(...this.loadedCatalogs.values());
+        if (Array.isArray(this.localCatalogs)) catalogs.push(...this.localCatalogs);
+        for (const cat of catalogs) {
+          for (const row of (cat && Array.isArray(cat.rows) ? cat.rows : [])) {
+            if (row && (row.selected || row.alreadySelected)) add({ ...row, term: row.term || cat.term || '' });
+          }
+        }
+        if (this._catKnownRows && typeof this._catKnownRows.values === 'function') {
+          for (const m of this._catKnownRows.values()) {
+            if (m && m.cand && m.cand.alreadySelected) add({ ...m.cand, term: m.cand.term || (m.cat && m.cat.term) || '' });
+          }
+        }
+        for (const row of (Array.isArray(this.catalogCandidates) ? this.catalogCandidates : [])) {
+          if (row && row.alreadySelected) add(row);
+        }
+        for (const row of (Array.isArray(st.catalogCandidates) ? st.catalogCandidates : [])) {
+          if (row && row.alreadySelected) add(row);
+        }
+        for (const t of (Array.isArray(targets) ? targets : [])) {
+          if (t && (t.alreadySelected === true || t.selected === true)) add(t);
+        }
+        const targetTerms = new Set((Array.isArray(targets) ? targets : []).map(t => String((t && t.term) || '').trim()).filter(Boolean));
+        return out.filter(row => {
+          const term = String(row.term || '').trim();
+          return !targetTerms.size || !term || targetTerms.has(term);
+        });
+      },
+
       renderCatalogBasket() {
         const box = $('catalogBasketBox');
         if (!box) return;
         if (!this._basketStartDefault) this._basketStartDefault = defaultStartTime();
+        const selectedCourses = this.getSelectedCoursesFor(this.catalogBasket);
+        const incomplete = this.catalogBasket.some(t => t.catalogComplete === false);
         const modeSel = el('select', { id: 'basketModeSelect' });
         const prevMode = this._basketMode || 'watch';
         modeSel.appendChild(option('watch', '蹲课 watch', prevMode === 'watch'));
@@ -1933,7 +2090,7 @@
         const termInput = el('input', { type: 'text', id: 'basketTermInput', value: this._basketTermValue || this.catalogBasket[0]?.term || '', placeholder: '学期 term' });
         termInput.addEventListener('input', () => { this._basketTermValue = termInput.value; });
 
-        const pf = Rules.preflightPlanTargets(this.catalogBasket, { maxBlockers: 6 });
+        const pf = Rules.preflightPlanTargets(this.catalogBasket, { maxBlockers: 6, selectedCourses });
 
         const sortable = dragSorter(this.catalogBasket, () => this.renderCatalogBasket());
         const items = this.catalogBasket.map((t, idx) => {
@@ -1963,7 +2120,7 @@
             this.catalogBasket = [];
             this._basketNotes = [];
             this.renderCatalogBasket();
-            this.toast(`已按顺序加入 ${tasks.length} 个确认目标到任务表`);
+            this.toast(`已按顺序加入 ${tasks.length} 个确认目标到任务表${incomplete ? '（提示：含不完整目录来源，请核对后再执行）' : ''}`);
           } catch (e) { this.toast(`加入任务表失败：${e.message}`, true); }
         });
 
@@ -1975,15 +2132,22 @@
           }
           const mode = modeSel.value;
           const startIso = beijingInputToIso(startInput.value);
-          const targets = this.catalogBasket.map((t, i) => ({
-            order: i + 1, mode,
-            batchCode: t.batchCode || undefined,
-            term: t.term || termInput.value.trim() || undefined,
-            ...selectionContext(t),
-            courseNumber: t.courseNumber, courseName: t.courseName, credits: t.credits,
-            teachingClassId: t.teachingClassId, testTeachingClassId: t.testTeachingClassId || '',
-            teacherName: t.teacherName || undefined, teachingPlace: t.teachingPlace || undefined,
-          }));
+          const targets = this.catalogBasket.map((t, i) => {
+            const out = {
+              order: i + 1, mode,
+              batchCode: t.batchCode || undefined,
+              term: t.term || termInput.value.trim() || undefined,
+              ...selectionContext(t),
+              courseNumber: t.courseNumber, courseName: t.courseName, credits: t.credits,
+              teachingClassId: t.teachingClassId, testTeachingClassId: t.testTeachingClassId || '',
+              teacherName: t.teacherName || undefined, teachingPlace: t.teachingPlace || undefined,
+            };
+            if (t.catalogComplete === false) out.catalogComplete = false;
+            if (typeof t.canSelect === 'boolean') out.canSelect = t.canSelect;
+            if (typeof t.isConflict === 'boolean') out.isConflict = t.isConflict;
+            if (t.alreadySelected === true) out.alreadySelected = true;
+            return out;
+          });
           const draft = this.newPresetDraftObject(targets);
           draft.term = termInput.value.trim() || targets[0]?.term || '';
           draft.batchCode = this.catalogBasket.length ? (this.catalogBasket[0].batchCode || '') : '';
@@ -1996,7 +2160,10 @@
         clearBtn.addEventListener('click', () => { this.catalogBasket = []; this._basketNotes = []; this.renderCatalogBasket(); });
 
         const list = el('div', { className: 'basket-rows' });
-        if (this._basketNotes?.length) list.append(el('div', { className: 'banner-note warn', text: '已跳过未确认项：' + this._basketNotes.join('；') }));
+        const warnParts = [];
+        if (this._basketNotes?.length) warnParts.push('已跳过未确认项：' + this._basketNotes.join('；'));
+        if (incomplete) warnParts.push('目标篮含不完整目录来源（截断/缺页/重复页），目录未证明完整，补齐后才能加入任务。');
+        if (warnParts.length) list.append(el('div', { className: 'banner-note warn', text: warnParts.join(' ｜ ') }));
         if (!pf.ok) {
           const messages = pf.blockers.slice(0, 5).map(b => b.message);
           if (pf.blockers.length > 5) messages.push('仅显示前 5 项，调整后自动复核');
@@ -2019,18 +2186,27 @@
         }
         const startIso = beijingInputToIso(startInputValue);
         if (mode === 'rush' && !startIso) { this.toast('抢课模式需要填写有效的开抢北京时间', true); return null; }
-        const pf = Rules.preflightPlanTargets(this.catalogBasket, { maxBlockers: 1 });
+        const pf = Rules.preflightPlanTargets(this.catalogBasket, {
+          maxBlockers: 1,
+          selectedCourses: this.getSelectedCoursesFor(this.catalogBasket),
+        });
         if (!pf.ok) {
-          this.toast('预检未通过：请先处理目标篮中提示的冲突/班级/时间问题', true);
+          this.toast('预检未通过：' + pf.blockers.map(b => b.message).join('；'), true);
           return null;
         }
         return this.catalogBasket.map((t, i) => {
+          const selection = selectionContext(t);
           const task = {
-            ...selectionContext(t), credit: t.credits,
+            ...selection, credit: t.credits,
             courseNumber: String(t.courseNumber), teachingClassId: String(t.teachingClassId),
             testTeachingClassId: t.testTeachingClassId || '', courseName: t.courseName || '', teacher: t.teacherName || '',
             place: t.teachingPlace || '', mode, order: i + 1, confirmed: true, timeUnparseable: t.timeOk === false,
           };
+          task.campus = selection.campus !== undefined ? selection.campus : String(t.campus === undefined || t.campus === null ? '' : t.campus).trim();
+          task.isMajor = selection.isMajor !== undefined ? selection.isMajor : normalizeIsMajorText(t.isMajor, t.teachingClassType || t.queryType || t.submitType);
+          task.beginTime = selection.beginTime !== undefined ? selection.beginTime : normalizeSchoolTime(t.beginTime);
+          task.endTime = selection.endTime !== undefined ? selection.endTime : normalizeSchoolTime(t.endTime);
+          task.serverTime = selection.serverTime !== undefined ? selection.serverTime : normalizeSchoolTime(t.serverTime);
           if (termValue) task.term = termValue;
           else if (t.term) task.term = t.term;
           if (t.batchCode) task.batchCode = t.batchCode;
@@ -2327,9 +2503,29 @@
             if (t.term) out.term = String(t.term);
             const cr = Number(t.credits);
             out.credits = Number.isFinite(cr) && cr > 0 ? cr : 0;
+            const campus = t.campus === undefined || t.campus === null ? '' : String(t.campus).trim();
+            out.campus = campus;
+            const isMajor = normalizeIsMajorText(t.isMajor, t.teachingClassType || t.queryType || t.submitType);
+            out.isMajor = isMajor;
+            for (const k of ['beginTime', 'endTime', 'serverTime']) {
+              out[k] = normalizeSchoolTime(t[k]);
+            }
+            for (const k of ['canSelect', 'isConflict', 'catalogComplete', 'alreadySelected']) {
+              if (typeof t[k] === 'boolean') out[k] = t[k];
+            }
             return out;
           }),
         };
+        const firstTarget = (d.targets || [])[0] || {};
+        const firstType = firstTarget.teachingClassType || firstTarget.queryType || firstTarget.submitType || '';
+        const topCampus = String(d.campus !== undefined && d.campus !== null && d.campus !== '' ? d.campus : (firstTarget.campus || '')).trim();
+        clean.campus = topCampus;
+        const topIsMajor = normalizeIsMajorText(d.isMajor !== undefined && d.isMajor !== null && d.isMajor !== '' ? d.isMajor : firstTarget.isMajor, firstType);
+        clean.isMajor = topIsMajor;
+        for (const k of ['beginTime', 'endTime', 'serverTime']) {
+          const value = d[k] || (d.targets || []).map(t => t && t[k]).find(Boolean) || '';
+          clean[k] = normalizeSchoolTime(value);
+        }
         if (d.presetId) clean.presetId = d.presetId;
         return clean;
       },
@@ -2468,26 +2664,36 @@
       getBatchBeginMap() {
         const map = new Map();
         const scan = (cat) => {
-          if (!cat) return;
+          if (!cat || !cat.batchCode) return;
           const bt = cat.beginTime || cat.batchBeginTime;
-          if (bt && cat.batchCode) map.set(String(cat.batchCode), Rules.parseBeijingTime(bt));
+          if (!bt) return;
+          const ms = Rules.parseBeijingTime(bt);
+          if (Number.isFinite(ms)) map.set(String(cat.batchCode), ms);
         };
         for (const c of this.loadedCatalogs.values()) scan(c);
         for (const c of this.localCatalogs) scan(c);
+        for (const c of (this.catalogsCache || [])) scan(c);
+        for (const c of ((this.state && this.state.catalogs) || [])) scan(c);
+        const ctx = this.liveCatalogContext || {};
+        for (const b of (Array.isArray(ctx.batches) ? ctx.batches : [])) {
+          scan({ batchCode: b.code, beginTime: b.beginTime || b.batchBeginTime });
+        }
         return map;
       },
 
       resolvePresetTargetStartIso(presetPayload, t) {
-        if (t.startAt) {
-          const ms = new Date(t.startAt).getTime();
-          if (Number.isFinite(ms)) return new Date(ms).toISOString();
-          const bj = Rules.parseBeijingTime(t.startAt);
-          if (Number.isFinite(bj)) return new Date(bj).toISOString();
-        }
-        if (presetPayload.startAt) {
-          const ms = new Date(presetPayload.startAt).getTime();
-          if (Number.isFinite(ms)) return new Date(ms).toISOString();
-        }
+        const toMs = (value) => {
+          if (!value) return null;
+          const ms = Rules.parseBeijingTime(value);
+          if (Number.isFinite(ms)) return ms;
+          const fallback = new Date(value).getTime();
+          return Number.isFinite(fallback) ? fallback : null;
+        };
+        let ms = toMs(t.startAt);
+        if (ms == null) ms = toMs(presetPayload.startAt);
+        if (ms == null) ms = toMs(t.beginTime || t.batchBeginTime);
+        if (ms == null) ms = toMs(presetPayload.beginTime || presetPayload.batchBeginTime);
+        if (ms != null) return new Date(ms).toISOString();
         const bc = String(t.batchCode || presetPayload.batchCode || '');
         const map = this.getBatchBeginMap();
         if (bc && map.has(bc) && Number.isFinite(map.get(bc))) return new Date(map.get(bc)).toISOString();
@@ -2511,8 +2717,13 @@
           if (t.mode === 'rush' && !startIso) {
             missingTime.push(`${i + 1}. ${t.courseName || t.courseNumber}（班号 ${t.teachingClassId}）`);
           }
+          const merged = { ...t };
+          for (const key of ['campus', 'isMajor', 'beginTime', 'endTime', 'serverTime']) {
+            if (!merged[key] && preset[key]) merged[key] = preset[key];
+          }
+          const selection = selectionContext(merged);
           const task = {
-            ...selectionContext(t), credit: t.credits || undefined,
+            ...selection, credit: t.credits || undefined,
             presetId: preset.presetId,
             courseNumber: String(t.courseNumber), courseName: t.courseName || '',
             teachingClassId: String(t.teachingClassId), testTeachingClassId: t.testTeachingClassId || '',
@@ -2520,6 +2731,14 @@
             mode: t.mode || 'watch', order: i + 1, confirmed: true,
             term: t.term || preset.term || '', batchCode: t.batchCode || preset.batchCode || '',
           };
+          task.campus = selection.campus !== undefined ? selection.campus : String(merged.campus === undefined || merged.campus === null ? '' : merged.campus).trim();
+          task.isMajor = selection.isMajor !== undefined ? selection.isMajor : normalizeIsMajorText(merged.isMajor, merged.teachingClassType || merged.queryType || merged.submitType);
+          task.beginTime = selection.beginTime !== undefined ? selection.beginTime : normalizeSchoolTime(merged.beginTime);
+          task.endTime = selection.endTime !== undefined ? selection.endTime : normalizeSchoolTime(merged.endTime);
+          task.serverTime = selection.serverTime !== undefined ? selection.serverTime : normalizeSchoolTime(merged.serverTime);
+          for (const flag of ['canSelect', 'isConflict', 'catalogComplete', 'alreadySelected']) {
+            if (typeof t[flag] === 'boolean') task[flag] = t[flag];
+          }
           if (t.mode === 'rush' && startIso) task.startAt = startIso;
           tasks.push(task);
         });
@@ -2528,7 +2747,9 @@
           return;
         }
         const hasPlaceMap = new Map(tasks.map(t => [t.teachingClassId, String(t.place || '').trim()]));
-        const pf = Rules.preflightPlanTargets(tasks, {});
+        const pf = Rules.preflightPlanTargets(tasks, {
+          selectedCourses: this.getSelectedCoursesFor(tasks),
+        });
         const blockers = pf.blockers.filter(b => b.code !== 'time_unparseable' || (hasPlaceMap.get(b.teachingClassId) || '').length > 0);
         if (blockers.length) {
           this.showPresetMsg('应用前预检未通过（未加入任务）：\n' + blockers.map(b => b.message).join('\n'), true);
@@ -2537,7 +2758,10 @@
         try {
           const res = await api('/api/courses/batch-add', 'POST', { profileId, tasks });
           if (!await this.applyBackendResult(res, profileId)) return;
-          this.showPresetMsg(`已按 order 1..${tasks.length} 一次校验并加入 ${tasks.length} 个任务到任务表（引擎按到达执行时间与 order 调度）。`, false);
+          const incompleteNote = tasks.some(t => t.catalogComplete === false)
+            ? '提示：该预设含不完整目录来源（截断/缺页/重复页），请核对后再执行。\n'
+            : '';
+          this.showPresetMsg(incompleteNote + `已按 order 1..${tasks.length} 一次校验并加入 ${tasks.length} 个任务到任务表（引擎按到达执行时间与 order 调度）。`, false);
           this.toast(`已按 order 加入 ${tasks.length} 个任务`);
         } catch (e) {
           this.showPresetMsg('应用预设失败：' + e.message, true);

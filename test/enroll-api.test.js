@@ -287,3 +287,177 @@ test('direct rush with type context submits without requiring DOM preheat warmup
   assert.equal(captured.attempt.kind, 'accepted-confirmed');
   assert.equal(captured.fallback.teachingClassId, '000123');
 });
+
+test('enroll-api in-page functions run self-contained inside real Edge page.evaluate', { timeout: 60_000 }, async t => {
+  const fs = require('node:fs');
+  const http = require('node:http');
+  const { chromium } = require('playwright-core');
+  const exe = [
+    process.env.PLAYWRIGHT_EDGE_PATH,
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+  ].filter(Boolean).find(p => fs.existsSync(p));
+  if (!exe) { t.skip('未找到本机 Edge'); return; }
+
+  const received = [];
+  let loginFollows = 0;
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', chunk => { raw += chunk; });
+    req.on('end', () => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/login') {
+        loginFollows += 1;
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html><body>login</body></html>');
+        return;
+      }
+      if (u.pathname.endsWith('/elective/volunteer.do')) {
+        const params = new URLSearchParams(raw);
+        const addParam = JSON.parse(params.get('addParam') || '{}');
+        received.push({ kind: 'submit', path: u.pathname, token: req.headers.token, data: addParam.data });
+        if (addParam.data && addParam.data.teachingClassId === 'TC-REDIRECT') {
+          res.writeHead(302, { Location: '/login' });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' });
+        res.end(JSON.stringify({ code: '0', msg: '非选课时间，暂时不能提交' }));
+        return;
+      }
+      if (u.pathname.endsWith('/elective/studentstatus.do')) {
+        received.push({ kind: 'status', path: u.pathname, token: req.headers.token, body: raw });
+        res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' });
+        res.end(JSON.stringify({ code: '-1', msg: '处理失败：课程已满' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html;charset=UTF-8' });
+      res.end('<html><body>mock school page</body></html>');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  let browser = null;
+  try {
+    browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+    const page = await browser.newPage();
+    await page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' });
+    await page.evaluate(() => {
+      sessionStorage.setItem('studentInfo', JSON.stringify({ code: '00999999', campus: '2' }));
+      sessionStorage.setItem('token', 'fictional-browser-token-001');
+      sessionStorage.setItem('language', 'zh_cn');
+      sessionStorage.setItem('currentCampus', JSON.stringify({ code: '4', name: '虚构校区四' }));
+    });
+
+    const r1 = await page.evaluate(EnrollApi.submitVolunteerInPage, {
+      pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B-REAL-1', teachingClassId: 'TC-REAL-1',
+      teachingClassType: 'XGXK', testTeachingClassId: 'LAB-REAL-9', campus: '3', isMajor: '0', timeoutMs: 3000,
+    });
+    assert.deepEqual(r1, { stage: 'submit', code: '0', message: '非选课时间，暂时不能提交' });
+    assert.equal(received[0].path, '/xsxkapp/sys/xsxkapp/elective/volunteer.do');
+    assert.equal(received[0].token, 'fictional-browser-token-001');
+    assert.equal(received[0].data.campus, '3');
+    assert.equal(received[0].data.isMajor, '0');
+    assert.equal(received[0].data.electiveBatchCode, 'B-REAL-1');
+    assert.equal(received[0].data.testTeachingClassID, 'LAB-REAL-9');
+
+    const r2 = await page.evaluate(EnrollApi.submitVolunteerInPage, {
+      pathPrefix: '/yjsxkapp/sys/xsxkapp', batchCode: 'B-REAL-2', teachingClassId: 'TC-REAL-2',
+      teachingClassType: 'TJKC', campus: '', isMajor: '', timeoutMs: 3000,
+    });
+    assert.equal(r2.code, '0');
+    assert.equal(received[1].path, '/yjsxkapp/sys/xsxkapp/elective/volunteer.do');
+    assert.equal(received[1].data.campus, '4', '任务 campus 为空时回退页面 currentCampus');
+    assert.equal(received[1].data.isMajor, '1', 'isMajor 为空时回退默认 "1"');
+
+    const r3 = await page.evaluate(EnrollApi.submitVolunteerInPage, {
+      batchCode: 'B-REAL-3', teachingClassId: 'TC-REDIRECT', teachingClassType: 'TJKC', timeoutMs: 3000,
+    });
+    assert.equal(r3.code, '302');
+    assert.equal(r3.auth, true);
+    assert.equal(loginFollows, 0, 'redirect:manual 不得跟随 302 到登录页');
+
+    const r4 = await page.evaluate(EnrollApi.readStudentStatusInPage, { timeoutMs: 3000 });
+    assert.deepEqual(r4, { ok: true, code: '-1', message: '处理失败：课程已满' });
+    const statusCall = received.find(x => x.kind === 'status');
+    assert.ok(statusCall);
+    assert.equal(new URLSearchParams(statusCall.body).get('studentCode'), '00999999');
+    assert.equal(statusCall.token, 'fictional-browser-token-001');
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('queryCourseResults uses manual redirect, paginates all pages, and reports partial page failures as incomplete', async () => {
+  const calls = [];
+  installPage(async (url, init = {}) => {
+    const u = new URL(url);
+    const page = Number(u.searchParams.get('pageNumber'));
+    calls.push({ page, size: u.searchParams.get('pageSize'), redirect: init.redirect, xrw: init.headers && init.headers['X-Requested-With'] });
+    if (page === 0) {
+      return jsonResponse({ code: '1', totalCount: '60', pageSize: '50', dataList: Array.from({ length: 50 }, (_, i) => ({ teachingClassID: 'FILL' + String(i).padStart(3, '0'), courseNumber: 'CF' + i })) });
+    }
+    if (page === 1) {
+      return jsonResponse({ code: '1', totalCount: '60', pageSize: '50', dataList: [
+        { teachingClassID: 'TARGET001', testTeachingClassID: 'LAB01', courseNumber: 'CN01', courseName: '虚构目标课', teacherName: '虚构教师' },
+        ...Array.from({ length: 9 }, (_, i) => ({ teachingClassID: 'G' + i, courseNumber: 'CG' + i })),
+      ] });
+    }
+    throw new Error('unexpected extra page request: ' + page);
+  });
+  const page = { isClosed: () => false, evaluate: async (fn, arg) => fn(arg) };
+  const { agent } = makeAgent(page);
+  const course = { batchCode: 'B1', teachingClassId: 'TARGET001', testTeachingClassId: 'LAB01', courseNumber: 'CN01' };
+  const res = await agent.queryCourseResults(course);
+  assert.equal(res.ok, true);
+  assert.equal(res.complete, true);
+  assert.equal(res.pages, 2);
+  assert.equal(res.rows.length, 60);
+  assert.ok(agent.findExactResultRow(course, res.rows), '第二页中的精确教学班必须被找到');
+  assert.deepEqual(calls.map(c => c.page), [0, 1]);
+  assert.equal(calls.every(c => c.size === '50' && c.redirect === 'manual' && c.xrw === 'XMLHttpRequest'), true);
+
+  installPage(async (url) => {
+    const pageNo = Number(new URL(url).searchParams.get('pageNumber'));
+    if (pageNo === 0) return jsonResponse({ code: '1', totalCount: '60', pageSize: '50', dataList: Array.from({ length: 50 }, (_, i) => ({ teachingClassID: 'ONLY' + i })) });
+    return { type: 'basic', status: 200, ok: true, text: async () => '<html><body>网关错误页</body></html>' };
+  });
+  const { agent: agent2 } = makeAgent(page);
+  const partial = await agent2.queryCourseResults(course);
+  assert.equal(partial.ok, true);
+  assert.equal(partial.rows.length, 50);
+  assert.equal(partial.complete, false);
+  assert.ok(partial.incompleteReasons.some(r => r.includes('非 JSON')));
+  assert.equal(agent2.findExactResultRow(course, partial.rows), null);
+});
+
+test('queryCourseResults treats manual redirect/html first page as read-only failure without throwing', async () => {
+  const inits = [];
+  installPage(async (url, init = {}) => {
+    inits.push(init);
+    return { type: 'opaqueredirect', status: 0, ok: false, text: async () => '' };
+  });
+  const page = { isClosed: () => false, evaluate: async (fn, arg) => fn(arg) };
+  const { agent } = makeAgent(page);
+  const auth = await agent.queryCourseResults({ batchCode: 'B1' });
+  assert.equal(auth.ok, false);
+  assert.equal(auth.auth, true);
+  assert.equal(auth.code, '302');
+  assert.deepEqual(auth.rows, []);
+  assert.equal(inits[0].redirect, 'manual');
+
+  installPage(async () => ({ type: 'basic', status: 200, ok: true, text: async () => '<html>未开放或限流页面</html>' }));
+  const nonJson = await agent.queryCourseResults({ batchCode: 'B1' });
+  assert.equal(nonJson.ok, false);
+  assert.equal(nonJson.transient, true);
+  assert.equal(nonJson.code, 'BAD_JSON');
+  assert.deepEqual(nonJson.rows, []);
+
+  installPage(async () => jsonResponse({ code: '1', totalCount: '0', dataList: [] }));
+  const empty = await agent.queryCourseResults({ batchCode: 'B1' });
+  assert.equal(empty.ok, true);
+  assert.equal(empty.complete, true);
+  assert.deepEqual(empty.rows, []);
+});

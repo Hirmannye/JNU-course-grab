@@ -159,7 +159,7 @@ button.appt-chip { cursor: pointer; font: inherit; }
 .catalog-workspace input[type=checkbox] { width: 16px; height: 16px; vertical-align: middle; cursor: pointer; }
 #liveCatalogBar { grid-area: live; }
 #liveCatalogBatchSelect { max-width: 32vw; }
-#liveCatalogCampusSelect { width: 154px; }
+.live-campus-info { max-width: 30vw; overflow-wrap: anywhere; }
 #liveCatalogStatus { flex: 1 1 190px; max-height: 3em; overflow: auto; overflow-wrap: anywhere; }
 .catalog-sources { grid-area: sources; padding: 10px; background: var(--bg); border-radius: 8px; overflow: auto; }
 .catalog-sources summary { cursor: pointer; font-weight: 700; }

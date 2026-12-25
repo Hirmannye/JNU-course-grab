@@ -1,5 +1,7 @@
 'use strict';
 
+const { normalizeTimeString, normalizeCourseIsMajor } = require('./catalog-schema');
+
 // Read-only course-catalog multi-page reader for the JNU selection system.
 // page functions are self-contained so they can be passed to Playwright page.evaluate().
 
@@ -10,12 +12,35 @@ const CONCURRENCY = 6;
 const KNOWN_TYPES = ['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'CXKC', 'TYKC', 'FXKC', 'QXKC'];
 const TYPE_LABELS = Object.freeze({
   TJKC: '推荐班课程', XGXK: '通识选修课', FANKC: '方案内课程', QXKC: '全校课程',
-  FXKC: '辅修课程', CXKC: '重修课程',
+  FXKC: '辅修课程', CXKC: '重修课程', FAWKC: '方案外课程', TYKC: '体育课程',
 });
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 async function readContextInPage({ pathPrefix }) {
   const sstr = (v) => (v === null || v === undefined ? '' : String(v));
+  const normTime = (v) => {
+    const text = sstr(v).trim();
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(?:\s*(Z|[+-]\d{2}:?\d{2}))?$/i.exec(text);
+    if (!m) return '';
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]), h = Number(m[4]), mi = Number(m[5]);
+    const sec = m[6] ? Number(m[6]) : 0, millis = m[7] ? Number((m[7] + '00').slice(0, 3)) : 0;
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59) return '';
+    const probe = new Date(Date.UTC(y, mo - 1, d));
+    if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) return '';
+    let offset = 480;
+    if (m[8]) {
+      const tz = m[8].toUpperCase();
+      if (tz === 'Z') offset = 0;
+      else {
+        const digits = tz.slice(1).replace(':', '');
+        const oh = Number(digits.slice(0, 2)), om = Number(digits.slice(2, 4));
+        if (oh > 23 || om > 59) return '';
+        offset = (tz[0] === '-' ? -1 : 1) * (oh * 60 + om);
+      }
+    }
+    if (!Number.isFinite(Date.UTC(y, mo - 1, d, h, mi, sec, millis))) return '';
+    return text;
+  };
   const base = String(pathPrefix || '/xsxkapp/sys/xsxkapp');
   let info = null;
   try { info = JSON.parse(sessionStorage.getItem('studentInfo') || 'null'); } catch (e) { info = null; }
@@ -49,11 +74,12 @@ async function readContextInPage({ pathPrefix }) {
   let serverTime = '';
   (Array.isArray(d.electiveBatchList) ? d.electiveBatchList : []).forEach((b) => {
     if (!b || !b.code) return;
-    if (!serverTime && b.currentTime) serverTime = sstr(b.currentTime);
-    batches.push({ code: sstr(b.code), name: sstr(b.name), typeCode: sstr(b.typeCode), batchType: sstr(b.batchType), beginTime: sstr(b.beginTime), endTime: sstr(b.endTime), currentTime: sstr(b.currentTime), canSelect: sstr(b.canSelect), needConfirm: sstr(b.needConfirm), isConfirmed: sstr(b.isConfirmed) });
+    const batchServer = normTime(b.currentTime) || normTime(b.serverTime);
+    if (!serverTime && batchServer) serverTime = batchServer;
+    batches.push({ code: sstr(b.code), name: sstr(b.name), typeCode: sstr(b.typeCode), batchType: sstr(b.batchType), campus: sstr(b.campus || b.campusCode), campusName: sstr(b.campusName), isMajor: sstr(b.isMajor), beginTime: normTime(b.beginTime), endTime: normTime(b.endTime), currentTime: sstr(b.currentTime), serverTime: batchServer, canSelect: sstr(b.canSelect), needConfirm: sstr(b.needConfirm), isConfirmed: sstr(b.isConfirmed) });
   });
   const cur = d.electiveBatch || {};
-  if (!serverTime && cur.currentTime) serverTime = sstr(cur.currentTime);
+  if (!serverTime) serverTime = normTime(cur.currentTime) || normTime(cur.serverTime);
   let cc = {};
   try { cc = JSON.parse(sessionStorage.getItem('currentCampus') || '{}') || {}; } catch (e) { cc = {}; }
   const campus = sstr(cc.code) || sstr(info.campus) || '2';
@@ -70,10 +96,16 @@ async function readContextInPage({ pathPrefix }) {
     hintType = sstr(sessionStorage.getItem('teachingClassType')).toUpperCase();
     if (hintType === 'FLQXKC') hintType = 'QXKC';
   } catch (e) { hintType = ''; }
+  const contextBatches = batches.map((b) => ({
+    ...b,
+    campus: b.campus || campus,
+    campusName: b.campusName || (String(b.campus || campus) === String(campus) ? sstr(cc.name) : ''),
+    isMajor: b.isMajor || (hintType === 'FXKC' ? '0' : '1'),
+  }));
   return {
     ok: true,
     context: {
-      batches, campus, campusName: sstr(cc.name),
+      batches: contextBatches, campus, campusName: sstr(cc.name), isMajor: hintType === 'FXKC' ? '0' : '1',
       currentBatchCode: sstr(cur.code), currentTypeCode: sstr(cur.typeCode), currentTypeName: sstr(cur.typeName),
       serverTime, needBook: sstr(sys.needBook), canSelectALLKC: sstr(sys.canSelectALLKC),
       termHint, hintType, url: location.origin + location.pathname,
@@ -83,6 +115,29 @@ async function readContextInPage({ pathPrefix }) {
 
 async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, campus, term }) {
   const sstr = (v) => (v === null || v === undefined ? '' : String(v));
+  const normTime = (v) => {
+    const text = sstr(v).trim();
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(?:\s*(Z|[+-]\d{2}:?\d{2}))?$/i.exec(text);
+    if (!m) return '';
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]), h = Number(m[4]), mi = Number(m[5]);
+    const sec = m[6] ? Number(m[6]) : 0, millis = m[7] ? Number((m[7] + '00').slice(0, 3)) : 0;
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59) return '';
+    const probe = new Date(Date.UTC(y, mo - 1, d));
+    if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) return '';
+    let offset = 480;
+    if (m[8]) {
+      const tz = m[8].toUpperCase();
+      if (tz === 'Z') offset = 0;
+      else {
+        const digits = tz.slice(1).replace(':', '');
+        const oh = Number(digits.slice(0, 2)), om = Number(digits.slice(2, 4));
+        if (oh > 23 || om > 59) return '';
+        offset = (tz[0] === '-' ? -1 : 1) * (oh * 60 + om);
+      }
+    }
+    if (!Number.isFinite(Date.UTC(y, mo - 1, d, h, mi, sec, millis))) return '';
+    return text;
+  };
   const base = String(pathPrefix || '/xsxkapp/sys/xsxkapp');
   const KNOWN = ['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'CXKC', 'TYKC', 'FXKC', 'QXKC'];
   const PAGE = 50;
@@ -125,11 +180,12 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
     let serverTime = '';
     (Array.isArray(d.electiveBatchList) ? d.electiveBatchList : []).forEach((b) => {
       if (!b || !b.code) return;
-      if (!serverTime && b.currentTime) serverTime = sstr(b.currentTime);
-      batches.push({ code: sstr(b.code), name: sstr(b.name), typeCode: sstr(b.typeCode), batchType: sstr(b.batchType), beginTime: sstr(b.beginTime), endTime: sstr(b.endTime), currentTime: sstr(b.currentTime), canSelect: sstr(b.canSelect), needConfirm: sstr(b.needConfirm), isConfirmed: sstr(b.isConfirmed) });
+      const batchServer = normTime(b.currentTime) || normTime(b.serverTime);
+      if (!serverTime && batchServer) serverTime = batchServer;
+      batches.push({ code: sstr(b.code), name: sstr(b.name), typeCode: sstr(b.typeCode), batchType: sstr(b.batchType), campus: sstr(b.campus || b.campusCode), campusName: sstr(b.campusName), isMajor: sstr(b.isMajor), beginTime: normTime(b.beginTime), endTime: normTime(b.endTime), currentTime: sstr(b.currentTime), serverTime: batchServer, canSelect: sstr(b.canSelect), needConfirm: sstr(b.needConfirm), isConfirmed: sstr(b.isConfirmed) });
     });
     const cur = d.electiveBatch || {};
-    if (!serverTime && cur.currentTime) serverTime = sstr(cur.currentTime);
+    if (!serverTime) serverTime = normTime(cur.currentTime) || normTime(cur.serverTime);
     let cc = {};
     try { cc = JSON.parse(sessionStorage.getItem('currentCampus') || '{}') || {}; } catch (e) { cc = {}; }
     let sys = {};
@@ -138,7 +194,8 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
     if (KNOWN.indexOf(type) < 0) return { ok: false, error: '不支持的课程类别：' + type };
     const bc = (sstr(batchCode) || sstr(cur.code) || (batches[0] && batches[0].code) || '').trim();
     if (!bc) return { ok: false, error: '未找到可用选课批次，请先在选课页面选择批次' };
-    const campusCode = (sstr(campus) || sstr(cc.code) || sstr(info.campus) || '2').trim();
+    const selectedBatch = batches.find((b) => b.code === bc);
+    const campusCode = (sstr(campus) || sstr(selectedBatch && selectedBatch.campus) || sstr(cc.code) || sstr(info.campus) || '2').trim();
     // Based on JNU-specific field tests in jnu-course-grabber v1.7.2: XGXK hits publicCourse.do,
     // QXKC hits queryCourse.do; keep a bounded dual-endpoint probe as fallback for older/newer builds.
     let endpoints;
@@ -215,10 +272,19 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
       if (m) termHint = m[1].replace(/\s+/g, ' ').trim();
     } catch (e) {}
     const batch = batches.find((b) => b.code === bc);
+    const contextBatches = batches.map((b) => ({
+      ...b,
+      campus: b.campus || campusCode,
+      campusName: b.campusName || (String(b.campus || campusCode) === String(campusCode) ? sstr(cc.name) : ''),
+      isMajor: b.isMajor || (type === 'FXKC' ? '0' : '1'),
+    }));
     return {
       ok: true, type, batchCode: bc, batchName: batch ? batch.name : '',
-      campus: campusCode, campusName: sstr(cc.name), term: sstr(term), termHint,
-      context: { batches, serverTime, canSelectALLKC: sstr(sys.canSelectALLKC), needBook: sstr(sys.needBook) },
+      campus: campusCode, campusName: sstr(cc.name) || sstr(batch && batch.campusName),
+      isMajor: type === 'FXKC' ? '0' : '1',
+      beginTime: batch ? batch.beginTime : '', endTime: batch ? batch.endTime : '', serverTime,
+      term: sstr(term), termHint,
+      context: { batches: contextBatches, serverTime, canSelectALLKC: sstr(sys.canSelectALLKC), needBook: sstr(sys.needBook) },
       hasTotal, total, truncated, pageCount, pages, pageErrors,
     };
   } catch (e) {
@@ -276,6 +342,14 @@ function normalizeTestClasses(rawRow) {
 function buildCatalogFromPages(raw) {
   if (!raw || raw.ok !== true) return { ok: false, error: (raw && raw.error) || '读取选课系统课程列表失败' };
   const type = idText(raw.type).toUpperCase();
+  const catalogCampus = idText(raw.campus);
+  const catalogIsMajor = normalizeCourseIsMajor(idText(raw.isMajor), type);
+  const rawBeginTime = idText(raw.beginTime);
+  const rawEndTime = idText(raw.endTime);
+  const rawServerTime = idText(raw.serverTime);
+  const beginTime = normalizeTimeString(rawBeginTime) ? rawBeginTime : '';
+  const endTime = normalizeTimeString(rawEndTime) ? rawEndTime : '';
+  const serverTime = normalizeTimeString(rawServerTime) ? rawServerTime : '';
   const incomplete = [];
   (Array.isArray(raw.pageErrors) ? raw.pageErrors : []).forEach((e) => {
     if (e && e.page) incomplete.push('第 ' + e.page + ' 页查询失败：' + (e.message || '未知错误'));
@@ -315,6 +389,8 @@ function buildCatalogFromPages(raw) {
       teachingClassId,
       testTeachingClassId,
       batchCode: idText(r.batchCode) || idText(raw.batchCode),
+      campus: catalogCampus || idText(r.campus),
+      isMajor: normalizeCourseIsMajor(idText(r.isMajor), type) || catalogIsMajor,
       teachingClassType: type || idText(r.teachingClassType) || 'TJKC',
       queryType: qtype,
       submitType,
@@ -345,6 +421,7 @@ function buildCatalogFromPages(raw) {
     term, batchCode: idText(raw.batchCode), batchName: idText(raw.batchName),
     teachingClassType: type || 'TJKC', typeName: TYPE_LABELS[type] || type || 'TJKC',
     campus: idText(raw.campus), campusName: idText(raw.campusName),
+    isMajor: catalogIsMajor, beginTime, endTime, serverTime,
     source: 'live-read',
     complete, truncated: !!raw.truncated, incompleteReasons: incomplete,
     total: raw.hasTotal ? raw.total : rows.length,

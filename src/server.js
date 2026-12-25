@@ -246,7 +246,7 @@ function buildTask(body) {
   if (testTeachingClassId && !COURSE_ID_RE.test(testTeachingClassId)) {
     throw Object.assign(new Error('实验班号格式不正确（1–64 位字母、数字、下划线或短横线）'), { statusCode: 400 });
   }
-  const optionalStrings = ['term', 'batchCode', 'courseName', 'teacher', 'place', 'teachingClassType', 'queryType', 'submitType', 'typeCode'];
+  const optionalStrings = ['term', 'batchCode', 'courseName', 'teacher', 'place', 'teachingClassType', 'queryType', 'submitType', 'typeCode', 'campus', 'isMajor', 'beginTime', 'endTime', 'serverTime'];
   for (const key of optionalStrings) {
     if (body[key] !== undefined && typeof body[key] !== 'string') {
       throw Object.assign(new Error(`${key} 必须是字符串`), { statusCode: 400 });
@@ -692,6 +692,7 @@ app.post('/api/catalogs/context', async (request, response, next) => {
     const ctx = result.context || {};
     response.json({ ok: true, context: {
       batches: Array.isArray(ctx.batches) ? ctx.batches : [], campus: ctx.campus || '', campusName: ctx.campusName || '',
+      isMajor: ctx.isMajor === undefined || ctx.isMajor === null ? '' : String(ctx.isMajor),
       currentBatchCode: ctx.currentBatchCode || '', currentTypeCode: ctx.currentTypeCode || '', currentTypeName: ctx.currentTypeName || '',
       serverTime: ctx.serverTime || '', needBook: ctx.needBook || '', canSelectALLKC: ctx.canSelectALLKC || '',
       termHint: ctx.termHint || '', hintType: ctx.hintType || '', url: ctx.url || '',

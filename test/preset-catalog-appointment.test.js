@@ -157,6 +157,10 @@ test('课程目录：导入防覆盖、跨目录勾选、不完整提示、实�
       await page.click('#openCatalogsButton');
       await page.waitForSelector('[data-catalog-source]');
       await page.waitForSelector('#catalogRowsBody input[data-cat-row]');
+      const liveTypeValues = await page.locator('#liveCatalogTypeSelect option').evaluateAll(opts => opts.map(o => o.value));
+      assert.deepEqual(liveTypeValues, ['TJKC', 'XGXK', 'FANKC', 'QXKC'], '常用课型仅保留四类，辅修/低频入口隐藏');
+      assert.equal(await page.locator('#liveCatalogCampusSelect').count(), 0, '手填跨校区入口隐藏');
+      assert.equal(await page.locator('#liveCatalogCampusInfo').count(), 1);
       // 默认全选快照 -> 跨目录合并 + 不完整快照原因 banner 可见
       const bannerText = await page.textContent('#catalogIncompleteBanner');
       assert.match(bannerText, /不完整/);
@@ -502,3 +506,157 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
 function serviceUrl(service) {
   return `http://127.0.0.1:${service.port}`;
 }
+
+test('常用选班字段前端闭环：生成任务/预设保留字段与预检标记，缺失值安全，开始时间留空继承 beginTime', () => {
+  const ui = createWorkbench({ document: {}, window: {}, Rules });
+  ui.toast = () => {};
+  const place = '1-16周 星期一 第1节-第2节';
+  const base = {
+    courseNumber: 'C100', courseName: '虚构课程甲', credits: 2, teachingClassId: 'TC100', testTeachingClassId: '',
+    term: 'T-2026', batchCode: 'B-SIM', teachingClassType: 'FXKC', teachingPlace: place,
+    teacherName: '虚构教师', testClasses: [], hasTest: false, canSelect: true, isConflict: false,
+    timeOk: true, catalogComplete: true,
+  };
+  ui.catalogBasket = [
+    { ...base, campus: '2', isMajor: '0', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00Z' },
+    { ...base, courseNumber: 'C101', teachingClassId: 'TC101', teachingPlace: '1-16周 星期二 第3节-第4节', campus: '', isMajor: '', beginTime: '', endTime: '', serverTime: '' },
+  ];
+  const tasks = ui.buildBasketTasks('watch', '', 'T-2026');
+  assert.ok(tasks && tasks.length === 2);
+  assert.equal(tasks[0].campus, '2');
+  assert.equal(tasks[0].isMajor, '0');
+  assert.equal(tasks[0].beginTime, '2026-12-29 10:00:00');
+  assert.equal(tasks[0].endTime, '2026-12-29T12:00:00+08:00');
+  assert.equal(tasks[0].serverTime, '2026-12-24T19:00:00Z');
+  assert.equal(tasks[1].campus, '');
+  assert.equal(tasks[1].isMajor, '0');
+  assert.equal(tasks[1].beginTime, '');
+  assert.equal(tasks[1].endTime, '');
+  assert.equal(tasks[1].serverTime, '');
+
+  const draft = ui.newPresetDraftObject([
+    { order: 1, mode: 'rush', ...base, campus: '2', isMajor: '0', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00Z', isConflict: true, canSelect: false, catalogComplete: false },
+  ]);
+  draft.name = '虚构字段预设';
+  draft.term = 'T-2026';
+  draft.batchCode = 'B-SIM';
+  draft._startLocal = '';
+  const payload = ui.buildPresetPayload(draft);
+  assert.equal(payload.campus, '2');
+  assert.equal(payload.isMajor, '0');
+  assert.equal(payload.beginTime, '2026-12-29 10:00:00');
+  assert.equal(payload.endTime, '2026-12-29T12:00:00+08:00');
+  assert.equal(payload.serverTime, '2026-12-24T19:00:00Z');
+  assert.equal(payload.targets[0].isConflict, true);
+  assert.equal(payload.targets[0].canSelect, false);
+  assert.equal(payload.targets[0].catalogComplete, false);
+  assert.equal(payload.targets[0].beginTime, '2026-12-29 10:00:00');
+
+  const preset = { batchCode: 'B-SIM', startAt: null, beginTime: '', targets: [] };
+  assert.equal(ui.resolvePresetTargetStartIso(preset, { batchCode: 'B-SIM', beginTime: '2026-12-29 10:00:00' }), '2026-12-29T02:00:00.000Z');
+  assert.equal(ui.resolvePresetTargetStartIso(preset, { batchCode: 'B-SIM', beginTime: '2026-12-29T10:00:00+08:00' }), '2026-12-29T02:00:00.000Z');
+  assert.equal(ui.resolvePresetTargetStartIso({ ...preset, startAt: '2026-12-30T04:00:00Z' }, { beginTime: '2026-12-29 10:00:00' }), '2026-12-30T04:00:00.000Z');
+  assert.equal(ui.resolvePresetTargetStartIso(preset, { beginTime: '' }), null);
+});
+
+test('已选课程不可加入目标篮并在应用预设时参与冲突预检', async () => {
+  const ui = createWorkbench({ document: {}, window: {}, Rules });
+  const messages = [];
+  ui.toast = (message, isError) => messages.push({ message, isError });
+  ui.renderCatalogBasket = () => {};
+  const selectedRow = Rules.normalizeCandidateRow({
+    courseNumber: 'C200', courseName: '已选虚构课程', teachingClassId: 'TC200', teachingClassType: 'TJKC',
+    campus: '2', isMajor: '1', selected: true, credit: 2, teachingPlace: '1-16周 星期一 第1节-第2节',
+  });
+  const key = 'T-2026|B-SIM|TC200|SRC|';
+  ui._catKnownRows.set(key, { cand: selectedRow, cat: { batchCode: 'B-SIM', term: 'T-2026', complete: true }, source: { _local: true }, testId: '' });
+  ui.catalogCheckedKeys.add(key);
+  ui.addCheckedCatalogRowsToBasket();
+  assert.equal(ui.catalogBasket.length, 0, '已选行不可加入目标篮');
+  assert.ok((ui._basketNotes || []).some(n => n.includes('已选课程不可加入')));
+
+  const draft = {
+    schemaVersion: 1, kind: 'selection-preset', name: '虚构冲突预检预设', term: 'T-2026', batchCode: 'B-SIM', startAt: null,
+    targets: [{
+      order: 1, mode: 'watch', courseNumber: 'C300', courseName: '虚构冲突课程', credits: 2,
+      teachingClassId: 'TC300', testTeachingClassId: '', teachingClassType: 'TJKC', queryType: 'TJKC', submitType: 'TJKC',
+      batchCode: 'B-SIM', term: 'T-2026', teachingPlace: '1-16周 星期一 第1节-第2节',
+      campus: '2', isMajor: '1', isConflict: true, canSelect: false,
+    }],
+  };
+  ui.collectPresetDraftFromDom = () => draft;
+  ui.showPresetMsg = (text, isError) => messages.push({ preset: text, isError });
+  ui.state = { activeProfileId: null, completed: [] };
+  await ui.applyPresetToTasks();
+  const blockedFlag = messages.filter(m => m.preset).map(m => m.preset).pop();
+  assert.match(blockedFlag, /预检未通过/);
+  assert.match(blockedFlag, /不可选|冲突/);
+  assert.equal(messages.some(m => /应用预设失败/.test(m.preset || '')), false);
+
+  messages.length = 0;
+  draft.targets[0].isConflict = false;
+  draft.targets[0].canSelect = true;
+  draft.targets[0].courseNumber = 'C301';
+  draft.targets[0].teachingClassId = 'TC301';
+  draft.targets[0].teachingPlace = '1-16周 星期一 第2节-第3节';
+  ui.state = {
+    activeProfileId: null,
+    completed: [{ status: 'selected', selectedAt: new Date().toISOString(), term: 'T-2026', courseNumber: 'C999', courseName: '已选虚构课程', teachingClassId: 'TC999', teachingPlace: '1-16周 星期一 第2节-第3节' }],
+  };
+  await ui.applyPresetToTasks();
+  const blockedSelected = messages.filter(m => m.preset).map(m => m.preset).pop();
+  assert.match(blockedSelected, /预检未通过/);
+  assert.match(blockedSelected, /时间冲突/);
+  assert.equal(messages.some(m => /应用预设失败/.test(m.preset || '')), false);
+});
+
+test('预设字段经后端规范化保存后可往返（含 ISO/北京时间、缺失值与布尔预检标记）', { timeout: 30_000 }, async () => {
+  const service = await startServer(0);
+  const base = serviceUrl(service);
+  try {
+    const created = await api(base, '/api/profiles', 'POST', { displayName: '字段往返测试人', accountId: '009102' });
+    const profileId = created.json.activeProfileId || created.json.profile?.profileId;
+    assert.ok(profileId);
+    const target = {
+      order: 1, mode: 'rush', courseNumber: 'C401', courseName: '虚构往返课', credits: 2,
+      teachingClassId: 'TC401', testTeachingClassId: '', teachingClassType: 'TJKC', queryType: 'TJKC', submitType: 'TJKC',
+      batchCode: 'B-ROUND', term: 'T-ROUND', teachingPlace: '1-16周 星期五 第5节-第6节',
+      campus: '2', isMajor: '1', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00',
+      serverTime: '2026-12-24T19:00:00Z', isConflict: true, canSelect: false, catalogComplete: false,
+    };
+    const payload = {
+      schemaVersion: 1, kind: 'selection-preset', name: '字段往返预设', term: 'T-ROUND', batchCode: 'B-ROUND',
+      startAt: null, campus: '2', isMajor: '1', beginTime: '2026-12-29T02:00:00.000Z', endTime: '2026-12-29T12:00:00+08:00',
+      serverTime: '2026-12-24 19:00:00', targets: [target],
+    };
+    const saved = await api(base, '/api/presets/import', 'POST', { profileId, payload, confirm: true });
+    const row = saved.json.preset.targets[0];
+    assert.equal(saved.json.preset.startAt, null);
+    assert.equal(saved.json.preset.campus, '2');
+    assert.equal(saved.json.preset.isMajor, '1');
+    assert.equal(saved.json.preset.beginTime, '2026-12-29T02:00:00.000Z');
+    assert.equal(saved.json.preset.serverTime, '2026-12-24 19:00:00');
+    assert.equal(row.campus, '2');
+    assert.equal(row.isMajor, '1');
+    assert.equal(row.beginTime, '2026-12-29 10:00:00');
+    assert.equal(row.endTime, '2026-12-29T12:00:00+08:00');
+    assert.equal(row.serverTime, '2026-12-24T19:00:00Z');
+    assert.equal(row.isConflict, true);
+    assert.equal(row.canSelect, false);
+    assert.equal(row.catalogComplete, false);
+    assert.equal(Rules.parseBeijingTime(row.beginTime), Date.parse('2026-12-29T02:00:00.000Z'));
+
+    const legacy = JSON.parse(JSON.stringify(payload));
+    legacy.name = '旧字段兼容预设';
+    delete legacy.campus; delete legacy.isMajor; delete legacy.beginTime; delete legacy.endTime; delete legacy.serverTime;
+    for (const key of ['campus', 'isMajor', 'beginTime', 'endTime', 'serverTime', 'isConflict', 'canSelect', 'catalogComplete']) delete legacy.targets[0][key];
+    const oldSaved = await api(base, '/api/presets/import', 'POST', { profileId, payload: legacy, confirm: true });
+    assert.equal(oldSaved.json.preset.targets[0].campus, '');
+    assert.equal(oldSaved.json.preset.targets[0].isMajor, '');
+    assert.equal(oldSaved.json.preset.targets[0].beginTime, '');
+    assert.equal(oldSaved.json.preset.targets[0].endTime, '');
+    assert.equal(oldSaved.json.preset.targets[0].serverTime, '');
+  } finally {
+    await service.shutdown();
+  }
+});

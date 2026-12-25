@@ -7,6 +7,48 @@ const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const TYPE_RE = /^[A-Za-z0-9_]{1,32}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function parseTimeMs(value) {
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : NaN;
+  if (typeof value === "number") return Number.isFinite(value) ? value : NaN;
+  if (typeof value !== "string") return NaN;
+  const text = value.trim();
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(?:\s*(Z|[+-]\d{2}:?\d{2}))?$/i.exec(text);
+  if (!m) return NaN;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]), h = Number(m[4]), mi = Number(m[5]);
+  const sec = m[6] ? Number(m[6]) : 0;
+  const millis = m[7] ? Number((m[7] + "00").slice(0, 3)) : 0;
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59) return NaN;
+  const probe = new Date(Date.UTC(y, mo - 1, d));
+  if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) return NaN;
+  let offsetMinutes = 480;
+  if (m[8]) {
+    const tz = m[8].toUpperCase();
+    if (tz === "Z") offsetMinutes = 0;
+    else {
+      const digits = tz.slice(1).replace(":", "");
+      const oh = Number(digits.slice(0, 2)), om = Number(digits.slice(2, 4));
+      if (oh > 23 || om > 59) return NaN;
+      offsetMinutes = (tz[0] === "-" ? -1 : 1) * (oh * 60 + om);
+    }
+  }
+  return Date.UTC(y, mo - 1, d, h, mi, sec, millis) - offsetMinutes * 60000;
+}
+
+function normalizeTimeString(value) {
+  const ms = parseTimeMs(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : "";
+}
+
+function normalizeCourseIsMajor(value, type) {
+  if (typeof value === "string") {
+    const raw = value.trim();
+    if (raw) return raw;
+  }
+  const t = typeof type === "string" ? type.trim().toUpperCase() : "";
+  if (t) return t === "FXKC" ? "0" : "1";
+  return "";
+}
+
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -18,7 +60,8 @@ function normalizeDateValue(value) {
   }
   if (typeof value !== "string" || !value.trim()) return null;
   const text = value.trim();
-  const ms = Date.parse(text);
+  let ms = parseTimeMs(text);
+  if (!Number.isFinite(ms)) ms = Date.parse(text);
   if (!Number.isFinite(ms)) return null;
   return { iso: text, ms };
 }
@@ -33,6 +76,15 @@ function optionalBoolean(raw, key, errors, where, fallback) {
   if (raw[key] === undefined) return fallback;
   if (typeof raw[key] !== "boolean") { errors.push(where + "." + key + " 必须是布尔值"); return fallback; }
   return raw[key];
+}
+
+function optionalTime(raw, key, errors, where) {
+  const value = raw[key];
+  if (value === undefined || value === null || value === "") return "";
+  if (typeof value !== "string") { errors.push(where + "." + key + " 必须是带时区 ISO 或北京时间字符串"); return ""; }
+  const normalized = normalizeTimeString(value);
+  if (!normalized) { errors.push(where + "." + key + " 不是有效的 ISO 或北京时间"); return ""; }
+  return value.trim();
 }
 
 function amountField(raw, base, errors, where) {
@@ -76,6 +128,13 @@ function validateCatalog(raw) {
   const typeName = optionalString(raw, "typeName", errors, "catalog", "");
   const campus = optionalString(raw, "campus", errors, "catalog", "");
   const campusName = optionalString(raw, "campusName", errors, "catalog", "");
+  let isMajor;
+  if (raw.isMajor === undefined || raw.isMajor === null || raw.isMajor === "") isMajor = normalizeCourseIsMajor("", teachingClassType);
+  else if (typeof raw.isMajor !== "string") { errors.push("catalog.isMajor 必须是字符串"); isMajor = normalizeCourseIsMajor("", teachingClassType); }
+  else isMajor = normalizeCourseIsMajor(raw.isMajor, teachingClassType);
+  const beginTime = optionalTime(raw, "beginTime", errors, "catalog");
+  const endTime = optionalTime(raw, "endTime", errors, "catalog");
+  const serverTime = optionalTime(raw, "serverTime", errors, "catalog");
   const source = optionalString(raw, "source", errors, "catalog", "import");
   if (typeof raw.complete !== "boolean") errors.push("complete 必须是布尔值");
   const complete = raw.complete === true;
@@ -117,6 +176,11 @@ function validateCatalog(raw) {
     const testTeachingClassId = rowId("testTeachingClassId", false);
     const batch = optionalString(row, "batchCode", errors, where, batchCode);
     const rowType = optionalString(row, "teachingClassType", errors, where, teachingClassType);
+    const rowCampus = optionalString(row, "campus", errors, where, campus);
+    let rowIsMajor;
+    if (row.isMajor === undefined || row.isMajor === null || row.isMajor === "") rowIsMajor = isMajor;
+    else if (typeof row.isMajor !== "string") { errors.push(where + ".isMajor 必须是字符串"); rowIsMajor = isMajor; }
+    else rowIsMajor = normalizeCourseIsMajor(row.isMajor, rowType);
     if (batch !== batchCode || rowType !== teachingClassType || (row.term && row.term !== term) || (row.campus && row.campus !== campus)) {
       errors.push(where + " 与目录的批次、类别、学期或校区不一致");
     }
@@ -165,7 +229,7 @@ function validateCatalog(raw) {
       else seen.set(key, index);
     }
     rows.push({
-      courseNumber, courseName, teachingClassId, testTeachingClassId, batchCode: batch,
+      courseNumber, courseName, teachingClassId, testTeachingClassId, batchCode: batch, campus: rowCampus, isMajor: rowIsMajor,
       teachingClassType: rowType, queryType, submitType, typeCode, teacherName, credit, teachingPlace, testClasses,
       capacity: capacity.value, capacityKnown: capacity.known, people: people.value, peopleKnown: people.known,
       selected, hasTest, isConflict, conflictDesc, canSelect, isFull, limitGender,
@@ -174,7 +238,8 @@ function validateCatalog(raw) {
   if (errors.length) return { ok: false, errors, catalog: null };
   const catalog = {
     schemaVersion: 1, kind: "course-catalog",
-    fetchedAt: fetched.iso, term, batchCode, batchName, teachingClassType, typeName, campus, campusName, source,
+    fetchedAt: fetched.iso, term, batchCode, batchName, teachingClassType, typeName, campus, campusName, isMajor,
+    beginTime, endTime, serverTime, source,
     complete, truncated, incompleteReasons, total, rows,
   };
   if (typeof raw.catalogId === "string" && UUID_RE.test(raw.catalogId)) catalog.catalogId = raw.catalogId;
@@ -202,4 +267,4 @@ function catalogFileName(fetchedAt, exists) {
   throw new Error("同一秒的课程列表文件过多");
 }
 
-module.exports = { ID_RE, TYPE_RE, UUID_RE, isPlainObject, normalizeDateValue, validateCatalog, catalogFileName, beijingDateParts, _amountField: amountField };
+module.exports = { ID_RE, TYPE_RE, UUID_RE, isPlainObject, parseTimeMs, normalizeTimeString, normalizeCourseIsMajor, normalizeDateValue, validateCatalog, catalogFileName, beijingDateParts, _amountField: amountField };

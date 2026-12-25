@@ -191,16 +191,49 @@
   }
 
   function parseBeijingTime(value) {
+    if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : NaN;
     if (typeof value === 'number' && Number.isFinite(value)) return value;
-    const s = sstr(value).trim();
-    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(s);
+    if (typeof value !== 'string') return NaN;
+    const s = value.trim();
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(?:\s*(Z|[+-]\d{2}:?\d{2}))?$/i.exec(s);
     if (!m) return NaN;
     const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
     const h = Number(m[4]), mi = Number(m[5]), sec = m[6] ? Number(m[6]) : 0;
-    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 59) return NaN;
-    const ms = Date.UTC(y, mo - 1, d, h - 8, mi, sec);
-    const check = new Date(ms + 8 * 3600 * 1000);
-    return (check.getUTCFullYear() === y && check.getUTCMonth() === mo - 1 && check.getUTCDate() === d) ? ms : NaN;
+    const millis = m[7] ? Number((m[7] + '00').slice(0, 3)) : 0;
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59) return NaN;
+    const check = new Date(Date.UTC(y, mo - 1, d));
+    if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return NaN;
+    let offsetMinutes = 480;
+    if (m[8]) {
+      const tz = m[8].toUpperCase();
+      if (tz === 'Z') offsetMinutes = 0;
+      else {
+        const digits = tz.slice(1).replace(':', '');
+        const oh = Number(digits.slice(0, 2)), om = Number(digits.slice(2, 4));
+        if (oh > 23 || om > 59) return NaN;
+        offsetMinutes = (tz[0] === '-' ? -1 : 1) * (oh * 60 + om);
+      }
+    }
+    return Date.UTC(y, mo - 1, d, h, mi, sec, millis) - offsetMinutes * 60000;
+  }
+
+  function normalizeTimeString(value) {
+    const ms = parseBeijingTime(value);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
+  }
+
+  function normalizeTimeField(value) {
+    if (typeof value !== 'string') return '';
+    const text = value.trim();
+    return text && normalizeTimeString(text) ? text : '';
+  }
+
+  function normalizeIsMajor(value, type) {
+    const raw = sstr(value).trim();
+    if (raw) return raw;
+    const t = sstr(type).trim().toUpperCase();
+    if (t) return t === 'FXKC' ? '0' : '1';
+    return '';
   }
 
   // ---------- 候选规范化与课程/教学班匹配 ----------
@@ -259,7 +292,11 @@
       queryType,
       submitType: sstr(raw.submitType || (queryType === 'FLQXKC' ? 'QXKC' : queryType)),
       typeCode: sstr(raw.typeCode),
-      campus: sstr(raw.campus),
+      campus: sstr(raw.campus).trim(),
+      isMajor: normalizeIsMajor(raw.isMajor, teachingClassType || queryType),
+      beginTime: normalizeTimeField(raw.beginTime || raw.batchBeginTime),
+      endTime: normalizeTimeField(raw.endTime),
+      serverTime: normalizeTimeField(raw.serverTime),
       term: sstr(raw.term),
     };
   }
@@ -270,7 +307,7 @@
     return row.tcList.map(section => {
       if (!isObj(section)) throw new Error('第 ' + (index + 1) + ' 条教学班格式错误');
       const merged = { ...section };
-      for (const key of ['courseNumber', 'courseName', 'teacherName', 'credit', 'credits', 'batchCode', 'teachingClassType', 'typeCode']) {
+      for (const key of ['courseNumber', 'courseName', 'teacherName', 'credit', 'credits', 'batchCode', 'teachingClassType', 'typeCode', 'campus', 'isMajor', 'beginTime', 'endTime', 'serverTime']) {
         if (merged[key] == null || merged[key] === '') merged[key] = row[key];
       }
       return merged;
@@ -306,6 +343,10 @@
         typeCode: row.typeCode || data.typeCode,
         term: row.term || data.term,
         campus: row.campus || data.campus,
+        isMajor: row.isMajor ?? data.isMajor,
+        beginTime: row.beginTime ?? data.beginTime,
+        endTime: row.endTime ?? data.endTime,
+        serverTime: row.serverTime ?? data.serverTime,
       });
       if (!candidate.courseName.trim() || !isValidCredit(candidate.creditNum)) throw error;
       return candidate;
@@ -374,7 +415,10 @@
       if (selectedKeys.has(sstr(t.teachingClassId))) {
         blockers.push({ code: 'already_selected', teachingClassId: t.teachingClassId, message: `${label} 已在已选结果中` });
       }
-      if (t.isConflict || t.canSelect === false) {
+      if (truthy(t.alreadySelected) || truthy(t.selected)) {
+        blockers.push({ code: 'already_selected', teachingClassId: t.teachingClassId, message: `${label} 标记为已选，不可加入或重复执行` });
+      }
+      if (t.isConflict || t.canSelect === false || t.disabled === true) {
         blockers.push({ code: 'not_selectable', teachingClassId: t.teachingClassId, message: `${label} 教务标记不可选或冲突` });
       }
       if (t.hasTest && !t.testTeachingClassId) {
@@ -464,6 +508,8 @@
     parseTeachingPlace,
     findTimeConflict,
     parseBeijingTime,
+    normalizeTimeString,
+    normalizeIsMajor,
     normalizeCandidateRow,
     parseCatalog,
     matchCourseToCandidates,

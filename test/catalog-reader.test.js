@@ -404,3 +404,92 @@ test('non-array dataList on any page is reported as incomplete instead of being 
   assert.ok(built.catalog.incompleteReasons.some(r => r.includes('不一致')));
   assert.equal(validateCatalog(built.catalog).ok, true);
 });
+
+test('catalog fields campus/isMajor/beginTime/endTime/serverTime accept ISO with zone or Beijing strings and tolerate missing', async () => {
+  installPage(async (url, init) => {
+    if (url.includes('/student/')) {
+      return jsonResponse({
+        code: '1',
+        data: {
+          code: '20260001',
+          electiveBatch: { code: 'B1', currentTime: '2026-12-24T19:00:00+08:00' },
+          electiveBatchList: [
+            { code: 'B1', name: '虚设第一轮', typeCode: '01', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', currentTime: '2026-12-24 19:00:00', campus: '2', campusName: '虚设校区' },
+            { code: 'B2', name: '虚设第二轮', typeCode: '02', beginTime: '2026-12-30T04:00:00Z', currentTime: '2026-12-24T19:00:00+08:00' },
+          ],
+        },
+      });
+    }
+    return jsonResponse({ code: '1', totalCount: '1', dataList: [sampleRow('000301')] });
+  });
+  const ctx = await Reader.readContextInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp' });
+  assert.equal(ctx.ok, true);
+  assert.equal(ctx.context.serverTime, '2026-12-24 19:00:00');
+  assert.equal(ctx.context.isMajor, '1');
+  assert.equal(ctx.context.batches[0].campus, '2');
+  assert.equal(ctx.context.batches[0].isMajor, '1');
+  assert.equal(ctx.context.batches[0].beginTime, '2026-12-29 10:00:00');
+  assert.equal(ctx.context.batches[0].endTime, '2026-12-29T12:00:00+08:00');
+  assert.equal(ctx.context.batches[1].beginTime, '2026-12-30T04:00:00Z');
+  assert.equal(ctx.context.batches[1].campus, '2');
+  assert.equal(ctx.context.studentCode, undefined);
+  assert.equal(ctx.context.token, undefined);
+
+  installPage(async (url, init) => {
+    if (url.includes('/student/')) {
+      return jsonResponse({ code: '1', data: { code: '20260001', electiveBatchList: [{ code: 'B1', beginTime: 'not-a-time', endTime: '', currentTime: '2026-12-24 19:00:00' }] } });
+    }
+    return jsonResponse({ code: '1', totalCount: '1', dataList: [sampleRow('000302')] });
+  }, { teachingClassType: 'FXKC' });
+  const fx = await Reader.readContextInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp' });
+  assert.equal(fx.context.isMajor, '0');
+  assert.equal(fx.context.batches[0].beginTime, '');
+  assert.equal(fx.context.batches[0].endTime, '');
+  assert.equal(fx.context.hintType, 'FXKC');
+
+  installPage(async (url) => (
+    url.includes('/student/') ? jsonResponse(studentPayload()) : jsonResponse({ code: '1', totalCount: '1', dataList: [sampleRow('000303')] })
+  ));
+  const raw = await Reader.readCatalogInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassType: 'FXKC', campus: '' });
+  assert.equal(raw.ok, true, raw.error);
+  assert.equal(raw.campus, '2');
+  assert.equal(raw.isMajor, '0');
+  assert.equal(raw.beginTime, '2026-12-29 10:00:00');
+  assert.equal(raw.endTime, '');
+  assert.equal(raw.serverTime, '2026-12-24 19:00:00');
+  const built = Reader.buildCatalogFromPages(raw);
+  assert.equal(built.ok, true);
+  assert.equal(built.catalog.isMajor, '0');
+  assert.equal(built.catalog.beginTime, '2026-12-29 10:00:00');
+  assert.equal(built.catalog.rows[0].campus, '2');
+  assert.equal(built.catalog.rows[0].isMajor, '0');
+  assert.equal(validateCatalog(built.catalog).ok, true);
+});
+
+test('buildCatalogFromPages carries both time formats and missing legacy fields without failing validation', () => {
+  const base = {
+    ok: true, type: 'TJKC', batchCode: 'B1', batchName: '虚设批次', campus: '2', campusName: '虚设校区',
+    hasTotal: true, total: 1, truncated: false, pageCount: 1, pages: [[sampleRow('000401')]], pageErrors: [],
+    term: '2026-2027-2', fetchedAt: new Date().toISOString(),
+    beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00Z',
+  };
+  const built = Reader.buildCatalogFromPages(base);
+  assert.equal(built.ok, true);
+  assert.equal(built.catalog.campus, '2');
+  assert.equal(built.catalog.isMajor, '1');
+  assert.equal(built.catalog.beginTime, '2026-12-29 10:00:00');
+  assert.equal(built.catalog.endTime, '2026-12-29T12:00:00+08:00');
+  assert.equal(built.catalog.serverTime, '2026-12-24T19:00:00Z');
+  assert.equal(built.catalog.rows[0].campus, '2');
+  assert.equal(built.catalog.rows[0].isMajor, '1');
+  assert.equal(validateCatalog(built.catalog).ok, true);
+
+  const missing = Reader.buildCatalogFromPages({ ...base, type: 'TJKC', campus: '', campusName: '', beginTime: undefined, endTime: '', serverTime: 'bad-time' });
+  assert.equal(missing.ok, true);
+  assert.equal(missing.catalog.isMajor, '1');
+  assert.equal(missing.catalog.beginTime, '');
+  assert.equal(missing.catalog.endTime, '');
+  assert.equal(missing.catalog.serverTime, '');
+  assert.equal(missing.catalog.rows[0].isMajor, '1');
+  assert.equal(validateCatalog(missing.catalog).ok, true);
+});
