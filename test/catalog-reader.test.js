@@ -108,7 +108,7 @@ test('readCatalogInPage + buildCatalogFromPages: tcList flatten, parent fields, 
   installPage(async (url, init) => {
     if (url.includes('/student/')) return jsonResponse(studentPayload());
     calls.push({ url, body: String(init.body || '') });
-    return jsonResponse({ code: '1', totalCount: '4', dataList: [
+    return jsonResponse({ code: '1', totalCount: '3', dataList: [
       { courseNumber: '01009075', courseName: '日语I', teacherName: '父级教师', credit: '2', tcList: [
         { teachingClassID: '000123', testTeachingClassID: '0099', numberOfFirstVolunteer: 0, numberOfSelected: '5', classCapacity: '60', canSelect: '1', teachingPlace: '虚设地点 1-17周' },
         { teachingClassID: '000124', testTeachingClassID: '', classCapacity: '', numberOfFirstVolunteer: '', numberOfSelected: '', canSelect: '' },
@@ -123,7 +123,7 @@ test('readCatalogInPage + buildCatalogFromPages: tcList flatten, parent fields, 
   assert.equal(raw.batchCode, 'B1');
   assert.equal(raw.batchName, '虚设第一轮预选');
   assert.equal(raw.hasTotal, true);
-  assert.equal(raw.total, 4);
+  assert.equal(raw.total, 3);
   assert.equal(raw.truncated, false);
   assert.equal(raw.pageErrors.length, 0);
   assert.equal(raw.pages.length, 1);
@@ -169,6 +169,64 @@ test('readCatalogInPage + buildCatalogFromPages: tcList flatten, parent fields, 
   assert.equal(byId['000126'].submitType, 'QXKC');
   assert.equal(byId['000126'].credit, 1.5);
   assert.equal(catalog.term, '2026-2027学年 第2学期');
+});
+
+test('buildCatalogFromPages counts raw page entries for totalCount when tcList expands to more classes', () => {
+  const raw = {
+    ok: true, type: 'TJKC', campus: '2', isMajor: '1', batchCode: 'B1', term: '2026-2027学年 第2学期',
+    hasTotal: true, total: 2, truncated: false, pageErrors: [],
+    pages: [[
+      { courseNumber: '01009075', courseName: '日语I', credit: '2', tcList: [
+        { teachingClassID: '000123', classCapacity: '60', numberOfFirstVolunteer: '0', canSelect: '1' },
+        { teachingClassID: '000124', classCapacity: '50', numberOfFirstVolunteer: '1', canSelect: '1' },
+      ] },
+      sampleRow('000125', { courseNumber: '01009268', courseName: '书法鉴赏' }),
+    ]],
+  };
+  const built = Reader.buildCatalogFromPages(raw);
+  assert.equal(built.ok, true);
+  assert.equal(built.catalog.rows.length, 3);
+  assert.equal(built.catalog.complete, true);
+  assert.equal(built.catalog.total, 3, 'catalog.total 是展开后的教学班行数');
+  assert.deepEqual(built.catalog.incompleteReasons, []);
+  assert.equal(validateCatalog(built.catalog).ok, true);
+});
+
+test('buildCatalogFromPages keeps a catalog incomplete when fewer raw entries than totalCount arrive', () => {
+  const raw = {
+    ok: true, type: 'TJKC', campus: '2', isMajor: '1', batchCode: 'B1', term: '2026-2027学年 第2学期',
+    hasTotal: true, total: 3, truncated: false, pageErrors: [],
+    pages: [[
+      { courseNumber: '01009075', courseName: '日语I', credit: '2', tcList: [
+        { teachingClassID: '000123', canSelect: '1' },
+        { teachingClassID: '000124', canSelect: '1' },
+      ] },
+      sampleRow('000125', { courseNumber: '01009268', courseName: '书法鉴赏' }),
+    ]],
+  };
+  const built = Reader.buildCatalogFromPages(raw);
+  assert.equal(built.catalog.complete, false);
+  assert.equal(built.catalog.rows.length, 3);
+  assert.ok(built.catalog.incompleteReasons.some(item => item.includes('不一致')));
+  assert.equal(validateCatalog(built.catalog).ok, true);
+});
+
+test('buildCatalogFromPages accepts a short last page when totalCount is smaller than returned class rows', () => {
+  const raw = {
+    ok: true, type: 'TJKC', campus: '2', isMajor: '1', batchCode: 'B1', term: '2026-2027学年 第2学期',
+    hasTotal: true, total: 2, truncated: false, pageErrors: [],
+    pages: [[
+      sampleRow('000201'),
+      sampleRow('000202'),
+      sampleRow('000203', { courseNumber: '01009268', courseName: '书法鉴赏' }),
+    ]],
+  };
+  const built = Reader.buildCatalogFromPages(raw);
+  assert.equal(built.catalog.complete, true);
+  assert.equal(built.catalog.rows.length, 3);
+  assert.equal(built.catalog.total, 3);
+  assert.deepEqual(built.catalog.incompleteReasons, []);
+  assert.equal(validateCatalog(built.catalog).ok, true);
 });
 
 test('readCatalogInPage fetches pages 0..N with pageSize 50 and handles 120 rows', async () => {
@@ -304,7 +362,7 @@ test('FANKC same-course multiple teaching classes stay separate rows and use pro
     if (url.includes('/student/')) return jsonResponse(studentPayload());
     seen.push(String(url));
     if (url.includes('/elective/programCourse.do')) {
-      return jsonResponse({ code: '1', totalCount: '3', dataList: [
+      return jsonResponse({ code: '1', totalCount: '2', dataList: [
         { courseNumber: '01009389', courseName: '创业基础：原理与训练', credit: '2', tcList: [
           { teachingClassID: '2627208592', teacherName: '示例教师甲', teachingPlace: '3-14周 星期五 第6节-第8节 虚设A411', classCapacity: '85', numberOfFirstVolunteer: '12', canSelect: '1' },
           { teachingClassID: '2627208593', teacherName: '示例教师乙', teachingPlace: '3-14周 星期四 第6节-第8节 虚设A227', classCapacity: '100', numberOfFirstVolunteer: '0', canSelect: '1' },
@@ -367,7 +425,7 @@ test('XGXK multi-class same course: missing test id keeps hasTest true, explicit
   installPage(async (url) => {
     if (url.includes('/student/')) return jsonResponse(studentPayload());
     assert.match(url, /\/elective\/publicCourse\.do$/);
-    return jsonResponse({ code: '1', totalCount: '4', dataList: [
+    return jsonResponse({ code: '1', totalCount: '3', dataList: [
       { courseNumber: '01009075', courseName: '日语I', credit: '2', tcList: [
         { teachingClassID: '2627208614', testTeachingClassID: '', teacherName: '示例教师A', teachingPlace: '1-17周 星期三 第6节-第7节 虚设211', classCapacity: '60', numberOfFirstVolunteer: '0', hasTest: '1', canSelect: '1' },
         { teachingClassID: '2627208639', testTeachingClassID: '', teacherName: '示例教师B', teachingPlace: '1-17周 星期一 第10节-第11节 虚设430', classCapacity: '50', numberOfFirstVolunteer: '2', hasTest: '0', canSelect: '1' },

@@ -362,9 +362,15 @@ function buildCatalogFromPages(raw) {
   if (raw.truncated) incomplete.push('结果超过单次上限 ' + MAX_ROWS + ' 条，已截断');
   const pages = Array.isArray(raw.pages) ? raw.pages : [];
   const flattened = [];
+  let rawItemCount = 0;
+  let pagesWellFormed = pages.length > 0;
   pages.forEach((page, index) => {
-    if (page === undefined || page === null) return;
-    if (!Array.isArray(page)) { incomplete.push('第 ' + (index + 1) + ' 页返回格式异常'); return; }
+    if (!Array.isArray(page)) {
+      pagesWellFormed = false;
+      if (page !== undefined && page !== null) incomplete.push('第 ' + (index + 1) + ' 页返回格式异常');
+      return;
+    }
+    rawItemCount += page.length;
     flattenItems(page, flattened);
   });
   const rows = [];
@@ -415,8 +421,18 @@ function buildCatalogFromPages(raw) {
   });
   if (duplicates > 0) incomplete.push('分页数据存在重复教学班（已去重 ' + duplicates + ' 行）');
   if (skipped > 0) incomplete.push('有 ' + skipped + ' 行缺少有效的课程号/教学班号/实验班号，已跳过');
-  if (raw.hasTotal && !raw.truncated && rows.length !== raw.total) incomplete.push('已读取 ' + rows.length + ' 个教学班，与服务端 totalCount ' + raw.total + ' 不一致');
-  const complete = incomplete.length === 0 && raw.hasTotal === true && raw.truncated !== true && rows.length === raw.total;
+  // Server totalCount counts the raw page entries. An entry may hold a tcList that expands
+  // into several teaching classes, so rows.length alone is not comparable with totalCount.
+  const rawCountMatches = raw.hasTotal === true && rawItemCount === raw.total;
+  const lastPage = pages.length > 0 ? pages[pages.length - 1] : undefined;
+  const endedShort = Array.isArray(lastPage) && lastPage.length < PAGE_SIZE;
+  const rawItemsExceedTotal = raw.hasTotal === true && rawItemCount > raw.total;
+  const rawFetchComplete = raw.hasTotal === true && pagesWellFormed
+    && (rawCountMatches || (rawItemsExceedTotal && endedShort));
+  if (raw.hasTotal && !raw.truncated && !rawFetchComplete) {
+    incomplete.push('已读取 ' + rawItemCount + ' 条服务端记录（展开为 ' + rows.length + ' 个教学班），与服务端 totalCount ' + raw.total + ' 不一致或分页未证明结束');
+  }
+  const complete = incomplete.length === 0 && rawFetchComplete && raw.truncated !== true;
   const fetchedAt = raw.fetchedAt || new Date().toISOString();
   const term = idText(raw.term) || idText(raw.termHint) || '未识别学期';
   const catalog = {
@@ -427,7 +443,7 @@ function buildCatalogFromPages(raw) {
     isMajor: catalogIsMajor, beginTime, endTime, serverTime,
     source: 'live-read',
     complete, truncated: !!raw.truncated, incompleteReasons: incomplete,
-    total: raw.hasTotal ? raw.total : rows.length,
+    total: complete ? rows.length : (raw.hasTotal ? raw.total : rows.length),
     rows,
   };
   return { ok: true, catalog };
