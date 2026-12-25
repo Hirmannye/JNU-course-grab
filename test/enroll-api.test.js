@@ -118,7 +118,10 @@ function fakePage(handlers = {}) {
       if (fn === EnrollApi.submitVolunteerInPage) { calls.submit.push(arg); const v = handlers.submit; return typeof v === 'function' ? v(arg) : v; }
       if (fn === EnrollApi.readStudentStatusInPage) { calls.status.push(arg); const v = handlers.status; return typeof v === 'function' ? v(arg) : v; }
       if (src.includes('courseResult.do')) { calls.results.push(arg); const v = handlers.results; return typeof v === 'function' ? v(arg) : v; }
-      if (src.includes('studentInfo')) return handlers.studentCode !== undefined ? handlers.studentCode : 'TEST-ACCOUNT';
+      if (src.includes('studentInfo')) {
+        const code = handlers.studentCode !== undefined ? handlers.studentCode : 'TEST-ACCOUNT';
+        return typeof code === 'function' ? code() : code;
+      }
       calls.other.push(arg);
       return handlers.other || {};
     },
@@ -267,7 +270,7 @@ test('typed demo tasks stay read-only with a visible dry run result even when gl
 
 test('direct rush with type context submits without requiring DOM preheat warmup', async () => {
   const { page, calls } = fakePage({ submit: { stage: 'submit', code: '1' }, status: { ok: true, code: '1', message: '成功' }, results: { ok: true, rows: [{ teachingClassId: '000123', testTeachingClassId: '', batchCode: 'B1', courseNumber: '01009075', courseName: '日语I' }] } });
-  const store = { state: { settings: { dryRun: false, autoConfirm: true, rushActionGapMs: 0, maxAttempts: 8 }, courses: [] }, snapshot: () => ({ settings: {}, courses: [], completed: [] }), save() {} };
+  const store = { state: { settings: { dryRun: false, autoConfirm: true, rushActionGapMs: 0, maxAttempts: 8 }, courses: [] }, profile: { accountId: 'TEST-ACCOUNT' }, snapshot: () => ({ settings: {}, courses: [], completed: [] }), save() {} };
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
   agent.sleep = async () => {};
   agent.page = page;
@@ -527,4 +530,20 @@ test('default workspace and mismatched/switching profiles fail closed on identit
   c = course('missing-account');
   assert.equal(await env.agent.checkIdentityBeforeAction(c), false);
   assert.match(c.lastError, /缺少 accountId/);
+});
+
+test('status confirmation polling refuses to continue when session student no longer matches profile', async () => {
+  const page = fakePage({
+    submit: { stage: 'submit', code: '1', message: '选课请求已提交' },
+    status: { ok: true, code: '0', message: '处理中' },
+    results: { ok: true, rows: [] },
+    studentCode: () => 'OTHER-STUDENT',
+  });
+  const { agent } = makeAgent(page.page, { dryRun: false });
+  const res = await agent.attemptStandardFastEnrollment(rushCourse(), {});
+  assert.equal(res.kind, 'manual');
+  assert.equal(res.code, 'IDENTITY_MISMATCH');
+  assert.equal(res.accepted, true);
+  assert.equal(page.calls.status.length, 0, '身份不一致时不得继续状态轮询');
+  assert.equal(page.calls.results.length, 0, '身份不一致时不得继续结果确认');
 });

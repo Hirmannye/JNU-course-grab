@@ -720,6 +720,14 @@ class CourseAgent {
     }).catch(() => '');
   }
 
+  async sessionIdentityMatchesProfile() {
+    const profile = this.activeProfileInfo();
+    const expected = profile && profile.accountId !== undefined && profile.accountId !== null ? String(profile.accountId).trim() : '';
+    if (!expected) return false;
+    const code = await this.getSessionStudentCode();
+    return Boolean(code) && String(code) === expected;
+  }
+
   async checkIdentityBeforeAction(course) {
     const profile = this.activeProfileInfo();
     const code = await this.getSessionStudentCode();
@@ -2059,6 +2067,13 @@ class CourseAgent {
       const evidence = [submit];
       const deadline = this.now() + this.verifyTimeoutMs;
       do {
+        if (!await this.sessionIdentityMatchesProfile()) {
+          return {
+            success: false, accepted: true, code: 'IDENTITY_MISMATCH', stage: 'confirm', kind: 'manual', manual: true,
+            message: '核验期间无法确认当前登录学号与档案 accountId 一致，已停止自动确认；请核对登录身份后手动核验',
+            evidence, durationMs: Date.now() - startedAt,
+          };
+        }
         let status = null;
         try {
           status = await this.page.evaluate(EnrollApi.readStudentStatusInPage, { pathPrefix, timeoutMs: 2000 });
