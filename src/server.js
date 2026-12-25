@@ -901,7 +901,7 @@ function cancelAppointment(req, res) {
 app.delete('/api/appointment', cancelAppointment);
 app.post('/api/appointment/cancel', cancelAppointment);
 
-app.post('/api/start', async (request, response, next) => {
+async function postStart(request, response, next) {
   try {
     const mode = parseModeInput(request);
     await agent.start(mode ? { mode } : {});
@@ -909,9 +909,9 @@ app.post('/api/start', async (request, response, next) => {
   } catch (error) {
     next(error);
   }
-});
+}
 
-app.post('/api/stop', async (request, response, next) => {
+async function postStop(request, response, next) {
   try {
     const mode = parseModeInput(request);
     await agent.stop(mode ? { mode } : {});
@@ -919,7 +919,21 @@ app.post('/api/stop', async (request, response, next) => {
   } catch (error) {
     next(error);
   }
-});
+}
+async function postModeOnly(operation, request, response, next) {
+  try {
+    const mode = parseModeInput(request);
+    if (!mode) return response.status(400).json({ error: 'mode 必须是 watch 或 rush' });
+    await operation({ mode });
+    sendState(response);
+  } catch (error) {
+    next(error);
+  }
+}
+app.post('/api/start', postStart);
+app.post('/api/start-mode', (request, response, next) => postModeOnly(agent.start.bind(agent), request, response, next));
+app.post('/api/stop', postStop);
+app.post('/api/stop-mode', (request, response, next) => postModeOnly(agent.stop.bind(agent), request, response, next));
 
 app.use((error, _request, response, _next) => {
   if (!error.statusCode || error.statusCode >= 500) console.error(error);

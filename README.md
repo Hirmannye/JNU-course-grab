@@ -155,7 +155,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 ## 本地路由与 API 概览
 
 - 保留原有 7 个本地路由与 SSE：`GET /api/state`、`GET /api/events`、`POST /api/courses`、`DELETE /api/courses/:id`、`PATCH /api/settings`、`POST /api/start`、`POST /api/stop`。
-- 分模式运行：`POST /api/start {mode:'watch'|'rush'}`、`POST /api/stop {mode:'watch'|'rush'}`（也支持 query `?mode=`）；不传 mode 时保持旧行为（start 全部、stop 全部）。状态及 SSE 的 `runtime.runningModes`、`watchRunning`、`rushRunning`、`runtime.modes.watch/rush.running` 暴露独立运行状态。
+- 分模式运行：`POST /api/start {mode:'watch'|'rush'}`、`POST /api/stop {mode:'watch'|'rush'}`（也支持 query `?mode=`），并提供等价别名 `POST /api/start-mode`、`POST /api/stop-mode`（必须提供 mode）；不传 mode 时 `/api/start`、`/api/stop` 保持旧行为（start 全部、stop 全部）。状态及 SSE 的 `runtime.runningModes`、`watchRunning`、`rushRunning`、`runtime.modes.watch/rush.running` 暴露独立运行状态。
 - 档案：`GET/POST /api/profiles`、`POST /api/profiles/import/preview|import`、`POST /api/profiles/:profileId/activate`（`default` 回旧默认工作区）、`GET /api/profiles/:profileId/export`、`POST /api/profiles/:profileId/course-list/preview|apply`。
 - 目录：`GET /api/catalogs`、`GET /api/catalogs/:catalogId`、`GET /api/catalogs/:catalogId/export`、`DELETE /api/catalogs/:catalogId`、`POST /api/catalogs/import/preview|import`、`POST /api/catalogs/read`（登录后只读读取并保存）、`POST /api/catalogs/context`。
 - 预设：`GET /api/presets`、`POST /api/presets`、`PUT /api/presets/:id`、`DELETE /api/presets/:id`、`POST /api/presets/import/preview|import`、`GET /api/presets/:id/export`。

@@ -56,6 +56,17 @@ test('mode start/stop APIs run independently, legacy APIs work, and task quick m
     res = await api(base, '/api/stop', 'POST', {});
     assert.deepEqual(res.json.runtime.runningModes, []);
 
+    res = await api(base, '/api/start-mode', 'POST', { mode: 'watch' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json.runtime.runningModes, ['watch']);
+    res = await api(base, '/api/stop-mode', 'POST', { mode: 'watch' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json.runtime.runningModes, []);
+    res = await api(base, '/api/start-mode', 'POST', {});
+    assert.equal(res.status, 400);
+    res = await api(base, '/api/stop-mode', 'POST', {});
+    assert.equal(res.status, 400);
+
     const created = await api(base, '/api/courses', 'POST', {
       courseNumber: 'MODE1001', teachingClassId: 'TCMODE-1', mode: 'watch',
       courseName: '模式保持虚构课', batchCode: 'B-MODE', term: 'T-MODE', campus: '2', isMajor: '1',
