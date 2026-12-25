@@ -426,7 +426,7 @@ test('queryCourseResults uses manual redirect, paginates all pages, and reports 
   });
   const { agent: agent2 } = makeAgent(page);
   const partial = await agent2.queryCourseResults(course);
-  assert.equal(partial.ok, true);
+  assert.equal(partial.ok, false, '后续页失败时必须返回 ok:false，同时保留已读 rows 供安全核验');
   assert.equal(partial.rows.length, 50);
   assert.equal(partial.complete, false);
   assert.ok(partial.incompleteReasons.some(r => r.includes('非 JSON')));

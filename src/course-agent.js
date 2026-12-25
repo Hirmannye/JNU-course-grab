@@ -771,7 +771,7 @@ class CourseAgent {
             });
             if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302 || res.status === 401) {
               if (page === 0) return firstFailure({ auth: true, code: '302', message: '登录状态失效' });
-              return { ok: true, rows, complete: false, auth: true, code: '302', pages, incompleteReasons: ['第 ' + (page + 1) + ' 页查询登录失效'] };
+              return { ok: false, rows, complete: false, auth: true, code: '302', pages, incompleteReasons: ['第 ' + (page + 1) + ' 页查询登录失效'] };
             }
             if (!res.ok) {
               const message = '结果查询 HTTP ' + res.status;
@@ -789,7 +789,7 @@ class CourseAgent {
             }
             if (json && (s(json.code) === '302' || json.loginURL)) {
               if (page === 0) return firstFailure({ auth: true, code: '302', message: '登录状态失效' });
-              return { ok: true, rows, complete: false, auth: true, code: '302', pages, incompleteReasons: ['第 ' + (page + 1) + ' 页查询登录失效'] };
+              return { ok: false, rows, complete: false, auth: true, code: '302', pages, incompleteReasons: ['第 ' + (page + 1) + ' 页查询登录失效'] };
             }
             if (!json || s(json.code) !== '1') {
               const message = (json && s(json.msg)) || ('结果查询返回 code=' + s(json && json.code));
@@ -852,7 +852,7 @@ class CourseAgent {
         }
         const complete = incompleteReasons.length === 0;
         return {
-          ok: true, rows, complete, pages,
+          ok: complete, rows, complete, pages,
           ...(complete ? {} : { incompleteReasons }),
         };
       }, { pathPrefix: prefix, batchCode: course.batchCode || '' });
