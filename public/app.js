@@ -607,6 +607,7 @@
           this.catalogCheckedKeys.clear();
           this._catKnownRows.clear();
           this.catalogBasket = [];
+          this.liveCatalogContext = null;
           this._basketNotes = [];
           this._basketMode = this._basketTermValue = this._basketStartValue = this._basketStartDefault = '';
           this.activePresetDraft = null;
@@ -674,9 +675,9 @@
         return courses.filter(c => {
           const pending = !!(c.pendingVerification || c.status === 'pending-verification' || c.needsVerification);
           if (filter === 'pending' && !pending) return false;
-          if (filter === 'running' && (pending || ['paused', 'permanent-failed', 'max-attempts', 'deadline'].includes(c.status))) return false;
+          if (filter === 'running' && (pending || ['manual', 'paused', 'permanent-failed', 'max-attempts', 'deadline'].includes(c.status))) return false;
           if (filter === 'full' && !['full', 'not-found'].includes(c.status)) return false;
-          if (filter === 'stopped' && !['paused', 'permanent-failed', 'max-attempts', 'deadline'].includes(c.status)) return false;
+          if (filter === 'stopped' && !['manual', 'paused', 'permanent-failed', 'max-attempts', 'deadline'].includes(c.status)) return false;
           if (q) {
             const hay = `${c.courseNumber || ''} ${c.teachingClassId || ''} ${c.testTeachingClassId || ''} ${c.courseName || ''} ${c.teacher || ''}`.toLowerCase();
             if (!hay.includes(q)) return false;
@@ -749,7 +750,7 @@
             actions.appendChild(el('button', { className: 'btn tiny', type: 'button', text: '核验', title: '只读查询学校选课结果，不重新提交', attrs: { 'data-action': 'verify', 'data-id': c.id } }));
             actions.appendChild(el('button', { className: 'btn tiny danger-soft', type: 'button', text: '清标记', title: '人工到官网确认未选上后清除待核验标记', attrs: { 'data-action': 'clear-pending', 'data-id': c.id } }));
           } else {
-            const isPaused = c.status === 'paused';
+            const isPaused = c.status === 'paused' || c.status === 'manual';
             actions.appendChild(el('button', { className: 'btn tiny', type: 'button', text: isPaused ? '恢复' : '停用', attrs: { 'data-action': isPaused ? 'resume' : 'pause', 'data-id': c.id } }));
           }
           actions.appendChild(el('button', { className: 'btn tiny danger-soft', type: 'button', text: '删除', title: '仅从本地任务表删除', attrs: { 'data-action': 'delete', 'data-id': c.id } }));
@@ -1344,6 +1345,7 @@
         const maxS = el('input', { type: 'number', value: s.watchMaxSeconds || 30 });
         const gap = el('input', { type: 'number', value: s.rushActionGapMs || 0 });
         const autoConfirm = el('input', { type: 'checkbox', checked: s.autoConfirm !== false });
+        const keepAlive = el('input', { type: 'checkbox', checked: s.keepAlive === true });
         const dryRun = el('input', { type: 'checkbox', checked: s.dryRun !== false });
         const note = el('div', { className: 'banner-note warn', text: '默认演练开启时，引擎只读检查不提交。关闭演练（取消勾选）需要本人在弹窗二次确认。' });
         const grid = el('div', { className: 'form-grid' }, [
@@ -1352,6 +1354,7 @@
           el('div', { className: 'form-field' }, [el('label', { text: '蹲课最长间隔（秒）' }), maxS]),
           el('div', { className: 'form-field' }, [el('label', { text: '抢课动作间隔（ms）' }), gap]),
           el('div', { className: 'form-field' }, [el('label', { className: 'check-label' }, [dryRun, el('span', { text: ' 默认演练（0 提交）' })]), el('label', { className: 'check-label' }, [autoConfirm, el('span', { text: ' 自动点击确认弹窗' })])]),
+          el('label', { className: 'check-label' }, [keepAlive, el('span', { text: ' 等待任务时每分钟只读检查登录状态' })]),
         ]);
         const saveBtn = el('button', { className: 'btn primary', type: 'button', text: '保存设置' });
         saveBtn.addEventListener('click', async () => {
@@ -1363,6 +1366,7 @@
             watchMaxSeconds: Number(maxS.value),
             rushActionGapMs: Number(gap.value),
             autoConfirm: autoConfirm.checked,
+            keepAlive: keepAlive.checked,
             dryRun: wantDry,
             ...(!wantDry ? { realSubmissionConfirmed: true } : {}),
           });
@@ -1527,7 +1531,29 @@
         liveBar.appendChild(liveType);
         liveBar.appendChild(liveCampusInfo);
         liveBar.appendChild(liveBtn);
+        const syncButton = el('button', { className: 'btn', type: 'button', text: '同步已选', id: 'syncSelectedButton' });
+        syncButton.addEventListener('click', async () => {
+          const profileId = this.state?.activeProfileId;
+          const batchCode = liveBatch.value;
+          if (!profileId || !batchCode) return this.toast('请先登录并选择批次', true);
+          syncButton.disabled = true;
+          try {
+            const summary = await api('/api/selected-courses/sync', 'POST', { profileId, batchCode });
+            if (!liveStatus.isConnected || this.state?.activeProfileId !== profileId || batchCode !== liveBatch.value) return;
+            liveStatus.classList.remove('red');
+            liveStatus.textContent = '本批次已选 ' + summary.count + ' 门，已知 ' + summary.credits + ' 学分'
+              + (summary.unknown ? '，另有 ' + summary.unknown + ' 门学分未知' : '');
+            this.renderCatalogBasket();
+          } catch (error) { this.toast(error.message, true); }
+          finally { syncButton.disabled = false; }
+        });
+        liveBar.appendChild(syncButton);
         liveBar.appendChild(liveStatus);
+        liveBatch.addEventListener('change', () => {
+          const batch = this.liveCatalogContext?.batches?.find(item => item.code === liveBatch.value);
+          liveCampusInfo.textContent = '校区：' + (batch?.campusName || batch?.campus || '待读取');
+          liveStatus.textContent = '';
+        });
 
         const kwInput = el('input', { id: 'catKeywordInput', type: 'search', placeholder: '筛选课程号 / 班号 / 课程名 / 教师', attrs: { 'aria-label': '目录关键字筛选' } });
         const hideSel = el('input', { type: 'checkbox', id: 'catHideSelected' });
@@ -1601,6 +1627,9 @@
           if (!status.isConnected || this.state?.activeProfileId !== profileId) return;
           const ctx = (res && res.context) || {};
           this.liveCatalogContext = ctx;
+          if (Math.abs(ctx.clockOffsetMs) >= 5000) {
+            this.toast('本机与学校时间相差约 ' + Math.round(Math.abs(ctx.clockOffsetMs) / 1000) + ' 秒，请核对预约时间', true);
+          }
           const batches = Array.isArray(ctx.batches) ? ctx.batches : [];
           batchSel.replaceChildren();
           if (!batches.length) {

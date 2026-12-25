@@ -121,8 +121,10 @@ test('garb 停止再启动后，旧提交的迟到成功只留待核验，snip �
 });
 
 test('停止 garb 时仍在等待提交间隔，恢复后旧操作不能发出请求', async () => {
-  const { agent, store } = await makeAgent([]);
+  const task = { id: 'waiting', mode: 'rush', submitType: 'XGXK', teachingClassId: 'TC1', status: 'queued' };
+  const { agent, store } = await makeAgent([task]);
   store.state.settings = { autoConfirm: true, dryRun: false };
+  agent.checkIdentityBeforeAction = async () => true;
   let requests = 0;
   agent.page = { evaluate: async () => { requests++; return { code: '-1' }; } };
   agent.throttle = async () => {
@@ -131,8 +133,9 @@ test('停止 garb 时仍在等待提交间隔，恢复后旧操作不能发出�
   };
   try {
     await agent.start();
-    await agent.attemptStandardFastEnrollment({ mode: 'rush', submitType: 'XGXK' });
+    await agent.checkCourse(task);
     assert.equal(requests, 0);
+    assert.equal(task.attempts, undefined);
     assert.equal(agent.publicState().runtime.snipRunning, true);
   } finally {
     await agent.stop();

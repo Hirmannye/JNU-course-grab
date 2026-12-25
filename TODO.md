@@ -30,7 +30,7 @@
 - 实站选课：[ ] 待验证。真实批次 `beginTime/endTime` 时区口径、校区代码与 `isMajor` 是否被教务接受、任务落盘后实际调度。
 
 ### 06 提前登录、预约启动与重启恢复，避免过期补跑
-- 离线模拟：[x] 完成。应用内单次预约设定/取消/重启恢复；过期未触发保持待确认、不自动补跑；重确认绑定原任务子集与过期校验；切档/停止时清理旧任务运行状态。到点启动仍要求本人已完成登录（本程序不代填认证）。
+- 离线模拟：[x] 已覆盖分段定时、时钟回拨、改约后旧回调迟到、取消和重启恢复。运行中迟到超过 30 秒或重启时已到点，均需本人确认。重确认只启动原任务子集一次，到点启动仍需本人登录。
 - 历史目录回放：不适用。
 - 实站选课：[ ] 待验证。提前登录/Session 长时间保持、电脑休眠/合盖与系统时钟偏差下的实际触发；本次仅在离线验证，不承诺替代学校登录流程。
 
@@ -40,11 +40,13 @@
 - 实站选课：[ ] 待验证。真实登录态下请求头、Cookie/Session、WAF/网关行为与学校实际字段要求；本次未向真实学校发送提交。
 
 ### 08 提交状态与结果，区分结果失败、查询异常、未命中和延迟
-- 离线模拟：[x] 完成。提交 `code=1` 仅视为受理，随后轮询 `studentstatus.do`（`1` 完成、`-1` 失败）与 `courseResult.do` 精确匹配（批次+教学班号+实验班号）；结果查询使用 `redirect:manual`、分页读取全部结果、非 JSON/缺页/分页错误只读返回并标记不完整，不误判成功；超时/NETWORK 先做一次只读核验，未查到可按窗口重试；已受理但未确认进入 `pending-verification` 只读复查、不自动重发；登录失效与查询异常不完成课程。
+- 离线模拟：[x] 提交 `code=1` 仅视为受理，随后轮询 `studentstatus.do`（`1` 完成、`-1` 失败）与 `courseResult.do` 精确匹配批次、教学班号、实验班号。已受理未确认时只读复查。
+- 离线模拟：[x] 无明确响应时默认宽限 8 秒，约每秒只读核验一次。查询使用 `redirect:manual`，失败、缺页、重复或行无法识别时未命中转待核验。仅最后一次完整查询未命中才允许间隔至少 2 秒重试。已覆盖延迟落库、切档、停止、目录 `endTime` 和配置截止时间。
 - 历史目录/回放：不适用。
 - 实站选课：[ ] 待验证。真实 `courseResult.do` 的分页参数/默认页宽/总数口径、结果延迟落库、302/HTML 高峰响应、`studentstatus.do` 各类失败语义。
 
 ### 09 多任务调度、人工状态、截止与重试次数
+- 离线模拟：[x] 等待提交间隔期间截止、暂停、删除或停止后重新启动，旧操作均零提交。Edge 模拟实验班号 `001` 与 `1001` 同时出现和重复班号，只有唯一精确匹配才勾选。
 - 离线模拟：[x] 完成。order 调度（先判断到达执行时间再按 order）、到达/截止、固定上限 `maxAttempts` 与有界退避、`deadline` 批次截止、`manual`/暂停/恢复、`pending-verification` 到期只读复核、`verifyTaskNow` 与清除标记、单学号任务串行/停止/删除竞态保护。
 - 历史目录回放：不适用。
 - 实站选课：[ ] 待验证。真实并发队列、限流/封禁阈值、学校侧批次截止与延迟、多目标同时放出的实际调度效果。
@@ -67,11 +69,11 @@
     - `electiveBatchCode`: 任务 `batchCode`（来自目录快照批次/选班/预设或显式任务；为空时任务校验/执行保护，不猜批次）。
     - `teachingClassId`: 任务 `teachingClassId`（字符串，保留前导零）。
     - `isMajor`: 任务 `isMajor`（字符串）；空时页面提交回退 `"1"`；目录/批次来源为课型派生（`FXKC`→`"0"`，其余常用课型→`"1"`）并随预设/任务往返。
-    - `campus`: 任务 `campus`（字符串）；空时依次回退页面 `sessionStorage.currentCampus.code`、`studentInfo.campus`、`"2"`；批次/目录来源为选课上下文与批次校区。
+    - `campus` 优先使用任务校区，缺失时依次读取页面 `sessionStorage.currentCampus.code` 和 `studentInfo.campus`。全部缺失时返回 `CAMPUS_MISSING`，转人工核对，零提交。
     - `teachingClassType`: 任务 `submitType || queryType || teachingClassType`（`FLQXKC` 归一为 `QXKC`；目录类型不匹配时按已记录轮换课型提交）。
     - `testTeachingClassID`: 仅当任务有明确 `testTeachingClassId` 时附带（字段名大写 `ID`）；实验班缺具体班号时不提交。
     - `needBook`: 仅当任务 `needBook` 为字符串 `"0"` 或 `"1"` 时附带；默认不采集、不发送。
-  - 响应处理：`code=1` 仅表示受理；302/opaqueredirect/401 判登录失效；非 JSON 为 BAD_JSON；超时/网络为 TIMEOUT/NETWORK；不把响应缺失当成成功。
-- **状态查询（只读）**：`POST {origin}{pathPrefix}/elective/studentstatus.do`，表单 `studentCode=<页面会话 studentInfo.code>`；`code=1` 完成、`code=-1` 失败；同样 manual redirect/非 JSON/超时分类。
+  - `code=1` 表示受理。HTTP 401、JSON 登录跳转或明确登录失效转登录处理。HTTP 302、opaqueredirect、非 JSON、超时及断线先只读核验。HTTP 429 按限流退避处理。
+- **状态查询（只读）** 使用 `POST {origin}{pathPrefix}/elective/studentstatus.do`，表单 `studentCode=<页面会话 studentInfo.code>`。`code=-1` 表示失败，`code=1` 后仍需精确结果。结果延迟或受理后账号变化时保留待核验，恢复原账号后只读复查。
 - **结果核验（只读）**：`GET {origin}{pathPrefix}/elective/courseResult.do?studentCode=<页面会话>&electiveBatchCode=<任务 batchCode>&pageSize=50&pageNumber=<0..>&timestamp=<当前毫秒>`；`redirect: manual`；逐页读取 `dataList`，依据 `totalCount/pageSize` 或整页长度判断是否继续；以 `batchCode + teachingClassId + testTeachingClassId` 精确匹配；单页非 JSON/HTTP 错误/无新增页会标记不完整并停止该轮，不把未命中误判为成功。
 - **字段来源与留空策略**：批次/上下文提供 `campus`、`beginTime/endTime/serverTime`；目录快照顶层与行提供 `campus`、`isMajor` 与时间；选班目标篮继承；预设顶层与 targets 保存；任务落盘字段由 `server.js` 的字符串白名单接收；缺失值一律按空字符串或安全回退处理，不编造真实值。

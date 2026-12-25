@@ -505,6 +505,48 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
   }
 });
 
+test('Edge 保存等待检查设置，按批次同步已选课程与学分', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  const service = await startServer(0);
+  const base = serviceUrl(service);
+  const { agent } = service;
+  const { readCatalogContext, sessionIdentityMatchesProfile, courseResultProvider } = agent;
+  try {
+    await api(base, '/api/profiles', 'POST', { displayName: '同步测试人', accountId: '009901' });
+    agent.running = agent.runtime.running = true;
+    agent.readCatalogContext = async () => ({ ok: true, context: {
+      currentBatchCode: 'B1', campus: '2', batches: [{ code: 'B1', campus: '2' }, { code: 'B2', campus: '3' }],
+    } });
+    agent.sessionIdentityMatchesProfile = async () => true;
+    agent.courseResultProvider = async ({ batchCode }) => ({ ok: true, complete: true, rows: [
+      { batchCode, courseNumber: 'C1', teachingClassId: 'TC1', credit: batchCode === 'B2' ? 2.5 : 1 },
+    ] });
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    await page.goto(base);
+    await page.click('#settingsButton');
+    const checkbox = page.getByLabel('等待任务时每分钟只读检查登录状态');
+    assert.equal(await checkbox.isChecked(), false);
+    await checkbox.check();
+    await page.getByRole('button', { name: '保存设置' }).click();
+    await checkbox.waitFor({ state: 'hidden' });
+    assert.equal((await api(base, '/api/state')).json.settings.keepAlive, true);
+    await page.click('#openCatalogsButton');
+    await page.selectOption('#liveCatalogBatchSelect', 'B2');
+    assert.match(await page.innerText('#liveCatalogCampusInfo'), /3/);
+    await page.click('#syncSelectedButton');
+    await page.locator('#liveCatalogStatus').filter({ hasText: '本批次已选 1 门，已知 2.5 学分' }).waitFor();
+    await page.selectOption('#liveCatalogBatchSelect', 'B1');
+    assert.equal(await page.innerText('#liveCatalogStatus'), '');
+  } finally {
+    await browser.close();
+    agent.running = agent.runtime.running = false;
+    Object.assign(agent, { readCatalogContext, sessionIdentityMatchesProfile, courseResultProvider });
+    await service.shutdown();
+  }
+});
+
 function serviceUrl(service) {
   return `http://127.0.0.1:${service.port}`;
 }
@@ -715,6 +757,56 @@ test('预设字段经后端规范化保存后可往返（含 ISO/北京时间、
     assert.equal(storedTask.catalogComplete, false);
     assert.equal(storedTask.catalogConfirmed, true, '人工确认标记随任务持久化');
   } finally {
+    await service.shutdown();
+  }
+});
+
+test('预约重启恢复：未来预约重新分段定时，过期一秒也需本人确认', async () => {
+  const { appointmentTestHooks } = require('../src/server');
+  let service = await startServer(0);
+  const originalStart = service.agent.start;
+  let starts = 0;
+  service.agent.start = async () => { starts += 1; };
+  let nowMs = Date.now();
+  const pending = new Map();
+  let seq = 0;
+  appointmentTestHooks.setClock({
+    now: () => nowMs,
+    setTimer: (fn, ms) => { const id = ++seq; pending.set(id, { fn, ms }); return id; },
+    clearTimer: id => pending.delete(id),
+  });
+
+  try {
+    const base = serviceUrl(service);
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '预约重启可控时钟', accountId: '009913' });
+    const profileId = profile.json.profile.profileId;
+    const added = await api(base, '/api/courses/batch-add', 'POST', {
+      profileId,
+      tasks: [{ courseNumber: 'RSAPPT01', teachingClassId: 'TC-RSAPPT-1', mode: 'snip', courseName: '重启预约课' }],
+    });
+    const taskIds = [added.json.courses[0].id];
+    const targetMs = nowMs + 2 * appointmentTestHooks.policy.segmentMaxMs;
+    await api(base, '/api/appointment', 'POST', {
+      profileId, taskIds, confirm: true, scheduledAt: new Date(targetMs).toISOString(),
+    });
+    await service.shutdown();
+    assert.equal(pending.size, 0);
+    service = await startServer(0);
+    assert.equal(service.agent.store.state.appointment.status, 'scheduled', '重启时未来预约保持 scheduled');
+    assert.equal(pending.size, 1, '重启恢复后重新挂载定时器');
+    assert.equal(pending.values().next().value.ms, appointmentTestHooks.policy.segmentMaxMs, '长等待重启分段定时');
+
+    // 模拟停机跨过预约时间后再次启动：只要已过 scheduledAt 就不在重启时自动补跑
+    nowMs = targetMs + 1_000;
+    await service.shutdown();
+    service = await startServer(0);
+    assert.equal(service.agent.store.state.appointment.status, 'expired-pending-confirm');
+    assert.deepEqual(service.agent.store.state.appointment.taskIds, taskIds);
+    assert.equal(pending.size, 0);
+    assert.equal(starts, 0, '重启恢复对过期预约绝不自动补跑');
+  } finally {
+    appointmentTestHooks.resetClock();
+    service.agent.start = originalStart;
     await service.shutdown();
   }
 });

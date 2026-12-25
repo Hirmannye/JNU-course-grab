@@ -117,12 +117,12 @@ async function switchProfile(profileId) {
   if (changed) {
     await ensureStoppedForSwitch();
     store.activateProfile(targetId);
-    restoreAppointment();
     logs.length = 0;
     agent.runtime.lastCheckAt = null;
     agent.runtime.pageDiagnostic = null;
     agent.graduateNetwork = [];
     agent.knownSelectedRows = [];
+    restoreAppointment();
   }
   return { changed };
 }
@@ -136,7 +136,7 @@ function applyPause(course) {
 }
 
 function applyResume(course) {
-  if (course.status !== 'paused') return;
+  if (course.status !== 'paused' && course.status !== 'manual') return;
   const startMs = course.mode === 'rush' && course.startAt ? new Date(course.startAt).getTime() : NaN;
   if (Number.isFinite(startMs) && startMs > Date.now()) {
     course.status = 'scheduled';
@@ -519,6 +519,10 @@ app.patch('/api/settings', (request, response) => {
     autoPickExperiment: body.autoPickExperiment === true,
     dryRun: requestedDryRun,
   };
+  if (body.keepAlive !== undefined) {
+    if (typeof body.keepAlive !== 'boolean') return response.status(400).json({ error: 'keepAlive 必须是布尔值' });
+    nextSettings.keepAlive = body.keepAlive;
+  }
   if (typeof nextSettings.dryRun !== 'boolean') {
     return response.status(400).json({ error: 'dryRun 必须是布尔值' });
   }
@@ -528,6 +532,7 @@ app.patch('/api/settings', (request, response) => {
       return response.status(400).json({ error: 'maxAttempts 必须是 1–100 的整数' });
     }
     nextSettings.maxAttempts = attempts;
+    nextSettings.maxAttemptsExplicit = true;
   }
   if (body.baseBackoffMs !== undefined) {
     const backoff = Number(body.baseBackoffMs);
@@ -555,6 +560,7 @@ app.patch('/api/settings', (request, response) => {
     store.state.settings = previousSettings;
     throw error;
   }
+  if (previousSettings.portal !== portal) agent.knownSelectedRows = [];
   broadcast('state', agent.publicState());
   sendState(response);
 });
@@ -735,6 +741,16 @@ app.delete('/api/completed', (_request, response) => {
   sendState(response);
 });
 
+app.post('/api/selected-courses/sync', async (request, response, next) => {
+  try {
+    const { profileId, batchCode } = request.body || {};
+    requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
+    requireValue(typeof batchCode === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(batchCode), '请选择有效批次');
+    const result = await agent.syncSelectedCourses(batchCode);
+    response.status(result.ok ? 200 : 409).json(result);
+  } catch (error) { next(error); }
+});
+
 app.post('/api/catalogs/context', async (request, response, next) => {
   try {
     if (!store.activeProfileId) return response.status(409).json({ error: '请先选择个人档案' });
@@ -749,7 +765,7 @@ app.post('/api/catalogs/context', async (request, response, next) => {
       batches: Array.isArray(ctx.batches) ? ctx.batches : [], campus: ctx.campus || '', campusName: ctx.campusName || '',
       isMajor: ctx.isMajor === undefined || ctx.isMajor === null ? '' : String(ctx.isMajor),
       currentBatchCode: ctx.currentBatchCode || '', currentTypeCode: ctx.currentTypeCode || '', currentTypeName: ctx.currentTypeName || '',
-      serverTime: ctx.serverTime || '', needBook: ctx.needBook || '', canSelectALLKC: ctx.canSelectALLKC || '',
+      serverTime: ctx.serverTime || '', clockOffsetMs: ctx.clockOffsetMs, needBook: ctx.needBook || '', canSelectALLKC: ctx.canSelectALLKC || '',
       termHint: ctx.termHint || '', hintType: ctx.hintType || '', url: ctx.url || '',
     } });
   } catch (error) { next(error); }
@@ -782,7 +798,26 @@ app.post('/api/catalogs/read', async (request, response, next) => {
 
 library.register(app, () => broadcast('state', agent.publicState()));
 
-let appointmentTimer;
+// 分段重读本机时间，避免长定时器溢出，及时发现时钟变化。
+const APPOINTMENT_SEGMENT_MAX_MS = 60 * 60 * 1000;
+// 只容许运行中的短暂延迟。重启后已过期的预约一律待确认。
+const APPOINTMENT_LATE_TOLERANCE_MS = 30 * 1000;
+
+const appointmentClock = {
+  now: () => Date.now(),
+  setTimer: (fn, ms) => setTimeout(fn, ms),
+  clearTimer: timer => clearTimeout(timer),
+};
+let appointmentTimer = null;
+let appointmentGeneration = 0;
+
+function clearAppointmentTimer() {
+  if (appointmentTimer !== null) {
+    appointmentClock.clearTimer(appointmentTimer);
+    appointmentTimer = null;
+  }
+  appointmentGeneration += 1;
+}
 
 function saveAppointment(value) {
   const previous = store.state.appointment;
@@ -793,7 +828,7 @@ function saveAppointment(value) {
     store.state.appointment = previous;
     throw error;
   }
-  clearTimeout(appointmentTimer);
+  clearAppointmentTimer();
   broadcast('state', agent.publicState());
 }
 
@@ -804,6 +839,9 @@ function appointmentSnapshot(taskIds) {
 }
 
 async function fireAppointment(appointment) {
+  if (appointment.profileId !== store.activeProfileId) {
+    throw Object.assign(new Error('预约所属档案已切换，未执行'), { statusCode: 409 });
+  }
   // Consume before handing off to the engine so a restart cannot fire it twice.
   saveAppointment({ ...appointment, status: 'fired' });
   try {
@@ -817,34 +855,59 @@ async function fireAppointment(appointment) {
 }
 
 function armAppointment(appointment) {
-  const scheduledAt = appointment.scheduledAt || appointment.startAt;
-  const delay = Date.parse(scheduledAt) - Date.now();
-  appointmentTimer = setTimeout(async () => {
-    if (store.state.appointment !== appointment || appointment.profileId !== store.activeProfileId) return;
-    if (Date.now() < Date.parse(scheduledAt)) return armAppointment(appointment);
+  clearAppointmentTimer();
+  const generation = appointmentGeneration;
+  const targetMs = Date.parse(appointment.scheduledAt || appointment.startAt);
+  if (!Number.isFinite(targetMs)) {
+    saveAppointment({ ...appointment, status: 'expired-pending-confirm', note: '预约时间无效，未自动运行（不自动补跑），请本人确认后重新预约' });
+    return;
+  }
+  const remainingMs = targetMs - appointmentClock.now();
+  const delayMs = Math.max(20, Math.min(remainingMs, APPOINTMENT_SEGMENT_MAX_MS));
+  appointmentTimer = appointmentClock.setTimer(async () => {
+    if (generation !== appointmentGeneration) return;
+    appointmentTimer = null;
+    if (store.state.appointment?.id !== appointment.id || store.state.appointment?.status !== 'scheduled') return;
+    if (appointment.profileId !== store.activeProfileId) return;
+    const nowMs = appointmentClock.now();
+    if (nowMs < targetMs) {
+      // 时钟回拨或分段定时提前回调：绝不提前触发，按当前墙钟剩余时间重新分段。
+      armAppointment(appointment);
+      return;
+    }
+    if (nowMs - targetMs > APPOINTMENT_LATE_TOLERANCE_MS) {
+      try {
+        const lateSeconds = Math.round((nowMs - targetMs) / 1000);
+        saveAppointment({ ...appointment, status: 'expired-pending-confirm', note: `预约已过期（到点后迟到 ${lateSeconds} 秒，超过 ${APPOINTMENT_LATE_TOLERANCE_MS / 1000} 秒容差），可能因系统休眠或时钟跳变错过，不自动补跑，请本人确认后重约或立即执行` });
+      } catch {
+        console.warn('预约过期状态保存失败');
+      }
+      return;
+    }
     const currentIds = store.state.courses.map(task => task.id);
     const validScope = Array.isArray(appointment.taskIds) && appointment.taskIds.length > 0 && appointment.taskIds.every(id => currentIds.includes(id));
     const changed = !validScope || appointment.snapshot !== appointmentSnapshot(appointment.taskIds);
     try {
       if (changed || agent.running || agent.loopPromise) {
-        saveAppointment({ ...appointment, status: 'expired-pending-confirm' });
+        saveAppointment({ ...appointment, status: 'expired-pending-confirm', note: '预约到点时任务范围、演练/门户设置已变化或引擎正忙，未自动运行（不自动补跑），请本人确认后重约' });
         return;
       }
       await fireAppointment(appointment);
     } catch {
       console.warn('预约触发或状态保存失败');
     }
-  }, Math.min(delay, 2_147_483_647));
-  appointmentTimer.unref();
+  }, delayMs);
+  appointmentTimer.unref?.();
 }
 
 function restoreAppointment() {
-  clearTimeout(appointmentTimer);
+  clearAppointmentTimer();
   const appointment = store.state.appointment;
   if (!appointment || appointment.status !== 'scheduled') return;
   const scheduledAt = appointment.scheduledAt || appointment.startAt;
-  if (!store.activeProfileId || appointment.profileId !== store.activeProfileId || !(Date.parse(scheduledAt) > Date.now())) {
-    saveAppointment({ ...appointment, status: 'expired-pending-confirm', note: '预约已过期或所属档案已切换，请本人重新确认' });
+  const scheduledMs = Date.parse(scheduledAt);
+  if (!store.activeProfileId || appointment.profileId !== store.activeProfileId || !Number.isFinite(scheduledMs) || scheduledMs <= appointmentClock.now()) {
+    saveAppointment({ ...appointment, status: 'expired-pending-confirm', note: '预约已过期或所属档案已切换，重启后不自动补跑，请本人重新确认' });
     return;
   }
   armAppointment(appointment);
@@ -886,7 +949,7 @@ async function createAppointment(req, res, isReconfirm = false) {
     return sendState(res);
   }
   const scheduledAt = instant(req.body.scheduledAt || req.body.startAt);
-  requireValue(Date.parse(scheduledAt) > Date.now(), '请指定未来的预约时间');
+  requireValue(Date.parse(scheduledAt) > appointmentClock.now(), '请指定未来的预约时间');
   const appointment = { id: crypto.randomUUID(), profileId, scheduledAt, startAt: scheduledAt, status: 'scheduled', taskIds, dryRun, portal, snapshot };
   saveAppointment(appointment);
   armAppointment(appointment);
@@ -960,7 +1023,7 @@ function startServer(port = PORT) {
 }
 
 async function shutdown({ exit = false } = {}) {
-  clearTimeout(appointmentTimer);
+  clearAppointmentTimer();
   if (!server && !agent.runtime.running) return;
   console.log('\n正在停止...');
   await agent.stop().catch(() => {});
@@ -986,4 +1049,15 @@ if (require.main === module) {
   process.on('SIGTERM', () => shutdown({ exit: true }));
 }
 
-module.exports = { startServer, shutdown };
+const appointmentTestHooks = {
+  policy: Object.freeze({ segmentMaxMs: APPOINTMENT_SEGMENT_MAX_MS, lateToleranceMs: APPOINTMENT_LATE_TOLERANCE_MS }),
+  setClock({ now, setTimer, clearTimer } = {}) {
+    clearAppointmentTimer();
+    appointmentClock.now = typeof now === 'function' ? now : () => Date.now();
+    appointmentClock.setTimer = typeof setTimer === 'function' ? setTimer : ((fn, ms) => setTimeout(fn, ms));
+    appointmentClock.clearTimer = typeof clearTimer === 'function' ? clearTimer : (timer => clearTimeout(timer));
+  },
+  resetClock() { this.setClock({}); },
+};
+
+module.exports = { startServer, shutdown, appointmentTestHooks };

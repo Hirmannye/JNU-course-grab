@@ -76,6 +76,21 @@ test('readContextInPage reads batches/campus/term without returning student iden
   assert.ok(!JSON.stringify(res).includes('fake-token-for-test-only'));
 });
 
+test('catalog refuses an unknown campus instead of manufacturing a campus code', async () => {
+  let queries = 0;
+  installPage(async url => {
+    if (url.includes('/student/')) return jsonResponse(studentPayload());
+    queries++;
+    return jsonResponse({ code: '1', dataList: [] });
+  }, { currentCampus: '{}', studentInfo: JSON.stringify({ code: '20260001' }) });
+  const { context } = await Reader.readContextInPage({});
+  assert.equal(context.campus, '');
+  const catalog = await Reader.readCatalogInPage({ batchCode: 'B1', teachingClassType: 'XGXK' });
+  assert.equal(catalog.ok, false);
+  assert.match(catalog.error, /校区/);
+  assert.equal(queries, 0);
+});
+
 test('readContextInPage reports missing login and auth redirects cleanly', async () => {
   installPage(async () => jsonResponse(studentPayload()), { token: '' });
   let res = await Reader.readContextInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp' });

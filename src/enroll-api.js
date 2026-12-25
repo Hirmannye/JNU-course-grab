@@ -45,12 +45,20 @@ async function submitVolunteerInPage(args) {
       body: new URLSearchParams({ addParam }).toString(),
       credentials: 'include', cache: 'no-store', redirect: 'manual', signal: ctrl.signal,
     });
-    if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302 || res.status === 401) {
-      return { stage: 'submit', code: '302', auth: true, message: '登录状态失效（被重定向到统一认证）' };
+    if (res.status === 401) return { stage: 'submit', code: '302', auth: true, message: '登录状态失效' };
+    if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302) {
+      return { stage: 'submit', code: 'REDIRECT', message: '提交被重定向，等待只读核验' };
     }
+    if (res.status === 429) {
+      const delay = res.headers?.get('Retry-After');
+      const seconds = Number(delay) || Math.ceil((Date.parse(delay) - Date.now()) / 1000);
+      return { stage: 'submit', code: '429', message: '请求过于频繁' + (seconds > 0 ? '，请等待 ' + seconds + ' 秒' : '') };
+    }
+    if (res.ok === false) return { stage: 'submit', code: 'NETWORK', message: '提交返回 HTTP ' + res.status };
     const text = await res.text();
     let obj;
     try { obj = JSON.parse(text); } catch (e) { return { stage: 'submit', code: 'BAD_JSON', message: '接口返回非 JSON（HTTP ' + res.status + '）' }; }
+    if (obj?.loginURL) return { stage: 'submit', code: '302', auth: true, message: '请重新登录' };
     return { stage: 'submit', code: sstr(obj && obj.code), message: cleanMessage(obj && (obj.msg !== undefined ? obj.msg : obj.message)) };
   } catch (e) {
     if (e && e.name === 'AbortError') return { stage: 'submit', code: 'TIMEOUT', message: '请求超时：选课服务器无响应' };

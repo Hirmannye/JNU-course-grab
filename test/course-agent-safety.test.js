@@ -71,6 +71,88 @@ function setupAgent(courses, settings = {}) {
   return { agent, store, clock, events };
 }
 
+test('waiting sessions are opt-in, rate limited, and report clock skew and lost login', async () => {
+  const { agent, store, clock } = setupAgent([]);
+  agent.running = true;
+  let reads = 0;
+  agent.page.evaluate = async () => {
+    reads++;
+    return { ok: true, context: { serverTime: new Date(clock.now() + 8000).toISOString() } };
+  };
+  await agent.checkIdleSession();
+  assert.equal(reads, 0);
+  store.state.settings.keepAlive = true;
+  await agent.checkIdleSession();
+  await agent.checkIdleSession();
+  assert.equal(reads, 1);
+  assert.equal(agent.runtime.diagnostic.code, 'clock_skew');
+  clock.set(clock.now() + 60_000);
+  agent.page.evaluate = async () => ({ ok: false, auth: true });
+  await agent.checkIdleSession();
+  assert.equal(agent.runtime.login, 'manual');
+});
+
+test('cached enrollment alone cannot complete a task', async () => {
+  const course = makeRushTask('cached', { batchCode: 'B' });
+  const { agent, store } = setupAgent([course], { dryRun: false });
+  agent.knownSelectedRows = [{ batchCode: 'B', teachingClassId: course.teachingClassId }];
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [] });
+  assert.equal((await agent.preflightCourseExecution(course)).ok, false);
+  assert.equal(course.status, 'manual');
+  assert.equal(store.state.completed.length, 0);
+});
+
+test('accepted task stays pending while the login differs from the profile', async () => {
+  const course = makeRushTask('changed-login');
+  const { agent, store } = setupAgent([course], { dryRun: false });
+  await agent.handlePostSubmitAttempt(course, { kind: 'manual', accepted: true, message: '身份变更' }, {}, store.state, agent.runSeq);
+  assert.equal(course.status, 'pending-verification');
+  agent.sessionIdentityMatchesProfile = async () => false;
+  agent.courseResultProvider = async () => assert.fail('wrong account');
+  await agent.recheckPendingCourse(course, store.state);
+  assert.equal(course.status, 'pending-verification');
+  assert.match(course.lastResult.message, /登录身份/);
+});
+
+test('selected courses sync by batch, count credits once, and discard partial or stale results', async () => {
+  const { agent, store } = setupAgent([]);
+  agent.running = true;
+  const rows = [
+    { batchCode: 'B', courseNumber: 'C', teachingClassId: '1', credit: '2.5' },
+    { batchCode: 'B', courseNumber: 'C', teachingClassId: '2', credit: '2.5' },
+    { batchCode: 'B', courseNumber: 'D', teachingClassId: '3', credit: null },
+  ];
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows });
+  assert.deepEqual(await agent.syncSelectedCourses('B'), { ok: true, count: 2, credits: 2.5, unknown: 1 });
+  agent.courseResultProvider = async () => ({ ok: false, complete: false, rows: [] });
+  assert.equal((await agent.syncSelectedCourses('B')).ok, false);
+  assert.deepEqual(agent.publicState().selectedCourses, rows);
+  agent.courseResultProvider = async () => {
+    store.state = { ...store.state };
+    agent.knownSelectedRows = [];
+    return { ok: true, complete: true, rows };
+  };
+  assert.equal((await agent.syncSelectedCourses('B')).ok, false);
+  assert.deepEqual(agent.publicState().selectedCourses, []);
+});
+
+test('missing browser and changed selection controls give actionable diagnostics', async () => {
+  const { agent } = setupAgent([]);
+  agent.findBrowser = () => null;
+  agent.page = null;
+  await assert.rejects(agent.ensureBrowser(), { code: 'browser_missing' });
+  const course = makeRushTask('unknown-row', { mode: 'watch' });
+  const env = setupAgent([course], { dryRun: false });
+  env.agent.refreshWatchCourseData = async () => {};
+  env.agent.searchCourse = async () => ({ matches: [{ teachingClassId: course.teachingClassId, choiceExists: false }] });
+  let clicks = 0;
+  env.agent.attemptEnrollment = async () => { clicks++; };
+  await env.agent.checkCourse(course);
+  assert.equal(clicks, 0);
+  assert.equal(course.status, 'manual');
+  assert.equal(course.lastResult.diagnostic.code, 'page_changed');
+});
+
 test('默认演练：抢课与蹲课均 0 次提交，不把模拟结果写进 completed', async () => {
   const rush = makeRushTask('r1');
   const watch = { ...makeRushTask('w1', { teachingClassId: 'TC-201', courseNumber: 'C20002' }), mode: 'watch', startAt: null };
@@ -400,4 +482,210 @@ test('BUG-13 日志脱敏：token/cookie/完整学号/邮箱不进入日志；�
   assert.equal(course.status, 'pending-verification');
   assert.ok(course.pendingVerification);
   assert.equal(course.submissionInFlight, false);
+});
+
+function setupBug02FastSubmitAgent(course, settings = {}) {
+  const { agent, store, clock } = setupAgent([course], { dryRun: false, autoConfirm: true, maxAttempts: 8, ...settings });
+  const calls = { submit: 0 };
+  agent.page = {
+    isClosed: () => false,
+    url: () => 'https://jwxk.jnu.edu.cn/mock',
+    async evaluate(fn) {
+      const src = typeof fn === 'function' ? fn.toString() : '';
+      if (src.includes('volunteer.do')) {
+        calls.submit += 1;
+        return { stage: 'submit', code: 'TIMEOUT', message: '请求超时：模拟学校响应延迟' };
+      }
+      if (src.includes('studentInfo')) return 'TEST-ACCOUNT';
+      return {};
+    },
+  };
+  return { agent, store, clock, calls };
+}
+
+const bug02ExactRow = (course) => ({
+  teachingClassId: course.teachingClassId, testTeachingClassId: course.testTeachingClassId || '',
+  batchCode: course.batchCode || 'B1', courseNumber: course.courseNumber, courseName: course.courseName,
+});
+
+test('BUG-02 复现与修复：garb 提交超时但结果延迟落库，宽限内只读核验命中，绝不二次提交', async () => {
+  const course = makeRushTask('bug02-delay', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
+  const { agent, store, clock, calls } = setupBug02FastSubmitAgent(course);
+  agent.noResponseGraceMs = 8_000;
+  agent.noResponseGracePollMs = 1_000;
+  let queries = 0;
+  agent.courseResultProvider = async () => {
+    queries += 1;
+    // 前 3 次只读查询（0s/1s/2s）学校结果尚未落库，第 4 次（3s）落库成功
+    return { ok: true, complete: true, rows: queries >= 4 ? [bug02ExactRow(course)] : [] };
+  };
+
+  await agent.checkCourse(course);
+  assert.equal(calls.submit, 1, '结果延迟落库期间不得重发 volunteer.do');
+  assert.ok(queries >= 4, '必须在宽限期内持续只读核验直到查到延迟落库结果');
+  assert.equal(store.state.completed.length, 1, '宽限内核验命中应直接记成功');
+  assert.equal(store.state.completed[0].status, 'selected');
+  assert.equal(store.state.courses.length, 0, '成功后移出活动任务');
+
+  clock.set(clock.now() + 3600_000);
+  await agent.checkCourse(course);
+  assert.equal(calls.submit, 1, '一小时后复查仍只有最初 1 次提交');
+  assert.equal(store.state.completed.length, 1);
+});
+
+test('BUG-02 完整查询明确未命中且在允许窗口内：按 retryAfterMs 间隔重试并受 maxAttempts 约束', async () => {
+  const course = makeRushTask('bug02-retry', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK', maxAttempts: 2 });
+  const { agent, store, clock, calls } = setupBug02FastSubmitAgent(course, { maxAttempts: 2, baseBackoffMs: 100, maxBackoffMs: 200 });
+  agent.noResponseGraceMs = 2_000;
+  agent.noResponseGracePollMs = 1_000;
+  agent.noResponseRetryIntervalMs = 2_000;
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [] });
+
+  await agent.checkCourse(course);
+  assert.equal(calls.submit, 1, '第 1 次提交超时且宽限内完整未命中');
+  assert.equal(course.status, 'retry-wait');
+  const firstRetryAt = course.nextCheckAt;
+  assert.ok(firstRetryAt - clock.now() >= 2_000, `重试间隔不得小于 noResponseRetryIntervalMs(2000ms)，实际 ${firstRetryAt - clock.now()}`);
+
+  clock.set(firstRetryAt + 10);
+  await agent.checkCourse(course);
+  assert.equal(calls.submit, 2, '到达重试间隔后允许第 2 次提交');
+  assert.equal(course.status, 'max-attempts', '第 2 次尝试后 attempts 已达 maxAttempts=2 预算，直接终止不再排第 3 次');
+
+  clock.set(clock.now() + 60_000);
+  await agent.checkCourse(course);
+  assert.equal(calls.submit, 2, '已达 maxAttempts 后不再提交');
+  assert.equal(course.status, 'max-attempts');
+});
+
+test('BUG-02 核验失败或结果分页不完整不能当成未命中：转只读待核验，迟到精确结果只记一次成功', async () => {
+  const responses = [
+    { ok: false, rows: [], transient: true, code: 'TIMEOUT', message: '结果查询超时' },
+    { ok: false, complete: false, rows: [{ teachingClassId: 'OTHER-TC', testTeachingClassId: '', batchCode: 'B1' }], incompleteReasons: ['第 2 页查询失败'] },
+  ];
+  for (let idx = 0; idx < responses.length; idx++) {
+    const course = makeRushTask(`bug02-fail-${idx}`, { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
+    const { agent, store, clock, calls } = setupBug02FastSubmitAgent(course);
+    agent.noResponseGraceMs = 3_000;
+    agent.noResponseGracePollMs = 1_000;
+    agent.verifyTimeoutMs = 0;
+    let failQuery = true;
+    agent.courseResultProvider = async () => (failQuery ? responses[idx] : { ok: true, complete: true, rows: [bug02ExactRow(course)] });
+
+    await agent.checkCourse(course);
+    assert.equal(calls.submit, 1);
+    assert.equal(course.status, 'pending-verification', `场景 ${idx}：查询失败/缺页必须转 pending-verification 而非 retry-wait`);
+    assert.ok(course.pendingVerification);
+
+    clock.set(clock.now() + 60_000);
+    await agent.checkCourse(course);
+    assert.equal(calls.submit, 1, '待核验期间即使复查也未命中学校响应失败，仍不得重发提交');
+
+    failQuery = false;
+    await agent.verifyTaskNow(course.id);
+    assert.equal(store.state.completed.length, 1, '后续精确查到结果应记成功');
+    assert.equal(store.state.completed[0].teachingClassId, course.teachingClassId);
+    assert.equal(calls.submit, 1, '从超时到迟到成功全程只提交一次');
+    await agent.verifyTaskNow(course.id);
+    assert.equal(store.state.completed.length, 1, '重复手动核验不重复记成功');
+  }
+});
+
+test('BUG-02 宽限期中停止或切换档案：立即中断只读宽限、不重发提交，切档只记原 lateResults', async () => {
+  // 停止场景：使用真实 agent.stop() 清理运行状态
+  const courseStop = makeRushTask('bug02-stop', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bug02-stop-'));
+  try {
+    const { agent, store, calls } = setupBug02FastSubmitAgent(courseStop);
+    // 使用真实 stop 前把 profileDir 指向临时目录
+    agent.profileDir = tmpDir;
+    let q = 0;
+    agent.courseResultProvider = async () => {
+      q += 1;
+      if (q === 2) await agent.stop();
+      return { ok: true, complete: true, rows: [] };
+    };
+    await agent.checkCourse(courseStop);
+    assert.equal(calls.submit, 1, '停止后不得重发提交');
+    const storedAfterStop = store.state.courses.find(c => c.id === courseStop.id);
+    assert.equal(storedAfterStop?.status, 'pending-verification', '停止时在途提交转待核验防盲重发');
+    await agent.stop();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 切档场景：宽限第 2 次查询时替换 store.state 为新档案 B
+  const courseA = makeRushTask('bug02-profileA', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
+  const courseB = makeRushTask('bug02-profileB', { courseNumber: 'CB900', teachingClassId: 'TC-B900', status: 'queued' });
+  const { agent, store, calls } = setupBug02FastSubmitAgent(courseA);
+  const stateA = store.state;
+  let q = 0;
+  agent.courseResultProvider = async () => {
+    q += 1;
+    if (q === 2) {
+      const stateB = { settings: stateA.settings, courses: [courseB], completed: [] };
+      store.state = stateB;
+      agent.runSeq += 1;
+    }
+    return { ok: true, complete: true, rows: [] };
+  };
+  await agent.checkCourse(courseA);
+  assert.equal(calls.submit, 1, '切档后不得为新档案重发原档案提交');
+  assert.equal(store.state.courses.length, 1);
+  assert.equal(courseB.status, 'queued');
+  assert.equal(courseB.pendingVerification, undefined);
+  assert.equal(store.state.completed.length, 0, '不污染档案 B 的已完成记录');
+  assert.ok(agent.lateResults.some(item => item.courseId === 'bug02-profileA'), '原档案迟到记录只归入 lateResults');
+});
+
+
+test('garb 等待提交间隔时截止、暂停或删除任务，均零提交且不消耗次数', async () => {
+  for (const action of ['deadline', 'paused', 'deleted']) {
+    const course = makeRushTask('waiting', { submitType: 'XGXK', batchCode: 'B1', endTime: '2026-12-24 12:00:01' });
+    const { agent, store, clock, calls } = setupBug02FastSubmitAgent(course);
+    agent.throttle = async () => {
+      if (action === 'deadline') clock.set(clock.now() + 1000);
+      if (action === 'paused') course.status = 'paused';
+      if (action === 'deleted') store.state.courses = [];
+    };
+    await agent.checkCourse(course);
+    assert.equal(calls.submit, 0, action);
+    assert.equal(course.attempts, 0);
+    assert.ok(!course.submissionInFlight);
+    if (action !== 'deleted') assert.equal(course.status, action);
+  }
+});
+
+test('garb 目录批次与设置取较早截止时间，到点零提交', async () => {
+  for (const [endTime, batchDeadlineAt] of [
+    ['2026-12-24 12:00', null],
+    ['2026-12-24T04:00:00Z', '2026-12-24 13:00'],
+    ['2026-12-24 13:00', '2026-12-24 12:00'],
+  ]) {
+    const course = makeRushTask('catalog-end', { batchCode: 'B1', submitType: 'XGXK', endTime });
+    const { agent, calls } = setupBug02FastSubmitAgent(course, { batchDeadlineAt });
+    await agent.checkCourse(course);
+    assert.equal(calls.submit, 0);
+    assert.equal(course.status, 'deadline');
+  }
+});
+
+test('BUG-02 批次截止时间：宽限不越过截止时间，超时后过期未命中转 deadline 不再提交', async () => {
+  const course = makeRushTask('bug02-deadline', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
+  const { agent, clock, calls } = setupBug02FastSubmitAgent(course, { batchDeadlineAt: '2026-12-24 12:00:05' });
+  agent.noResponseGraceMs = 8_000; // 请求 8s 宽限，但批次仅剩 5s 必须截断到截止时间
+  const deadline = clock.now() + 5_000;
+  agent.noResponseGracePollMs = 1_000;
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [] });
+
+  await agent.checkCourse(course);
+  assert.equal(calls.submit, 1);
+  assert.equal(course.status, 'deadline', `超过截止时间应终止为 deadline，实际 ${course.status}`);
+  const stopAt = clock.now();
+  assert.equal(stopAt, deadline);
+
+  clock.set(stopAt + 3600_000);
+  await agent.checkCourse(course);
+  assert.equal(calls.submit, 1, '截止后过 1 小时也不再提交');
+  assert.equal(course.status, 'deadline');
 });

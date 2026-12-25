@@ -525,8 +525,9 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
 test('待核验任务在工作台显示核验与清标记入口，点击核验按精确结果转入已完成历史（真实 CourseAgent.verifyTaskNow + HTTP/SSE）', { timeout: 90_000 }, async t => {
   const service = await startServer(0);
   const base = `http://127.0.0.1:${service.port}`;
-  // 当前激活的档案由上个测试保留；先切回默认工作区以便隔离测试
-  await api(base, '/api/profiles/activate', 'POST', { profileId: null });
+  await api(base, '/api/profiles', 'POST', { displayName: '核验测试人', accountId: '009902' });
+  const originalStudentCode = service.agent.getSessionStudentCode;
+  service.agent.getSessionStudentCode = async () => '009902';
   service.agent.store.state.courses = [];
   service.agent.store.state.completed = [];
   service.agent.store.save();
@@ -573,6 +574,7 @@ test('待核验任务在工作台显示核验与清标记入口，点击核验�
   } finally {
     await browser.close().catch(() => {});
     service.agent.attemptPreheatedEnrollment = origAttempt;
+    service.agent.getSessionStudentCode = originalStudentCode;
     service.agent.courseResultProvider = null;
     await service.shutdown();
     fs.rmSync(runtimeDir, { recursive: true, force: true });

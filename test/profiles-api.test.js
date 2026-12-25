@@ -814,3 +814,188 @@ test('course field closure rejects non-string campus on single add without side 
   assert.equal(res.status, 400);
   assert.equal(service.agent.store.state.courses.length, count);
 });
+
+function createManualClock(initialMs) {
+  let nowMs = initialMs;
+  let nextId = 1;
+  const pending = new Map();
+  return {
+    now: () => nowMs,
+    setTimer(fn, ms) {
+      const id = nextId++;
+      pending.set(id, { fn, ms, dueAt: nowMs + Math.max(0, Number(ms) || 0) });
+      return id;
+    },
+    clearTimer(id) { pending.delete(id); },
+    nextCallback() { return pending.values().next().value.fn; },
+    delays() { return Array.from(pending.values()).map(t => t.ms); },
+    async fireNextAt(ms) {
+      nowMs = ms;
+      const first = Array.from(pending.entries()).sort((a, b) => a[1].dueAt - b[1].dueAt)[0];
+      if (!first) return false;
+      pending.delete(first[0]);
+      await first[1].fn();
+      return true;
+    },
+  };
+}
+
+async function setupClockAppointmentHarness(t, label) {
+  const { appointmentTestHooks } = require('../src/server');
+  const created = await request('/api/profiles', { method: 'POST', body: { displayName: label, accountId: '009912' } });
+  assert.equal(created.status, 200);
+  const profileId = created.body.profile.profileId;
+  service.agent.runtime.running = false;
+  service.agent.loopPromise = null;
+  service.agent.store.state.settings.dryRun = true;
+  service.agent.store.save();
+
+  const added = await request('/api/courses/batch-add', {
+    method: 'POST',
+    body: {
+      profileId,
+      tasks: [
+        { courseNumber: 'BUG08A', teachingClassId: 'TC-BUG08-A', mode: 'watch', courseName: '预约保护甲' },
+        { courseNumber: 'BUG08B', teachingClassId: 'TC-BUG08-B', mode: 'watch', courseName: '预约保护乙' },
+      ],
+    },
+  });
+  assert.equal(added.status, 200);
+  const subsetIds = [added.body.courses[0].id];
+  const t0 = Date.parse('2026-12-25T12:00:00.000Z');
+  const clock = createManualClock(t0);
+  appointmentTestHooks.setClock({ now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  const startCalls = [];
+  const origStart = service.agent.start;
+  service.agent.start = async options => { startCalls.push(options); };
+
+  t.after(async () => {
+    try { await request('/api/appointment/cancel', { method: 'POST', body: { profileId } }); } catch (_) {}
+    service.agent.store.state.appointment = null;
+    appointmentTestHooks.resetClock();
+    service.agent.start = origStart;
+  });
+
+  return { appointmentTestHooks, profileId, subsetIds, allIds: added.body.courses.map(c => c.id), t0, clock, startCalls };
+}
+
+test('appointment scheduler segments long waits, never fires early on clock rollback and fires once within late tolerance', async t => {
+  const { appointmentTestHooks, profileId, subsetIds, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '预约分段回拨');
+  const segmentMaxMs = appointmentTestHooks.policy.segmentMaxMs;
+  const targetMs = t0 + 20 * 3600_000; // 20 小时后的长预约
+
+  const created = await request('/api/appointment', {
+    method: 'POST',
+    body: { profileId, confirm: true, taskIds: subsetIds, scheduledAt: new Date(targetMs).toISOString() },
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  assert.deepEqual(clock.delays(), [segmentMaxMs], '超过分段上限的长定时必须分段挂载，而非单次 20 小时 setTimeout');
+
+  // 单段定时正常走过 1 小时但离目标仍很远：重新分段且不触发
+  assert.equal(await clock.fireNextAt(t0 + segmentMaxMs), true);
+  assert.equal(startCalls.length, 0);
+  assert.deepEqual(clock.delays(), [segmentMaxMs]);
+
+  // 模拟时钟回拨：定时器回调触发时墙钟只到目标前 10 秒，绝不能提前触发
+  assert.equal(await clock.fireNextAt(targetMs - 10_000), true);
+  assert.equal(startCalls.length, 0, '时钟回拨/未到点回调不得提前执行预约');
+  assert.equal(clock.delays().length, 1);
+  assert.ok(clock.delays()[0] <= 10_000 && clock.delays()[0] >= 20, `剩余 10 秒应按实际剩余重挂，实际 ${clock.delays()[0]}`);
+
+  // 准点到点（容差内迟到 5 秒）：正常触发一次，只带原任务子集与档案
+  assert.equal(await clock.fireNextAt(targetMs + 5_000), true);
+  assert.equal(startCalls.length, 1, '容差内到点应触发一次');
+  assert.deepEqual(startCalls[0], { taskIds: subsetIds });
+  const after = (await request('/api/appointment')).body.appointment;
+  assert.equal(after.status, 'fired');
+  assert.equal(after.profileId, profileId);
+  assert.deepEqual(after.taskIds, subsetIds);
+  assert.equal(service.agent.store.state.settings.dryRun, true);
+
+  assert.deepEqual(clock.delays(), []);
+});
+
+test('a stale appointment callback cannot detach the replacement timer before cancellation', async t => {
+  const { clock, profileId, subsetIds, startCalls, t0 } = await setupClockAppointmentHarness(t, '预约改期取消');
+  const schedule = seconds => request('/api/appointment', {
+    method: 'POST',
+    body: { profileId, confirm: true, taskIds: subsetIds, scheduledAt: new Date(t0 + seconds * 1000).toISOString() },
+  });
+  assert.equal((await schedule(60)).status, 200);
+  const staleCallback = clock.nextCallback();
+  const replacement = await schedule(120);
+  assert.equal(replacement.status, 200);
+  await staleCallback();
+  assert.deepEqual(clock.delays(), [120_000]);
+  const cancelled = await request('/api/appointment/cancel', {
+    method: 'POST', body: { profileId, appointmentId: replacement.body.appointment.id },
+  });
+  assert.equal(cancelled.status, 200);
+  assert.deepEqual(clock.delays(), []);
+  assert.equal(startCalls.length, 0);
+});
+
+test('appointment sleeping far past target converts to expired-pending-confirm instead of catch-up run and reconfirms once', async t => {
+  const { clock, profileId, subsetIds, allIds, startCalls, t0 } = await setupClockAppointmentHarness(t, '预约休眠过期');
+  const targetMs = t0 + 60_000;
+  const created = await request('/api/appointment', {
+    method: 'POST',
+    body: { profileId, confirm: true, taskIds: subsetIds, scheduledAt: new Date(targetMs).toISOString() },
+  });
+  assert.equal(created.status, 200);
+  const appointmentId = created.body.appointment.id;
+
+  // 系统休眠/时钟前跳：到点后 2 小时才唤醒回调
+  assert.equal(await clock.fireNextAt(targetMs + 2 * 3600_000), true);
+  assert.equal(startCalls.length, 0, '休眠迟到 2 小时不得自动补跑');
+  const overdue = (await request('/api/appointment')).body.appointment;
+  assert.equal(overdue.status, 'expired-pending-confirm');
+  assert.equal(overdue.profileId, profileId);
+  assert.deepEqual(overdue.taskIds, subsetIds, '过期转换保留原任务子集');
+  assert.match(overdue.note || '', /不自动补跑/);
+
+  // 本人重确认立即执行：沿用原子集与演练设置，且只消费一次
+  const reconfirmBody = { profileId, confirm: true, appointmentId, runNow: true };
+  const ok = await request('/api/appointment/reconfirm', { method: 'POST', body: reconfirmBody });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.appointment.status, 'fired');
+  assert.equal(startCalls.length, 1);
+  assert.deepEqual(startCalls[0], { taskIds: subsetIds });
+  assert.equal(service.agent.store.state.settings.dryRun, true);
+  assert.ok(allIds.length > subsetIds.length);
+
+  const again = await request('/api/appointment/reconfirm', { method: 'POST', body: reconfirmBody });
+  assert.equal(again.status, 409, '已 fired 的预约不得二次消费');
+  assert.equal(startCalls.length, 1);
+});
+
+test('appointment cancel, mismatched cancel ID and changed snapshot block stale or altered firing', async t => {
+  const { clock, profileId, subsetIds, startCalls, t0 } = await setupClockAppointmentHarness(t, '预约取消保护');
+  const targetMs = t0 + 60_000;
+  const created = await request('/api/appointment', {
+    method: 'POST',
+    body: { profileId, confirm: true, taskIds: subsetIds, scheduledAt: new Date(targetMs).toISOString() },
+  });
+  const appointmentId = created.body.appointment.id;
+
+  const wrongCancel = await request('/api/appointment/cancel', { method: 'POST', body: { profileId, appointmentId: 'wrong-id' } });
+  assert.equal(wrongCancel.status, 409);
+  assert.ok(clock.delays().length > 0, '错误 appointmentId 不得取消有效预约');
+
+  const cancelled = await request('/api/appointment/cancel', { method: 'POST', body: { profileId, appointmentId } });
+  assert.equal(cancelled.status, 200);
+  assert.equal(clock.delays().length, 0, '取消后定时器必须清理');
+
+  // 任务或演练设置变化后旧快照不匹配 -> 转待确认而不直接执行
+  const second = await request('/api/appointment', {
+    method: 'POST',
+    body: { profileId, confirm: true, taskIds: subsetIds, scheduledAt: new Date(targetMs + 10_000).toISOString() },
+  });
+  assert.equal(second.status, 200);
+  service.agent.store.state.settings.dryRun = true;
+  service.agent.store.state.courses = service.agent.store.state.courses.map(c => c.id === subsetIds[0] ? { ...c, courseName: '预约保护甲-已改名' } : c);
+  await clock.fireNextAt(targetMs + 10_000);
+  assert.equal(startCalls.length, 0, '执行条件变化不得静默触发');
+  assert.equal(service.agent.store.state.appointment.status, 'expired-pending-confirm');
+  assert.deepEqual(service.agent.store.state.appointment.taskIds, subsetIds);
+});

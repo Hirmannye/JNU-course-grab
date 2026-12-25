@@ -11,6 +11,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   autoConfirm: true,
   autoPickExperiment: false,
   dryRun: true,
+  keepAlive: false,
   maxAttempts: 8,
   baseBackoffMs: 1000,
   batchDeadlineAt: null,
@@ -44,8 +45,10 @@ function normalizeSettings(savedSettings) {
   settings.autoConfirm = typeof source.autoConfirm === 'boolean' ? source.autoConfirm : DEFAULT_SETTINGS.autoConfirm;
   settings.autoPickExperiment = typeof source.autoPickExperiment === 'boolean' ? source.autoPickExperiment : DEFAULT_SETTINGS.autoPickExperiment;
   settings.dryRun = typeof source.dryRun === 'boolean' ? source.dryRun : DEFAULT_SETTINGS.dryRun;
+  settings.keepAlive = source.keepAlive === true;
   const attempts = Number(source.maxAttempts);
   settings.maxAttempts = Number.isInteger(attempts) && attempts >= 1 && attempts <= 100 ? attempts : DEFAULT_SETTINGS.maxAttempts;
+  settings.maxAttemptsExplicit = source.maxAttemptsExplicit === true || (source.maxAttemptsExplicit === undefined && settings.maxAttempts !== DEFAULT_SETTINGS.maxAttempts);
   const backoff = Number(source.baseBackoffMs);
   settings.baseBackoffMs = Number.isFinite(backoff) && backoff >= 0 ? backoff : DEFAULT_SETTINGS.baseBackoffMs;
   settings.batchDeadlineAt = source.batchDeadlineAt === undefined ? DEFAULT_SETTINGS.batchDeadlineAt : source.batchDeadlineAt;

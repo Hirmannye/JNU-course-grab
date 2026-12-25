@@ -1,6 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { CourseAgent, sortDueCourses, isCourseDueAt } = require('../src/course-agent');
+
+test('manual review survives a later scheduler pass', () => {
+  assert.equal(isCourseDueAt({ status: 'manual', nextCheckAt: 10 }, 1000), false);
+});
 const UI = require('../public/app.js');
 
 const NOW = Date.UTC(2026, 11, 25, 4, 0, 0); // 2026-12-25 12:00 北京时间
@@ -55,6 +59,7 @@ test('待核验目标进入 due 时仍只走结果核验，绝不发起提交，
   const state = { settings: { dryRun: false }, courses: [t2, t1], completed: [] };
   const store = { state, save() {}, snapshot() { return JSON.parse(JSON.stringify(state)); } };
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
+  agent.sessionIdentityMatchesProfile = async () => true;
   const order = [];
   agent.courseResultProvider = async course => { order.push(course.id); return { ok: true, rows: [] }; };
   let submits = 0;

@@ -483,6 +483,22 @@
     return 'temporary';
   }
 
+  function explicitMaxAttempts(course, settings, defaultValue) {
+    const fallbackDefault = Number(defaultValue) || 8;
+    const taskRaw = course && course.maxAttempts;
+    if (taskRaw !== undefined && taskRaw !== null && taskRaw !== '') {
+      const taskLimit = Number(taskRaw);
+      if (Number.isInteger(taskLimit) && taskLimit >= 1) return taskLimit;
+    }
+    const s = settings || {};
+    const settingLimit = Number(s.maxAttempts);
+    if (Number.isInteger(settingLimit) && settingLimit >= 1) {
+      if (s.maxAttemptsExplicit === true) return settingLimit;
+      if (s.maxAttemptsExplicit === undefined && settingLimit !== fallbackDefault) return settingLimit;
+    }
+    return null;
+  }
+
   function computeBackoffMs(attempt, opts) {
     const o = opts || {};
     const base = Math.max(100, Number(o.baseBackoffMs) || 1000);
@@ -532,6 +548,7 @@
     matchCourseToCandidates,
     preflightPlanTargets,
     classifyFailure,
+    explicitMaxAttempts,
     computeBackoffMs,
     isExactResultMatch,
     hasAnyPending,

@@ -60,7 +60,7 @@ async function readContextInPage({ pathPrefix }) {
       }
       const text = await res.text();
       let obj;
-      try { obj = JSON.parse(text); } catch (e) { const err = new Error('接口返回非 JSON（HTTP ' + res.status + '），登录可能已失效'); err.code = 'AUTH'; throw err; }
+      try { obj = JSON.parse(text); } catch (e) { throw new Error('接口返回非 JSON（HTTP ' + res.status + '），请稍后再试'); }
       if (sstr(obj && obj.code) === '302') { const err = new Error('登录态已失效（code 302），请重新登录'); err.code = 'AUTH'; throw err; }
       return obj;
     } finally { clearTimeout(timer); }
@@ -82,7 +82,7 @@ async function readContextInPage({ pathPrefix }) {
   if (!serverTime) serverTime = normTime(cur.currentTime) || normTime(cur.serverTime);
   let cc = {};
   try { cc = JSON.parse(sessionStorage.getItem('currentCampus') || '{}') || {}; } catch (e) { cc = {}; }
-  const campus = sstr(cc.code) || sstr(info.campus) || '2';
+  const campus = sstr(cc.code) || sstr(info.campus);
   let sys = {};
   try { sys = JSON.parse(sessionStorage.getItem('sysParam') || '{}') || {}; } catch (e) { sys = {}; }
   let termHint = '';
@@ -195,7 +195,10 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
     const bc = (sstr(batchCode) || sstr(cur.code) || (batches[0] && batches[0].code) || '').trim();
     if (!bc) return { ok: false, error: '未找到可用选课批次，请先在选课页面选择批次' };
     const selectedBatch = batches.find((b) => b.code === bc);
-    const campusCode = (sstr(campus) || sstr(selectedBatch && selectedBatch.campus) || sstr(cc.code) || sstr(info.campus) || '2').trim();
+    const campusCode = (sstr(campus) || sstr(selectedBatch && selectedBatch.campus) || sstr(cc.code) || sstr(info.campus)).trim();
+    if (!campusCode) return { ok: false, error: '缺少校区，请重新选择批次并读取校区' };
+    if (selectedBatch?.campus && selectedBatch.campus !== campusCode) return { ok: false, error: '批次校区已变化，请刷新目录' };
+    const isMajor = selectedBatch?.isMajor || (type === 'FXKC' ? '0' : '1');
     // Based on JNU-specific field tests in jnu-course-grabber v1.7.2: XGXK hits publicCourse.do,
     // QXKC hits queryCourse.do; keep a bounded dual-endpoint probe as fallback for older/newer builds.
     let endpoints;
@@ -207,7 +210,7 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
     else endpoints = ['/elective/programCourse.do', '/elective/queryCourse.do'];
     const studentCode = sstr(d.code || info.code);
     function settingFor(p) {
-      const data = { studentCode, campus: campusCode, electiveBatchCode: bc, isMajor: type === 'FXKC' ? '0' : '1', teachingClassType: type };
+      const data = { studentCode, campus: campusCode, electiveBatchCode: bc, isMajor, teachingClassType: type };
       if (type === 'QXKC') data.queryContent = '';
       else { data.checkConflict = ''; data.checkCapacity = ''; data.queryContent = ''; }
       return JSON.stringify({ data, pageSize: String(PAGE), pageNumber: String(p), order: '' });
@@ -281,7 +284,7 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
     return {
       ok: true, type, batchCode: bc, batchName: batch ? batch.name : '',
       campus: campusCode, campusName: sstr(cc.name) || sstr(batch && batch.campusName),
-      isMajor: type === 'FXKC' ? '0' : '1',
+      isMajor,
       beginTime: batch ? batch.beginTime : '', endTime: batch ? batch.endTime : '', serverTime,
       term: sstr(term), termHint,
       context: { batches: contextBatches, serverTime, canSelectALLKC: sstr(sys.canSelectALLKC), needBook: sstr(sys.needBook) },
@@ -390,7 +393,7 @@ function buildCatalogFromPages(raw) {
       testTeachingClassId,
       batchCode: idText(r.batchCode) || idText(raw.batchCode),
       campus: catalogCampus || idText(r.campus),
-      isMajor: normalizeCourseIsMajor(idText(r.isMajor), type) || catalogIsMajor,
+      isMajor: normalizeCourseIsMajor(idText(r.isMajor) || catalogIsMajor, type),
       teachingClassType: type || idText(r.teachingClassType) || 'TJKC',
       queryType: qtype,
       submitType,
