@@ -92,3 +92,49 @@ test('legacy start runs both modes, legacy stop stops both, and invalid mode is 
     if (agent.running) await agent.stop();
   }
 });
+
+test('garb 停止再启动后，旧提交的迟到成功只留待核验，snip 继续运行', async () => {
+  const task = { id: 'r1', mode: 'rush', courseNumber: 'R1', teachingClassId: 'T1', submitType: 'XGXK', status: 'queued' };
+  const { agent, store } = await makeAgent([task, { id: 'w1', mode: 'watch', status: 'queued' }]);
+  store.state.settings.dryRun = false;
+  agent.checkIdentityBeforeAction = async () => true;
+  let finish;
+  agent.attemptPreheatedEnrollment = () => new Promise(resolve => { finish = resolve; });
+  try {
+    await agent.start();
+    const snipToken = agent.modeToken('snip');
+    const pending = agent.checkCourse(task);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(task.submissionInFlight, true);
+    await agent.stop({ mode: 'garb' });
+    await agent.start({ mode: 'garb' });
+    finish({ kind: 'accepted-confirmed', verifiedRow: { teachingClassId: 'T1' } });
+    await pending;
+    assert.equal(agent.modeTokenValid(snipToken), true);
+    assert.equal(task.status, 'pending-verification');
+    assert.equal(task.submissionInFlight, false);
+    assert.equal(task.attempts, 1);
+    assert.deepEqual(store.state.completed, []);
+  } finally {
+    if (agent.running) await agent.stop();
+  }
+});
+
+test('停止 garb 时仍在等待提交间隔，恢复后旧操作不能发出请求', async () => {
+  const { agent, store } = await makeAgent([]);
+  store.state.settings = { autoConfirm: true, dryRun: false };
+  let requests = 0;
+  agent.page = { evaluate: async () => { requests++; return { code: '-1' }; } };
+  agent.throttle = async () => {
+    await agent.stop({ mode: 'garb' });
+    await agent.start({ mode: 'garb' });
+  };
+  try {
+    await agent.start();
+    await agent.attemptStandardFastEnrollment({ mode: 'rush', submitType: 'XGXK' });
+    assert.equal(requests, 0);
+    assert.equal(agent.publicState().runtime.snipRunning, true);
+  } finally {
+    await agent.stop();
+  }
+});

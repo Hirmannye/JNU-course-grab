@@ -422,7 +422,18 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
       const c = window.jnuWorkbench.state.courses[0];
       return { id: c.id, courseNumber: c.courseNumber, teachingClassId: c.teachingClassId, batchCode: c.batchCode };
     });
-    await page.click(`[data-action="toggle-mode"][data-id="${beforeSwitch.id}"]`);
+    const switchButton = page.locator(`[data-action="toggle-mode"][data-id="${beforeSwitch.id}"]`);
+    page.removeAllListeners('dialog');
+    let question;
+    page.once('dialog', dialog => { question = dialog.message(); return dialog.dismiss(); });
+    await switchButton.click();
+    assert.match(question, /北京时间/);
+    assert.ok(question.includes(beforeSwitch.teachingClassId));
+    assert.equal(service.store.state.courses.find(c => c.id === beforeSwitch.id).mode, 'watch');
+    page.on('dialog', dialog => dialog.accept());
+    const switchRequest = page.waitForRequest(req => req.url().endsWith('/mode') && req.method() === 'PATCH');
+    await switchButton.click();
+    assert.equal((await switchRequest).postDataJSON().mode, 'garb');
     await page.waitForFunction(id => {
       const c = window.jnuWorkbench.state.courses.find(x => x.id === id);
       return c && c.mode === 'rush' && !!c.startAt;
@@ -477,7 +488,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await page.check('input[value="001"]');
     await page.selectOption('.test-select', 'LAB1');
     await page.check('input[value="002"]');
-    await page.locator('#candidateMatchArea select').first().selectOption('rush');
+    await page.locator('#candidateMatchArea select').first().selectOption('garb');
     await page.fill('#candidateMatchArea input[type="datetime-local"]', '2032-01-05T09:15');
     await page.getByRole('button', { name: /把本人选中的教学班/ }).click();
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 1);

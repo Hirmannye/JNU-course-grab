@@ -68,6 +68,21 @@ test('uses safe defaults when the state file is malformed', () => {
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
+test('rejects a corrupted mode task file instead of silently dropping tasks', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-store-mode-corrupt-'));
+  const filePath = path.join(directory, 'state.json');
+  for (const mode of ['watch', 'rush']) {
+    const tasks = path.join(directory, mode + '-tasks.json');
+    for (const contents of ['{not-json', '[null]', '[{}]']) {
+      fs.writeFileSync(tasks, contents, 'utf8');
+      assert.throws(() => new Store(filePath), { code: 'CORRUPT_MODE_TASKS', mode });
+      assert.equal(fs.readFileSync(tasks, 'utf8'), contents);
+    }
+    fs.unlinkSync(tasks);
+  }
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
 test('persists the selected course system portal', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-store-portal-'));
   const filePath = path.join(directory, 'state.json');

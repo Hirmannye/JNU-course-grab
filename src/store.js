@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const profileModel = require('./profile');
+const { storedTaskMode } = require('../public/lib/course-rules');
 
 const DEFAULT_SETTINGS = Object.freeze({
   portal: 'standard',
@@ -54,6 +55,7 @@ function normalizeSettings(savedSettings) {
 function normalizeCourseForLoad(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const course = { ...raw };
+  if (course.mode) course.mode = storedTaskMode(course.mode) || course.mode;
   const startMs = course.mode === 'rush' && course.startAt ? new Date(course.startAt).getTime() : NaN;
   if (course.status === 'checking' || course.status === 'verifying' || course.submissionInFlight === true) {
     // A crash/restart during a check may have happened after a submission was sent.
@@ -217,22 +219,26 @@ class Store {
     try {
       raw = fs.readFileSync(filePath, 'utf8');
     } catch (error) {
-      if (error.code !== 'ENOENT') console.warn(`无法读取 ${mode} 任务文件，将尝试旧 state.json: ${error.message}`);
+      if (error.code !== 'ENOENT') throw error;
       return { exists: false, tasks: [] };
     }
     try {
       const parsed = JSON.parse(raw);
       const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.tasks) ? parsed.tasks : null);
       if (!list) throw new Error('任务文件必须是数组或 {tasks: []}');
-      const tasks = list.map(item => {
-        const course = normalizeCourseForLoad(item);
-        if (course) course.mode = mode;
-        return course;
-      }).filter(Boolean);
+      const tasks = list.map((item, index) => {
+        if (!item || typeof item.id !== 'string' || !item.id.trim() || (item.mode != null && storedTaskMode(item.mode) !== mode)) {
+          throw new Error(`第 ${index + 1} 个任务缺少有效 ID 或模式与文件不符`);
+        }
+        return normalizeCourseForLoad({ ...item, mode });
+      });
       return { exists: true, tasks };
     } catch (error) {
-      console.warn(`无法解析 ${mode} 任务文件，将尝试旧 state.json: ${error.message}`);
-      return { exists: false, tasks: [] };
+      const failure = new Error(`${mode} 任务文件损坏，请检查 ${filePath} 后重试`, { cause: error });
+      failure.code = 'CORRUPT_MODE_TASKS';
+      failure.mode = mode;
+      failure.path = filePath;
+      throw failure;
     }
   }
 

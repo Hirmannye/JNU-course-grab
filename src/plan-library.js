@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { storedTaskMode } = require('../public/lib/course-rules');
 const { isPlainObject, ID_RE, TYPE_RE, UUID_RE, normalizeTimeString, validateCatalog, catalogFileName } = require('./catalog-schema');
 
 function requireValue(ok, message, statusCode = 400) {
@@ -49,7 +50,8 @@ function normalizePreset(raw) {
   const seen = new Set();
   const targets = raw.targets.map((item, index) => {
     const label = '目标 ' + (index + 1) + ' ';
-    requireValue(isPlainObject(item) && ['watch', 'rush'].includes(item.mode), label + '模式无效');
+    const mode = isPlainObject(item) && storedTaskMode(item.mode);
+    requireValue(mode, label + '模式无效');
     const targetTerm = readText(item.term, label + '学期', true);
     requireValue(!targetTerm || targetTerm === '未识别学期' || targetTerm === term, label + '学期与预设不一致');
     const courseNumber = readText(item.courseNumber, label + '课程号');
@@ -85,7 +87,7 @@ function normalizePreset(raw) {
       }
     }
     return {
-      order, mode: item.mode, courseNumber, teachingClassId, testTeachingClassId, credits,
+      order, mode, courseNumber, teachingClassId, testTeachingClassId, credits,
       hasTest: Boolean(testTeachingClassId),
       ...(item.dryRun === true ? { dryRun: true } : {}),
       courseName: readText(item.courseName, label + '课程名'),

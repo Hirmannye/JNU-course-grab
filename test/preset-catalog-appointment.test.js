@@ -664,7 +664,7 @@ test('预设字段经后端规范化保存后可往返（含 ISO/北京时间、
     const profileId = created.json.activeProfileId || created.json.profile?.profileId;
     assert.ok(profileId);
     const target = {
-      order: 1, mode: 'rush', courseNumber: 'C401', courseName: '虚构往返课', credits: 2,
+      order: 1, mode: 'garb', courseNumber: 'C401', courseName: '虚构往返课', credits: 2,
       teachingClassId: 'TC401', testTeachingClassId: '', teachingClassType: 'TJKC', queryType: 'TJKC', submitType: 'TJKC',
       batchCode: 'B-ROUND', term: 'T-ROUND', teachingPlace: '1-16周 星期五 第5节-第6节',
       campus: '2', isMajor: '1', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00',
@@ -677,6 +677,7 @@ test('预设字段经后端规范化保存后可往返（含 ISO/北京时间、
     };
     const saved = await api(base, '/api/presets/import', 'POST', { profileId, payload, confirm: true });
     const row = saved.json.preset.targets[0];
+    assert.equal(row.mode, 'rush');
     assert.equal(saved.json.preset.startAt, null);
     assert.equal(saved.json.preset.campus, '2');
     assert.equal(saved.json.preset.isMajor, '1');

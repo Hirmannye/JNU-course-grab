@@ -40,6 +40,8 @@ test('mode start/stop APIs run independently, legacy APIs work, and task quick m
     assert.equal(res.status, 200);
     assert.deepEqual(res.json.runtime.runningModes, ['watch', 'rush']);
     assert.equal(agent.loopCalls, 1, '只创建一个调度循环');
+    assert.equal(res.json.runtime.snipRunning, true);
+    assert.equal(res.json.runtime.garbRunning, true);
     res = await api(base, '/api/stop?mode=watch', 'POST');
     assert.equal(res.status, 200);
     assert.equal(res.json.runtime.running, true);
@@ -56,10 +58,14 @@ test('mode start/stop APIs run independently, legacy APIs work, and task quick m
     res = await api(base, '/api/stop', 'POST', {});
     assert.deepEqual(res.json.runtime.runningModes, []);
 
-    res = await api(base, '/api/start-mode', 'POST', { mode: 'watch' });
+    res = await api(base, '/api/start-mode', 'POST', { mode: 'snip' });
     assert.equal(res.status, 200);
     assert.deepEqual(res.json.runtime.runningModes, ['watch']);
-    res = await api(base, '/api/stop-mode', 'POST', { mode: 'watch' });
+    res = await api(base, '/api/start?mode=garb', 'POST');
+    assert.equal(res.json.runtime.modes.garb.running, true);
+    res = await api(base, '/api/stop-mode', 'POST', { mode: 'garb' });
+    assert.deepEqual(res.json.runtime.runningModes, ['watch']);
+    res = await api(base, '/api/stop-mode', 'POST', { mode: 'snip' });
     assert.equal(res.status, 200);
     assert.deepEqual(res.json.runtime.runningModes, []);
     res = await api(base, '/api/start-mode', 'POST', {});
@@ -68,7 +74,7 @@ test('mode start/stop APIs run independently, legacy APIs work, and task quick m
     assert.equal(res.status, 400);
 
     const created = await api(base, '/api/courses', 'POST', {
-      courseNumber: 'MODE1001', teachingClassId: 'TCMODE-1', mode: 'watch',
+      courseNumber: 'MODE1001', teachingClassId: 'TCMODE-1', mode: 'snip',
       courseName: '模式保持虚构课', batchCode: 'B-MODE', term: 'T-MODE', campus: '2', isMajor: '1',
       teachingClassType: 'TJKC', testTeachingClassId: 'LAB-MODE', credit: 3,
     });
@@ -79,6 +85,13 @@ test('mode start/stop APIs run independently, legacy APIs work, and task quick m
     assert.equal(res.status, 400);
     assert.match(res.json.error, /startAt/);
     const startAt = new Date(Date.now() + 3600000).toISOString();
+    const stored = service.store.state.courses.find(c => c.id === task.id);
+    stored.status = 'checking';
+    res = await api(base, `/api/courses/${task.id}`, 'PATCH', { paused: true, mode: 'garb', startAt });
+    assert.equal(res.status, 409);
+    assert.equal(stored.status, 'checking');
+    assert.equal(stored.mode, 'watch');
+    stored.status = 'queued';
     res = await api(base, `/api/courses/${task.id}`, 'PATCH', { mode: 'rush', startAt });
     assert.equal(res.status, 200);
     let switched = res.json.courses.find(c => c.id === task.id);

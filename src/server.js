@@ -2,6 +2,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
 const { Store } = require('./store');
+const { storedTaskMode } = require('../public/lib/course-rules');
 const { CourseAgent } = require('./course-agent');
 const profileModel = require('./profile');
 const { createLibrary, instant, requireValue } = require('./plan-library');
@@ -195,18 +196,14 @@ function parseModeInput(request) {
     ? request.query.mode
     : (request.body && request.body.mode);
   if (raw === undefined || raw === null || raw === '') return null;
-  const mode = String(raw).trim().toLowerCase();
-  if (!['watch', 'rush'].includes(mode)) {
-    throw Object.assign(new Error('mode 必须是 watch 或 rush'), { statusCode: 400 });
-  }
+  const mode = storedTaskMode(raw);
+  requireValue(mode, 'mode 必须是 snip 或 garb');
   return mode;
 }
 
 function applyCourseMode(course, body) {
-  const mode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : '';
-  if (!['watch', 'rush'].includes(mode)) {
-    throw Object.assign(new Error('mode 必须是 watch 或 rush'), { statusCode: 400 });
-  }
+  const mode = storedTaskMode(body.mode);
+  requireValue(mode, 'mode 必须是 snip 或 garb');
   if (mode === 'rush') {
     if (!String(course.teachingClassId || '').trim()) {
       throw Object.assign(new Error('切换为抢课必须已有具体教学班号'), { statusCode: 400 });
@@ -265,10 +262,10 @@ function buildTask(body) {
   }
   const courseNumber = body.courseNumber.trim();
   const teachingClassId = typeof body.teachingClassId === 'string' ? body.teachingClassId.trim() : '';
-  if (!['watch', 'rush'].includes(body.mode)) {
+  const mode = storedTaskMode(body.mode);
+  if (!mode) {
     throw Object.assign(new Error('任务模式必须是蹲课或抢课'), { statusCode: 400 });
   }
-  const mode = body.mode;
   const startAtInput = String(body.startAt || '').trim();
   const startAt = mode === 'rush' && startAtInput ? new Date(startAtInput) : null;
   if (!COURSE_ID_RE.test(courseNumber)) {
@@ -422,6 +419,9 @@ function patchCourse(request, response) {
   }
   const course = store.state.courses.find(item => item.id === request.params.id);
   if (!course) return response.status(404).json({ error: '任务不存在' });
+  if (hasMode) {
+    requireValue(!course.submissionInFlight && !['checking', 'verifying'].includes(course.status), '检查或提交进行中，请稍后切换模式', 409);
+  }
   const backup = JSON.parse(JSON.stringify(course));
   try {
     if (hasPaused) {
@@ -697,8 +697,9 @@ app.get('/api/completed', (request, response) => {
   const q = first(query.q);
   const modeRaw = first(query.mode);
   const statusRaw = first(query.status);
-  const mode = modeRaw === undefined || modeRaw === '' || modeRaw === 'all' ? undefined : String(modeRaw);
-  if (mode && !['watch', 'rush'].includes(mode)) return response.status(400).json({ error: 'mode 必须为 watch / rush / all' });
+  const allModes = modeRaw === undefined || modeRaw === '' || modeRaw === 'all';
+  const mode = allModes ? undefined : storedTaskMode(modeRaw);
+  requireValue(allModes || mode, 'mode 必须为 snip / garb / all');
   const status = statusRaw === undefined || statusRaw === '' || statusRaw === 'all' ? undefined : String(statusRaw);
   if (status && !['selected', 'alreadySelected'].includes(status)) return response.status(400).json({ error: 'status 必须为 selected / alreadySelected / all' });
   const from = parseTimeBound(first(query.from), false);
@@ -923,7 +924,7 @@ async function postStop(request, response, next) {
 async function postModeOnly(operation, request, response, next) {
   try {
     const mode = parseModeInput(request);
-    if (!mode) return response.status(400).json({ error: 'mode 必须是 watch 或 rush' });
+    if (!mode) return response.status(400).json({ error: 'mode 必须是 snip 或 garb' });
     await operation({ mode });
     sendState(response);
   } catch (error) {
@@ -952,7 +953,7 @@ function startServer(port = PORT) {
       const actualPort = server.address().port;
       restoreAppointment();
       console.log(`暨大选课工作台: http://127.0.0.1:${actualPort}`);
-      console.log('仅监听本机；打开页面后添加课程并点击“启动任务”。');
+      console.log('仅监听本机。添加课程后点击“开始蹲课”“开始抢课”或“启动全部”。');
       resolve({ server, port: actualPort, agent, store, shutdown });
     });
   });

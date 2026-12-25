@@ -13,6 +13,21 @@
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   function isObj(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
+  // v1 tasks and presets store watch/rush, including data read by older clients.
+  function storedTaskMode(value) {
+    if (typeof value !== 'string') return null;
+    const mode = value.trim().toLowerCase();
+    if (mode === 'snip' || mode === 'watch') return 'watch';
+    if (mode === 'garb' || mode === 'rush') return 'rush';
+    return null;
+  }
+
+  function taskModeName(value) {
+    const mode = storedTaskMode(value);
+    if (!mode) return null;
+    return mode === 'rush' ? 'garb' : 'snip';
+  }
+
   function sstr(v) { return v == null ? '' : String(v); }
   function truthy(v) { return v === true || v === 1 || v === '1' || v === 'true'; }
   function normalizeName(name) {
@@ -496,6 +511,8 @@
 
   return {
     CANDIDATE_STATUS,
+    storedTaskMode,
+    taskModeName,
     UUID_RE,
     isObj,
     sstr,
