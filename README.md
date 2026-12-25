@@ -6,7 +6,7 @@
 
 ## 版本
 
-- 当前版本：**0.1.0**（独立发布）。
+- 当前版本：**0.1.1**（独立发布）。
 - 数据格式：`course-list`、`course-catalog`、`selection-preset` 均为 v1（`schemaVersion:1`）；本地路由与 SSE 覆盖档案、目录、预设、预约、任务与诊断。
 - 桌面端将个人档案、快照、预设、预约、完成历史和浏览器数据保存在 `%APPDATA%\JNU-course\grab\runtime`，跨工具交换的课程 JSON 放在 `%APPDATA%\JNU-course\exchange`。
 

@@ -1,7 +1,7 @@
 {
   "name": "jnu-course-grab",
   "productName": "暨大选课工作台",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "暨大选课工作台：暨南大学蹲课抢课桌面助手（JNU-course-grab）",
   "author": "Hirmannye",
