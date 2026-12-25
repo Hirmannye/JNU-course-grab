@@ -2005,6 +2005,7 @@
           const existIdx = this.catalogBasket.findIndex(x => x.term === item.term && x.batchCode === item.batchCode && x.teachingClassId === item.teachingClassId && (x.testTeachingClassId || '') === item.testTeachingClassId);
           if (existIdx >= 0) this.catalogBasket[existIdx] = { ...this.catalogBasket[existIdx], ...item };
           else this.catalogBasket.push(item);
+          if (catalogComplete === false) this._basketIncompleteConfirm = false;
           added += 1;
         }
         this.catalogCheckedKeys.clear();
@@ -2080,6 +2081,7 @@
         if (!this._basketStartDefault) this._basketStartDefault = defaultStartTime();
         const selectedCourses = this.getSelectedCoursesFor(this.catalogBasket);
         const incomplete = this.catalogBasket.some(t => t.catalogComplete === false);
+        if (!incomplete) this._basketIncompleteConfirm = false;
         const modeSel = el('select', { id: 'basketModeSelect' });
         const prevMode = this._basketMode || 'watch';
         modeSel.appendChild(option('watch', '蹲课 watch', prevMode === 'watch'));
@@ -2119,6 +2121,7 @@
             if (!await this.applyBackendResult(res, profileId)) return;
             this.catalogBasket = [];
             this._basketNotes = [];
+            this._basketIncompleteConfirm = false;
             this.renderCatalogBasket();
             this.toast(`已按顺序加入 ${tasks.length} 个确认目标到任务表${incomplete ? '（提示：含不完整目录来源，请核对后再执行）' : ''}`);
           } catch (e) { this.toast(`加入任务表失败：${e.message}`, true); }
@@ -2128,6 +2131,11 @@
         toPresetBtn.addEventListener('click', () => {
           if (termMismatch(this.catalogBasket, termInput.value)) {
             this.toast('目标篮学期不一致，请按学期分别生成预设', true);
+            return;
+          }
+          const incompleteTargets = this.catalogBasket.filter(t => t.catalogComplete === false && t.catalogConfirmed !== true);
+          if (incompleteTargets.length && !this._basketIncompleteConfirm) {
+            this.toast('目标篮含不完整目录来源：请先核对原因并勾选“已核对不完整目录，确认继续”，再生成预设', true);
             return;
           }
           const mode = modeSel.value;
@@ -2142,7 +2150,10 @@
               teachingClassId: t.teachingClassId, testTeachingClassId: t.testTeachingClassId || '',
               teacherName: t.teacherName || undefined, teachingPlace: t.teachingPlace || undefined,
             };
-            if (t.catalogComplete === false) out.catalogComplete = false;
+            if (t.catalogComplete === false) {
+              out.catalogComplete = false;
+              out.catalogConfirmed = t.catalogConfirmed === true || this._basketIncompleteConfirm === true;
+            }
             if (typeof t.canSelect === 'boolean') out.canSelect = t.canSelect;
             if (typeof t.isConflict === 'boolean') out.isConflict = t.isConflict;
             if (t.alreadySelected === true) out.alreadySelected = true;
@@ -2157,13 +2168,21 @@
         });
 
         const clearBtn = el('button', { className: 'btn small', type: 'button', text: '清空目标篮' });
-        clearBtn.addEventListener('click', () => { this.catalogBasket = []; this._basketNotes = []; this.renderCatalogBasket(); });
+        clearBtn.addEventListener('click', () => { this.catalogBasket = []; this._basketNotes = []; this._basketIncompleteConfirm = false; this.renderCatalogBasket(); });
 
         const list = el('div', { className: 'basket-rows' });
         const warnParts = [];
         if (this._basketNotes?.length) warnParts.push('已跳过未确认项：' + this._basketNotes.join('；'));
-        if (incomplete) warnParts.push('目标篮含不完整目录来源（截断/缺页/重复页），目录未证明完整，补齐后才能加入任务。');
+        if (incomplete) warnParts.push('目标篮含不完整目录来源（截断/缺页/重复页）：默认阻止加入任务表或生成预设；请核对原因后勾选下方确认继续（会持久化人工确认标记）。');
         if (warnParts.length) list.append(el('div', { className: 'banner-note warn', text: warnParts.join(' ｜ ') }));
+        if (incomplete) {
+          const confirmCb = el('input', { type: 'checkbox', id: 'basketIncompleteConfirm', checked: !!this._basketIncompleteConfirm });
+          confirmCb.addEventListener('change', () => { this._basketIncompleteConfirm = confirmCb.checked; });
+          list.append(el('label', { className: 'check-label' }, [
+            confirmCb,
+            el('span', { text: '本人已核对不完整目录原因，确认继续（可能缺少教学班；仅用于当前目标篮/预设并记录人工确认）' }),
+          ]));
+        }
         if (!pf.ok) {
           const messages = pf.blockers.slice(0, 5).map(b => b.message);
           if (pf.blockers.length > 5) messages.push('仅显示前 5 项，调整后自动复核');
@@ -2177,11 +2196,17 @@
         );
       },
 
-      buildBasketTasks(mode, startInputValue, termValue) {
+      buildBasketTasks(mode, startInputValue, termValue, options = {}) {
         if (!this.catalogBasket.length) { this.toast('目标篮为空，请先跨目录勾选目标', true); return null; }
         termValue = knownTerm(termValue);
         if (termMismatch(this.catalogBasket, termValue)) {
           this.toast('目标篮学期不一致，请核对学期后分开添加', true);
+          return null;
+        }
+        const incompleteTargets = this.catalogBasket.filter(t => t.catalogComplete === false);
+        const confirmed = options.confirmIncomplete === true || this._basketIncompleteConfirm === true;
+        if (incompleteTargets.some(t => t.catalogConfirmed !== true) && !confirmed) {
+          this.toast('预检未通过：目标篮含不完整目录来源（截断/缺页/重复页），请核对原因并勾选确认后再加入任务表', true);
           return null;
         }
         const startIso = beijingInputToIso(startInputValue);
@@ -2210,6 +2235,10 @@
           if (termValue) task.term = termValue;
           else if (t.term) task.term = t.term;
           if (t.batchCode) task.batchCode = t.batchCode;
+          if (t.catalogComplete === false) {
+            task.catalogComplete = false;
+            task.catalogConfirmed = true;
+          }
           if (mode === 'rush') task.startAt = startIso;
           return task;
         });
@@ -2510,7 +2539,7 @@
             for (const k of ['beginTime', 'endTime', 'serverTime']) {
               out[k] = normalizeSchoolTime(t[k]);
             }
-            for (const k of ['canSelect', 'isConflict', 'catalogComplete', 'alreadySelected']) {
+            for (const k of ['canSelect', 'isConflict', 'catalogComplete', 'catalogConfirmed', 'alreadySelected']) {
               if (typeof t[k] === 'boolean') out[k] = t[k];
             }
             return out;
@@ -2710,6 +2739,12 @@
           return;
         }
         const ordered = [...preset.targets].sort((a, b) => a.order - b.order);
+        const unconfirmedIncomplete = ordered.filter(t => t.catalogComplete === false && t.catalogConfirmed !== true);
+        if (unconfirmedIncomplete.length) {
+          this.showPresetMsg('应用前预检未通过：以下目标来自不完整目录（截断/缺页/重复页）且未记录人工确认，请回目标篮核对并勾选确认后重新生成预设再应用：\n' +
+            unconfirmedIncomplete.map(t => `- ${t.courseName || t.courseNumber}（班号 ${t.teachingClassId}）`).join('\n'), true);
+          return;
+        }
         const tasks = [];
         const missingTime = [];
         ordered.forEach((t, i) => {
@@ -2736,7 +2771,7 @@
           task.beginTime = selection.beginTime !== undefined ? selection.beginTime : normalizeSchoolTime(merged.beginTime);
           task.endTime = selection.endTime !== undefined ? selection.endTime : normalizeSchoolTime(merged.endTime);
           task.serverTime = selection.serverTime !== undefined ? selection.serverTime : normalizeSchoolTime(merged.serverTime);
-          for (const flag of ['canSelect', 'isConflict', 'catalogComplete', 'alreadySelected']) {
+          for (const flag of ['canSelect', 'isConflict', 'catalogComplete', 'catalogConfirmed', 'alreadySelected']) {
             if (typeof t[flag] === 'boolean') task[flag] = t[flag];
           }
           if (t.mode === 'rush' && startIso) task.startAt = startIso;

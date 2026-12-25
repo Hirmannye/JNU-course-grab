@@ -66,10 +66,29 @@ function scrubDiagnosticText(value, limit) {
   return String(value || '')
     .replace(/[\w.+-]+@[\w.-]+/g, '[redacted]')
     .replace(/\b\d{5,}\b/g, '[redacted]')
-    .replace(/\b(?:token|ticket|code|authorization)\s*[:=]\s*\S+/ig, '$1=[redacted]')
+    .replace(/\b(?:token|ticket|code|authorization|cookie|set-cookie|password|passwd|session(?:id)?)\s*[:=]\s*\S+/ig, '$1=[redacted]')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, limit);
+}
+
+const SENSITIVE_LOG_KEY = /password|passwd|cookie|authorization|credential|secret|student(?:id|number|code|info)?|account(?:id)?|user(?:id|number)?|token|ticket|captcha|verifycode/i;
+
+function scrubLogData(value, depth = 0) {
+  if (depth > 4) return '[truncated]';
+  if (value === null || typeof value === 'boolean' || typeof value === 'number') return value;
+  if (typeof value === 'string') return scrubDiagnosticText(value, 800);
+  if (Array.isArray(value)) return value.slice(0, 50).map(item => scrubLogData(item, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    let count = 0;
+    for (const [key, item] of Object.entries(value)) {
+      if (count++ >= 80) break;
+      out[key] = SENSITIVE_LOG_KEY.test(key) ? '[redacted]' : scrubLogData(item, depth + 1);
+    }
+    return out;
+  }
+  return '';
 }
 
 function safeUiTextHint(value, limit) {
@@ -574,7 +593,11 @@ class CourseAgent {
   }
 
   log(level, message, data = {}) {
-    this.emit('log', { at: nowIso(), level, message, data });
+    this.emit('log', {
+      at: nowIso(), level,
+      message: scrubDiagnosticText(message, 800),
+      data: scrubLogData(data),
+    });
   }
 
   recoverInterruptedChecks(taskIds = null) {
@@ -602,6 +625,7 @@ class CourseAgent {
           testTeachingClassId: course.testTeachingClassId || '',
         };
       }
+      course.submissionInFlight = false;
       course.status = 'pending-verification';
       course.nextCheckAt = this.now();
       changed = true;
@@ -698,12 +722,16 @@ class CourseAgent {
 
   async checkIdentityBeforeAction(course) {
     const profile = this.activeProfileInfo();
-    if (!profile?.accountId && !this.store.activeProfileId) return true;
     const code = await this.getSessionStudentCode();
-    if (profile?.accountId && code && String(code) === String(profile.accountId)) return true;
-    const msg = code
-      ? '当前登录账号与所选档案 accountId 不一致，已停止自动任务（身份不符保护）'
-      : '无法从当前选课页面确认登录学号与档案 accountId 一致，已停止自动任务（安全保护）';
+    const expected = profile && profile.accountId !== undefined && profile.accountId !== null ? String(profile.accountId).trim() : '';
+    if (expected && code && String(code) === expected) return true;
+    const msg = !expected
+      ? (this.store.activeProfileId
+        ? '当前档案缺少 accountId，无法确认登录学号与档案绑定，已停止自动任务（安全保护）'
+        : '当前为默认工作区，未绑定个人档案 accountId；请新建或选择本人档案并核对登录学号后再执行自动任务（安全保护）')
+      : (code
+        ? '当前登录账号与所选档案 accountId 不一致，已停止自动任务（身份不符保护）'
+        : '无法从当前选课页面确认登录学号与档案 accountId 一致，已停止自动任务（安全保护）');
     course.status = 'manual';
     course.lastError = msg;
     course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message: msg, diagnostic: makeDiagnostic('identity_mismatch', msg) };

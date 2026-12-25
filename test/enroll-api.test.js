@@ -99,6 +99,7 @@ test('readStudentStatusInPage posts studentCode and maps code/msg or auth loss',
 function makeAgent(page, settings = {}) {
   const store = {
     state: { courses: [], completed: [], settings: { dryRun: false, autoConfirm: true, rushActionGapMs: 0, maxAttempts: 8, ...settings } },
+    profile: { accountId: 'TEST-ACCOUNT' },
     save() {},
     snapshot: () => ({ settings: {}, courses: [], completed: [] }),
   };
@@ -117,6 +118,7 @@ function fakePage(handlers = {}) {
       if (fn === EnrollApi.submitVolunteerInPage) { calls.submit.push(arg); const v = handlers.submit; return typeof v === 'function' ? v(arg) : v; }
       if (fn === EnrollApi.readStudentStatusInPage) { calls.status.push(arg); const v = handlers.status; return typeof v === 'function' ? v(arg) : v; }
       if (src.includes('courseResult.do')) { calls.results.push(arg); const v = handlers.results; return typeof v === 'function' ? v(arg) : v; }
+      if (src.includes('studentInfo')) return handlers.studentCode !== undefined ? handlers.studentCode : 'TEST-ACCOUNT';
       calls.other.push(arg);
       return handlers.other || {};
     },
@@ -460,4 +462,69 @@ test('queryCourseResults treats manual redirect/html first page as read-only fai
   assert.equal(empty.ok, true);
   assert.equal(empty.complete, true);
   assert.deepEqual(empty.rows, []);
+});
+
+test('submitVolunteerInPage refuses missing campus with manual result and no volunteer.do request', async () => {
+  let fetched = 0;
+  installPage(async () => { fetched += 1; return jsonResponse({ code: '1', msg: 'should not send' }); }, {
+    studentInfo: JSON.stringify({ code: '20260001' }),
+    currentCampus: JSON.stringify({}),
+  });
+  const res = await EnrollApi.submitVolunteerInPage({
+    pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassId: 'TC1', teachingClassType: 'TJKC', campus: '',
+  });
+  assert.equal(res.stage, 'prepare');
+  assert.equal(res.code, 'CAMPUS_MISSING');
+  assert.equal(res.manual, true);
+  assert.match(res.message, /缺少校区/);
+  assert.equal(fetched, 0, '缺失校区不得发送任何 volunteer.do 请求');
+});
+
+test('default workspace and mismatched/switching profiles fail closed on identity check', async () => {
+  function makeEnv(profile, activeProfileId, sessionCode) {
+    const store = {
+      state: { settings: { dryRun: false }, courses: [], completed: [], profile },
+      profile,
+      activeProfileId,
+      save() {},
+      snapshot() { return { settings: { dryRun: false }, courses: [], completed: [] }; },
+    };
+    const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
+    agent.page = { evaluate: async () => sessionCode };
+    return { agent, store };
+  }
+  const course = id => ({ id, courseNumber: 'C1', teachingClassId: 'T1', mode: 'watch', status: 'queued' });
+
+  let env = makeEnv(null, null, '20260001');
+  let c = course('default-workspace');
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), false);
+  assert.equal(c.status, 'manual');
+  assert.match(c.lastError, /默认工作区/);
+  assert.equal(env.agent.running, false);
+
+  env = makeEnv({ accountId: '001' }, 'p1', '002');
+  c = course('mismatch');
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), false);
+  assert.match(c.lastError, /不一致/);
+
+  env = makeEnv({ accountId: '001' }, 'p1', '001');
+  c = course('match');
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), true);
+  assert.equal(c.status, 'queued');
+
+  env.store.profile = { accountId: '002' };
+  env.store.state.profile = { accountId: '002' };
+  c = course('after-switch');
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), false, '切换档案后必须重新校验会话学号');
+  assert.match(c.lastError, /不一致/);
+
+  env = makeEnv({ accountId: '001' }, 'p1', '');
+  c = course('no-session-code');
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), false);
+  assert.match(c.lastError, /无法从当前选课页面确认/);
+
+  env = makeEnv({}, 'p1', '001');
+  c = course('missing-account');
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), false);
+  assert.match(c.lastError, /缺少 accountId/);
 });

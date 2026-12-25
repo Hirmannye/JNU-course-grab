@@ -77,7 +77,7 @@ function normalizePreset(raw) {
     const endTime = optionalTimeField(item, label, 'endTime');
     const serverTime = optionalTimeField(item, label, 'serverTime');
     const flags = {};
-    for (const flag of ['canSelect', 'isConflict', 'catalogComplete', 'alreadySelected']) {
+    for (const flag of ['canSelect', 'isConflict', 'catalogComplete', 'catalogConfirmed', 'alreadySelected']) {
       if (item[flag] !== undefined) {
         const nullable = flag === 'canSelect' && item[flag] === null;
         requireValue(nullable || typeof item[flag] === 'boolean', label + flag + ' 必须为布尔值');

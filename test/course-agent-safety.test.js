@@ -20,9 +20,11 @@ function makeStore(courses = [], settings = {}, completed = []) {
     },
     courses,
     completed,
+    profile: { accountId: 'TEST-ACCOUNT' },
   };
   return {
     state,
+    profile: { accountId: 'TEST-ACCOUNT' },
     saves: 0,
     save() { this.saves += 1; },
     snapshot() { return JSON.parse(JSON.stringify(this.state)); },
@@ -55,7 +57,7 @@ function setupAgent(courses, settings = {}) {
     store, profileDir: '', emit: (type, payload) => events.push({ type, payload }),
     sleepFn: ms => clock.sleep(ms), nowFn: () => clock.now(),
   });
-  agent.page = { isClosed: () => false, url: () => 'https://jwxk.jnu.edu.cn/mock' };
+  agent.page = { isClosed: () => false, url: () => 'https://jwxk.jnu.edu.cn/mock', evaluate: async () => 'TEST-ACCOUNT' };
   agent.selectionGeneration = 1;
   agent.verifyTimeoutMs = 1000;
   agent.verifyPollMs = 200;
@@ -192,7 +194,7 @@ test('停止后在途提交迟到返回：记录待核验防盲重发，不调�
   const clock = makeClock();
   const store = makeStore([course], { dryRun: false });
   const agent = new CourseAgent({ store, profileDir: tmpDir, emit: () => {}, sleepFn: clock.sleep, nowFn: clock.now });
-  agent.page = { isClosed: () => false, url: () => 'https://jwxk.jnu.edu.cn/mock' };
+  agent.page = { isClosed: () => false, url: () => 'https://jwxk.jnu.edu.cn/mock', evaluate: async () => 'TEST-ACCOUNT' };
   agent.selectionGeneration = 1;
   agent.rushWarmups.set(course.id, { page: agent.page, generation: 1, result: { teachingClassId: 'TC-101', hasTest: false } });
 
@@ -374,4 +376,28 @@ test('登录恢复流程仅用模拟页面对象验证：人工认证提示与�
   assert.equal(rDenied, false);
   assert.equal(envDenied.agent.running, false);
   assert.equal(envDenied.agent.runtime.diagnostic.code, 'access_denied');
+});
+
+test('BUG-13 日志脱敏：token/cookie/完整学号/邮箱不进入日志；提交途中的中断记录恢复为待核验且不重发', () => {
+  const course = makeRushTask('bug13-recover', { status: 'checking', submissionInFlight: true });
+  const { agent, store } = setupAgent([course], { dryRun: false });
+  const events = [];
+  agent.emit = (type, payload) => { if (type === 'log') events.push(payload); };
+  agent.log('info', 'token=fake-token cookie=sid=abc 学号 2026123456 邮箱 fake@example.com', {
+    token: 'secret-token', cookie: 'sid=abc', studentCode: '2026123456',
+    nested: { authorization: 'Bearer secret', studentInfo: { code: '2026123456' } },
+    courseNumber: '08060169', note: 'contact fake@example.com token=abc123456',
+  });
+  const raw = JSON.stringify(events);
+  assert.ok(raw.includes('[redacted]'));
+  for (const forbidden of ['fake-token', 'secret-token', 'sid=abc', '2026123456', 'fake@example.com', 'Bearer secret', 'abc123456']) {
+    assert.equal(raw.includes(forbidden), false, '日志不得包含：' + forbidden);
+  }
+
+  const beforeSaves = store.saves;
+  agent.recoverInterruptedChecks();
+  assert.ok(store.saves > beforeSaves, '恢复状态必须持久化');
+  assert.equal(course.status, 'pending-verification');
+  assert.ok(course.pendingVerification);
+  assert.equal(course.submissionInFlight, false);
 });

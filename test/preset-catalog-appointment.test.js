@@ -240,6 +240,8 @@ test('课程目录：导入防覆盖、跨目录勾选、不完整提示、实�
       await labRow.getByRole('checkbox').check();
       await page.click('#addCheckedCatalogRowsButton');
       assertLab(await page.evaluate(() => window.jnuWorkbench.catalogBasket[1]));
+      assert.equal(await page.locator('#basketIncompleteConfirm').count(), 1, '不完整目录来源应有二次确认入口');
+      await page.check('#basketIncompleteConfirm');
       await page.click('#basketToPresetButton');
       await page.click('#presetSaveButton');
       await page.waitForFunction(() => window.jnuWorkbench.activePresetDraft?.presetId);
@@ -507,6 +509,50 @@ function serviceUrl(service) {
   return `http://127.0.0.1:${service.port}`;
 }
 
+test('不完整目录默认阻止进入任务表/预设；显式确认后带 catalogConfirmed 进入且可应用', async () => {
+  const ui = createWorkbench({ document: {}, window: {}, Rules });
+  const messages = [];
+  ui.toast = (message, isError) => messages.push({ message, isError });
+  const item = {
+    courseNumber: 'C500', courseName: '不完整来源虚构课', credits: 2, teachingClassId: 'TC500',
+    testTeachingClassId: '', teacherName: '虚构教师', teachingPlace: '1-16周 星期一 第1节-第2节',
+    term: 'T-2026', batchCode: 'B-SIM', teachingClassType: 'TJKC', queryType: 'TJKC', submitType: 'TJKC',
+    campus: '2', isMajor: '1', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00',
+    serverTime: '2026-12-24T19:00:00Z', canSelect: true, isConflict: false, timeOk: true,
+    catalogComplete: false, testClasses: [], hasTest: false,
+  };
+  ui.catalogBasket = [{ ...item }];
+  assert.equal(ui.buildBasketTasks('watch', '', 'T-2026'), null, '不完整目录默认不得进入任务表');
+  assert.ok(messages.some(m => /不完整目录/.test(m.message)), '应提示不完整目录需确认');
+
+  ui._basketIncompleteConfirm = true;
+  const tasks = ui.buildBasketTasks('watch', '', 'T-2026');
+  assert.ok(tasks && tasks.length === 1);
+  assert.equal(tasks[0].catalogComplete, false);
+  assert.equal(tasks[0].catalogConfirmed, true);
+
+  const draft = ui.newPresetDraftObject([{ ...item, order: 1, mode: 'watch', catalogConfirmed: true }]);
+  draft.name = '不完整已确认预设';
+  draft.term = 'T-2026';
+  draft.batchCode = 'B-SIM';
+  const payload = ui.buildPresetPayload(draft);
+  assert.equal(payload.targets[0].catalogComplete, false);
+  assert.equal(payload.targets[0].catalogConfirmed, true);
+
+  const unconfirmedDraft = {
+    schemaVersion: 1, kind: 'selection-preset', name: '不完整未确认预设', term: 'T-2026', batchCode: 'B-SIM', startAt: null,
+    targets: [{ ...item, order: 1, mode: 'watch', catalogConfirmed: false }],
+  };
+  ui.collectPresetDraftFromDom = () => unconfirmedDraft;
+  const presetMessages = [];
+  ui.showPresetMsg = (text, isError) => presetMessages.push({ text, isError });
+  ui.state = { activeProfileId: null, completed: [] };
+  await ui.applyPresetToTasks();
+  assert.equal(presetMessages.length, 1);
+  assert.equal(presetMessages[0].isError, true);
+  assert.match(presetMessages[0].text, /不完整目录/);
+});
+
 test('常用选班字段前端闭环：生成任务/预设保留字段与预检标记，缺失值安全，开始时间留空继承 beginTime', () => {
   const ui = createWorkbench({ document: {}, window: {}, Rules });
   ui.toast = () => {};
@@ -622,7 +668,7 @@ test('预设字段经后端规范化保存后可往返（含 ISO/北京时间、
       teachingClassId: 'TC401', testTeachingClassId: '', teachingClassType: 'TJKC', queryType: 'TJKC', submitType: 'TJKC',
       batchCode: 'B-ROUND', term: 'T-ROUND', teachingPlace: '1-16周 星期五 第5节-第6节',
       campus: '2', isMajor: '1', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00',
-      serverTime: '2026-12-24T19:00:00Z', isConflict: true, canSelect: false, catalogComplete: false,
+      serverTime: '2026-12-24T19:00:00Z', isConflict: true, canSelect: false, catalogComplete: false, catalogConfirmed: true,
     };
     const payload = {
       schemaVersion: 1, kind: 'selection-preset', name: '字段往返预设', term: 'T-ROUND', batchCode: 'B-ROUND',
@@ -644,18 +690,29 @@ test('预设字段经后端规范化保存后可往返（含 ISO/北京时间、
     assert.equal(row.isConflict, true);
     assert.equal(row.canSelect, false);
     assert.equal(row.catalogComplete, false);
+    assert.equal(row.catalogConfirmed, true);
     assert.equal(Rules.parseBeijingTime(row.beginTime), Date.parse('2026-12-29T02:00:00.000Z'));
 
     const legacy = JSON.parse(JSON.stringify(payload));
     legacy.name = '旧字段兼容预设';
     delete legacy.campus; delete legacy.isMajor; delete legacy.beginTime; delete legacy.endTime; delete legacy.serverTime;
-    for (const key of ['campus', 'isMajor', 'beginTime', 'endTime', 'serverTime', 'isConflict', 'canSelect', 'catalogComplete']) delete legacy.targets[0][key];
+    for (const key of ['campus', 'isMajor', 'beginTime', 'endTime', 'serverTime', 'isConflict', 'canSelect', 'catalogComplete', 'catalogConfirmed']) delete legacy.targets[0][key];
     const oldSaved = await api(base, '/api/presets/import', 'POST', { profileId, payload: legacy, confirm: true });
     assert.equal(oldSaved.json.preset.targets[0].campus, '');
     assert.equal(oldSaved.json.preset.targets[0].isMajor, '');
     assert.equal(oldSaved.json.preset.targets[0].beginTime, '');
     assert.equal(oldSaved.json.preset.targets[0].endTime, '');
     assert.equal(oldSaved.json.preset.targets[0].serverTime, '');
+    assert.equal(oldSaved.json.preset.targets[0].catalogConfirmed, undefined);
+
+    const added = await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks: [{
+      courseNumber: 'C500', teachingClassId: 'TC500', mode: 'watch',
+      courseName: '不完整来源虚构课', catalogComplete: false, catalogConfirmed: true,
+    }] });
+    const storedTask = added.json.courses.find(c => c.courseNumber === 'C500' && c.teachingClassId === 'TC500');
+    assert.ok(storedTask);
+    assert.equal(storedTask.catalogComplete, false);
+    assert.equal(storedTask.catalogConfirmed, true, '人工确认标记随任务持久化');
   } finally {
     await service.shutdown();
   }

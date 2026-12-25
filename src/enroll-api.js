@@ -19,7 +19,10 @@ async function submitVolunteerInPage(args) {
   if (!token) return { stage: 'prepare', code: 'AUTH', auth: true, message: '尚未取得登录凭据，请完成登录' };
   let cc = {};
   try { cc = JSON.parse(sessionStorage.getItem('currentCampus') || '{}') || {}; } catch (e) { cc = {}; }
-  const campus = sstr(a.campus) || sstr(cc.code) || sstr(info.campus) || '2';
+  const campus = sstr(a.campus).trim() || sstr(cc.code).trim() || sstr(info.campus).trim();
+  if (!campus) {
+    return { stage: 'prepare', code: 'CAMPUS_MISSING', manual: true, message: '缺少校区信息：任务、页面当前校区和学生信息均未提供校区，请重新读取批次上下文并确认校区后再提交' };
+  }
   const data = {
     operationType: '1',
     studentCode: sstr(info.code),

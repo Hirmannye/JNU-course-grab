@@ -252,7 +252,7 @@ function buildTask(body) {
       throw Object.assign(new Error(`${key} 必须是字符串`), { statusCode: 400 });
     }
   }
-  const optionalBooleans = ['confirmed', 'timeUnparseable', 'dryRun', 'hasTest'];
+  const optionalBooleans = ['confirmed', 'timeUnparseable', 'dryRun', 'hasTest', 'catalogComplete', 'catalogConfirmed'];
   for (const key of optionalBooleans) {
     if (body[key] !== undefined && typeof body[key] !== 'boolean') {
       throw Object.assign(new Error(`${key} 必须是布尔值`), { statusCode: 400 });

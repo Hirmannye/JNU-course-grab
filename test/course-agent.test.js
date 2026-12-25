@@ -148,11 +148,12 @@ test('full rush result uses bounded backoff and stops at attempt cap', async () 
   };
   const store = {
     state: { settings: { autoConfirm: true, dryRun: false, maxAttempts: 3, baseBackoffMs: 1000, rushActionGapMs: 0 }, courses: [course], completed: [] },
+    profile: { accountId: 'TEST-ACCOUNT' },
     snapshot: () => ({ settings: {}, courses: [course], completed: [] }),
     save: () => {},
   };
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
-  agent.page = { isClosed: () => false };
+  agent.page = { isClosed: () => false, evaluate: async () => 'TEST-ACCOUNT' };
   agent.selectionGeneration = 1;
   agent.rushWarmups.set(course.id, {
     page: agent.page,
