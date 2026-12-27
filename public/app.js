@@ -2417,9 +2417,12 @@
         const nodes = items.map(p => {
           const row = el('div', { className: 'preset-row' });
           const b = el('button', { type: 'button', className: 'preset-item' + (p.presetId === activeId ? ' active' : ''), attrs: { 'data-preset-item': p.presetId } });
-          const label = el('span', { text: p.name || '未命名预设' });
+          const label = el('span', { className: 'preset-name', text: p.name || '未命名预设' });
           b.appendChild(label);
-          b.appendChild(el('small', { className: 'muted', text: `${(p.targets || []).length} 项` }));
+          const metaParts = [`${(p.targets || []).length} 项`];
+          if (p.term) metaParts.push(p.term);
+          if (p.batchCode) metaParts.push(String(p.batchCode).slice(0, 8) + '…');
+          b.appendChild(el('small', { className: 'muted preset-meta', text: metaParts.join(' · ') }));
           b.addEventListener('click', () => {
             this.activePresetDraft = JSON.parse(JSON.stringify(p));
             this.renderPresetEditor();
@@ -2536,6 +2539,8 @@
           ]),
         ]);
         box.appendChild(grid);
+        const actionBar = el('div', { className: 'preset-action-bar', attrs: { id: 'presetActionBar' } });
+        box.appendChild(actionBar);
         box.appendChild(el('p', { className: 'muted', text: '目标顺序 order 从 1 连续递增。支持拖拽行首把手或点击“上移/下移”调整；应用到任务表后引擎先判断到达执行时间，再按 order 依次处理。' }));
 
         const fromTasksBtn = el('button', { className: 'btn tiny', type: 'button', text: '从当前任务导入目标' });
@@ -2598,7 +2603,8 @@
         });
         const preview = el('button', { id: 'presetTimetableButton', className: 'btn small', type: 'button', text: '查看课表' });
         preview.addEventListener('click', () => this.timetable.open('preset', this.collectPresetDraftFromDom()));
-        box.appendChild(el('div', { className: 'btn-bar' }, [saveBtn, copyBtn, delBtn, expBtn, preview, applyBtn, apptBtn]));
+        delBtn.className = 'btn small danger preset-delete-btn';
+        actionBar.replaceChildren(saveBtn, copyBtn, expBtn, preview, applyBtn, apptBtn, delBtn);
       },
 
       renderPresetTargetsTable() {
