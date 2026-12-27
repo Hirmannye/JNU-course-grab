@@ -137,6 +137,20 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     assert.equal(layout.completedRows, 3, '已完成历史默认在首屏直接展示');
     assert.equal(layout.bgColor, 'rgb(244, 247, 251)', '浅色背景');
 
+    for (const [button, table, other] of [
+      ['#toggleTasksButton', '#taskTableScroll', '#historyTableScroll'],
+      ['#toggleHistoryButton', '#historyTableScroll', '#taskTableScroll'],
+    ]) {
+      const before = await page.locator(other).boundingBox();
+      await page.click(button);
+      assert.equal(await page.getAttribute(button, 'aria-expanded'), 'false');
+      assert.equal(await page.locator(table).isHidden(), true);
+      assert.ok((await page.locator(other).boundingBox()).height > before.height);
+      await page.click(button);
+      assert.equal(await page.getAttribute(button, 'aria-expanded'), 'true');
+      assert.equal(await page.locator(table).isVisible(), true);
+    }
+
     // 默认折叠日志，展开后仍可从面板内收起
     assert.equal(await page.locator('#sideDrawer').evaluate(el => getComputedStyle(el).display), 'none');
     await page.click('#toggleDrawerButton');

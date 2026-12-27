@@ -107,13 +107,8 @@ async function createWindow() {
     event.preventDefault();
     if (/^https?:/i.test(url)) shell.openExternal(url);
   });
-  mainWindow.webContents.on('before-input-event', (event, input) => {
-    if (input.type !== 'keyDown' || input.key !== 'F11') return;
-    event.preventDefault();
-    if (!input.isAutoRepeat) mainWindow.setFullScreen(!mainWindow.isFullScreen());
-  });
   await mainWindow.loadURL(appUrl);
-  mainWindow.setFullScreen(true);
+  mainWindow.maximize();
   mainWindow.show();
 }
 

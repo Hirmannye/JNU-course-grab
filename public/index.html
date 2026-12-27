@@ -53,6 +53,7 @@
           <button type="button" class="btn primary-soft" id="importCourseListButton">导入清单 / 清单预览</button>
           <input type="file" id="courseListFileInput" accept=".json,application/json" class="hidden">
           <button type="button" class="btn primary" id="openCatalogsButton">课程目录与选班</button>
+          <button type="button" class="btn primary-soft" id="academicProgressButton" aria-controls="academicProgressBox" title="先启动任务并登录本科选课系统，点击后打开学业详情并读取学分">学业完成查询</button>
           <button type="button" class="btn primary-soft" id="openPresetsButton">选课预设</button>
           <button type="button" class="btn primary-soft" id="openTimetableButton">我的课表</button>
           <button type="button" class="btn primary-soft" id="openAppointmentButton">预约</button>
@@ -83,10 +84,11 @@
 
     <main class="workbench">
       <div class="task-column">
+        <section class="academic-progress-box" id="academicProgressBox" aria-label="学业完成查询结果" hidden></section>
         <section class="panel task-panel" aria-labelledby="taskPanelTitle">
           <div class="panel-head">
             <div class="panel-title">
-              <h2 id="taskPanelTitle">活动任务</h2>
+              <h2 id="taskPanelTitle"><button type="button" class="link-btn" id="toggleTasksButton" aria-expanded="true" aria-controls="taskTableScroll">活动任务</button></h2>
               <span class="count-badge" id="activeCountBadge">0</span>
               <span class="hint-inline">课程号与班号分列；待核验任务只查结果不重发</span>
             </div>
@@ -95,6 +97,7 @@
           <div class="btn-bar mode-run-bar" role="group" aria-label="分模式运行控制">
             <button type="button" class="btn small primary" id="startWatchButton">开始蹲课</button>
             <button type="button" class="btn small danger" id="stopWatchButton" disabled>停止蹲课</button>
+            <button type="button" class="btn small primary-soft" id="selectedToPresetButton" disabled>勾选任务加入预设</button>
             <button type="button" class="btn small primary" id="startRushButton">开始抢课</button>
             <button type="button" class="btn small danger" id="stopRushButton" disabled>停止抢课</button>
             <span class="hint-inline">蹲课/抢课可同时运行 · 单浏览器 · 单调度器 · 按模式过滤</span>
@@ -121,10 +124,10 @@
           </div>
         </section>
 
-        <section class="panel history-panel" id="historyPanel" aria-labelledby="historyTitle">
+        <section class="panel history-panel" id="historyPanel" aria-labelledby="toggleHistoryButton">
           <div class="panel-head">
             <div class="panel-title">
-              <button type="button" class="link-btn" id="toggleHistoryButton" aria-expanded="true">已完成历史（点击折叠）</button>
+              <button type="button" class="link-btn" id="toggleHistoryButton" aria-expanded="true" aria-controls="historyTableScroll">已完成历史</button>
               <span class="count-badge ok-badge" id="completedCountBadge">0</span>
             </div>
             <div class="panel-head-actions">

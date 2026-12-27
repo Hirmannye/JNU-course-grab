@@ -547,6 +547,54 @@ test('Edge 保存等待检查设置，按批次同步已选课程与学分', asy
   }
 });
 
+test('勾选活动任务可新建或并入预设，核对保存后才落盘', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  const service = await startServer(0);
+  const base = serviceUrl(service);
+  try {
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '勾选任务测试', accountId: '009932' });
+    const profileId = profile.json.activeProfileId;
+    const catalog = makeCatalog('A', 'B-A');
+    const tasks = catalog.rows.map(row => ({ ...row, term: catalog.term, mode: 'watch', dryRun: true, confirmed: true }));
+    tasks[1].testTeachingClassId = 'LAB2';
+    await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks });
+    const presets = async () => (await api(base, '/api/presets')).json.items;
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    await page.goto(base);
+    const checks = page.locator('[data-select-id]');
+    await checks.nth(1).waitFor();
+    assert.equal(await page.isDisabled('#selectedToPresetButton'), true);
+    await checks.first().check();
+    await page.click('#selectedToPresetButton');
+    await page.waitForSelector('.preset-target-row');
+    assert.equal(await page.locator('.preset-target-row').count(), 1);
+    assert.equal((await presets()).length, 0);
+    await page.click('#presetSaveButton');
+    await page.locator('#toast', { hasText: '预设已新建并保存' }).waitFor();
+    const [saved] = await presets();
+    assert.equal(saved.term, catalog.term);
+    assert.equal(saved.targets.length, 1);
+    await page.click('#modalCloseButton');
+    await page.check('#selectAllCheckbox');
+    await page.click('#selectedToPresetButton');
+    await page.selectOption('#basketMergePresetSelect', saved.presetId);
+    await page.click('#basketMergeConfirmButton');
+    assert.equal(await page.locator('.preset-target-row').count(), 2);
+    assert.equal((await presets())[0].targets.length, 1);
+    await page.click('#presetSaveButton');
+    await page.locator('#toast', { hasText: '预设已保存' }).waitFor();
+    const [merged] = await presets();
+    assert.deepEqual(merged.targets.map(t => [t.teachingClassId, t.testTeachingClassId, t.dryRun]), [
+      ['TC-A-1', '', true], ['TC-A-2', 'LAB2', true],
+    ]);
+  } finally {
+    await browser.close();
+    await service.shutdown();
+  }
+});
+
 test('从目标篮并入已有预设保留草稿、模式和确认状态，改名后可重开', async t => {
   const browser = await launchEdge(t);
   if (!browser) return;

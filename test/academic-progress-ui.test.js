@@ -179,6 +179,8 @@ test('学业完成查询 UI①：显式手动查询不自动请求、学校三�
     assert.equal(await page.locator('#academicProgressButton').textContent(), '学业完成查询');
     assert.equal(await page.locator('#academicProgressBox').isHidden(), true, '未点击查询前结果面板隐藏不占高度');
     assert.equal(stub.state.academicCalls.length, 0, '打开弹窗与加载批次不自动调用学业完成查询接口');
+    assert.equal(await page.locator('#modalBody #academicProgressButton').count(), 0);
+    await page.click('#modalCloseButton');
 
     await page.click('#academicProgressButton');
     await page.waitForSelector('#academicProgressBox[data-status="ok"]', { state: 'visible' });
@@ -220,7 +222,7 @@ test('学业完成查询 UI①：显式手动查询不自动请求、学校三�
   }
 });
 
-test('学业完成查询 UI②：{error} 失败、全 null 未知、切档/关窗丢弃迟到响应且不自动补查', async t => {
+test('学业完成查询 UI②：{error} 失败、全 null 未知、切档/收起丢弃迟到响应且不自动补查', async t => {
   const stub = await startStubServer();
   let browser = null;
   try {
@@ -235,8 +237,6 @@ test('学业完成查询 UI②：{error} 失败、全 null 未知、切档/关�
     stub.state.responder = () => ({ status: 409, body: { error: '学业完成查询页未就绪（模拟）' } });
     await page.goto(stub.base, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.activeProfileId);
-    await page.click('#openCatalogsButton');
-    await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
 
     await page.click('#academicProgressButton');
     await page.waitForSelector('#academicProgressBox[data-status="error"]', { state: 'visible' });
@@ -257,19 +257,21 @@ test('学业完成查询 UI②：{error} 失败、全 null 未知、切档/关�
     for (const key of ['required', 'earned', 'current']) assert.equal(await page.locator(`[data-metric="${key}"] .ap-metric-value`).textContent(), '未知');
     assert.match(await page.locator('#academicProgressCategories').textContent(), /未返回分类明细/);
 
-    // 关窗丢弃迟到响应
+    // 收起丢弃迟到响应
     stub.state.responder = () => ({ status: 200, delayMs: 600, body: { ok: true, progress: { requiredCredits: 99, earnedCredits: 1, currentCredits: 1, categories: [{ name: '迟到关窗分类', requiredCredits: 99, earnedCredits: 1, currentCredits: 1 }] } } });
     await page.click('#academicProgressButton');
     await page.waitForTimeout(100);
-    await page.click('#modalCloseButton');
+    await page.click('#academicProgressCloseButton');
     await page.waitForTimeout(800);
-    assert.equal(await page.locator('#modalBackdrop').evaluate(n => n.classList.contains('hidden')), true);
+    assert.equal(await page.locator('#academicProgressBox').isHidden(), true);
+    assert.equal(await page.textContent('#academicProgressBox'), '');
 
     await page.click('#openCatalogsButton');
-    await page.waitForSelector('#academicProgressButton');
+    await page.waitForSelector('#liveCatalogBatchSelect');
     const callsBeforeReopen = stub.state.academicCalls.length;
     await page.waitForTimeout(250);
     assert.equal(stub.state.academicCalls.length, callsBeforeReopen, '重开目录弹窗不自动查学业');
+    await page.click('#modalCloseButton');
 
     stub.state.responder = () => ({ status: 200, delayMs: 700, body: { ok: true, progress: { requiredCredits: 180, earnedCredits: 10, currentCredits: 1, categories: [{ name: '迟到旧档案专属分类Z', requiredCredits: 180, earnedCredits: 10, currentCredits: 1 }] } } });
     await page.click('#academicProgressButton');
@@ -284,9 +286,11 @@ test('学业完成查询 UI②：{error} 失败、全 null 未知、切档/关�
     assert.equal(stateAfter.activeId, newPid);
     assert.equal(stateAfter.modalClosed, true, '切档后旧弹窗关闭且不被旧响应重开');
     assert.equal(stateAfter.leaked, false, '切档后旧档案学业结果不显示');
+    assert.equal(await page.locator('#academicProgressBox').isHidden(), true);
+    assert.equal(await page.textContent('#academicProgressBox'), '');
 
     await page.click('#openCatalogsButton');
-    await page.waitForSelector('#academicProgressButton');
+    await page.waitForSelector('#liveCatalogBatchSelect');
     const callsAfterSwitchOpen = stub.state.academicCalls.length;
     await page.waitForTimeout(300);
     assert.equal(stub.state.academicCalls.length, callsAfterSwitchOpen, '切档后打开弹窗仍不自动查询学业');
@@ -297,7 +301,7 @@ test('学业完成查询 UI②：{error} 失败、全 null 未知、切档/关�
   }
 });
 
-test('学业完成查询 UI③：新增按钮在未查询/已显示面板下不破坏目录弹窗三档视口布局', async t => {
+test('学业完成查询 UI③：三档视口下目录独立、主页查询结果和任务表可见', async t => {
   const stub = await startStubServer();
   let browser = null;
   try {
@@ -310,7 +314,7 @@ test('学业完成查询 UI③：新增按钮在未查询/已显示面板下不�
     await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.activeProfileId);
     await page.click('#openCatalogsButton');
     await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
-    assert.equal(await page.locator('#academicProgressButton').isVisible(), true, '学业完成查询按钮在目录弹窗内可见');
+    assert.equal(await page.locator('#modalBody #academicProgressBox').count(), 0);
 
     for (const [w, h] of [[980, 680], [1280, 860], [2821, 1486]]) {
       await page.setViewportSize({ width: w, height: h });
@@ -326,14 +330,17 @@ test('学业完成查询 UI③：新增按钮在未查询/已显示面板下不�
       assert.ok(sizes.bottom < h && sizes.right < w, `未查询时 ${w}x${h} 底部按钮在视口内：${JSON.stringify(sizes)}`);
     }
     assert.equal(stub.state.academicCalls.length, 0);
+    await page.click('#modalCloseButton');
     await page.click('#academicProgressButton');
     await page.waitForSelector('#academicProgressSummary .ap-metric');
     for (const [width, height] of [[980, 680], [1280, 860], [2821, 1486]]) {
       await page.setViewportSize({ width, height });
       const close = await page.locator('#academicProgressCloseButton').boundingBox();
-      const basket = await page.locator('#basketApplyTasksButton').boundingBox();
       assert.ok(close.y >= 0 && close.x + close.width <= width);
-      assert.ok(basket.y + basket.height <= height, JSON.stringify({ width, height, basket }));
+      for (const id of ['#taskTableScroll', '#historyTableScroll']) {
+        const rect = await page.locator(id).boundingBox();
+        assert.ok(rect.height >= 30 && rect.y + rect.height <= height, JSON.stringify({ width, height, id, rect }));
+      }
     }
   } finally {
     if (browser) await browser.close().catch(() => {});

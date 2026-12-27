@@ -80,8 +80,10 @@ img.brand-mark { display: block; object-fit: contain; background: transparent; p
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 9px; display: flex; flex-direction: column; min-height: 0; overflow: hidden; box-shadow: 0 1px 3px rgba(23, 44, 70, .05); }
 .task-panel { flex: 1.55 1 0; }
 .history-panel { flex: 1 1 0; min-height: 112px; }
-.history-panel.collapsed { flex: 0 0 36px; min-height: 36px; }
-.history-panel.collapsed .table-scroll { display: none; }
+.task-column .panel.collapsed { flex: 0 0 auto; min-height: 0; }
+.panel.collapsed .table-scroll, .panel.collapsed .compact-check, .panel.collapsed .panel-head-actions { display: none; }
+.panel-title .link-btn[aria-expanded="true"]::after { content: '（点击折叠）'; }
+.panel-title .link-btn[aria-expanded="false"]::after { content: '（点击展开）'; }
 .panel-head { flex: 0 0 auto; min-height: 35px; padding: 5px 10px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #f8fbff; }
 .panel-title { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .panel-title h2 { font-size: 13px; margin: 0; font-weight: 700; }
@@ -171,7 +173,7 @@ button.appt-chip { cursor: pointer; font: inherit; }
 .catalog-workspace .filter-inline, .catalog-workspace .btn-bar { margin: 0; }
 .catalog-workspace :is(input:not([type=checkbox]), select) { padding: 6px 8px; max-width: 100%; }
 .catalog-workspace input[type=checkbox] { width: 16px; height: 16px; vertical-align: middle; cursor: pointer; }
-#liveCatalogBar { row-gap: 4px; }
+#liveCatalogBar { grid-area: live; min-width: 0; row-gap: 4px; }
 #liveCatalogNotice { flex: 2 1 280px; min-width: 0; }
 #liveCatalogBatchSelect { max-width: 32vw; }
 .live-campus-info { max-width: 30vw; overflow-wrap: anywhere; }
@@ -419,7 +421,6 @@ button.appt-chip { cursor: pointer; font: inherit; }
 .preset-action-bar .preset-delete-btn { margin-left: auto; }
 
 /* 目录批次/读取的常驻行内提示：具体错误来源 + 操作说明，与 liveBar 同处 live 网格区，不新增网格轨 */
-#liveCatalogTop { grid-area: live; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .catalog-inline-notice { margin: 0; padding: 4px 10px; border-radius: 7px; border: 1px solid #bfdbfe; background: #eff6ff; color: #1e40af; font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; max-height: 4.6em; overflow: auto; }
 .catalog-inline-notice:empty { display: none; }
 .catalog-inline-notice strong { display: inline; margin-right: 6px; font-weight: 700; }
@@ -428,24 +429,23 @@ button.appt-chip { cursor: pointer; font: inherit; }
 .catalog-inline-notice.is-error { border-color: #fca5a5; background: #fef2f2; color: #b91c1c; }
 .toast.error { background: #fef2f2; color: #b91c1c; border-color: #fca5a5; border-left-color: #dc2626; font-weight: 600; }
 
-/* 目录弹窗内学业完成查询面板（默认 hidden 不占布局，点击后才显示；放 liveTop 内不新增网格轨） */
-.catalog-workspace .academic-progress-box[hidden] { display: none; }
-.catalog-workspace .academic-progress-box { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; padding: 7px 10px; background: #ffffff; border: 1px solid #dbe4f0; border-radius: 8px; font-size: 12px; color: #0f172a; }
-.catalog-workspace .ap-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.catalog-workspace .ap-head strong { font-size: 12px; color: #1e3a8a; }
-.catalog-workspace .ap-status { font-size: 12px; color: #475569; }
-.catalog-workspace .ap-status.red { color: #dc2626; font-weight: 600; }
-.catalog-workspace .ap-close { margin-left: auto; }
-.catalog-workspace .ap-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.catalog-workspace .ap-metric { background: #f8fbff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 4px 8px; display: flex; flex-direction: column; }
-.catalog-workspace .ap-metric-label { font-size: 11px; color: #475569; }
-.catalog-workspace .ap-metric-value { font-size: 15px; font-weight: 700; color: #1e40af; }
-.catalog-workspace .ap-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-.catalog-workspace .ap-table th, .catalog-workspace .ap-table td { border-bottom: 1px solid #e2e8f0; padding: 4px 6px; text-align: right; }
-.catalog-workspace .ap-table th:first-child, .catalog-workspace .ap-table td:first-child { text-align: left; }
-.catalog-workspace .ap-table th { background: #f1f5f9; color: #334155; font-weight: 600; }
-.catalog-workspace .ap-error-text { margin: 0; color: #b91c1c; font-size: 12px; }
-.catalog-workspace .ap-empty { margin: 0; font-size: 12px; color: #64748b; }
+.academic-progress-box[hidden] { display: none; }
+.academic-progress-box { display: flex; flex-direction: column; gap: 6px; max-height: min(220px, 25vh); overflow: auto; padding: 7px 10px; background: #ffffff; border: 1px solid #dbe4f0; border-radius: 8px; font-size: 12px; color: #0f172a; }
+.academic-progress-box .ap-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.academic-progress-box .ap-head strong { font-size: 12px; color: #1e3a8a; }
+.academic-progress-box .ap-status { font-size: 12px; color: #475569; }
+.academic-progress-box .ap-status.red { color: #dc2626; font-weight: 600; }
+.academic-progress-box .ap-close { margin-left: auto; }
+.academic-progress-box .ap-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.academic-progress-box .ap-metric { background: #f8fbff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 4px 8px; display: flex; flex-direction: column; }
+.academic-progress-box .ap-metric-label { font-size: 11px; color: #475569; }
+.academic-progress-box .ap-metric-value { font-size: 15px; font-weight: 700; color: #1e40af; }
+.academic-progress-box .ap-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.academic-progress-box .ap-table th, .academic-progress-box .ap-table td { border-bottom: 1px solid #e2e8f0; padding: 4px 6px; text-align: right; }
+.academic-progress-box .ap-table th:first-child, .academic-progress-box .ap-table td:first-child { text-align: left; }
+.academic-progress-box .ap-table th { background: #f1f5f9; color: #334155; font-weight: 600; }
+.academic-progress-box .ap-error-text { margin: 0; color: #b91c1c; font-size: 12px; }
+.academic-progress-box .ap-empty { margin: 0; font-size: 12px; color: #64748b; }
 .mode-toggle { min-width: 92px; border-radius: 999px; border: 1px solid var(--line); background: #fff; cursor: pointer; font-weight: 700; }
 .mode-toggle.snip { color: #1d48b8; border-color: #b9c8e8; background: var(--blue-bg, #eef3ff); }
 .mode-toggle.garb { color: #a15c07; border-color: #f0cf95; background: #fff6e6; }
