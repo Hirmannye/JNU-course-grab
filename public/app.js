@@ -507,6 +507,15 @@
         $('settingsButton').addEventListener('click', () => this.openSettingsModal());
         $('quickAddButton').addEventListener('click', () => this.openQuickAddModal());
         $('modalCloseButton').addEventListener('click', () => this.closeModal());
+        const wideCatalog = win.matchMedia('(min-width: 1450px)');
+        const position = doc.querySelector('.catalog-position');
+        const updatePosition = () => {
+          const value = wideCatalog.matches ? 'left' : 'top';
+          position.querySelector('input[value="' + value + '"]').checked = true;
+        };
+        updatePosition();
+        wideCatalog.addEventListener('change', updatePosition);
+        position.addEventListener('change', () => wideCatalog.removeEventListener('change', updatePosition), { once: true });
         $('catalogMaximize').addEventListener('click', ev => {
           const workspace = $('modalBody').querySelector('.catalog-workspace');
           ev.currentTarget.textContent = workspace.classList.toggle('maximized') ? '还原' : '最大化';
@@ -1491,7 +1500,7 @@
 
       // ---------- 课程目录快照浏览、跨目录勾选与目标篮 ----------
       openCatalogBrowserModal(plannedOnly = false) {
-        const sources = el('details', { className: 'catalog-sources' }, [el('summary', { text: '目录快照' })]);
+        const sources = el('details', { className: 'catalog-sources' }, [el('summary', { text: '批次清单', title: '展开或收起目录快照' })]);
         sources.open = true;
         const sourceToolbar = el('div', { className: 'btn-bar' });
         const importBtn = el('button', { className: 'btn small primary-soft', type: 'button', text: '导入快照' });
@@ -1595,7 +1604,7 @@
         const selectAll = el('input', { id: 'catalogCheckAll', type: 'checkbox', disabled: true, title: '全选当前筛选结果（含其他页）', attrs: { 'aria-label': '全选当前筛选结果' } });
         const thead = el('thead', {}, [el('tr', {}, [
           el('th', { className: 'col-check' }, [selectAll]),
-          el('th', { text: '课程号' }), el('th', { text: '班号' }), el('th', { text: '课程 / 教师' }), el('th', { text: '学分' }),
+          el('th', { text: '课程号 / 班号' }), el('th', { text: '课程 / 教师' }), el('th', { text: '学分' }),
           el('th', { text: '时间地点' }), el('th', { text: '人数/容量' }), el('th', { text: '批次/类别' }), el('th', { text: '状态' }),
         ])]);
         table.appendChild(thead);
@@ -1614,7 +1623,7 @@
         liveBar.appendChild(liveNotice);
         const liveTop = el('div', { id: 'liveCatalogTop' }, [liveBar, academicBox]);
         const workspace = el('div', { className: 'catalog-workspace' }, [
-          liveTop, sources, results, el('div', { id: 'catalogBasketBox' }),
+          liveTop, sources, results, el('aside', { id: 'catalogBasketBox', attrs: { 'aria-label': '目标篮' } }),
         ]);
         this.openModal('课程目录与选班', [workspace]);
         $('catalogMaximize').textContent = '最大化';
@@ -2289,8 +2298,9 @@
           });
           cbTd.appendChild(cb);
           tr.appendChild(cbTd);
-          tr.appendChild(el('td', { className: 'mono', text: cand.courseNumber }));
-          tr.appendChild(el('td', { className: 'mono', text: cand.id }));
+          tr.appendChild(el('td', { className: 'mono' }, [
+            el('div', { text: cand.courseNumber }), el('div', { className: 'muted', text: cand.id }),
+          ]));
           tr.appendChild(el('td', { text: `${cand.courseName}${cand.teacherName ? ' · ' + cand.teacherName : ''}` }));
           tr.appendChild(el('td', { text: cand.credit === '' ? '—' : String(cand.credit) }));
           const timeTd = el('td');
@@ -2373,7 +2383,7 @@
         showPage(0);
         if (!rowsToRender.length) {
           const tr = el('tr', {}, [el('td', { className: 'muted', text: '没有匹配的目录行（可调整上方来源勾选或筛选条件）。' })]);
-          tr.firstChild.setAttribute('colspan', '9');
+          tr.firstChild.setAttribute('colspan', '8');
           tbody.appendChild(tr);
         }
       },
@@ -2499,6 +2509,7 @@
       renderCatalogBasket() {
         const box = $('catalogBasketBox');
         if (!box) return;
+        const scrollTop = box.querySelector('.basket-rows')?.scrollTop || 0;
         if (!this._basketStartDefault) this._basketStartDefault = defaultStartTime();
         const selectedCourses = this.getSelectedCoursesFor(this.catalogBasket);
         const incomplete = this.catalogBasket.some(t => t.catalogComplete === false);
@@ -2521,7 +2532,12 @@
           sortable(row, idx);
           row.appendChild(el('span', { className: 'drag-handle', text: '⋮⋮', title: '按住拖拽调整顺序' }));
           row.appendChild(el('span', { className: 'order-badge', text: idx + 1 }));
-          row.appendChild(el('span', { className: 'basket-main', title: t.batchCode, text: `${t.courseName || ''}（${t.courseNumber}）${t.teacherName || ''}｜班号 ${t.teachingClassId}${t.testTeachingClassId ? '｜实验 ' + t.testTeachingClassId : ''}｜${batchLabel(t.batchName, t.batchCode)} · ${t.teachingClassType}` }));
+          row.appendChild(el('strong', { className: 'basket-main', text: t.courseName || t.courseNumber }));
+          if (t.teacherName) row.appendChild(el('span', { className: 'muted', text: t.teacherName }));
+          const ids = '课号 ' + t.courseNumber + ' · 班号 ' + t.teachingClassId;
+          row.appendChild(el('div', { className: 'basket-ids', text: ids + (t.testTeachingClassId ? ' · 实验 ' + t.testTeachingClassId : '') }));
+          const batch = batchLabel(t.batchName, t.batchCode) + ' · ' + t.teachingClassType;
+          row.appendChild(el('span', { className: 'cell-sub', title: batch + ' · ' + t.batchCode, text: batch }));
           const up = el('button', { className: 'btn tiny', type: 'button', text: '上移', disabled: idx === 0 });
           up.addEventListener('click', () => { [this.catalogBasket[idx - 1], this.catalogBasket[idx]] = [this.catalogBasket[idx], this.catalogBasket[idx - 1]]; this.renderCatalogBasket(); });
           const down = el('button', { className: 'btn tiny', type: 'button', text: '下移', disabled: idx === this.catalogBasket.length - 1 });
@@ -2598,7 +2614,7 @@
         preview.addEventListener('click', () => this.timetable.open('basket'));
         clearBtn.addEventListener('click', () => { this.catalogBasket = []; this._basketNotes = []; this._basketIncompleteConfirm = false; this.renderCatalogBasket(); });
 
-        const list = el('div', { className: 'basket-rows' });
+        const list = el('div', { className: 'basket-rows', attrs: { tabindex: '0', 'aria-label': '目标课程列表' } });
         const warnParts = [];
         if (this._basketNotes?.length) warnParts.push('已跳过未确认项：' + this._basketNotes.join('；'));
         if (incomplete) warnParts.push('目标篮含不完整目录来源（截断/缺页/重复页）：默认阻止加入任务表或生成预设；请核对原因后勾选下方确认继续（会持久化人工确认标记）。');
@@ -2614,14 +2630,26 @@
         if (!pf.ok) {
           const messages = pf.blockers.slice(0, 5).map(b => b.message);
           if (pf.blockers.length > 5) messages.push('仅显示前 5 项，调整后自动复核');
-          list.append(el('div', { className: 'banner-note bad', text: messages.join(' ｜ ') }));
+          list.append(el('details', { className: 'banner-note bad' }, [
+            el('summary', { text: '预检未通过 · 查看原因' }),
+            ...messages.map(text => el('div', { text })),
+          ]));
         }
         list.append(...items);
+        if (!list.childElementCount) list.append(el('p', { className: 'muted', text: '勾选教学班后，点击「加入目标篮」' }));
         box.replaceChildren(
-          el('strong', { text: `目标篮（${this.catalogBasket.length} 个）` }),
-          el('div', { className: 'filter-inline' }, [el('span', { text: '默认模式' }), modeSel, el('span', { text: '开抢北京时间' }), startInput, termInput]),
-          el('div', { className: 'btn-bar' }, [toTaskBtn, toPresetBtn, mergeBtn, preview, clearBtn]), list,
+          el('div', { className: 'basket-heading' }, [
+            el('strong', { text: `目标篮（${this.catalogBasket.length} 个）` }), preview, clearBtn,
+          ]),
+          list,
+          el('div', { className: 'basket-settings' }, [
+            el('label', { text: '默认模式', attrs: { for: modeSel.id } }), modeSel,
+            el('label', { text: '开抢北京时间', attrs: { for: startInput.id } }), startInput,
+            el('label', { text: '学期', attrs: { for: termInput.id } }), termInput,
+          ]),
+          el('div', { className: 'btn-bar' }, [toPresetBtn, mergeBtn, toTaskBtn]),
         );
+        list.scrollTop = scrollTop;
       },
 
       buildBasketTasks(mode, startInputValue, termValue, options = {}) {

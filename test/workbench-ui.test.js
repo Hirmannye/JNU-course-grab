@@ -160,10 +160,17 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
         return {
           width: rect('.modal-box').width, tableHeight: rect('.catalog-table-wrap').height,
           bottom: rect('#basketApplyTasksButton').bottom, right: rect('#addCheckedCatalogRowsButton').right,
+          basketLeft: rect('#catalogBasketBox').left, tableRight: rect('.catalog-table-wrap').right,
+          basketOverflow: document.querySelector('#catalogBasketBox').scrollWidth - rect('#catalogBasketBox').width,
         };
       });
       assert.ok(sizes.width > width * 0.9 && sizes.tableHeight > height * 0.3, JSON.stringify(sizes));
       assert.ok(sizes.bottom < height && sizes.right < width, JSON.stringify(sizes));
+      assert.ok(sizes.basketLeft >= sizes.tableRight && sizes.basketOverflow <= 1, JSON.stringify(sizes));
+    }
+    for (const position of ['上方', '左侧']) {
+      await page.getByLabel(position, { exact: true }).check();
+      assert.ok(await page.locator('.catalog-table-wrap').evaluate(el => el.scrollWidth <= el.clientWidth));
     }
     await page.selectOption('#catalogRowsBody .test-select', 'SIM-EX-A2');
     await page.check('[data-cat-row*="|SIM-A-201|"]');
@@ -197,6 +204,15 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     const tableWidth = (await page.locator('.catalog-table-wrap').boundingBox()).width;
     await page.click('.catalog-sources > summary');
     assert.ok((await page.locator('.catalog-table-wrap').boundingBox()).width > tableWidth + 200);
+    await page.getByLabel('上方', { exact: true }).check();
+    const collapsed = await page.locator('.catalog-table-wrap').boundingBox();
+    await page.click('.catalog-sources > summary');
+    const expanded = await page.locator('.catalog-table-wrap').boundingBox();
+    assert.ok(expanded.y > collapsed.y && expanded.width === collapsed.width);
+    assert.equal(await basketRows.count(), 2);
+    await page.click('.catalog-sources > summary');
+    await page.getByLabel('左侧', { exact: true }).check();
+    assert.equal(await page.locator('.catalog-sources').evaluate(el => el.open), false);
     await page.click('#catalogMaximize');
     await page.check('#catalogCheckAll');
     assert.match(await page.textContent('#catalogRowCount'), /已勾选 1089/);
@@ -210,6 +226,7 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     await page.click('.catalog-sources > summary');
     for (const [width, height, minRows] of [[2821, 1486, 20], [1280, 860, 6], [980, 680, 3]]) {
       await page.setViewportSize({ width, height });
+      await page.getByLabel(width >= 1450 ? '左侧' : '上方', { exact: true }).check();
       const metrics = await page.evaluate(() => {
         const rect = selector => document.querySelector(selector).getBoundingClientRect();
         const table = rect('.catalog-table-wrap');
@@ -226,6 +243,10 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     await page.check('#catalogCheckAll');
     await page.click('#addCheckedCatalogRowsButton');
     assert.equal(await basketRows.count(), 1091);
+    const list = page.locator('#catalogBasketBox .basket-rows');
+    assert.ok(await list.evaluate(el => el.scrollHeight > el.clientHeight && el.clientHeight > 100));
+    await basketRows.nth(10).getByText('上移').click();
+    assert.ok(await list.evaluate(el => el.scrollTop > 0));
     assert.match(await page.textContent('#catalogBasketBox .banner-note.bad'), /仅显示前 5 项/);
     assert.equal(await page.evaluate(() => window.jnuWorkbench.buildBasketTasks('watch', '', '')), null);
     await page.click('#modalCloseButton');
