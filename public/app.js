@@ -2323,6 +2323,26 @@
             stTd.appendChild(sel);
           }
           tr.appendChild(stTd);
+          // 整行可点：点课程任意位置（或课程号/名称区域）就切换勾选，不必只点左侧小方框。
+          // 实验班下拉、按钮、链接等交互元素仍走自己的点击，不抢。
+          const toggleRow = (event) => {
+            if (cb.disabled) return;
+            const target = event.target;
+            if (target && target.closest && target.closest('input, select, button, a, textarea, label')) return;
+            cb.checked = !cb.checked;
+            if (cb.checked) this.catalogCheckedKeys.add(key); else this.catalogCheckedKeys.delete(key);
+            tr.classList.toggle('row-selected', cb.checked);
+            this.updateCatalogSelection(rowsToRender);
+          };
+          tr.addEventListener('click', toggleRow);
+          tr.classList.add('catalog-row-clickable');
+          tr.tabIndex = 0;
+          tr.addEventListener('keydown', (event) => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            if (event.target !== tr) return;
+            event.preventDefault();
+            toggleRow({ target: tr });
+          });
           return tr;
         };
         const pager = $('catalogPager');

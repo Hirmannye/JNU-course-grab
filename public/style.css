@@ -401,3 +401,7 @@ button.appt-chip { cursor: pointer; font: inherit; }
 .mode-toggle.snip { color: #1d48b8; border-color: #b9c8e8; background: var(--blue-bg, #eef3ff); }
 .mode-toggle.garb { color: #a15c07; border-color: #f0cf95; background: #fff6e6; }
 .mode-toggle:focus-visible { outline: 3px solid #b7cfff; outline-offset: 2px; }
+.catalog-row-clickable { cursor: pointer; }
+.catalog-row-clickable:hover { background: #f6f9ff; }
+.catalog-row-clickable:focus-visible { outline: 2px solid #9dbcff; outline-offset: -2px; }
+.catalog-row-clickable.row-selected { background: var(--blue-bg); }
