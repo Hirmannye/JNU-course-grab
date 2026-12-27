@@ -28,6 +28,15 @@ function jsonResponse(payload, status = 200) {
   return { type: 'basic', status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(payload) };
 }
 
+test('队列查询 HTTP 429 保留 Retry-After，网关错误不能解析为业务拒绝', async () => {
+  installPage(async () => new Response('', { status: 429, headers: { 'Retry-After': '45' } }));
+  const limited = await EnrollApi.readStudentStatusInPage({});
+  assert.equal(limited.code, '429');
+  assert.equal(limited.retryAfterMs, 45000);
+  installPage(async () => jsonResponse({ code: '-1' }, 503));
+  assert.equal((await EnrollApi.readStudentStatusInPage({})).code, 'NETWORK');
+});
+
 test('submitVolunteerInPage posts official addParam including type, test class and optional needBook', async () => {
   const calls = [];
   installPage(async (url, init) => { calls.push({ url, init }); return jsonResponse({ code: '1', msg: '选课成功' }); });

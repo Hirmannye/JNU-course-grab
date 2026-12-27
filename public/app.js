@@ -3535,7 +3535,25 @@
         body.push(el('div', { className: 'form-grid' }, [
           el('div', { className: 'form-field full' }, [el('label', { text: '预约日期与北京时间' }), dtInput]),
         ]));
-        body.push(el('p', { className: 'muted', text: '本次预约将绑定 ' + currentCount + ' 个任务。改约保留原预约范围。' }));
+        let scopeText;
+        if (pending) {
+          scopeText = `改约保留原预约范围：仍绑定原预约的 ${currentCount} 个任务。`;
+        } else if (options.presetDraft) {
+          scopeText = `按预设范围绑定 ${currentCount} 个匹配任务，不受主页勾选影响。`;
+        } else if (this.selectedIds.size) {
+          scopeText = `本次预约将绑定主页勾选的 ${currentCount} 个任务。`;
+        } else {
+          scopeText = `未勾选任何任务：本次预约将绑定全部 ${currentCount} 个活动任务，含抢课与蹲课。`;
+        }
+        if (!pending && a?.status === 'scheduled') scopeText += '保存后将替换当前预约。';
+        body.push(el('p', { className: this.selectedIds.size || pending || options.presetDraft ? 'muted' : 'red', text: scopeText, attrs: { id: 'apptScopeText' } }));
+        if (cur.settings?.dryRun !== false) {
+          body.push(el('div', { className: 'banner-note warn', text: '默认演练已开启，到点仅演练，0 次选课提交。正式抢课请先关闭演练并确认，再设置预约。', attrs: { id: 'apptDryRunNotice' } }));
+        }
+        if (cur.settings?.autoConfirm === false) {
+          body.push(el('div', { className: 'banner-note warn', text: '自动确认已关闭，抢课直选将转人工处理。请先在参数设置中开启自动确认，再预约。', attrs: { id: 'apptAutoConfirmNotice' } }));
+        }
+        body.push(el('p', { className: 'muted', text: '请提前点「登入」登录当前档案的账号，确保工作台保持运行、引擎空闲。晚于预约时间的任务按各自任务开抢时间执行。', attrs: { id: 'apptPreconditionsNotice' } }));
         if (!currentCount) body.push(el('p', { className: 'red', text: '没有匹配的任务，请先添加任务或将预设应用到任务表。' }));
         if (running) body.push(el('p', { className: 'red', text: '请先停止运行中的任务再设置预约。' }));
 

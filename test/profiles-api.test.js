@@ -164,6 +164,7 @@ test('state keeps legacy data, exposes profile fields, dryRun default and enrich
   });
   assert.equal(clearedDeadline.body.settings.batchDeadlineAt, null);
   for (const bad of [
+    { autoConfirm: 'false' },
     { dryRun: 'yes' }, { maxAttempts: 0 }, { baseBackoffMs: -1 }, { batchDeadlineAt: 'not-a-date' },
     { rushActionGapMs: -1 }, { rushActionGapMs: '' }, { rushActionGapMs: false },
   ]) {
@@ -893,6 +894,26 @@ async function setupClockAppointmentHarness(t, label) {
 
   return { appointmentTestHooks, profileId, subsetIds, allIds: added.body.courses.map(c => c.id), t0, clock, startCalls };
 }
+
+test('预约不接受全部暂停的范围，自动确认设置变化时要求重新确认', async t => {
+  const { profileId, subsetIds, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '预约执行条件');
+  const scheduledAt = new Date(t0 + 60000).toISOString();
+  const schedule = () => request('/api/appointment', {
+    method: 'POST', body: { profileId, confirm: true, taskIds: subsetIds, scheduledAt },
+  });
+  const change = action => request('/api/courses/batch-status', { method: 'POST', body: { ids: subsetIds, action } });
+  assert.equal((await change('pause')).status, 200);
+  assert.equal((await schedule()).status, 409);
+  assert.equal((await change('resume')).status, 200);
+  assert.equal((await schedule()).status, 200);
+  const changed = await request('/api/settings', {
+    method: 'PATCH', body: { watchMinSeconds: 20, watchMaxSeconds: 30, autoConfirm: false },
+  });
+  assert.equal(changed.status, 200);
+  await clock.fireNextAt(t0 + 60000);
+  assert.equal(startCalls.length, 0);
+  assert.equal(service.store.state.appointment.status, 'expired-pending-confirm');
+});
 
 test('appointment scheduler segments long waits, never fires early on clock rollback and fires once within late tolerance', async t => {
   const { appointmentTestHooks, profileId, subsetIds, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '预约分段回拨');

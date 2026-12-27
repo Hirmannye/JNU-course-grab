@@ -2,7 +2,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
 const { Store, parseRushActionGap } = require('./store');
-const { storedTaskMode } = require('../public/lib/course-rules');
+const { storedTaskMode, TERMINAL_TASK_STATUSES } = require('../public/lib/course-rules');
 const { CourseAgent } = require('./course-agent');
 const profileModel = require('./profile');
 const { createLibrary, instant, requireValue } = require('./plan-library');
@@ -500,6 +500,9 @@ app.patch('/api/settings', (request, response) => {
   const previousSettings = store.state.settings;
   const body = request.body && typeof request.body === 'object' ? request.body : {};
   const requestedDryRun = body.dryRun === undefined ? previousSettings.dryRun !== false : body.dryRun;
+  if (body.autoConfirm !== undefined && typeof body.autoConfirm !== 'boolean') {
+    return response.status(400).json({ error: 'autoConfirm 必须是布尔值' });
+  }
   if (typeof requestedDryRun !== 'boolean') {
     return response.status(400).json({ error: 'dryRun 必须是布尔值' });
   }
@@ -511,7 +514,7 @@ app.patch('/api/settings', (request, response) => {
     portal,
     watchMinSeconds,
     watchMaxSeconds,
-    autoConfirm: body.autoConfirm !== false,
+    autoConfirm: body.autoConfirm ?? previousSettings.autoConfirm,
     autoPickExperiment: body.autoPickExperiment === true,
     dryRun: requestedDryRun,
   };
@@ -874,6 +877,19 @@ function appointmentSnapshot(taskIds) {
   return crypto.createHash('sha256').update(JSON.stringify({ tasks, dryRun: store.state.settings.dryRun, portal: store.state.settings.portal })).digest('hex');
 }
 
+function hasRunnableTarget(taskIds) {
+  return store.state.courses.some(task => taskIds.includes(task.id) && !TERMINAL_TASK_STATUSES.has(task.status));
+}
+
+function appointmentMatches(appointment) {
+  const ids = appointment.taskIds;
+  if (!Array.isArray(ids) || new Set(ids).size !== ids.length) return false;
+  const current = new Set(store.state.courses.map(task => task.id));
+  return ids.every(id => current.has(id)) && hasRunnableTarget(ids) &&
+    (appointment.autoConfirm === undefined || appointment.autoConfirm === store.state.settings.autoConfirm) &&
+    appointment.snapshot === appointmentSnapshot(ids);
+}
+
 async function fireAppointment(appointment) {
   if (appointment.profileId !== store.activeProfileId) {
     throw Object.assign(new Error('预约所属档案已切换，未执行'), { statusCode: 409 });
@@ -920,12 +936,10 @@ function armAppointment(appointment) {
       }
       return;
     }
-    const currentIds = store.state.courses.map(task => task.id);
-    const validScope = Array.isArray(appointment.taskIds) && appointment.taskIds.length > 0 && appointment.taskIds.every(id => currentIds.includes(id));
-    const changed = !validScope || appointment.snapshot !== appointmentSnapshot(appointment.taskIds);
+    const changed = !appointmentMatches(appointment);
     try {
       if (changed || agent.schedulerBusy) {
-        saveAppointment({ ...appointment, status: 'expired-pending-confirm', note: '预约到点时任务范围、演练/门户设置已变化或引擎正忙，未自动运行（不自动补跑），请本人确认后重约' });
+        saveAppointment({ ...appointment, status: 'expired-pending-confirm', note: '预约到点时任务不可执行、任务或执行设置已变化或引擎正忙，未自动运行（不自动补跑），请本人确认后重约' });
         return;
       }
       await fireAppointment(appointment);
@@ -968,7 +982,7 @@ async function createAppointment(req, res, isReconfirm = false) {
   }
   requireValue(store.state.courses.length > 0, '请先添加任务');
   requireValue(!agent.schedulerBusy, '请先停止运行中的任务', 409);
-  const { dryRun, portal } = store.state.settings;
+  const { dryRun, portal, autoConfirm } = store.state.settings;
   let taskIds = store.state.courses.map(task => task.id);
   const requestedTaskIds = isReconfirm ? previous.taskIds : req.body.taskIds;
   if (requestedTaskIds !== undefined) {
@@ -978,15 +992,15 @@ async function createAppointment(req, res, isReconfirm = false) {
     requireValue(requestedTaskIds.every(id => found.has(id)), '预约目标已变化，请重新应用预设', 409);
     taskIds = requestedTaskIds.slice();
   }
-  const snapshot = appointmentSnapshot(taskIds);
+  requireValue(hasRunnableTarget(taskIds), '预约范围内没有可执行的任务，请先恢复任务或重新选择', 409);
   if (isReconfirm && req.body.runNow === true) {
-    requireValue(previous.snapshot === snapshot, '任务或执行设置已变化，请核对后重新预约', 409);
+    requireValue(appointmentMatches(previous), '任务或执行设置已变化，请核对后重新预约', 409);
     await fireAppointment(previous);
     return sendState(res);
   }
   const scheduledAt = instant(req.body.scheduledAt || req.body.startAt);
   requireValue(Date.parse(scheduledAt) > appointmentClock.now(), '请指定未来的预约时间');
-  const appointment = { id: crypto.randomUUID(), profileId, scheduledAt, startAt: scheduledAt, status: 'scheduled', taskIds, dryRun, portal, snapshot };
+  const appointment = { id: crypto.randomUUID(), profileId, scheduledAt, startAt: scheduledAt, status: 'scheduled', taskIds, dryRun, portal, autoConfirm, snapshot: appointmentSnapshot(taskIds) };
   saveAppointment(appointment);
   armAppointment(appointment);
   sendState(res);

@@ -914,6 +914,7 @@
   return {
     CANDIDATE_STATUS,
     DEFAULT_RUSH_ACTION_GAP_MS: 300,
+    TERMINAL_TASK_STATUSES: new Set(['paused', 'manual', 'permanent-failed', 'max-attempts', 'deadline']),
     storedTaskMode,
     taskModeName,
     UUID_RE,

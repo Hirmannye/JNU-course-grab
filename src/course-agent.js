@@ -8,7 +8,7 @@ const CatalogReader = require('./catalog-reader');
 const { readAcademicProgress, academicPages } = require('./academic-progress');
 const EnrollApi = require('./enroll-api');
 
-const TERMINAL_TASK_STATUSES = new Set(['paused', 'manual', 'permanent-failed', 'max-attempts', 'deadline']);
+const { TERMINAL_TASK_STATUSES } = CourseRules;
 const DEFAULT_MAX_ATTEMPTS = 8;
 const SUBMIT_TYPE_ROTATION = ['QXKC', 'XGXK', 'FANKC', 'TJKC'];
 
@@ -119,6 +119,11 @@ function needsFinalRushPreheat(course, warmup, now, page, generation) {
   const untilStart = new Date(course.startAt).getTime() - now;
   if (untilStart <= 0 || untilStart > RUSH_WARMUP_LEAD_MS) return false;
   return !warmup || warmup.page !== page || warmup.generation !== generation || warmup.phase !== 'final';
+}
+
+function retryDelayMs(reply) {
+  const seconds = String(reply?.message || '').match(/(\d+(?:\.\d+)?)\s*秒/);
+  return Math.max(Number(reply?.retryAfterMs) || 0, seconds ? Number(seconds[1]) * 1000 : 0);
 }
 
 function taskOrderValue(course) {
@@ -805,10 +810,14 @@ class CourseAgent {
     const cn = String(course.courseNumber || '').trim();
     if (!cn) return null;
     const bc = String(course.batchCode || '');
-    return (this.store.state.courses || []).find(other =>
-      other.id !== course.id && String(other.courseNumber || '').trim() === cn &&
-      String(other.batchCode || '') === bc && (other.submissionInFlight || other.pendingVerification ||
-        other.verifyBeforeRetry || !TERMINAL_TASK_STATUSES.has(other.status))) || null;
+    const created = Date.parse(course.createdAt) || 0;
+    return this.store.state.courses.find(other => {
+      if (other.id === course.id || String(other.courseNumber || '').trim() !== cn || String(other.batchCode || '') !== bc) return false;
+      if (other.submissionInFlight || other.pendingVerification || other.verifyBeforeRetry || other.status === 'pending-verification') return true;
+      if (TERMINAL_TASK_STATUSES.has(other.status)) return false;
+      const otherCreated = Date.parse(other.createdAt) || 0;
+      return otherCreated < created || (otherCreated === created && String(other.id) < String(course.id));
+    });
   }
 
   findExactResultRow(course, rows) {
@@ -827,7 +836,7 @@ class CourseAgent {
     }
     const prefix = '/xsxkapp/sys/xsxkapp';
     try {
-      return await this.page.evaluate(async ({ pathPrefix, batchCode }) => {
+      const result = await this.page.evaluate(async ({ pathPrefix, batchCode }) => {
         const s = v => v === null || v === undefined ? '' : String(v);
         let info = null;
         try { info = JSON.parse(sessionStorage.getItem('studentInfo') || 'null'); } catch (_) { info = null; }
@@ -857,6 +866,12 @@ class CourseAgent {
             if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302 || res.status === 401) {
               if (page === 0) return firstFailure({ auth: true, code: '302', message: '登录状态失效' });
               return { ok: false, rows, complete: false, auth: true, code: '302', pages, incompleteReasons: ['第 ' + (page + 1) + ' 页查询登录失效'] };
+            }
+            if (res.status === 429) {
+              const delay = res.headers?.get('Retry-After');
+              const retryAfterMs = Number(delay) * 1000 || Date.parse(delay) - Date.now();
+              return { ok: false, rows, complete: false, pages, code: '429', message: '结果查询限流',
+                retryAfterMs: retryAfterMs > 0 ? retryAfterMs : 0 };
             }
             if (!res.ok) {
               const message = '结果查询 HTTP ' + res.status;
@@ -944,6 +959,11 @@ class CourseAgent {
           ...(complete ? {} : { incompleteReasons }),
         };
       }, { pathPrefix: prefix, batchCode: course.batchCode || '' });
+      if (result?.code === '429') {
+        const waitMs = retryDelayMs(result) || this.pendingRecheckMs;
+        this.rushPausedUntil = Math.max(this.rushPausedUntil, this.now() + waitMs);
+      }
+      return result;
     } catch (e) {
       return { ok: false, rows: [], transient: true, code: 'EVAL_ERROR', message: (e && e.message) || '结果查询失败' };
     }
@@ -1071,6 +1091,7 @@ class CourseAgent {
       || !this.findStoredTask(course);
     while (true) {
       if (stopped()) return { verified: false, stopped: true };
+      if (this.rushPausedUntil > this.now()) return { verified: false, lastQueryComplete: false };
       const queryStart = this.now();
       const res = await this.queryCourseResults(course);
       if (stopped()) return { verified: false, stopped: true };
@@ -1080,6 +1101,7 @@ class CourseAgent {
       this.traceRush(course, 'verify', { complete: lastQueryComplete, matched: !!row, elapsedMs: this.now() - queryStart });
       if (row) return { verified: true, row };
       if (res?.auth) return { verified: false, auth: true };
+      if (res?.code === '429') return { verified: false, lastQueryComplete: false };
       const remainingMs = deadline - this.now();
       if (remainingMs <= 0) {
         // 慢查询可能返回宽限期开始时的快照，补发前再查一次。
@@ -1114,7 +1136,7 @@ class CourseAgent {
     stored.submissionInFlight = false;
     if (stored.status !== 'paused') stored.status = 'pending-verification';
     stored.pendingVerification = payload;
-    stored.nextCheckAt = this.now() + this.pendingRecheckMs; // 到点只读复查结果，绝不重发
+    stored.nextCheckAt = Math.max(this.now() + this.pendingRecheckMs, this.rushPausedUntil);
     stored.lastResult = { ...(stored.lastResult || {}), checkedAt: nowIso(), message: stored.pendingVerification.message, verificationOnly: true };
     const diagnostic = makeDiagnostic('pending_verification', stored.pendingVerification.message);
     stored.lastResult.diagnostic = diagnostic;
@@ -1170,7 +1192,7 @@ class CourseAgent {
     }
     const target = this.findStoredTask(stored);
     if (!target) return;
-    target.nextCheckAt = this.now() + this.pendingRecheckMs;
+    target.nextCheckAt = Math.max(this.now() + this.pendingRecheckMs, this.rushPausedUntil);
     target.lastResult = {
       ...(target.lastResult || {}),
       checkedAt: nowIso(),
@@ -2323,6 +2345,12 @@ class CourseAgent {
         if (status) recordResponse('status', status);
         if (status) evidence[1] = status;
         if (statusCode === '302' || status?.auth) break;
+        if (statusCode === '429') {
+          const waitMs = retryDelayMs(status) || this.pendingRecheckMs;
+          this.rushPausedUntil = Math.max(this.rushPausedUntil, this.now() + waitMs);
+          return { accepted: true, kind: 'processing', code: statusCode, message: '队列查询限流，已受理，等待核验',
+            evidence, durationMs: Date.now() - startedAt };
+        }
         if (status && statusCode === '-1') {
           const rotation = this.planSubmitTypeRotation(course, status.message || '');
           if (rotation.action === 'manual') {
@@ -2330,7 +2358,10 @@ class CourseAgent {
           }
           const nextType = rotation.type;
           const cls = CourseRules.classifyFailure('-1', status.message || '');
-          return { success: false, accepted: false, code: '-1', stage: 'confirm', kind: nextType ? 'temporary' : (cls === 'ambiguous' ? 'temporary' : cls), message: (status.message || '选课队列处理失败') + (nextType ? '；已换课型 ' + nextType + ' 重试' : ''), evidence, durationMs: Date.now() - startedAt };
+          return { success: false, accepted: false, code: '-1', stage: 'confirm', retryAfterMs: retryDelayMs(status),
+            kind: nextType ? 'temporary' : (cls === 'ambiguous' ? 'temporary' : cls),
+            message: (status.message || '选课队列处理失败') + (nextType ? '；已换课型 ' + nextType + ' 重试' : ''),
+            evidence, durationMs: Date.now() - startedAt };
         }
         const res = await this.queryCourseResults(course);
         const rows = Array.isArray(res) ? res : (res && Array.isArray(res.rows) ? res.rows : []);
@@ -2338,6 +2369,10 @@ class CourseAgent {
         this.traceRush(course, 'verify', { matched: !!verifiedRow, complete: Array.isArray(res) || (res?.ok === true && res.complete !== false && Array.isArray(res.rows)) });
         if (verifiedRow) {
           return { success: true, accepted: true, exactSelected: true, verifiedRow, code: '1', stage: 'confirm', kind: 'accepted-confirmed', message: '选课结果精确匹配成功', evidence, durationMs: Date.now() - startedAt };
+        }
+        if (res?.code === '429') {
+          return { accepted: true, kind: 'processing', code: '429', message: '结果查询限流，已受理，等待核验',
+            evidence, durationMs: Date.now() - startedAt };
         }
         if (statusCode === '1') {
           return { success: false, accepted: true, code: '1', stage: 'confirm', kind: 'accepted', queueFinished: true,
@@ -2394,10 +2429,9 @@ class CourseAgent {
       };
     }
     const nextType = rotation.type;
-    const retryMatch = String(submitMessage || '').match(/(\d+)\s*秒/);
     return {
       success: false, accepted: false, code: submitCode, stage: (submit && submit.stage) || 'submit',
-      kind: nextType ? 'temporary' : submitKind, retryAfterMs: retryMatch ? Number(retryMatch[1]) * 1000 : 0,
+      kind: nextType ? 'temporary' : submitKind, retryAfterMs: retryDelayMs(submit),
       message: (submitMessage || ('学校返回 ' + submitCode)) + (nextType ? '；已换课型 ' + nextType + ' 重试' : ''),
       evidence: [submit].filter(Boolean), durationMs: Date.now() - startedAt,
     };
@@ -2440,6 +2474,10 @@ class CourseAgent {
       return;
     }
 
+    if (attempt.accepted && attempt.code === '429') {
+      this.recordPendingVerification(course, msg, '查询限流，等待只读核验', stateRef);
+      return;
+    }
     if (attempt.accepted && kind === 'manual') {
       this.recordPendingVerification(course, msg, '已受理，恢复原账号后请核验结果', stateRef);
       return;
@@ -2586,16 +2624,11 @@ class CourseAgent {
 
     const other = this.hasSameCourseConflict(course);
     if (other) {
-      const otherCreated = Date.parse(other.createdAt || '') || 0;
-      const mineCreated = Date.parse(course.createdAt || '') || 0;
-      const iAmWinner = mineCreated < otherCreated || (mineCreated === otherCreated && String(course.id) < String(other.id));
-      if (!iAmWinner || other.submissionInFlight || other.pendingVerification || other.verifyBeforeRetry) {
-        course.status = 'manual';
-        course.nextCheckAt = this.now() + 5 * 60_000;
-        course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message: `同课互斥：课程号 ${course.courseNumber} 已有目标班号 ${other.teachingClassId} 执行任务，本任务已互斥暂停（请只保留一个确认班号）`, diagnostic: makeDiagnostic('same_course_mutex', course.courseNumber) };
-        this.persistAndEmit();
-        return { ok: false };
-      }
+      course.status = 'manual';
+      course.nextCheckAt = this.now() + 5 * 60_000;
+      course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message: `同课互斥：课程号 ${course.courseNumber} 已有目标班号 ${other.teachingClassId} 执行任务，本任务已互斥暂停（请只保留一个确认班号）`, diagnostic: makeDiagnostic('same_course_mutex', course.courseNumber) };
+      this.persistAndEmit();
+      return { ok: false };
     }
 
     const selected = this.knownSelectedRows.filter(row => row.batchCode === course.batchCode);
@@ -2655,6 +2688,12 @@ class CourseAgent {
     if (!course || !this.findStoredTask(course)) return;
     const runModeToken = this.modeToken(this.modeOf(course));
     if (!this.modeTokenValid(runModeToken)) return;
+    if (this.rushPausedUntil > this.now()) {
+      course.nextCheckAt = Math.max(course.nextCheckAt || 0, this.rushPausedUntil);
+      this.traceRush(course, 'retry-wait', { kind: 'rate_limit', waitMs: this.rushPausedUntil - this.now() });
+      this.persistAndEmit();
+      return;
+    }
     if (course.pendingVerification || course.status === 'pending-verification') {
       return this.recheckPendingCourse(course, this.store.state, runModeToken);
     }
@@ -2700,12 +2739,6 @@ class CourseAgent {
     const pf = await this.preflightCourseExecution(course, runModeToken);
     if (pf.handled) await pf.handled;
     if (!pf.ok || this.findStoredTask(course) !== course || !this.modeTokenValid(runModeToken)) return;
-    if (this.rushPausedUntil > this.now()) {
-      course.nextCheckAt = this.rushPausedUntil;
-      this.traceRush(course, 'retry-wait', { kind: 'rate_limit', waitMs: this.rushPausedUntil - this.now() });
-      this.persistAndEmit();
-      return;
-    }
     if (course.verifyBeforeRetry) {
       // A1 可能在退避或其他课程处理期间才落库，A2 发送前再读一次。
       const check = await this.verifyCourseResult(course, { timeoutMs: 0, stateRef: pf.stateRef, modeToken: runModeToken });

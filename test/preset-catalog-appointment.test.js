@@ -440,8 +440,39 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state);
 
+    // 主页 0 勾选时明确提示绑定全部任务，并提示演练 0 提交、自动确认关闭与到点触发前提。
+    await page.click('#openAppointmentButton');
+    await page.waitForSelector('#apptScopeText');
+    const totalTasks = await page.evaluate(() => window.jnuWorkbench.state.courses.length);
+    assert.match(await page.textContent('#apptScopeText'), new RegExp(`未勾选任何任务：本次预约将绑定全部 ${totalTasks} 个活动任务`));
+    assert.match(await page.textContent('#apptDryRunNotice'), /默认演练.*0 次选课提交/);
+    assert.equal(await page.locator('#apptAutoConfirmNotice').count(), 0, '自动确认默认开启时不显示关闭提示');
+    const preconditions = await page.textContent('#apptPreconditionsNotice');
+    for (const keyword of ['工作台保持运行', '引擎空闲', '登入', '各自任务开抢时间执行']) assert.ok(preconditions.includes(keyword), keyword);
+
+    await api(base, '/api/settings', 'PATCH', { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, autoConfirm: false, dryRun: true });
+    await page.evaluate(() => window.jnuWorkbench.openAppointmentModal());
+    await page.waitForSelector('#apptAutoConfirmNotice');
+    assert.match(await page.textContent('#apptAutoConfirmNotice'), /自动确认/);
+    await api(base, '/api/settings', 'PATCH', { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, autoConfirm: true, dryRun: true });
+
+    // 预设入口保持预设真实范围，不受主页 0 勾选影响。
+    await page.evaluate(() => {
+      const c = window.jnuWorkbench.state.courses[0];
+      window.jnuWorkbench.openAppointmentModal({
+        presetDraft: { term: c.term, batchCode: c.batchCode, targets: [{ courseNumber: c.courseNumber, teachingClassId: c.teachingClassId, testTeachingClassId: c.testTeachingClassId || '', term: c.term, batchCode: c.batchCode }] },
+      });
+    });
+    await page.waitForFunction(() => document.getElementById('apptScopeText')?.textContent.includes('按预设范围绑定'));
+    assert.match(await page.textContent('#apptScopeText'), /按预设范围绑定 1 个匹配任务，不受主页勾选影响/);
+    await page.evaluate(() => window.jnuWorkbench.closeModal());
+
     // 勾选一个任务，预约只绑定这个子集。
     await page.locator('[data-select-id]').first().check();
+    await page.click('#openAppointmentButton');
+    await page.waitForSelector('#apptScopeText');
+    assert.match(await page.textContent('#apptScopeText'), /本次预约将绑定主页勾选的 1 个任务/);
+    await page.evaluate(() => window.jnuWorkbench.closeModal());
     const selectedTaskId = await page.locator('[data-select-id]').first().getAttribute('data-select-id');
     // 通过 UI 设定预约
     await page.click('#openAppointmentButton');
@@ -488,6 +519,7 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     await page.click('#openAppointmentButton');
     await page.waitForSelector('#apptTimeInput');
     assert.match(await page.textContent('#modalBody'), /不自动补跑|本人确认/);
+    assert.match(await page.textContent('#apptScopeText'), /改约保留原预约范围：仍绑定原预约的 \d+ 个任务/);
     const newFutureIso = new Date(Date.now() + 20 * 60_000).toISOString();
     await page.fill('#apptTimeInput', isoToBeijingInput(newFutureIso));
     await page.click('#apptSaveButton');

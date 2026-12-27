@@ -85,6 +85,12 @@ async function readStudentStatusInPage(args) {
       credentials: 'include', cache: 'no-store', redirect: 'manual', signal: ctrl.signal,
     });
     if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302 || res.status === 401) return { ok: false, auth: true, code: '302', message: '登录状态失效' };
+    if (res.status === 429) {
+      const delay = res.headers?.get('Retry-After');
+      const retryAfterMs = Number(delay) * 1000 || Date.parse(delay) - Date.now();
+      return { ok: false, code: '429', retryAfterMs: retryAfterMs > 0 ? retryAfterMs : 0, message: '队列查询限流' };
+    }
+    if (res.ok === false) return { ok: false, code: 'NETWORK', message: '队列查询返回 HTTP ' + res.status };
     const text = await res.text();
     let obj;
     try { obj = JSON.parse(text); } catch (e) { return { ok: false, code: 'BAD_JSON', message: '接口返回非 JSON' }; }

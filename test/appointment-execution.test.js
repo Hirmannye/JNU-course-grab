@@ -1,0 +1,93 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { setTimeout: delay } = require('node:timers/promises');
+const { chromium } = require('playwright-core');
+
+test('真实时钟预约唤醒已登入的抢课循环，按绑定范围和任务时间提交并核验', { timeout: 30000 }, async t => {
+  const executablePath = [process.env.PLAYWRIGHT_EDGE_PATH,
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+  ].find(file => file && fs.existsSync(file));
+  if (!executablePath) return t.skip('未找到本机 Edge');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-appointment-'));
+  process.env.JNU_RUNTIME_DIR = dir;
+  const { startServer } = require('../src/server');
+  const { agent, store, port, shutdown } = await startServer(0);
+  const origin = 'http://127.0.0.1:' + port;
+  let browser;
+  t.after(async () => {
+    await shutdown();
+    await browser?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  async function api(endpoint, body, method = 'POST') {
+    const res = await fetch(origin + '/api/' + endpoint, {
+      method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    assert.equal(res.status, 200, data.error);
+    return data;
+  }
+  const { profile } = await api('profiles', { displayName: '预约联验', accountId: '009912' });
+  const { profileId } = profile;
+  await api('settings', { dryRun: false, realSubmissionConfirmed: true, watchMinSeconds: 20, watchMaxSeconds: 30 }, 'PATCH');
+  browser = await chromium.launch({ executablePath, headless: true, args: ['--no-proxy-server'] });
+  const page = await browser.newPage();
+  const submits = [];
+  const endpoints = [];
+  await page.route('**/*', route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== origin) return route.abort();
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<main>模拟选课系统</main>' });
+    if (!url.pathname.includes('/elective/')) return route.abort();
+    const name = path.basename(url.pathname);
+    endpoints.push(name);
+    if (name === 'volunteer.do') {
+      const form = new URLSearchParams(request.postData());
+      submits.push({ id: JSON.parse(form.get('addParam')).data.teachingClassId, at: Date.now() });
+    }
+    const dataList = submits.map(({ id }) => ({ teachingClassID: id, batchCode: 'B1' }));
+    return route.fulfill({ json: { code: '1', dataList, totalCount: dataList.length } });
+  });
+  await page.goto(origin);
+  await page.evaluate(() => {
+    sessionStorage.setItem('studentInfo', JSON.stringify({ code: '009912', campus: 'X' }));
+    sessionStorage.setItem('token', crypto.randomUUID());
+  });
+  agent.ensureBrowser = async () => { agent.page = page; };
+  agent.isSelectionApp = async () => true;
+  agent.notify = agent.beep = () => {};
+  await api('login', {});
+  const started = [];
+  const start = agent.start.bind(agent);
+  agent.start = options => {
+    started.push(Date.now());
+    return start(options);
+  };
+  const target = Date.now() + 1200;
+  const scheduledAt = new Date(target).toISOString();
+  const rush = { mode: 'rush', startAt: scheduledAt, batchCode: 'B1', submitType: 'XGXK', confirmed: true };
+  const { courses } = await api('courses/batch-add', { profileId, tasks: [
+    { ...rush, courseNumber: 'A', teachingClassId: 'A1' },
+    { ...rush, courseNumber: 'B', teachingClassId: 'B1', startAt: new Date(target + 1000).toISOString() },
+    { ...rush, courseNumber: 'C', teachingClassId: 'C1' },
+    { mode: 'watch', courseNumber: 'D', teachingClassId: 'D1' },
+  ] });
+  const taskIds = courses.slice(0, 2).map(c => c.id);
+  await api('appointment', { profileId, confirm: true, scheduledAt, taskIds });
+  assert.equal(agent.running, false);
+  while (Date.now() < target + 6000 && (store.state.completed.length < 2 || agent.running)) await delay(20);
+  assert.equal(store.state.appointment.status, 'fired');
+  assert.equal(started.length, 1);
+  assert.ok(started[0] >= target);
+  assert.deepEqual(submits.map(s => s.id), ['A1', 'B1']);
+  assert.ok(submits[0].at >= target && submits[1].at >= target + 1000);
+  assert.deepEqual(endpoints, Array(2).fill(['volunteer.do', 'studentstatus.do', 'courseResult.do']).flat());
+  assert.deepEqual(store.state.completed.map(c => c.id), taskIds.reverse());
+  assert.equal(agent.running, false);
+  t.diagnostic('预约启动 +' + (started[0] - target) + ' ms，首单 +' + (submits[0].at - target) + ' ms，第二单相对自己的开抢时间 +' + (submits[1].at - target - 1000) + ' ms');
+});

@@ -385,6 +385,16 @@ test('同课互斥（参考 x1nghao）：同一课程号两个不同班号只执
   assert.equal(submits, 0);
 });
 
+test('同课三个班时，末行的待核验记录也阻止新提交', async () => {
+  const a = makeRushTask('a', { createdAt: '2025-01-01', teachingClassId: 'A' });
+  const b = makeRushTask('b', { createdAt: '2025-01-02', teachingClassId: 'B' });
+  const c = makeRushTask('c', { teachingClassId: 'C', status: 'paused', pendingVerification: {} });
+  const { agent } = setupAgent([a, b, c], { dryRun: false });
+  assert.equal((await agent.preflightCourseExecution(a)).ok, false);
+  assert.equal(a.status, 'manual');
+  assert.match(a.lastResult.message, /班号 C/);
+});
+
 test('含实验班的课程未经本人指定 testTeachingClassId 时绝不自动选首个实验班', async () => {
   const course = makeRushTask('need-test');
   const { agent } = setupAgent([course], { dryRun: false, autoPickExperiment: true });
@@ -666,6 +676,47 @@ test('A1 在 5 秒后落库，或退避期间迟到，均跳过 A2', async () =>
     assert.equal(calls.submit, 1);
     assert.equal(store.state.completed.length, 1);
   }
+});
+
+test('队列状态限流后尊重等待时间，受理中的任务只读核验', async () => {
+  for (const code of ['-1', '429']) {
+    const task = makeRushTask('limited', { batchCode: 'B1', submitType: 'XGXK' });
+    const { agent, clock } = setupBug02FastSubmitAgent(task);
+    let reads = 0;
+    agent.page.evaluate = async fn => {
+      if (fn.toString().includes('volunteer.do')) return { code: '1' };
+      if (fn.toString().includes('studentstatus.do')) {
+        reads++;
+        return { code, message: '请求过于频繁，请等待 45 秒', retryAfterMs: 45000 };
+      }
+      return 'TEST-ACCOUNT';
+    };
+    agent.courseResultProvider = async () => [];
+    await agent.checkCourse(task);
+    assert.equal(reads, 1);
+    assert.ok(agent.rushPausedUntil >= clock.now() + 45000);
+    assert.ok(task.nextCheckAt >= agent.rushPausedUntil);
+    assert.equal(task.status, code === '429' ? 'pending-verification' : 'retry-wait');
+  }
+});
+
+test('结果查询限流后暂停核验，同账号后续任务等待限流解除', async () => {
+  const task = makeRushTask('limited-results', { batchCode: 'B1', submitType: 'XGXK' });
+  const { agent, clock, calls } = setupBug02FastSubmitAgent(task);
+  let reads = 0;
+  const evaluate = agent.page.evaluate;
+  agent.page.evaluate = async fn => {
+    if (!fn.toString().includes('courseResult.do')) return evaluate(fn);
+    reads++;
+    return { ok: false, rows: [], complete: false, code: '429', retryAfterMs: 45000 };
+  };
+  await agent.checkCourse(task);
+  await agent.checkCourse(task);
+  assert.equal(reads, 1);
+  assert.equal(calls.submit, 1);
+  assert.equal(task.status, 'pending-verification');
+  assert.ok(agent.rushPausedUntil >= clock.now() + 45000);
+  assert.ok(task.nextCheckAt >= agent.rushPausedUntil);
 });
 
 test('调度中 A 收到限流后，B 也等待服务器指定间隔', async () => {
