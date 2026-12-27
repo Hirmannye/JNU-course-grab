@@ -1412,8 +1412,6 @@
         $('academicProgressButton').addEventListener('click', () => this.queryAcademicProgress());
         $('selectedToPresetButton').addEventListener('click', () => this.addSelectedTasksToPreset());
         $('openPresetsButton').addEventListener('click', () => this.openPresetManagerModal());
-        const taskEditPresets = $('taskEditPresetsButton');
-        if (taskEditPresets) taskEditPresets.addEventListener('click', () => this.openPresetManagerModal());
         $('openAppointmentButton').addEventListener('click', () => this.openAppointmentModal());
         $('appointmentBadge').addEventListener('click', () => this.openAppointmentModal());
       },

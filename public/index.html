@@ -95,13 +95,11 @@
             <label class="check-label compact-check"><input type="checkbox" id="selectAllCheckbox"> 全选</label>
           </div>
           <div class="btn-bar mode-run-bar" role="group" aria-label="分模式运行控制">
-            <button type="button" class="btn small primary" id="startWatchButton">开始蹲课</button>
-            <button type="button" class="btn small danger" id="stopWatchButton" disabled>停止蹲课</button>
-            <button type="button" class="btn small primary-soft" id="selectedToPresetButton" disabled>勾选任务加入预设</button>
             <button type="button" class="btn small primary" id="startRushButton">开始抢课</button>
-            <button type="button" class="btn small danger" id="stopRushButton" disabled>停止抢课</button>
-            <span class="hint-inline">蹲课/抢课可同时运行 · 单浏览器 · 单调度器 · 按模式过滤</span>
-            <button type="button" class="btn small" id="taskEditPresetsButton" title="打开选课预设管理：改名、移除目标、重新排序、应用到任务表">编辑预设</button>
+            <button type="button" class="btn small danger" id="stopRushButton" disabled>结束抢课</button>
+            <button type="button" class="btn small primary" id="startWatchButton">开始蹲课</button>
+            <button type="button" class="btn small danger" id="stopWatchButton" disabled>结束蹲课</button>
+            <button type="button" class="btn small primary-soft" id="selectedToPresetButton" title="将勾选的活动任务加入新建或已有预设" disabled>加入预设</button>
           </div>
           <div class="table-scroll" id="taskTableScroll">
             <table class="data-table" aria-label="活动任务表">

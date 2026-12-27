@@ -642,7 +642,7 @@ test('从目标篮并入已有预设保留草稿、模式和确认状态，改�
     await page.press('.preset-rename-mini', 'Enter');
     await page.locator('#toast', { hasText: '预设已改名' }).waitFor();
     await page.reload();
-    await page.click('#taskEditPresetsButton');
+    await page.click('#openPresetsButton');
     await page.click('[data-preset-item="' + presetId + '"]');
     assert.equal(await page.inputValue('#presetNameInput'), '合并后');
     assert.equal(await page.locator('.preset-target-row').count(), 2);

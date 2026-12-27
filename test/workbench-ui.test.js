@@ -436,9 +436,13 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.equal(service.agent.submitCount || 0, 0);
 
     // 分模式独立运行/停止按钮与任务行快速切换
-    for (const id of ['#startWatchButton', '#stopWatchButton', '#startRushButton', '#stopRushButton']) {
-      assert.equal(await page.locator(id).count(), 1, id + ' 必须存在');
-    }
+    const controls = await page.locator('.mode-run-bar button').evaluateAll(buttons =>
+      buttons.map(button => [button.id, button.textContent.trim()]));
+    assert.deepEqual(controls, [
+      ['startRushButton', '开始抢课'], ['stopRushButton', '结束抢课'],
+      ['startWatchButton', '开始蹲课'], ['stopWatchButton', '结束蹲课'],
+      ['selectedToPresetButton', '加入预设'],
+    ]);
     await page.click('#startWatchButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.runtime.watchRunning === true && window.jnuWorkbench.state.runtime.rushRunning === false);
     assert.equal(await page.locator('#stopWatchButton').isDisabled(), false);
