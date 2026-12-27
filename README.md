@@ -91,8 +91,8 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 - 有课型上下文（`teachingClassType` / `queryType` / `submitType`，来自目录选班或预设）的任务，**不模拟点击**：在已登录的受控页面内用 `page.evaluate(fetch)` 直接向学校接口发请求（`src/enroll-api.js`）。
 - 提交：`POST /xsxkapp/sys/xsxkapp/elective/volunteer.do`，表单 `addParam = JSON.stringify({ data: { operationType: "1", studentCode, electiveBatchCode, teachingClassId, isMajor, campus, teachingClassType, ... } })`（其中 `isMajor` 取任务 `isMajor` 字符串、空时默认 `"1"`；`campus` 优先取任务 `campus`、空时回退页面当前校区）。可选 `testTeachingClassID`（仅任务有明确实验班号时）；教材字段 `needBook` 默认不采集、不发送。
 - 受理与确认：`code === "1"` 只表示**已受理入队**，不等于最终成功。随后轮询 `POST /elective/studentstatus.do`（`code 1` 完成、`-1` 失败）与 `GET /elective/courseResult.do` 精确匹配（批次、教学班号、实验班号一致）后才算成功。
-- 提交超时、断线或响应无法解析时，先只读查询 `courseResult.do`，默认宽限 8 秒，每轮间隔约 1 秒。批次、教学班、实验班精确匹配即确认成功。查询失败、重复页、缺页或无法识别教学班时，结果仍待核验。
-- 仅在宽限结束时完整查询仍未命中，才安排至少 2 秒后的重试。重试受 `maxAttempts` 和批次截止时间约束。目录的 `endTime` 与配置的截止时间同时存在时取较早值。已受理的请求只核验结果。
+- 直选请求默认 1.8 秒超时。超时、断线或响应无法解析时，只读查询 `courseResult.do`，默认宽限 8 秒，每轮间隔约 1 秒。学校提示已选、处理中或页面调用仍未结束时，仅核验结果。批次、教学班、实验班匹配后确认成功。
+- 宽限结束时完整查询仍未命中，才安排至少 2 秒后的重试。补发前再查一次，已选则完成，查询失败、重复页、缺页或无法识别教学班则转待核验。重试受 `maxAttempts` 和批次截止时间约束。目录的 `endTime` 与配置的截止时间同时存在时取较早值。
 - 抢课等待提交间隔结束后再核对任务、身份和截止时间。等待期间已暂停、删除或已截止的任务跳过本次提交，保留剩余尝试次数。
 - 已受理 `code=1` 但确认窗口内未看到精确结果：进入「待核验」，**只查询结果、不自动重发**；本人可在官网核对后点击核验/清除标记。
 - 学校明确返回教学班类型不匹配时，在四种常用课型内轮换，每类最多一次。实验班类型不匹配或候选耗尽时转人工核对。
@@ -105,8 +105,9 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 - 含实验班但拿不到 `testTeachingClassId`：任务停在 `manual` 跳过、不猜测；明确指定实验班号后才带该字段直发（该直发字段尚待实站验证）。
 - 无课型上下文的旧任务/手填任务：回退调用学校页面自带 `window.addVolunteer(window.buildAddVolunteerParam(tcId))`（仍是 JS 请求而非点击），并用页面结果函数确认。
 - `source` 只读页面会话：`token` 从页面 `sessionStorage` 读取，只用于页面内同源请求，不写入磁盘/日志、不打包。请求头包含 `token`、`language`、`X-Requested-With: XMLHttpRequest`、表单 `Content-Type`，同源 Cookie 由浏览器自动携带。
-- 抢课任务需要指定教学班号与启动时间（`startAt`）；同一学号同一时刻只应有一个提交/在队请求；引擎按 `order`（预设顺序）调度到期任务，同课程号任务互斥。
-- 队列已处理但结果尚未出现时，任务转待核验，调度器继续检查其他任务。队列处理期间仍按账号串行等待。
+- 抢课任务需要指定教学班号与启动时间（`startAt`）。同一账号按 `order` 串行处理到期任务，同批次同课程号互斥。默认两次提交至少间隔 300 毫秒，设为 0 也按序等待。同账号的抢课任务共享限流等待时间。
+- 队列已处理但结果尚未出现时，任务转待核验，调度器继续检查其他课程。账号队列状态缺少班号，若前一次提交的处理状态仍不明，后续受理只按目标班核验，避免串课。
+- 北京时间 2026-12-29 当天，桌面版将抢课调用、回包分类、核验、重试和完成时间写入 `%APPDATA%\JNU-course\grab\runtime\rush-20261229.log`。日志按任务别名和尝试次数关联，上限 2 MiB，次日自动停写。客户端超时无法判断学校是否收到请求。
 
 > 说明：通识/全校与方案内课程直发均以学校当前实测为准；**方案内课程直发与实验班直发字段尚需实站验证**；未验证场景可先用蹲课页面点击流程。
 

@@ -148,6 +148,21 @@ test('人数缺失与明确 0 人区分；同课互斥与时间冲突在计划�
   assert.ok(pf.blockers.some(b => b.code === 'time_conflict'));
 });
 
+test('已选、队列处理中和已选人数分别分类，优先识别限流和资格限制', () => {
+  for (const message of ['已选该门课程', '已选该课程', '已选过', '您已选修该课程', '已选中该教学班', '已选择此课程', '不可重复选择']) {
+    assert.equal(R.classifyFailure('-1', message), 'already_selected', message);
+  }
+  assert.equal(R.classifyFailure('0', '正在处理请勿重复提交'), 'processing');
+  assert.equal(R.classifyFailure('0', '正在处理，请稍后重试'), 'processing');
+  assert.equal(R.classifyFailure('1', '已选该门课程，请勿重复提交'), 'already_selected');
+  assert.equal(R.classifyFailure('0', '排队中'), 'processing');
+  assert.equal(R.classifyFailure('429', '正在处理'), 'rate_limit');
+  assert.equal(R.classifyFailure('0', '与已选课程冲突'), 'permanent');
+  assert.equal(R.classifyFailure('0', '已选学分达到上限'), 'credit_limit');
+  assert.equal(R.classifyFailure('0', '已选人数为10'), 'temporary');
+  assert.equal(R.classifyFailure('0', '未选该门课程'), 'temporary');
+});
+
 test('失败分类、退避计算（尊重服务端等待）与精确结果匹配（班号+实验班+批次）', () => {
   assert.equal(R.classifyFailure('429', '请求过于频繁'), 'rate_limit');
   assert.equal(R.classifyFailure('302', '登录失效'), 'auth');

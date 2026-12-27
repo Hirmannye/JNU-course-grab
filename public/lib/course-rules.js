@@ -500,10 +500,13 @@
     if (o.uncertain || c === 'NETWORK' || c === 'TIMEOUT' || /未在.*确认|请求超时|网络中断|连接中断/i.test(m)) return 'ambiguous';
     if (c === '302' || /登录状态失效|Session 失效|重新登录|未登录|统一认证/i.test(m)) return 'auth';
     if (/学分.{0,16}(上限|限制|超过)|超过.{0,10}学分上限/i.test(m)) return 'credit_limit';
-    if (c === '429' || /请求过于频繁|限流|稍后重试/i.test(m)) return 'rate_limit';
+    if (c === '429' || /请求过于频繁|限流/.test(m)) return 'rate_limit';
     if (/已满|人数已满|容量已满|没有余量|无余量/.test(m)) return 'full';
     if (/未开放|(?:不|未)在选课(?:开放)?时间|非选课时间|时间未到/.test(m)) return 'not_open';
     if (/不可选|冲突|不符合|无权限|受限|参数错误|非法|不能选|不允许|资格|专业受限/.test(m)) return 'permanent';
+    if (/已经?选(?:择|修|中|过)?(?:了)?(?:该|此|本|这)(?:门|个)?(?:课程|课|教学班)|已选过|课程已选|重复选课|不可重复选择|^(?:您)?已经?选(?:择|修|中)?[！!。]?$/.test(m)) return 'already_selected';
+    if (/排队中|正在排队|处理中|正在处理|请勿重复提交|等待处理/.test(m)) return 'processing';
+    if (/稍后重试/.test(m)) return 'rate_limit';
     return 'temporary';
   }
 

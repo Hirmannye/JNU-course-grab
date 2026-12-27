@@ -3,6 +3,7 @@ const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 const { chromium } = require('playwright-core');
 const CourseRules = require('../public/lib/course-rules');
+const { traceRush } = require('./rush-trace');
 const CatalogReader = require('./catalog-reader');
 const { readAcademicProgress, academicPages } = require('./academic-progress');
 const EnrollApi = require('./enroll-api');
@@ -30,7 +31,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function waitForSubmit(evaluator, timeoutMs, message) {
   let timer;
   const timeout = new Promise(resolve => {
-    timer = setTimeout(() => resolve({ stage: 'submit', code: 'TIMEOUT', message }), timeoutMs);
+    timer = setTimeout(() => resolve({ stage: 'submit', code: 'TIMEOUT', pagePending: true, message }), timeoutMs);
   });
   try {
     return await Promise.race([evaluator, timeout]);
@@ -357,6 +358,7 @@ class CourseAgent {
     this.noResponseGraceMs = 8_000;
     this.noResponseGracePollMs = 1_000;
     this.noResponseRetryIntervalMs = 2_000;
+    this.rushPausedUntil = 0;
     this.pendingRecheckMs = 30_000;
     this.context = null;
     this.page = null;
@@ -805,8 +807,8 @@ class CourseAgent {
     const bc = String(course.batchCode || '');
     return (this.store.state.courses || []).find(other =>
       other.id !== course.id && String(other.courseNumber || '').trim() === cn &&
-      String(other.batchCode || '') === bc && !TERMINAL_TASK_STATUSES.has(other.status) &&
-      other.status !== 'permanent-failed' && other.status !== 'max-attempts') || null;
+      String(other.batchCode || '') === bc && (other.submissionInFlight || other.pendingVerification ||
+        other.verifyBeforeRetry || !TERMINAL_TASK_STATUSES.has(other.status))) || null;
   }
 
   findExactResultRow(course, rows) {
@@ -1056,7 +1058,12 @@ class CourseAgent {
     return CatalogReader.buildCatalogFromPages(raw);
   }
 
-  async verifyCourseResult(course, { timeoutMs = this.verifyTimeoutMs, pollMs = this.verifyPollMs, runToken, stateRef, modeToken } = {}) {
+  traceRush(course, event, details = {}) {
+    if (course.mode !== 'rush' || this.isDryRun(course)) return;
+    traceRush(this.store.runtimeDir, course, event, details);
+  }
+
+  async verifyCourseResult(course, { timeoutMs = this.verifyTimeoutMs, pollMs = this.verifyPollMs, runToken, stateRef, modeToken, requireFinalRead = false } = {}) {
     const deadline = this.now() + Math.max(0, timeoutMs);
     const stopped = () => (runToken !== undefined && runToken !== this.runSeq)
       || (stateRef && this.store.state !== stateRef)
@@ -1064,23 +1071,28 @@ class CourseAgent {
       || !this.findStoredTask(course);
     while (true) {
       if (stopped()) return { verified: false, stopped: true };
+      const queryStart = this.now();
       const res = await this.queryCourseResults(course);
       if (stopped()) return { verified: false, stopped: true };
       const rows = Array.isArray(res) ? res : res?.rows;
       const row = this.findExactResultRow(course, Array.isArray(rows) ? rows : []);
+      const lastQueryComplete = Array.isArray(res) || (res?.ok === true && res.complete !== false && Array.isArray(rows));
+      this.traceRush(course, 'verify', { complete: lastQueryComplete, matched: !!row, elapsedMs: this.now() - queryStart });
       if (row) return { verified: true, row };
       if (res?.auth) return { verified: false, auth: true };
       const remainingMs = deadline - this.now();
       if (remainingMs <= 0) {
-        const lastQueryComplete = Array.isArray(res) || (res?.ok === true && res.complete !== false && Array.isArray(rows));
+        // 慢查询可能返回宽限期开始时的快照，补发前再查一次。
+        if (requireFinalRead && queryStart < deadline && lastQueryComplete) continue;
         return { verified: false, stopped: false, lastQueryComplete };
       }
       await this.sleep(Math.min(Math.max(10, pollMs), remainingMs));
     }
   }
 
-  recordPendingVerification(course, reason, message, stateRef) {
+  recordPendingVerification(course, reason, message, stateRef, { queueFinished = false } = {}) {
     const payload = {
+      queueFinished,
       reason: String(reason || '提交结果待核验'),
       message: String(message || reason || '结果待核验'),
       updatedAt: nowIso(),
@@ -1096,9 +1108,11 @@ class CourseAgent {
       return false;
     }
     const stored = this.findStoredTask(course);
-    if (!stored) return false; // 已被删除的任务不回写
+    if (stored !== course) return false;
+    this.traceRush(course, 'pending');
+    delete stored.verifyBeforeRetry;
     stored.submissionInFlight = false;
-    stored.status = 'pending-verification';
+    if (stored.status !== 'paused') stored.status = 'pending-verification';
     stored.pendingVerification = payload;
     stored.nextCheckAt = this.now() + this.pendingRecheckMs; // 到点只读复查结果，绝不重发
     stored.lastResult = { ...(stored.lastResult || {}), checkedAt: nowIso(), message: stored.pendingVerification.message, verificationOnly: true };
@@ -1122,6 +1136,7 @@ class CourseAgent {
     const stored = (this.store.state.courses || []).find(item => item.id === taskId);
     if (!stored) return false;
     delete stored.pendingVerification;
+    delete stored.verifyBeforeRetry;
     delete stored.needsVerification;
     delete stored.needsVerificationReason;
     delete stored.pausedFromStatus;
@@ -1165,7 +1180,7 @@ class CourseAgent {
     this.persistAndEmit();
   }
 
-  scheduleBoundedRetry(course, { status = 'retry-wait', reasonText = '暂时未受理', retryAfterMs = 0, baseOverrideMs, businessWindowRetry = false } = {}) {
+  scheduleBoundedRetry(course, { status = 'retry-wait', reasonText = '暂时未受理', retryAfterMs = 0, baseOverrideMs, businessWindowRetry = false, verifiedMiss = false } = {}) {
     const s = this.store.state.settings || {};
     const maxAttempts = this.maxAttemptsFor(course);
     const deadline = this.batchDeadlineMs(course);
@@ -1192,10 +1207,12 @@ class CourseAgent {
         maxBackoffMs: s.maxBackoffMs || 15_000,
         retryAfterMs,
       });
+    if (verifiedMiss) course.verifyBeforeRetry = true;
+    this.traceRush(course, 'retry-wait', { waitMs, kind: verifiedMiss ? 'verified_miss' : status });
     course.status = status;
     course.businessWindowRetry = Boolean(businessWindowRetry);
     course.nextCheckAt = this.now() + Math.round(waitMs);
-    const code = status === 'full' ? 'course_full' : (status === 'retry-wait' ? 'rate_limited' : 'course_full');
+    const code = verifiedMiss ? 'site_network' : (status === 'retry-wait' ? 'rate_limited' : 'course_full');
     course.lastResult = {
       ...(course.lastResult || {}),
       checkedAt: nowIso(),
@@ -1603,9 +1620,9 @@ class CourseAgent {
     const configuredGap = mode === 'rush'
       ? (this.store.state.settings.rushActionGapMs ?? CourseRules.DEFAULT_RUSH_ACTION_GAP_MS)
       : WATCH_ACTION_GAP_MS;
-    const elapsed = Date.now() - this.lastActionAt;
-    if (elapsed < configuredGap) await sleep(configuredGap - elapsed);
-    this.lastActionAt = Date.now();
+    const elapsed = this.now() - this.lastActionAt;
+    if (elapsed < configuredGap) await this.sleep(configuredGap - elapsed);
+    this.lastActionAt = this.now();
   }
 
   async searchCourse(course) {
@@ -1992,7 +2009,19 @@ class CourseAgent {
     this.entryWarmupAttempts.delete(course.id);
     const index = this.store.state.courses.findIndex(item => item.id === course.id);
     if (index < 0) return false;
+    if (this.store.state.courses[index] !== course) return false;
+    this.traceRush(course, 'done', { kind: alreadySelected ? 'already_selected' : 'selected', matched: true });
+    course.submissionInFlight = false;
+    delete course.pendingVerification;
+    delete course.verifyBeforeRetry;
     this.store.state.courses.splice(index, 1);
+    // 成功任务移出活动表后，同批次的另一班仍需互斥。
+    for (const other of this.runCourses()) {
+      if (!course.courseNumber || other.courseNumber !== course.courseNumber || (other.batchCode || '') !== (course.batchCode || '')) continue;
+      if (TERMINAL_TASK_STATUSES.has(other.status) || other.pendingVerification || other.submissionInFlight) continue;
+      other.status = 'manual';
+      other.lastResult = { checkedAt: nowIso(), message: '同一批次已选该课程，请核对目标班号', diagnostic: makeDiagnostic('same_course_mutex', course.courseNumber) };
+    }
     this.store.state.completed.unshift({
       ...course,
       status: 'selected',
@@ -2184,6 +2213,23 @@ class CourseAgent {
       return { success: false, code: 'NETWORK', stage: 'prepare', uncertain: true, kind: 'ambiguous', message: '受控页面不可用，未提交', durationMs: 0 };
     }
     const submitType = String(course.submitType || course.queryType || course.teachingClassType || '').trim();
+    const attemptNumber = course.attempts;
+    const dispatchedAt = this.now();
+    this.lastActionAt = dispatchedAt;
+    this.traceRush(course, 'submit', { kind: submitType ? 'direct' : 'page' });
+    const recordResponse = (event, reply) => {
+      const code = String(reply?.code ?? '');
+      let kind = CourseRules.classifyFailure(code, reply?.message);
+      if (reply?.stage === 'prepare') kind = 'prepare';
+      else if (code === '1' && kind === 'temporary') kind = event === 'status' ? 'finished' : 'accepted';
+      this.traceRush(course, event, { attempt: attemptNumber, code, kind, elapsedMs: this.now() - dispatchedAt });
+    };
+    const waitForResponse = async (evaluator, timeoutMs, message) => {
+      const reply = await waitForSubmit(evaluator, timeoutMs, message);
+      recordResponse('response', reply);
+      if (reply?.pagePending) evaluator.then(late => recordResponse('late', late));
+      return reply;
+    };
     let submit;
     if (submitType) {
       const args = {
@@ -2199,7 +2245,7 @@ class CourseAgent {
       };
       const evaluator = this.page.evaluate(EnrollApi.submitVolunteerInPage, args)
         .catch(error => ({ stage: 'submit', code: 'NETWORK', message: (error && error.message) || '直选请求异常' }));
-      submit = await waitForSubmit(evaluator, 3500, '直选请求超时无响应');
+      submit = await waitForResponse(evaluator, 3500, '直选请求超时无响应');
     } else {
       const evaluator = this.page.evaluate(async teachingClassId => {
         const clean = value => ({ code: value?.code == null ? '' : String(value.code), message: String(value?.msg ?? value?.message ?? '').replace(/\s+/g, ' ').trim().slice(0, 500) });
@@ -2230,7 +2276,7 @@ class CourseAgent {
           setTimeout(() => finish({ code: 'TIMEOUT', msg: '学校未在 15 秒内返回最终结果' }), 15_000);
         });
       }, course.teachingClassId).catch(error => ({ stage: 'submit', code: 'NETWORK', message: (error && error.message) || '页面直选异常' }));
-      submit = await waitForSubmit(evaluator, 18_000, '学校页面直选无响应');
+      submit = await waitForResponse(evaluator, 18_000, '学校页面直选无响应');
       if (submit && submit.stage === 'confirm' && submit.code === '1') {
         return { success: true, accepted: true, exactSelected: false, code: '1', stage: 'confirm', kind: 'accepted-confirmed', message: submit.message || '学校页面直选已确认成功', evidence: [submit], durationMs: Date.now() - startedAt };
       }
@@ -2242,11 +2288,18 @@ class CourseAgent {
       }
     }
     if (!this.modeTokenValid(modeToken)) return;
+    if (submit?.pagePending) {
+      return { success: false, uncertain: true, code: 'TIMEOUT', kind: 'ambiguous', message: submit.message, evidence: [submit] };
+    }
     const submitCode = String(submit && submit.code !== undefined && submit.code !== null ? submit.code : '');
     const submitMessage = (submit && submit.message) || '';
+    const submitKind = CourseRules.classifyFailure(submitCode, submitMessage);
     if (submitCode === '1') {
       const evidence = [submit];
       const deadline = this.now() + this.verifyTimeoutMs;
+      // studentstatus 只标识账号，未确认的旧请求也可能产生本次读到的状态。
+      const uncertainQueue = this.store.state.courses.some(other =>
+        other.verifyBeforeRetry || (other.pendingVerification && !other.pendingVerification.queueFinished));
       do {
         if (!await this.sessionIdentityMatchesProfile()) {
           return {
@@ -2256,12 +2309,18 @@ class CourseAgent {
           };
         }
         if (!this.modeTokenValid(modeToken)) return;
+        if (submitKind === 'already_selected' || submitKind === 'processing') {
+          return { success: false, accepted: true, code: '1', kind: submitKind,
+            message: submitMessage, evidence, durationMs: Date.now() - startedAt };
+        }
+        if (uncertainQueue) break;
         let status = null;
         try {
           status = await this.page.evaluate(EnrollApi.readStudentStatusInPage, { pathPrefix, timeoutMs: 2000 });
         } catch (_) { status = null; }
         if (!this.modeTokenValid(modeToken)) return;
         const statusCode = status && status.code !== undefined && status.code !== null ? String(status.code) : '';
+        if (status) recordResponse('status', status);
         if (status) evidence[1] = status;
         if (statusCode === '302' || status?.auth) break;
         if (status && statusCode === '-1') {
@@ -2276,6 +2335,7 @@ class CourseAgent {
         const res = await this.queryCourseResults(course);
         const rows = Array.isArray(res) ? res : (res && Array.isArray(res.rows) ? res.rows : []);
         const verifiedRow = this.findExactResultRow(course, rows);
+        this.traceRush(course, 'verify', { matched: !!verifiedRow, complete: Array.isArray(res) || (res?.ok === true && res.complete !== false && Array.isArray(res.rows)) });
         if (verifiedRow) {
           return { success: true, accepted: true, exactSelected: true, verifiedRow, code: '1', stage: 'confirm', kind: 'accepted-confirmed', message: '选课结果精确匹配成功', evidence, durationMs: Date.now() - startedAt };
         }
@@ -2297,6 +2357,7 @@ class CourseAgent {
       const grace = await this.verifyCourseResult(course, {
         timeoutMs: Number.isFinite(batchDeadline) ? Math.min(this.noResponseGraceMs, batchDeadline - this.now()) : this.noResponseGraceMs,
         pollMs: this.noResponseGracePollMs,
+        requireFinalRead: true,
         stateRef: this.store.state,
         modeToken,
       });
@@ -2319,6 +2380,7 @@ class CourseAgent {
         success: false, accepted: false, uncertain: false, submitted: submitCode !== '' || !!(submit && submit.stage === 'submit'),
         code: submitCode || 'UNKNOWN', stage: (submit && submit.stage) || 'submit', kind: 'temporary',
         retryAfterMs: this.noResponseRetryIntervalMs,
+        verifiedMiss: true,
         message: (submitMessage || '提交无响应或响应不明') + '；完整查询未命中，仅在抢课窗口内按间隔继续重试',
         evidence: [submit].filter(Boolean), durationMs: Date.now() - startedAt,
       };
@@ -2332,11 +2394,10 @@ class CourseAgent {
       };
     }
     const nextType = rotation.type;
-    const cls = CourseRules.classifyFailure(submitCode, submitMessage);
     const retryMatch = String(submitMessage || '').match(/(\d+)\s*秒/);
     return {
       success: false, accepted: false, code: submitCode, stage: (submit && submit.stage) || 'submit',
-      kind: nextType ? 'temporary' : cls, retryAfterMs: retryMatch ? Number(retryMatch[1]) * 1000 : 0,
+      kind: nextType ? 'temporary' : submitKind, retryAfterMs: retryMatch ? Number(retryMatch[1]) * 1000 : 0,
       message: (submitMessage || ('学校返回 ' + submitCode)) + (nextType ? '；已换课型 ' + nextType + ' 重试' : ''),
       evidence: [submit].filter(Boolean), durationMs: Date.now() - startedAt,
     };
@@ -2384,19 +2445,20 @@ class CourseAgent {
       return;
     }
     if (attempt.queueFinished) {
-      this.recordPendingVerification(course, msg, '队列已处理，等待精确选课结果，只读复查中', stateRef);
+      this.recordPendingVerification(course, msg, '队列已处理，等待精确选课结果，只读复查中', stateRef, { queueFinished: true });
       return;
     }
-    if (kind === 'accepted' || kind === 'accepted-confirmed' || kind === 'ambiguous' || kind === 'dom-selected' || kind === 'toast-only') {
+    const alreadySelected = kind === 'already_selected';
+    if (alreadySelected || kind === 'processing' || kind === 'accepted' || kind === 'accepted-confirmed' || kind === 'ambiguous' || kind === 'dom-selected' || kind === 'toast-only') {
       const isUncertain = kind === 'ambiguous' || kind === 'toast-only';
       course.status = 'verifying';
-      course.lastResult.message = isUncertain ? '提交超时或结果不明，正在查询选课结果核验（不盲目重发）…' : '已受理，正在查询精确选课结果核验（核验期间不重发）…';
+      course.lastResult.message = isUncertain ? '提交超时或结果不明，正在查询选课结果核验（不盲目重发）…' : '正在核验已选结果中的批次、教学班和实验班…';
       this.persistAndEmit();
       this.updateRuntime({ diagnostic: makeDiagnostic('pending_verification', course.lastResult.message) });
       const check = CourseRules.isExactResultMatch(attempt.verifiedRow, course)
         ? { verified: true, row: attempt.verifiedRow }
         : await this.verifyCourseResult(course, { runToken: token, stateRef, timeoutMs: attempt.verifyRemainingMs, modeToken });
-      if (this.runSeq !== token || this.store.state !== stateRef || !this.modeTokenValid(modeToken)) {
+      if (this.runSeq !== token || this.store.state !== stateRef || !this.modeTokenValid(modeToken) || course.status === 'paused') {
         this.recordPendingVerification(course, '停止或切换档案时核验中断', '请重新核验选课结果', stateRef);
         return;
       }
@@ -2411,7 +2473,11 @@ class CourseAgent {
           teachingClassId: course.teachingClassId,
           testTeachingClassId: course.testTeachingClassId || '',
           teacher: fallbackMatch?.teacher || course.teacher || '',
-        }, false);
+        }, alreadySelected);
+        return;
+      }
+      if (alreadySelected || kind === 'processing') {
+        this.recordPendingVerification(course, msg, '学校提示已选或处理中，尚未确认目标教学班和实验班，仅复查结果', stateRef);
         return;
       }
       this.recordPendingVerification(
@@ -2445,19 +2511,6 @@ class CourseAgent {
       this.haltForCreditLimit(course, msg, attempt.evidence);
       return;
     }
-    if (/已经?选|已选过|课程已选|重复选课|不可重复选择/.test(msg)) {
-      const check = await this.verifyCourseResult(course, { timeoutMs: 0, stateRef, runToken: token, modeToken });
-      if ((token !== undefined && token !== this.runSeq) || (stateRef && this.store.state !== stateRef) || !this.modeTokenValid(modeToken)) {
-        this.recordPendingVerification(course, '停止或切换档案时核验中断', '请重新核验选课结果', stateRef);
-        return;
-      }
-      if (check.verified) {
-        this.completeCourse(course, { ...fallbackMatch, courseName: check.row.courseName || fallbackMatch?.courseName || '' }, true);
-        return;
-      }
-      this.recordPendingVerification(course, '学校提示已选/重复选课，先核验结果', '学校提示重复/已选，正在留待核验确认精确教学班结果，未重发', stateRef);
-      return;
-    }
     if (kind === 'full') {
       const businessWindowRetry = this.shouldRetryBusinessInWindow(course, kind, attempt);
       this.scheduleBoundedRetry(course, { status: 'full', reasonText: msg || '教学班已满', retryAfterMs: attempt.retryAfterMs, businessWindowRetry });
@@ -2476,7 +2529,11 @@ class CourseAgent {
     }
     const businessWindowRetry = kind !== 'rate_limit' && this.shouldRetryBusinessInWindow(course, kind, attempt);
     const reasonPrefix = kind === 'rate_limit' ? `限流退避（${msg}）` : (msg || '明确未受理的临时失败');
-    this.scheduleBoundedRetry(course, { status: 'retry-wait', reasonText: reasonPrefix, retryAfterMs: attempt.retryAfterMs, businessWindowRetry });
+    this.scheduleBoundedRetry(course, { status: 'retry-wait', reasonText: reasonPrefix, retryAfterMs: attempt.retryAfterMs, businessWindowRetry, verifiedMiss: attempt.verifiedMiss });
+    if (kind === 'rate_limit' && course.mode === 'rush') {
+      const until = course.status === 'retry-wait' ? course.nextCheckAt : this.now() + (attempt.retryAfterMs || 1000);
+      this.rushPausedUntil = Math.max(this.rushPausedUntil, until);
+    }
     this.updateRuntime({ diagnostic: course.lastResult.diagnostic });
   }
 
@@ -2532,7 +2589,7 @@ class CourseAgent {
       const otherCreated = Date.parse(other.createdAt || '') || 0;
       const mineCreated = Date.parse(course.createdAt || '') || 0;
       const iAmWinner = mineCreated < otherCreated || (mineCreated === otherCreated && String(course.id) < String(other.id));
-      if (!iAmWinner) {
+      if (!iAmWinner || other.submissionInFlight || other.pendingVerification || other.verifyBeforeRetry) {
         course.status = 'manual';
         course.nextCheckAt = this.now() + 5 * 60_000;
         course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message: `同课互斥：课程号 ${course.courseNumber} 已有目标班号 ${other.teachingClassId} 执行任务，本任务已互斥暂停（请只保留一个确认班号）`, diagnostic: makeDiagnostic('same_course_mutex', course.courseNumber) };
@@ -2642,7 +2699,30 @@ class CourseAgent {
     if (!this.modeTokenValid(runModeToken) || this.findStoredTask(course) !== course || course.mode !== 'rush') return;
     const pf = await this.preflightCourseExecution(course, runModeToken);
     if (pf.handled) await pf.handled;
-    if (!pf.ok || !this.findStoredTask(course) || !this.modeTokenValid(runModeToken)) return;
+    if (!pf.ok || this.findStoredTask(course) !== course || !this.modeTokenValid(runModeToken)) return;
+    if (this.rushPausedUntil > this.now()) {
+      course.nextCheckAt = this.rushPausedUntil;
+      this.traceRush(course, 'retry-wait', { kind: 'rate_limit', waitMs: this.rushPausedUntil - this.now() });
+      this.persistAndEmit();
+      return;
+    }
+    if (course.verifyBeforeRetry) {
+      // A1 可能在退避或其他课程处理期间才落库，A2 发送前再读一次。
+      const check = await this.verifyCourseResult(course, { timeoutMs: 0, stateRef: pf.stateRef, modeToken: runModeToken });
+      if (check.stopped || this.findStoredTask(course) !== course || TERMINAL_TASK_STATUSES.has(course.status)) return;
+      if (!await this.checkIdentityBeforeAction(course)) return;
+      if (!this.modeTokenValid(runModeToken) || this.store.state !== pf.stateRef || this.findStoredTask(course) !== course
+          || TERMINAL_TASK_STATUSES.has(course.status) || course.mode !== 'rush' || this.isDryRun(course)) return;
+      if (check.verified) return this.completeCourse(course, check.row, true);
+      if (!check.lastQueryComplete) {
+        this.recordPendingVerification(course, '重试前核验不完整', '上次提交未确认，仅复查结果', pf.stateRef);
+        return;
+      }
+      if (this.batchDeadlineMs(course) <= this.now()) {
+        this.scheduleBoundedRetry(course, { reasonText: '重试前核验期间已截止' });
+        return;
+      }
+    }
     if (!warmup) {
       if (!directSubmitType) {
         // 未预热成功（例如暂未找到班）不提交，按有界间隔重查目录
@@ -2667,10 +2747,12 @@ class CourseAgent {
     } catch (error) {
       attempt = { success: false, code: 'NETWORK', uncertain: true, kind: 'ambiguous', message: error.message || '网络异常' };
     }
-    if (token !== this.runSeq || this.store.state !== stateRef || !this.modeTokenValid(runModeToken)) {
+    if (token !== this.runSeq || this.store.state !== stateRef || !this.modeTokenValid(runModeToken) || course.status === 'paused') {
       this.recordPendingVerification(course, '停止/切档时在途提交未确认', '停止或切换档案时存在在途提交：已保留待核验记录防盲重发，未触发重排', stateRef);
       return;
     }
+    if (this.findStoredTask(course) !== course) return;
+    delete course.verifyBeforeRetry;
     await this.handlePostSubmitAttempt(course, attempt, warmup.result, stateRef, token, runModeToken);
   }
 
@@ -2864,6 +2946,39 @@ class CourseAgent {
     this.notify('任务已停止：达到学分上限', detail);
   }
 
+  async processDueCourses(due) {
+    const run = this.runSeq;
+    for (const course of due) {
+      if (!this.running || run !== this.runSeq) break;
+      if (this.findStoredTask(course) !== course || !this.modeRunning(this.modeOf(course))) continue;
+      if ((this.runTaskIds && !this.runTaskIds.has(course.id)) || !isCourseDueAt(course, this.now())) continue;
+      try {
+        await this.checkCourse(course);
+      } catch (error) {
+        if (!this.running || this.findStoredTask(course) !== course) continue;
+        if (course.submissionInFlight) {
+          this.recordPendingVerification(course, '提交期间发生异常', '请核验选课结果');
+          continue;
+        }
+        const diagnostic = classifyError(error);
+        course.status = 'error';
+        course.lastError = error.message;
+        course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message: diagnostic.title, diagnostic };
+        this.updateRuntime({ diagnostic });
+        this.scheduleNext(course, true);
+        this.log('error', course.courseNumber + ' 检查失败: ' + error.message, { url: safeUrl(this.page?.url()) });
+        if (/登录|session|页面|Execution context|Target closed/i.test(error.message)) {
+          this.markSelectionUnavailable(error.message);
+          this.updateRuntime({ login: 'unknown' });
+          course.status = 'queued';
+          course.nextCheckAt = 0;
+        }
+        this.store.save();
+      }
+      this.emit('state', this.publicState());
+    }
+  }
+
   async runLoop(reopen = false) {
     if (reopen && this.page && !this.page.isClosed()) {
       await this.page.goto(this.portalConfig().startUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
@@ -2929,30 +3044,7 @@ class CourseAgent {
           await sleep(waitMs);
           continue;
         }
-        for (const course of due) {
-          if (!this.running || !this.store.state.courses.some(item => item.id === course.id)) break;
-          if (!this.modeRunning(this.modeOf(course)) || (this.runTaskIds && !this.runTaskIds.has(course.id))) continue;
-          try {
-            await this.checkCourse(course);
-          } catch (error) {
-            if (!this.running) break;
-            const diagnostic = classifyError(error);
-            course.status = 'error';
-            course.lastError = error.message;
-            course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message: diagnostic.title, diagnostic };
-            this.updateRuntime({ diagnostic });
-            this.scheduleNext(course, true);
-            this.store.save();
-            this.log('error', `${course.courseNumber} 检查失败: ${error.message}`, { url: safeUrl(this.page?.url()) });
-            if (/登录|session|页面|Execution context|Target closed/i.test(error.message)) {
-              this.markSelectionUnavailable(error.message);
-              this.updateRuntime({ login: 'unknown' });
-              course.status = 'queued';
-              course.nextCheckAt = 0;
-            }
-          }
-          this.emit('state', this.publicState());
-        }
+        await this.processDueCourses(due);
       } catch (error) {
         if (!this.browserActive) break;
         this.updateRuntime({ diagnostic: classifyError(error) });
