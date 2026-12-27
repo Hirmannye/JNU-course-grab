@@ -66,28 +66,20 @@ test('allows duplicate course tasks and returns both to the frontend', async () 
     });
     assert.equal(invalidPortal.status, 400);
 
-    const graduateSettings = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Connection: 'close' },
-      body: JSON.stringify({ portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 }),
-    });
-    assert.equal(graduateSettings.status, 200);
-    assert.equal((await graduateSettings.json()).settings.portal, 'graduate');
-
-    service.agent.runtime.running = true;
-    const portalChangeWhileRunning = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Connection: 'close' },
-      body: JSON.stringify({ portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 }),
-    });
-    assert.equal(portalChangeWhileRunning.status, 409);
-    assert.match((await portalChangeWhileRunning.json()).error, /先停止任务/);
-    service.agent.runtime.running = false;
+    for (const portal of ['graduate', 'freshman']) {
+      const settings = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Connection: 'close' },
+        body: JSON.stringify({ portal, watchMinSeconds: 20, watchMaxSeconds: 30 }),
+      });
+      assert.equal(settings.status, 400);
+      assert.match((await settings.json()).error, /本科生/);
+    }
 
     const stateAfterRejectedPortalChange = await fetch(`http://127.0.0.1:${service.port}/api/state`, {
       headers: { Connection: 'close' },
     });
-    assert.equal((await stateAfterRejectedPortalChange.json()).settings.portal, 'graduate');
+    assert.equal((await stateAfterRejectedPortalChange.json()).settings.portal, 'standard');
 
     const missingDelete = await fetch(`http://127.0.0.1:${service.port}/api/courses/not-found`, {
       method: 'DELETE',

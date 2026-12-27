@@ -429,8 +429,6 @@ test('登录恢复流程仅用模拟页面对象验证：人工认证提示与�
   agent.accessDeniedText = async () => '';
   agent.isSelectionApp = async () => false;
   agent.enterSelectionIfNeeded = async () => false;
-  agent.graduateDomainPage = async () => null;
-  agent.isManualAuthenticationPage = async () => true;
   agent.clickFirstVisible = async () => false;
   agent.page = {
     url: () => 'https://authserver.jnu.edu.cn/authserver/login',

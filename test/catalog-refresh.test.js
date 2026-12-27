@@ -1,0 +1,360 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { chromium } = require('playwright-core');
+
+const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-cat-refresh-'));
+process.env.JNU_RUNTIME_DIR = runtimeDir;
+const { startServer } = require('../src/server');
+
+function findEdge() {
+  return [
+    process.env.PLAYWRIGHT_EDGE_PATH,
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+  ].filter(Boolean).find(p => fs.existsSync(p)) || null;
+}
+
+async function launchEdge(t) {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge'); return null; }
+  return chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+}
+
+async function httpJson(base, pathname, method = 'GET', body) {
+  const res = await fetch(`${base}${pathname}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', Connection: 'close' },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json = {};
+  try { json = text ? JSON.parse(text) : {}; } catch (_) { json = { raw: text }; }
+  return { status: res.status, body: json };
+}
+
+const BATCHES_FULL = [
+  { code: 'B-PRE', name: '虚拟预选第一批', typeCode: '01', campus: '2', campusName: '番禺（虚构）', beginTime: '2026-12-29T10:00:00+08:00', isMajor: '1' },
+  { code: 'B-MAIN', name: '虚拟正选第二批', typeCode: '02', campus: '2', campusName: '番禺（虚构）', beginTime: '2026-12-30T10:00:00+08:00', isMajor: '1' },
+];
+
+function makeMockCatalog(batchCode, typeCode, tag) {
+  return {
+    schemaVersion: 1, kind: 'course-catalog',
+    fetchedAt: new Date().toISOString(), term: '2026-2027-2', batchCode,
+    batchName: `批次${batchCode}`, teachingClassType: typeCode, queryType: typeCode, submitType: typeCode,
+    typeName: typeCode, campus: '2', campusName: '番禺（虚构）', source: 'mock-agent',
+    complete: true, truncated: false, incompleteReasons: [],
+    total: 2,
+    rows: [
+      { courseNumber: `CR-${tag}-1`, courseName: `批次${batchCode}课程甲`, teachingClassId: `TC-${tag}-1`, testTeachingClassId: '', batchCode, teachingClassType: typeCode, queryType: typeCode, submitType: typeCode, teacherName: '虚构教师甲', credit: 2, teachingPlace: '1-16周 星期一 第1节-第2节 1-101', capacity: 50, capacityKnown: true, people: 1, peopleKnown: true, selected: false, isConflict: false, canSelect: true, isFull: false, testClasses: [] },
+      { courseNumber: `CR-${tag}-2`, courseName: `批次${batchCode}课程乙`, teachingClassId: `TC-${tag}-2`, testTeachingClassId: '', batchCode, teachingClassType: typeCode, queryType: typeCode, submitType: typeCode, teacherName: '虚构教师乙', credit: 2, teachingPlace: '1-16周 星期二 第3节-第4节 1-102', capacity: 50, capacityKnown: true, people: 0, peopleKnown: true, selected: false, isConflict: false, canSelect: true, isFull: false, testClasses: [] },
+    ],
+  };
+}
+
+function installMockReaders(service, state) {
+  const agent = service.agent;
+  agent.readCatalogContext = async () => {
+    state.ctxCalls += 1;
+    if (state.onContext) return state.onContext(state.ctxCalls);
+    const list = state.batchList || BATCHES_FULL;
+    return { ok: true, context: { batches: list, campus: '2', campusName: '番禺（虚构）', currentBatchCode: list[0] ? list[0].code : '', hintType: state.hintType || 'XGXK', serverTime: '2026-12-28T10:00:00+08:00' } };
+  };
+  agent.readCatalog = async (options) => {
+    state.readCalls.push({ ...options });
+    if (state.readDelayMs) await new Promise(r => setTimeout(r, state.readDelayMs));
+    if (state.failRead) return { ok: false, error: state.failRead };
+    return { ok: true, catalog: makeMockCatalog(options.batchCode, options.teachingClassType || 'XGXK', state.tag || 'M') };
+  };
+}
+
+async function bootPage(t, service, accountId, name) {
+  const browser = await launchEdge(t);
+  if (!browser) return null;
+  const base = `http://127.0.0.1:${service.port}`;
+  await httpJson(base, '/api/profiles', 'POST', { displayName: name, accountId });
+  const page = await browser.newPage({ viewport: { width: 1360, height: 920 } });
+  page.setDefaultTimeout(12000);
+  page.on('dialog', d => d.accept());
+  return { browser, page, base };
+}
+
+const noticeState = (page) => page.evaluate(() => {
+  const n = document.getElementById('liveCatalogNotice');
+  return { source: n?.dataset.source || '', kind: n ? (n.classList.contains('is-error') ? 'error' : (n.classList.contains('is-ok') ? 'ok' : 'info')) : '', text: n?.textContent || '', title: n?.title || '' };
+});
+
+test('目录批次修复①：同一窗口两批连续读取保存，保存/刷新后保留有效批次和课型且不隐式多存', async t => {
+  const service = await startServer(0);
+  const st = { ctxCalls: 0, readCalls: [], tag: 'A' };
+  installMockReaders(service, st);
+  let browser = null;
+  try {
+    const launched = await bootPage(t, service, '009901', '目录连续读取测试');
+    if (!launched) { await service.shutdown(); return; }
+    browser = launched.browser;
+    const { page, base } = launched;
+    service.agent.runtime.login = 'ok';
+    service.agent.runtime.running = true;
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.activeProfileId);
+    await page.click('#openCatalogsButton');
+    await page.waitForSelector('#liveCatalogBatchSelect option[value="B-MAIN"]', { state: 'attached' });
+    await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
+
+    assert.equal(await page.locator('#liveCatalogBatchSelect option:not([value=""])').count(), 2);
+    const afterOpenCatalogs = await httpJson(base, '/api/catalogs');
+    assert.equal(afterOpenCatalogs.body.items.length, 0, '打开弹窗加载批次列表本身不得隐式保存目录快照');
+
+    await page.selectOption('#liveCatalogBatchSelect', 'B-MAIN');
+    await page.selectOption('#liveCatalogTypeSelect', 'FANKC');
+    await page.click('#readLiveCatalogButton');
+    await page.waitForFunction(() => window.jnuWorkbench._catalogReadInFlight === false);
+    await page.waitForFunction(() => {
+      const n = document.getElementById('liveCatalogNotice');
+      return n && n.dataset.source === 'read' && n.classList.contains('is-ok') && n.textContent.includes('B-MAIN');
+    });
+    assert.equal(await page.locator('#liveCatalogBatchSelect').inputValue(), 'B-MAIN', '保存后刷新批次保留下拉有效批次 B-MAIN');
+    assert.equal(await page.locator('#liveCatalogTypeSelect').inputValue(), 'FANKC', '保存后刷新批次保留课型 FANKC');
+    assert.ok(st.ctxCalls >= 2, '保存后触发了只读批次刷新');
+    const afterFirst = await httpJson(base, '/api/catalogs');
+    assert.equal(afterFirst.body.items.length, 1, '第一次读取只保存一份快照（保存后的批次刷新未再隐式保存）');
+    assert.equal(afterFirst.body.items[0].batchCode, 'B-MAIN');
+
+    await page.click('#refreshCatalogBatchButton');
+    await page.waitForFunction(() => !document.getElementById('refreshCatalogBatchButton').disabled);
+    assert.equal(await page.locator('#liveCatalogBatchSelect').inputValue(), 'B-MAIN');
+    assert.equal(await page.locator('#liveCatalogTypeSelect').inputValue(), 'FANKC');
+
+    st.tag = 'B';
+    await page.selectOption('#liveCatalogBatchSelect', 'B-PRE');
+    await page.click('#readLiveCatalogButton');
+    await page.waitForFunction(() => window.jnuWorkbench._catalogReadInFlight === false);
+    await page.waitForFunction(() => {
+      const n = document.getElementById('liveCatalogNotice');
+      return n && n.dataset.source === 'read' && n.classList.contains('is-ok') && n.textContent.includes('B-PRE');
+    });
+    const afterSecond = await httpJson(base, '/api/catalogs');
+    assert.equal(afterSecond.body.items.length, 2, '两批快照都已落盘保存');
+    assert.deepEqual(st.readCalls.map(c => c.batchCode), ['B-MAIN', 'B-PRE'], '两次目录读取均使用明确非空批次号');
+    assert.deepEqual(st.readCalls.map(c => c.batchName), ['虚拟正选第二批', '虚拟预选第一批']);
+    assert.ok(st.readCalls.every(c => c.batchCode), '绝未向 /api/catalogs/read 发送空批次号');
+
+    await page.selectOption('#liveCatalogBatchSelect', 'B-MAIN');
+    assert.match(await page.locator('#liveCatalogNotice').textContent(), /B-PRE/, '手动切换下拉不会清空上一次读取结果行内提示');
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    service.agent.runtime.running = false;
+    await service.shutdown();
+  }
+});
+
+test('目录批次修复②：context 报错保留原来源且 contextOk 置0、简短文案接口名入详情、空批次先拉列表仍空拦截', async t => {
+  const service = await startServer(0);
+  const st = { ctxCalls: 0, readCalls: [], mode: 'fail' };
+  installMockReaders(service, st);
+  st.onContext = async () => {
+    if (st.mode === 'fail') return { ok: false, auth: false, error: '模拟批次服务返回异常XYZ' };
+    if (st.mode === 'empty') return { ok: true, context: { batches: [], campus: '2', campusName: '番禺（虚构）', currentBatchCode: '', hintType: '', serverTime: '2026-12-28T10:00:00+08:00' } };
+    const one = st.mode === 'single' ? [BATCHES_FULL[0]] : BATCHES_FULL;
+    return { ok: true, context: { batches: one, campus: '2', campusName: '番禺（虚构）', currentBatchCode: BATCHES_FULL[0].code, hintType: 'XGXK', serverTime: '2026-12-28T10:00:00+08:00' } };
+  };
+  let browser = null;
+  try {
+    const launched = await bootPage(t, service, '009902', '目录错误来源测试');
+    if (!launched) { await service.shutdown(); return; }
+    browser = launched.browser;
+    const { page, base } = launched;
+    service.agent.runtime.login = 'ok';
+    service.agent.runtime.running = true;
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.activeProfileId);
+    await page.click('#openCatalogsButton');
+
+    await page.waitForSelector('#liveCatalogNotice.is-error');
+    const firstErr = await noticeState(page);
+    assert.equal(firstErr.source, 'context');
+    assert.match(firstErr.text, /模拟批次服务返回异常XYZ/);
+    assert.match(firstErr.text, /登录正常/);
+    assert.match(firstErr.title, /\/api\/catalogs\/context/, '接口路径放 title 详情');
+    assert.match(firstErr.title, /HTTP 409/);
+    assert.equal(await page.locator('#liveCatalogBatchSelect').getAttribute('data-context-ok'), '0', '刷新失败后 contextOk 置 0');
+
+    const toastInfo = await page.evaluate(() => {
+      const t = document.getElementById('toast');
+      return { cls: t.className, text: t.textContent, bg: getComputedStyle(t).backgroundColor, right: getComputedStyle(t).right, bottom: getComputedStyle(t).bottom };
+    });
+    assert.ok(toastInfo.cls.includes('error') && toastInfo.cls.includes('show'), '右下角红 toast 显示');
+    assert.equal(toastInfo.bg, 'rgb(254, 242, 242)');
+    assert.ok(parseFloat(toastInfo.right) < 40 && parseFloat(toastInfo.bottom) < 40, 'toast 固定在右下角');
+
+    // before-read 拉取 context 再次报错：保留 context 原错误与来源，不被“空批次”提示覆盖
+    await page.click('#readLiveCatalogButton');
+    await page.waitForFunction(() => window.jnuWorkbench._catalogReadInFlight === false);
+    const afterPreFail = await noticeState(page);
+    assert.equal(afterPreFail.source, 'context', 'before-read 报错时来源仍是 context，不被批次检查覆盖');
+    assert.match(afterPreFail.text, /模拟批次服务返回异常XYZ/);
+    assert.equal(st.readCalls.length, 0, 'context 报错时未调用 /api/catalogs/read');
+    assert.equal(await page.locator('#liveCatalogBatchSelect').getAttribute('data-context-ok'), '0');
+
+    // context 返回成功但 0 批次：context 原“未读到批次”提示保留，同样不发 /api/catalogs/read
+    st.mode = 'empty';
+    await page.click('#readLiveCatalogButton');
+    await page.waitForFunction(() => window.jnuWorkbench._catalogReadInFlight === false);
+    const afterEmptyPre = await noticeState(page);
+    assert.equal(afterEmptyPre.source, 'context', '0 批次结果保留 context 来源提示');
+    assert.match(afterEmptyPre.text, /未读到|刷新批次/);
+    assert.equal(st.readCalls.length, 0, '批次为空时未发起 /api/catalogs/read 请求');
+
+    // 手动刷新补全下拉：从失败 -> 1 项 -> 2 项，无需重启
+    st.mode = 'single';
+    await page.click('#refreshCatalogBatchButton');
+    await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
+    assert.equal(await page.locator('#liveCatalogBatchSelect option:not([value=""])').count(), 1);
+    st.mode = 'full';
+    await page.click('#refreshCatalogBatchButton');
+    await page.waitForFunction(() => document.querySelectorAll('#liveCatalogBatchSelect option:not([value=""])').length === 2);
+    assert.equal(await page.locator('#liveCatalogBatchSelect option:not([value=""])').count(), 2, '刷新批次后下拉从单项补全为两项');
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    service.agent.runtime.running = false;
+    await service.shutdown();
+  }
+});
+
+test('目录批次修复③：登录完成自动补读、并发串行不重叠、关窗/切档迟到 context 不覆盖', async t => {
+  const service = await startServer(0);
+  const st = { ctxCalls: 0, readCalls: [] };
+  installMockReaders(service, st);
+  let activeCtx = 0, maxConcurrentCtx = 0;
+  st.onContext = async () => {
+    activeCtx += 1;
+    maxConcurrentCtx = Math.max(maxConcurrentCtx, activeCtx);
+    try {
+      await new Promise(r => setTimeout(r, 120));
+      if (service.agent.runtime.login !== 'ok') return { ok: false, auth: true, error: '尚未登录选课系统' };
+      return { ok: true, context: { batches: BATCHES_FULL, campus: '2', campusName: '番禺（虚构）', currentBatchCode: 'B-PRE', hintType: 'XGXK', serverTime: '2026-12-28T10:00:00+08:00' } };
+    } finally {
+      activeCtx -= 1;
+    }
+  };
+  let browser = null;
+  try {
+    const launched = await bootPage(t, service, '009903', '目录自动补读测试');
+    if (!launched) { await service.shutdown(); return; }
+    browser = launched.browser;
+    const { page, base } = launched;
+    service.agent.runtime.login = 'manual';
+    service.agent.runtime.running = false;
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.activeProfileId);
+    await page.click('#openCatalogsButton');
+    await page.waitForSelector('#liveCatalogNotice.is-error');
+
+    service.agent.runtime.running = true;
+    service.agent.updateRuntime({ running: true, login: 'ok' });
+    await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1' && document.querySelectorAll('#liveCatalogBatchSelect option:not([value=""])').length === 2, null, { timeout: 10000 });
+
+    maxConcurrentCtx = 0;
+    await page.evaluate(() => Promise.all([
+      window.jnuWorkbench.loadCatalogLiveContext({ reason: 'manual', preserveSelection: true }),
+      window.jnuWorkbench.loadCatalogLiveContext({ reason: 'manual', preserveSelection: true }),
+      window.jnuWorkbench.loadCatalogLiveContext({ reason: 'manual', preserveSelection: true }),
+    ]));
+    assert.equal(maxConcurrentCtx, 1, `串行链保证最大并发上下文请求为 1，实际 ${maxConcurrentCtx}`);
+
+    st.onContext = async () => {
+      await new Promise(r => setTimeout(r, 450));
+      return { ok: true, context: { batches: [{ code: 'LATE-CLOSED', name: '迟到不应写入', typeCode: '01', campus: '2', campusName: '迟到校区', isMajor: '1' }], campus: '2', campusName: '迟到校区', currentBatchCode: 'LATE-CLOSED', hintType: 'TJKC' } };
+    };
+    const beforeCtxCode = await page.evaluate(() => window.jnuWorkbench.liveCatalogContext?.batches?.[0]?.code || '');
+    await page.evaluate(() => { window.jnuWorkbench.loadCatalogLiveContext({ reason: 'manual', preserveSelection: true }); });
+    await page.waitForTimeout(80);
+    await page.click('#modalCloseButton');
+    await page.waitForTimeout(700);
+    assert.equal(await page.locator('#modalBackdrop').evaluate(n => n.classList.contains('hidden')), true);
+    assert.equal(await page.evaluate(() => window.jnuWorkbench.liveCatalogContext?.batches?.[0]?.code || ''), beforeCtxCode, '关窗后迟到 context 不覆盖缓存');
+
+    // 切档迟到保护：延迟请求返回前切到新档案，旧档案结果不写入新档案上下文
+    await page.click('#openCatalogsButton');
+    await page.waitForSelector('#refreshCatalogBatchButton');
+    const newProfile = await httpJson(base, '/api/profiles', 'POST', { displayName: '切档后新档案', accountId: '009904' });
+    const newPid = newProfile.body.profile.profileId;
+    await page.evaluate(pid => {
+      window.jnuWorkbench.renderState({ ...window.jnuWorkbench.state, activeProfileId: pid });
+      window.jnuWorkbench.loadCatalogLiveContext({ reason: 'manual', preserveSelection: false });
+    }, newPid);
+    await page.waitForTimeout(80);
+    const thirdProfile = await httpJson(base, '/api/profiles', 'POST', { displayName: '再次切换档案', accountId: '009905' });
+    await page.waitForTimeout(650);
+    const afterSwitch = await page.evaluate(() => ({
+      activeId: window.jnuWorkbench.state?.activeProfileId,
+      lateInCtx: (window.jnuWorkbench.liveCatalogContext?.batches || []).some(b => b.code === 'LATE-CLOSED'),
+    }));
+    assert.equal(afterSwitch.activeId, thirdProfile.body.profile.profileId);
+    assert.equal(afterSwitch.lateInCtx, false, '切档后旧档案迟到的批次上下文不得写入当前上下文');
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    service.agent.runtime.running = false;
+    await service.shutdown();
+  }
+});
+
+test('目录批次修复④：关闭重开后迟到的 read 不改新弹窗选择也不触发新弹窗批次刷新', async t => {
+  const service = await startServer(0);
+  const st = { ctxCalls: 0, readCalls: [], readDelayMs: 650, tag: 'OLD' };
+  installMockReaders(service, st);
+  let browser = null;
+  try {
+    const launched = await bootPage(t, service, '009906', '关窗重开迟到读测试');
+    if (!launched) { await service.shutdown(); return; }
+    browser = launched.browser;
+    const { page } = launched;
+    const base = 'http://127.0.0.1:' + service.port;
+    service.agent.runtime.login = 'ok';
+    service.agent.runtime.running = true;
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.activeProfileId);
+    await page.click('#openCatalogsButton');
+    await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
+
+    // 选第二批发起慢速 read，未返回前关窗并立即重开新目录弹窗
+    await page.selectOption('#liveCatalogBatchSelect', 'B-MAIN');
+    await page.evaluate(() => {
+      window.pendingRead = window.jnuWorkbench.readCatalogFromSchool();
+    });
+    await page.waitForTimeout(100);
+    assert.equal(st.readCalls.length, 1, '慢速 read 已发出');
+    await page.click('#modalCloseButton');
+    await page.click('#openCatalogsButton');
+    await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
+    await page.selectOption('#liveCatalogBatchSelect', 'B-PRE'); // 用户在新弹窗手动选定第一批
+
+    const selectedBefore = await page.evaluate(() => window.jnuWorkbench.selectedCatalogIds);
+    const ctxCallsBeforeLateFinish = st.ctxCalls;
+
+    // 等待旧 read 完成（已落盘属正常，但不能写新弹窗也不能触发新弹窗的 after-save 刷新）
+    await page.evaluate(() => window.pendingRead);
+    assert.deepEqual(await page.evaluate(() => window.jnuWorkbench.selectedCatalogIds), selectedBefore);
+    const afterLate = await page.evaluate(() => ({
+      batchVal: document.getElementById('liveCatalogBatchSelect').value,
+      typeVal: document.getElementById('liveCatalogTypeSelect').value,
+      noticeSource: document.getElementById('liveCatalogNotice').dataset.source,
+      noticeText: document.getElementById('liveCatalogNotice').textContent,
+      readBusy: window.jnuWorkbench._catalogReadInFlight,
+    }));
+    assert.equal(afterLate.batchVal, 'B-PRE', '新弹窗用户所选批次未被迟到 read 覆盖');
+    assert.equal(st.ctxCalls, ctxCallsBeforeLateFinish, '迟到 read 完成后未对新弹窗触发 after-save 批次刷新');
+    assert.notEqual(afterLate.noticeSource === 'read' && afterLate.noticeText.includes('B-MAIN') && afterLate.noticeText.includes('已保存'), true, '新弹窗行内提示未被旧弹窗的保存成功文案覆盖');
+    assert.equal(afterLate.readBusy, false, '读取锁已释放，新弹窗仍可正常读取');
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    service.agent.runtime.running = false;
+    await service.shutdown();
+  }
+});

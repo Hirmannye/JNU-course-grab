@@ -174,7 +174,7 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
   }
   try {
     const r = await api('/student/' + encodeURIComponent(sstr(info.code)) + '.do?timestamp=' + Date.now());
-    if (!r || sstr(r.code) !== '1') return { ok: false, error: '读取学生信息失败：' + sstr(r && r.msg) };
+    if (!r || sstr(r.code) !== '1') return { ok: false, stage: 'context', error: '读取学生信息失败：' + sstr(r && r.msg) };
     const d = r.data || {};
     const batches = [];
     let serverTime = '';
@@ -195,7 +195,11 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
     const bc = (sstr(batchCode) || sstr(cur.code) || (batches[0] && batches[0].code) || '').trim();
     if (!bc) return { ok: false, error: '未找到可用选课批次，请先在选课页面选择批次' };
     const selectedBatch = batches.find((b) => b.code === bc);
-    const campusCode = (sstr(campus) || sstr(selectedBatch && selectedBatch.campus) || sstr(cc.code) || sstr(info.campus)).trim();
+    if (batches.length && !selectedBatch && bc !== sstr(cur.code)) {
+      return { ok: false, stage: 'batch', error: '当前选课批次已变化，请刷新批次后重选' };
+    }
+    const currentCampus = sstr(cc.code) || sstr(info.campus);
+    const campusCode = (sstr(campus) || selectedBatch?.campus || currentCampus).trim();
     if (!campusCode) return { ok: false, error: '缺少校区，请重新选择批次并读取校区' };
     if (selectedBatch?.campus && selectedBatch.campus !== campusCode) return { ok: false, error: '批次校区已变化，请刷新目录' };
     const isMajor = selectedBatch?.isMajor || (type === 'FXKC' ? '0' : '1');
@@ -224,6 +228,7 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
       try {
         rr = await api(candidateEndpoint, { method: 'POST', form: { querySetting: settingFor(0) } });
       } catch (e) {
+        if (e?.code === 'AUTH') throw e;
         lastError = (e && e.message) || sstr(e);
         continue;
       }
@@ -274,18 +279,17 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
       const m = /(\d{4}-\d{4}\s*学年\s*第?\s*[0-9一二]\s*学期)/.exec(text);
       if (m) termHint = m[1].replace(/\s+/g, ' ').trim();
     } catch (e) {}
-    const batch = batches.find((b) => b.code === bc);
     const contextBatches = batches.map((b) => ({
       ...b,
-      campus: b.campus || campusCode,
-      campusName: b.campusName || (String(b.campus || campusCode) === String(campusCode) ? sstr(cc.name) : ''),
+      campus: b.campus || currentCampus,
+      campusName: b.campusName || ((b.campus || currentCampus) === currentCampus ? sstr(cc.name) : ''),
       isMajor: b.isMajor || (type === 'FXKC' ? '0' : '1'),
     }));
     return {
-      ok: true, type, batchCode: bc, batchName: batch ? batch.name : '',
-      campus: campusCode, campusName: sstr(cc.name) || sstr(batch && batch.campusName),
+      ok: true, type, batchCode: bc, batchName: selectedBatch?.name || '',
+      campus: campusCode, campusName: selectedBatch?.campusName || (campusCode === currentCampus ? sstr(cc.name) : ''),
       isMajor,
-      beginTime: batch ? batch.beginTime : '', endTime: batch ? batch.endTime : '', serverTime,
+      beginTime: selectedBatch?.beginTime || '', endTime: selectedBatch?.endTime || '', serverTime,
       term: sstr(term), termHint,
       context: { batches: contextBatches, serverTime, canSelectALLKC: sstr(sys.canSelectALLKC), needBook: sstr(sys.needBook) },
       hasTotal, total, truncated, pageCount, pages, pageErrors,
@@ -361,18 +365,23 @@ function buildCatalogFromPages(raw) {
   if (!raw.hasTotal) incomplete.push('服务端未返回 totalCount，无法确认分页完整性');
   if (raw.truncated) incomplete.push('结果超过单次上限 ' + MAX_ROWS + ' 条，已截断');
   const pages = Array.isArray(raw.pages) ? raw.pages : [];
+  const batchCode = idText(raw.batchCode);
+  const wrongBatch = row => [row?.batchCode, row?.electiveBatchCode].map(idText).some(code => code && code !== batchCode);
   const flattened = [];
   let rawItemCount = 0;
   let pagesWellFormed = pages.length > 0;
-  pages.forEach((page, index) => {
+  for (const [index, page] of pages.entries()) {
     if (!Array.isArray(page)) {
       pagesWellFormed = false;
       if (page !== undefined && page !== null) incomplete.push('第 ' + (index + 1) + ' 页返回格式异常');
-      return;
+      continue;
+    }
+    if (page.some(row => wrongBatch(row) || (Array.isArray(row?.tcList) && row.tcList.some(wrongBatch)))) {
+      return { ok: false, stage: 'batch', error: '课程或教学班与所选批次不符，请刷新批次后重试' };
     }
     rawItemCount += page.length;
     flattenItems(page, flattened);
-  });
+  }
   const rows = [];
   const seen = new Set();
   let duplicates = 0;
@@ -397,7 +406,7 @@ function buildCatalogFromPages(raw) {
       courseName: idText(r.courseName) || courseNumber,
       teachingClassId,
       testTeachingClassId,
-      batchCode: idText(r.batchCode) || idText(raw.batchCode),
+      batchCode,
       campus: catalogCampus || idText(r.campus),
       isMajor: normalizeCourseIsMajor(idText(r.isMajor) || catalogIsMajor, type),
       teachingClassType: type || idText(r.teachingClassType) || 'TJKC',
@@ -437,7 +446,7 @@ function buildCatalogFromPages(raw) {
   const term = idText(raw.term) || idText(raw.termHint) || '未识别学期';
   const catalog = {
     schemaVersion: 1, kind: 'course-catalog', fetchedAt,
-    term, batchCode: idText(raw.batchCode), batchName: idText(raw.batchName),
+    term, batchCode, batchName: idText(raw.batchName),
     teachingClassType: type || 'TJKC', typeName: TYPE_LABELS[type] || type || 'TJKC',
     campus: idText(raw.campus), campusName: idText(raw.campusName),
     isMajor: catalogIsMajor, beginTime, endTime, serverTime,

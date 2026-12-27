@@ -123,8 +123,6 @@ async function switchProfile(profileId) {
     store.activateProfile(targetId);
     logs.length = 0;
     agent.runtime.lastCheckAt = null;
-    agent.runtime.pageDiagnostic = null;
-    agent.graduateNetwork = [];
     agent.knownSelectedRows = [];
     restoreAppointment();
   }
@@ -487,16 +485,12 @@ app.post('/api/courses/:id/clear-pending', async (request, response, next) => {
 });
 
 app.patch('/api/settings', (request, response) => {
-  const requestedPortal = String(request.body.portal || 'standard');
-  const portal = requestedPortal === 'freshman' ? 'graduate' : requestedPortal;
+  const portal = request.body.portal ?? 'standard';
   const watchMinSeconds = Number(request.body.watchMinSeconds);
   const watchMaxSeconds = Number(request.body.watchMaxSeconds);
   const rushActionGapMs = Math.max(0, Number(request.body.rushActionGapMs) || 0);
-  if (!['standard', 'graduate'].includes(portal)) {
-    return response.status(400).json({ error: '请选择有效的选课系统入口' });
-  }
-  if (agent.runtime.running && portal !== store.state.settings.portal) {
-    return response.status(409).json({ error: '请先停止任务，再切换选课系统入口' });
+  if (portal !== 'standard') {
+    return response.status(400).json({ error: '当前仅支持本科生选课系统' });
   }
   if (!Number.isFinite(watchMinSeconds) || watchMinSeconds < 15 || watchMinSeconds > 180) {
     return response.status(400).json({ error: '蹲课最短间隔必须为 15–180 秒' });
@@ -564,7 +558,6 @@ app.patch('/api/settings', (request, response) => {
     store.state.settings = previousSettings;
     throw error;
   }
-  if (previousSettings.portal !== portal) agent.knownSelectedRows = [];
   broadcast('state', agent.publicState());
   sendState(response);
 });
@@ -755,15 +748,38 @@ app.post('/api/selected-courses/sync', async (request, response, next) => {
   } catch (error) { next(error); }
 });
 
+app.post('/api/academic-progress', async (request, response, next) => {
+  try {
+    const { profileId } = request.body || {};
+    requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
+    const result = await agent.readAcademicProgress();
+    requireValue(profileId === store.activeProfileId, '档案已切换，请重新查询', 409);
+    agent.log(result.ok ? 'info' : 'warn', result.ok ? '已读取学业进度' : '学业进度读取失败，请查看查询面板');
+    response.status(result.ok ? 200 : 409).json(result);
+  } catch (error) { next(error); }
+});
+
+// 只记录阶段与耗时，不将学校原始回复、学号或链接写入日志。
+function logCatalogFailure(action, result, started) {
+  const stages = { task: '任务状态', page: '浏览器', frame: '选课页面', context: '学生信息', round: '轮次选择', query: '课程查询', batch: '批次核对' };
+  const stage = stages[result?.stage] || action;
+  const reason = result?.auth ? '登录失效' : result?.error?.includes('请先连接') ? '学校提示请先连接' : '读取失败';
+  agent.log('warn', action + ' · ' + stage + ' · ' + reason + '（' + (Date.now() - started) + ' ms）');
+}
+
 app.post('/api/catalogs/context', async (request, response, next) => {
   try {
     if (!store.activeProfileId) return response.status(409).json({ error: '请先选择个人档案' });
     const body = request.body && typeof request.body === 'object' ? request.body : {};
     if (body.profileId !== store.activeProfileId) return response.status(409).json({ error: '档案已切换，请重新核对' });
     if (typeof agent.readCatalogContext !== 'function') return response.status(409).json({ error: '当前引擎不支持读取选课系统目录' });
+    const started = Date.now();
     const result = await agent.readCatalogContext();
     if (body.profileId !== store.activeProfileId) return response.status(409).json({ error: '档案已切换，请重新读取' });
-    if (!result || result.ok !== true) return response.status(409).json({ error: (result && result.error) || '读取选课系统信息失败' });
+    if (!result?.ok) {
+      logCatalogFailure('刷新批次', result, started);
+      return response.status(409).json({ error: result?.error || '读取选课系统信息失败' });
+    }
     const ctx = result.context || {};
     response.json({ ok: true, context: {
       batches: Array.isArray(ctx.batches) ? ctx.batches : [], campus: ctx.campus || '', campusName: ctx.campusName || '',
@@ -783,18 +799,29 @@ app.post('/api/catalogs/read', async (request, response, next) => {
     if (body.profileId !== profileId) return response.status(409).json({ error: '档案已切换，请重新核对' });
     if (typeof agent.readCatalog !== 'function') return response.status(409).json({ error: '当前引擎不支持读取选课系统目录' });
     const options = {};
-    for (const key of ['batchCode', 'teachingClassType', 'campus', 'term']) {
+    for (const key of ['batchCode', 'batchName', 'teachingClassType', 'campus', 'term']) {
       if (body[key] !== undefined && body[key] !== null) {
         if (typeof body[key] !== 'string') return response.status(400).json({ error: key + ' 必须是字符串' });
         options[key] = body[key].trim();
       }
     }
+    if (!options.batchCode) return response.status(400).json({ error: '请刷新批次后选择要导入的批次' });
+    const started = Date.now();
     const result = await agent.readCatalog(options);
-    if (!result || result.ok !== true) return response.status(409).json({ error: (result && result.error) || '读取选课系统课程列表失败' });
     if (store.activeProfileId !== profileId) return response.status(409).json({ error: '档案已切换，本次读取结果未保存，请重新读取' });
+    if (!result?.ok) {
+      logCatalogFailure('导入目录', result, started);
+      return response.status(409).json({ error: result?.error || '读取选课系统课程列表失败' });
+    }
+    if (result.catalog?.batchCode !== options.batchCode) {
+      logCatalogFailure('导入目录', { stage: 'batch' }, started);
+      return response.status(409).json({ error: '返回的选课批次与所选批次不符，请刷新批次' });
+    }
     const checked = validateCatalog(result.catalog);
     if (!checked.ok) return response.status(400).json({ error: checked.errors.join('；'), errors: checked.errors });
     const saved = library.saveCatalog(checked.catalog);
+    const { rows, complete } = saved.catalog;
+    agent.log('info', '目录已保存 · ' + rows.length + ' 个教学班 · ' + (complete ? '完整' : '不完整') + '（' + (Date.now() - started) + ' ms）');
     broadcast('state', agent.publicState());
     response.json({ ok: true, catalogId: saved.catalogId, fileName: saved.fileName, catalog: saved.catalog, items: saved.items });
   } catch (error) { next(error); }

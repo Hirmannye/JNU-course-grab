@@ -19,7 +19,8 @@ Windows 本地应用。网页和 Electron 共用一套 JavaScript 工作台与 E
 | 改动 | 先读 | 重点验证 |
 | --- | --- | --- |
 | 档案、清单、旧工作区恢复 | `src/profile.js`、`src/store.js` | `profile-model.test.js`、`profile-store.test.js`、`store.test.js` |
-| 课程目录、选班与冲突 | `src/catalog-reader.js`、`src/catalog-schema.js`、`public/lib/course-rules.js` | `catalog-reader.test.js`、`course-rules.test.js` |
+| 课程目录、选班与冲突 | `src/catalog-reader.js`、`src/catalog-schema.js`、`public/lib/course-rules.js` | `catalog-reader.test.js`、`catalog-context.test.js`、`catalog-refresh.test.js`、`course-rules.test.js` |
+| 学业完成查询 | `src/academic-progress.js`、`src/course-agent.js`、`public/app.js` | `academic-progress.test.js`、`academic-progress-ui.test.js` |
 | 快照、预设、预约、HTTP/SSE | `src/plan-library.js`、`src/server.js`、`public/app.js` | `server.test.js`、`profiles-api.test.js`、`preset-catalog-appointment.test.js` |
 | 调度、演练与结果核验 | `src/course-agent.js`、`src/enroll-api.js` | `preset-scheduling.test.js`、`course-agent.test.js`、`course-agent-safety.test.js`、`enroll-api.test.js` |
 | 工作台交互和布局 | `public/index.html`、`public/style.css`、`public/app.js` | `workbench-ui.test.js`、`preset-catalog-appointment.test.js`。实看浅色窗口、键盘焦点、筛选、长表滚动和目标篮，覆盖 980×680、1280×860 及大屏 |

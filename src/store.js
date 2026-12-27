@@ -23,10 +23,6 @@ const DEFAULT_STATE = {
   completed: [],
 };
 
-function normalizePortalId(portal) {
-  return portal === 'freshman' ? 'graduate' : portal;
-}
-
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
@@ -34,9 +30,7 @@ function clone(value) {
 function normalizeSettings(savedSettings) {
   const source = savedSettings && typeof savedSettings === 'object' && !Array.isArray(savedSettings) ? savedSettings : {};
   const settings = { ...DEFAULT_SETTINGS, ...source };
-  settings.portal = ['standard', 'graduate'].includes(normalizePortalId(source.portal))
-    ? normalizePortalId(source.portal)
-    : DEFAULT_SETTINGS.portal;
+  settings.portal = DEFAULT_SETTINGS.portal;
   const min = Number(source.watchMinSeconds);
   const max = Number(source.watchMaxSeconds);
   settings.watchMinSeconds = Number.isFinite(min) && min > 0 ? min : DEFAULT_SETTINGS.watchMinSeconds;
@@ -98,6 +92,16 @@ function normalizeState(saved) {
     if (!['settings', 'courses', 'completed'].includes(key)) state[key] = source[key];
   }
   state.settings = normalizeSettings(source.settings);
+  if (source.settings?.portal && source.settings.portal !== state.settings.portal) {
+    state.settings.dryRun = true;
+    if (state.appointment?.status === 'scheduled') {
+      state.appointment = {
+        ...state.appointment,
+        status: 'expired-pending-confirm',
+        note: '选课入口已切换为本科生系统，请核对任务后重新预约',
+      };
+    }
+  }
   state.courses = (Array.isArray(source.courses) ? source.courses : []).map(normalizeCourseForLoad).filter(Boolean);
   state.completed = Array.isArray(source.completed) ? source.completed.slice(0, 100) : [];
   return state;

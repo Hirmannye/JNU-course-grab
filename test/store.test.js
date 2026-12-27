@@ -83,25 +83,24 @@ test('rejects a corrupted mode task file instead of silently dropping tasks', ()
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
-test('persists the selected course system portal', () => {
+test('retired portals reopen in undergraduate dry run with scheduling suspended', t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-store-portal-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const filePath = path.join(directory, 'state.json');
-  const store = new Store(filePath);
-  store.state.settings.portal = 'graduate';
-  store.save();
-  assert.equal(new Store(filePath).state.settings.portal, 'graduate');
-  fs.rmSync(directory, { recursive: true, force: true });
-});
-
-test('migrates the legacy freshman portal to graduate', () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-store-legacy-portal-'));
-  const filePath = path.join(directory, 'state.json');
-  fs.writeFileSync(filePath, JSON.stringify({ settings: { portal: 'freshman' } }), 'utf8');
-  const store = new Store(filePath);
-  assert.equal(store.state.settings.portal, 'graduate');
-  store.save();
-  assert.equal(JSON.parse(fs.readFileSync(filePath, 'utf8')).settings.portal, 'graduate');
-  fs.rmSync(directory, { recursive: true, force: true });
+  for (const portal of ['graduate', 'freshman']) {
+    fs.writeFileSync(filePath, JSON.stringify({
+      settings: { portal, dryRun: false, watchMinSeconds: 25 },
+      appointment: { status: 'scheduled', taskIds: ['task-1'] },
+    }));
+    const store = new Store(filePath);
+    store.save();
+    const { settings, appointment } = new Store(filePath).state;
+    assert.equal(settings.portal, 'standard');
+    assert.equal(settings.dryRun, true);
+    assert.equal(settings.watchMinSeconds, 25);
+    assert.equal(appointment.status, 'expired-pending-confirm');
+    assert.deepEqual(appointment.taskIds, ['task-1']);
+  }
 });
 
 test('migrates legacy state.json tasks into separate watch-tasks.json and rush-tasks.json files', () => {

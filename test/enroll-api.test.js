@@ -172,12 +172,16 @@ test('fast enrollment sends explicit testTeachingClassId, retries only on defini
   const manual = await agent.attemptStandardFastEnrollment(rushCourse({ hasTest: true, testTeachingClassId: '' }), { result: { hasTest: true } });
   assert.equal(manual.manual, true);
   assert.equal(ok.calls.submit.length, 1, 'missing test class must not submit');
-  const notOpen = fakePage({ submit: { stage: 'submit', code: '0', message: '当前时间不在选课开放时间范围内' } });
-  const n = makeAgent(notOpen.page);
-  const rNotOpen = await n.agent.attemptStandardFastEnrollment(rushCourse(), { result: { hasTest: false } });
-  assert.equal(rNotOpen.success, false);
-  assert.equal(rNotOpen.kind, 'not_open');
-  assert.equal(rNotOpen.accepted, false);
+  for (const message of ['当前时间不在选课开放时间范围内', '当前未在选课开放时间', '非选课时间，暂时不能提交']) {
+    const notOpen = fakePage({ submit: { stage: 'submit', code: '0', message } });
+    const { agent } = makeAgent(notOpen.page);
+    const result = await agent.attemptStandardFastEnrollment(rushCourse(), { result: { hasTest: false } });
+    assert.equal(result.success, false);
+    assert.equal(result.kind, 'not_open');
+    assert.equal(result.accepted, false);
+    assert.equal(result.message, message);
+    assert.equal(notOpen.calls.status.length, 0);
+  }
   const permanent = fakePage({ submit: { stage: 'submit', code: '0', message: '课程不可选：存在冲突' } });
   const p = makeAgent(permanent.page);
   const rPerm = await p.agent.attemptStandardFastEnrollment(rushCourse(), { result: { hasTest: false } });
@@ -382,7 +386,7 @@ test('enroll-api in-page functions run self-contained inside real Edge page.eval
           return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' });
-        res.end(JSON.stringify({ code: '0', msg: '非选课时间，暂时不能提交' }));
+        res.end(JSON.stringify({ code: '0', msg: '当前未在选课开放时间' }));
         return;
       }
       if (u.pathname.endsWith('/elective/studentstatus.do')) {
@@ -427,6 +431,19 @@ test('enroll-api in-page functions run self-contained inside real Edge page.eval
       assert.equal((await agent.attemptStandardEnrollment(course, result)).kind, 'manual');
       assert.equal(await page.evaluate(() => Boolean(window.clicked)), false);
     });
+    await t.test('snip 保留开放时间提示，仅页面提示时仍先核验', async () => {
+      const { agent } = makeAgent(page);
+      const course = { mode: 'watch', courseNumber: 'C1', teachingClassId: 'TC1' };
+      await page.setContent(`<div class="cv-row"><span class="cv-school-number-col">C1</span>
+        <span class="cv-school-jxbid-col">TC1</span><button class="cv-choice" onclick="document.querySelector('.bh-tip').hidden = false">选择</button>
+        </div><div class="bh-tip" hidden>当前未在选课开放时间</div>`);
+      const result = await agent.attemptStandardEnrollment(course, {
+        ...course, row: page.locator('.cv-row'), choice: page.locator('.cv-choice'),
+      });
+      assert.equal(result.success, false);
+      assert.equal(result.uncertain, true);
+      assert.equal(result.message, '当前未在选课开放时间');
+    });
     await t.test('snip 仅勾选唯一精确匹配的实验班号', async () => {
       const { agent } = makeAgent(page);
       const course = { mode: 'watch', teachingClassId: 'ABC', testTeachingClassId: '001' };
@@ -455,7 +472,7 @@ test('enroll-api in-page functions run self-contained inside real Edge page.eval
       pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B-REAL-1', teachingClassId: 'TC-REAL-1',
       teachingClassType: 'XGXK', testTeachingClassId: 'LAB-REAL-9', campus: '3', isMajor: '0', timeoutMs: 3000,
     });
-    assert.deepEqual(r1, { stage: 'submit', code: '0', message: '非选课时间，暂时不能提交' });
+    assert.deepEqual(r1, { stage: 'submit', code: '0', message: '当前未在选课开放时间' });
     assert.equal(received[0].path, '/xsxkapp/sys/xsxkapp/elective/volunteer.do');
     assert.equal(received[0].token, 'fictional-browser-token-001');
     assert.equal(received[0].data.campus, '3');
@@ -464,11 +481,11 @@ test('enroll-api in-page functions run self-contained inside real Edge page.eval
     assert.equal(received[0].data.testTeachingClassID, 'LAB-REAL-9');
 
     const r2 = await page.evaluate(EnrollApi.submitVolunteerInPage, {
-      pathPrefix: '/yjsxkapp/sys/xsxkapp', batchCode: 'B-REAL-2', teachingClassId: 'TC-REAL-2',
+      batchCode: 'B-REAL-2', teachingClassId: 'TC-REAL-2',
       teachingClassType: 'TJKC', campus: '', isMajor: '', timeoutMs: 3000,
     });
     assert.equal(r2.code, '0');
-    assert.equal(received[1].path, '/yjsxkapp/sys/xsxkapp/elective/volunteer.do');
+    assert.equal(received[1].path, '/xsxkapp/sys/xsxkapp/elective/volunteer.do');
     assert.equal(received[1].data.campus, '4', '任务 campus 为空时回退页面 currentCampus');
     assert.equal(received[1].data.isMajor, '1', 'isMajor 为空时回退默认 "1"');
 

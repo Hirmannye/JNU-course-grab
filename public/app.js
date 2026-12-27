@@ -609,6 +609,8 @@
           this._catKnownRows.clear();
           this.catalogBasket = [];
           this.liveCatalogContext = null;
+          this._catalogModalToken = null;
+          this._catalogRuntimeSig = '';
           this._basketNotes = [];
           this._basketMode = this._basketTermValue = this._basketStartValue = this._basketStartDefault = '';
           this.activePresetDraft = null;
@@ -625,6 +627,7 @@
         const garbRunning = runtime.garbRunning ?? (runtime.rushRunning === true || runtime.modes?.rush?.running === true || runningModes.includes('rush'));
         $('runtimeStatus').textContent = snipRunning && garbRunning ? '运行中（蹲课+抢课）' : (snipRunning ? '蹲课运行中' : (garbRunning ? '抢课运行中' : '已停止'));
         $('loginStatus').textContent = ({ ok: '正常', manual: '需人工', recovering: '恢复中', denied: '未授权', unknown: '未知' })[runtime.login] || runtime.login || '未知';
+        this._handleCatalogAutoRefresh(runtime);
         $('startButton').disabled = !!runtime.running;
         $('stopButton').disabled = !runtime.running;
         const setModeButtonDisabled = (id, disabled) => { const button = $(id); if (button) button.disabled = disabled; };
@@ -1340,9 +1343,6 @@
 
       openSettingsModal() {
         const s = (this.state && this.state.settings) || {};
-        const portal = el('select');
-        portal.appendChild(option('standard', '原选课系统（jwxk.jnu.edu.cn）', (s.portal || 'standard') === 'standard'));
-        portal.appendChild(option('graduate', '研究生选课系统（未实测兼容）', s.portal === 'graduate'));
         const minS = el('input', { type: 'number', value: s.watchMinSeconds || 20 });
         const maxS = el('input', { type: 'number', value: s.watchMaxSeconds || 30 });
         const gap = el('input', { type: 'number', value: s.rushActionGapMs || 0 });
@@ -1351,7 +1351,6 @@
         const dryRun = el('input', { type: 'checkbox', checked: s.dryRun !== false });
         const note = el('div', { className: 'banner-note warn', text: '默认演练开启时，引擎只读检查不提交。关闭演练（取消勾选）需要本人在弹窗二次确认。' });
         const grid = el('div', { className: 'form-grid' }, [
-          el('div', { className: 'form-field full' }, [el('label', { text: '选课入口 portal' }), portal]),
           el('div', { className: 'form-field' }, [el('label', { text: '蹲课最短间隔（秒）' }), minS]),
           el('div', { className: 'form-field' }, [el('label', { text: '蹲课最长间隔（秒）' }), maxS]),
           el('div', { className: 'form-field' }, [el('label', { text: '抢课动作间隔（ms）' }), gap]),
@@ -1363,7 +1362,6 @@
           const wantDry = dryRun.checked;
           if (!wantDry && !confirmFn('关闭演练将允许真实提交，请确认已核对账号与目标。继续？')) return;
           const next = await this.patchSettings({
-            portal: portal.value,
             watchMinSeconds: Number(minS.value),
             watchMaxSeconds: Number(maxS.value),
             rushActionGapMs: Number(gap.value),
@@ -1523,18 +1521,22 @@
 
         const liveBar = el('div', { className: 'filter-inline', attrs: { id: 'liveCatalogBar' } });
         const liveBatch = el('select', { id: 'liveCatalogBatchSelect', attrs: { 'aria-label': '选课批次' } });
-        liveBatch.appendChild(el('option', { value: '', text: '批次（连接后加载）' }));
+        liveBatch.appendChild(el('option', { value: '', text: '批次（未加载，点刷新批次）' }));
         const liveType = el('select', { id: 'liveCatalogTypeSelect', attrs: { 'aria-label': '课程类别' } });
         for (const [code, label] of [['TJKC', '推荐班课程'], ['XGXK', '通识选修课'], ['FANKC', '方案内课程'], ['QXKC', '全校课程']]) {
           liveType.appendChild(el('option', { value: code, text: label }));
         }
         liveType.value = 'XGXK';
-        const liveCampusInfo = el('span', { id: 'liveCatalogCampusInfo', className: 'muted live-campus-info', text: '校区：连接后从选课系统读取' });
+        liveType.addEventListener('change', () => { liveType.dataset.userChosen = '1'; });
+        const refreshBatchBtn = el('button', { className: 'btn small', type: 'button', text: '刷新批次', attrs: { id: 'refreshCatalogBatchButton', title: '重新从选课系统读取批次列表（只取列表，不保存目录，保留当前有效批次和课型选择）' } });
+        refreshBatchBtn.addEventListener('click', () => this.loadCatalogLiveContext({ reason: 'manual', preserveSelection: true }));
+        const liveCampusInfo = el('span', { id: 'liveCatalogCampusInfo', className: 'muted live-campus-info', text: '校区：待读取批次列表' });
         const liveBtn = el('button', { className: 'btn primary', type: 'button', text: '从选课系统读取并保存', attrs: { id: 'readLiveCatalogButton' } });
         liveBtn.addEventListener('click', () => this.readCatalogFromSchool());
-        const liveStatus = el('span', { className: 'muted', id: 'liveCatalogStatus', text: '需先启动任务并登录选课系统' });
+        const liveStatus = el('span', { className: 'muted', id: 'liveCatalogStatus', text: '正在检查选课系统状态…' });
         liveBar.appendChild(liveBatch);
         liveBar.appendChild(liveType);
+        liveBar.appendChild(refreshBatchBtn);
         liveBar.appendChild(liveCampusInfo);
         liveBar.appendChild(liveBtn);
         const syncButton = el('button', { className: 'btn', type: 'button', text: '同步已选', id: 'syncSelectedButton' });
@@ -1554,8 +1556,12 @@
           finally { syncButton.disabled = false; }
         });
         liveBar.appendChild(syncButton);
+        const academicBtn = el('button', { className: 'btn small', type: 'button', text: '学业完成查询', attrs: { id: 'academicProgressButton', title: '先启动任务并登录本科选课系统，点击后打开学业详情并读取学分' } });
+        academicBtn.addEventListener('click', () => this.queryAcademicProgress());
+        liveBar.appendChild(academicBtn);
         liveBar.appendChild(liveStatus);
         liveBatch.addEventListener('change', () => {
+          liveBatch.dataset.userChosen = '1';
           const batch = this.liveCatalogContext?.batches?.find(item => item.code === liveBatch.value);
           liveCampusInfo.textContent = '校区：' + (batch?.campusName || batch?.campus || '待读取');
           liveStatus.textContent = '';
@@ -1599,8 +1605,13 @@
           ]),
           filterBar, tableWrap,
         ]);
+        const liveNotice = el('div', { className: 'catalog-inline-notice', id: 'liveCatalogNotice', attrs: { role: 'status', 'aria-live': 'polite' } });
+        const academicBox = el('section', { className: 'academic-progress-box', id: 'academicProgressBox', attrs: { 'aria-label': '学业完成查询结果' } });
+        academicBox.hidden = true;
+        liveBar.appendChild(liveNotice);
+        const liveTop = el('div', { id: 'liveCatalogTop' }, [liveBar, academicBox]);
         const workspace = el('div', { className: 'catalog-workspace' }, [
-          liveBar, sources, results, el('div', { id: 'catalogBasketBox' }),
+          liveTop, sources, results, el('div', { id: 'catalogBasketBox' }),
         ]);
         this.openModal('课程目录与选班', [workspace]);
         $('catalogMaximize').textContent = '最大化';
@@ -1613,97 +1624,401 @@
             this.renderCatalogRows();
           }
         });
-        if (this.state?.runtime?.running) this.loadCatalogLiveContext();
-        else if (!this.state?.activeProfileId) liveStatus.textContent = '请先新建或选择个人档案，再启动任务登录';
+        this._catalogModalToken = {};
+        this._catalogRuntimeSig = [this.state?.runtime?.running ? 1 : 0, this.state?.runtime?.login || '', this.state?.runtime?.page || ''].join('|');
+        this.loadCatalogLiveContext({ reason: 'open', preserveSelection: false });
       },
 
-      async loadCatalogLiveContext() {
-        const status = $('liveCatalogStatus');
-        const batchSel = $('liveCatalogBatchSelect');
-        if (!status || !batchSel) return;
-        status.classList.remove('red');
-        status.textContent = '正在读取选课系统批次信息…';
-        const profileId = this.state?.activeProfileId || null;
-        if (!profileId) {
-          status.textContent = '请先新建或选择个人档案，再读取选课系统课程列表';
+      _fmtAcademicCredit(value) {
+        if (typeof value === 'number' && Number.isFinite(value)) return String(Math.round(value * 100) / 100);
+        return '未知';
+      },
+
+      _buildAcademicBoxSkeleton(box) {
+        if (box.dataset.built === '1') return;
+        box.dataset.built = '1';
+        const closeBtn = el('button', { className: 'btn tiny ap-close', type: 'button', id: 'academicProgressCloseButton', text: '收起', attrs: { 'aria-label': '收起学业完成查询' } });
+        closeBtn.addEventListener('click', () => { box.hidden = true; });
+        box.replaceChildren(
+          el('div', { className: 'ap-head' }, [
+            el('strong', { text: '学业完成查询' }),
+            el('span', { className: 'ap-status', id: 'academicProgressStatus', text: '手动查询，不自动刷新' }),
+            closeBtn,
+          ]),
+          el('div', { className: 'ap-summary', id: 'academicProgressSummary' }),
+          el('div', { className: 'ap-cat-wrap', id: 'academicProgressCategories' }),
+        );
+      },
+
+      _renderAcademicProgressResult(box, progress) {
+        const summary = box.querySelector('#academicProgressSummary');
+        const catWrap = box.querySelector('#academicProgressCategories');
+        if (!summary || !catWrap) return;
+        const metrics = [
+          ['required', '要求学分', progress.requiredCredits, '学校学业完成查询返回的要求学分（requiredCredits）'],
+          ['earned', '已修学分', progress.earnedCredits, '学校学业完成查询返回的已修学分（earnedCredits）'],
+          ['current', '本学期已选', progress.currentCredits, '学校学业完成查询返回的本学期已选学分（currentCredits）；本批次已选请用上方「同步已选」查看'],
+        ];
+        summary.replaceChildren(...metrics.map(([key, label, value, tip]) => {
+          const card = el('div', { className: 'ap-metric', attrs: { 'data-metric': key, title: tip } });
+          card.appendChild(el('span', { className: 'ap-metric-label', text: label }));
+          card.appendChild(el('strong', { className: 'ap-metric-value', text: this._fmtAcademicCredit(value) }));
+          return card;
+        }));
+
+        const list = Array.isArray(progress.categories) ? progress.categories : [];
+        if (!list.length) {
+          catWrap.replaceChildren(el('p', { className: 'ap-empty muted', text: '接口未返回分类明细' }));
           return;
         }
+        const headRow = el('tr', {}, [el('th', { text: '一级分类' }), el('th', { text: '要求学分' }), el('th', { text: '已修' }), el('th', { text: '本学期已选' })]);
+        const tbody = el('tbody', { id: 'academicProgressCatBody' });
+        for (const item of list) {
+          const c = item && typeof item === 'object' ? item : {};
+          const name = c.name !== undefined && c.name !== null ? String(c.name) : '未命名分类';
+          tbody.appendChild(el('tr', { attrs: { 'data-cat-name': name } }, [
+            el('td', { className: 'ap-cat-name', text: name }),
+            el('td', { className: 'ap-cat-req', text: this._fmtAcademicCredit(c.requiredCredits) }),
+            el('td', { className: 'ap-cat-earned', text: this._fmtAcademicCredit(c.earnedCredits) }),
+            el('td', { className: 'ap-cat-current', text: this._fmtAcademicCredit(c.currentCredits) }),
+          ]));
+        }
+        catWrap.replaceChildren(el('table', { className: 'ap-table' }, [el('thead', {}, [headRow]), tbody]));
+      },
+
+      async queryAcademicProgress() {
+        const box = $('academicProgressBox');
+        const btn = $('academicProgressButton');
+        if (!box || !btn) return { ok: false };
+        const flight = { token: this._catalogModalToken, profileId: this.state?.activeProfileId || null };
+        if (this._academicProgressFlight && this._academicProgressFlight.token === flight.token && this._academicProgressFlight.profileId === flight.profileId) {
+          return { ok: false, busy: true };
+        }
+        this._academicProgressFlight = flight;
+        const isLive = () => this._catalogModalIsLive(box, btn, flight.token, flight.profileId) && $('academicProgressBox') === box;
+        this._buildAcademicBoxSkeleton(box);
+        box.hidden = false;
+        btn.disabled = true;
+        const statusEl = box.querySelector('#academicProgressStatus');
+        const summary = box.querySelector('#academicProgressSummary');
+        const catWrap = box.querySelector('#academicProgressCategories');
+        statusEl.classList.remove('red');
+        statusEl.textContent = '正在查询学业进度…';
+        statusEl.title = 'POST /api/academic-progress';
+        catWrap.replaceChildren();
+        try {
+          if (!flight.profileId) {
+            statusEl.classList.add('red');
+            statusEl.textContent = '请先选择个人档案';
+            summary.replaceChildren(el('p', { className: 'ap-error-text', text: '未查询：请先新建或选择个人档案' }));
+            box.dataset.status = 'error';
+            return { ok: false, error: '缺少个人档案' };
+          }
+          const res = await api('/api/academic-progress', 'POST', { profileId: flight.profileId });
+          if (!isLive()) return { ok: false, skipped: true };
+          if (!res || res.ok === false || !res.progress || typeof res.progress !== 'object') {
+            const msg = (res && res.error) || '接口未返回学业进度数据';
+            statusEl.classList.add('red');
+            statusEl.textContent = '查询失败';
+            statusEl.title = `POST /api/academic-progress · ${msg}`;
+            summary.replaceChildren(el('p', { className: 'ap-error-text', text: `查询失败：${msg}` }));
+            catWrap.replaceChildren();
+            box.dataset.status = 'error';
+            this.toast(`学业完成查询失败：${msg}`, true);
+            return { ok: false, error: msg };
+          }
+          box.dataset.status = 'ok';
+          statusEl.classList.remove('red');
+          statusEl.textContent = res.progress.calculatedAt ? '学校上次计算时间 ' + res.progress.calculatedAt : '已更新（手动查询）';
+          statusEl.title = 'POST /api/academic-progress · 手动查询成功';
+          this._renderAcademicProgressResult(box, res.progress);
+          return { ok: true, progress: res.progress };
+        } catch (e) {
+          if (!isLive()) return { ok: false, skipped: true };
+          const msg = (e && e.message) || String(e || '未知错误');
+          statusEl.classList.add('red');
+          statusEl.textContent = '查询失败';
+          statusEl.title = `POST /api/academic-progress · ${e && e.status ? 'HTTP ' + e.status : '本地网络异常'} · ${msg}`;
+          summary.replaceChildren(el('p', { className: 'ap-error-text', text: `查询失败：${msg}` }));
+          catWrap.replaceChildren();
+          box.dataset.status = 'error';
+          this.toast(`学业完成查询失败：${msg}`, true);
+          return { ok: false, error: msg };
+        } finally {
+          if (this._academicProgressFlight === flight) this._academicProgressFlight = null;
+          if (btn && btn.isConnected) btn.disabled = false;
+        }
+      },
+
+      _setCatalogNotice({ source, label, text, kind = 'info', title = '' }) {
+        const box = $('liveCatalogNotice');
+        if (!box) return;
+        box.classList.remove('is-error', 'is-ok', 'is-info');
+        box.classList.add(kind === 'error' ? 'is-error' : (kind === 'ok' ? 'is-ok' : 'is-info'));
+        box.dataset.source = source || '';
+        box.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+        box.title = title || '';
+        box.replaceChildren(el('strong', { text: label }), el('span', { text: String(text || '') }));
+      },
+
+      _catalogModalIsLive(statusEl, batchEl, modalToken, profileId) {
+        return Boolean(
+          statusEl && statusEl.isConnected && batchEl && batchEl.isConnected &&
+          modalToken && modalToken === this._catalogModalToken &&
+          (this.state?.activeProfileId || null) === profileId
+        );
+      },
+
+      _handleCatalogAutoRefresh(runtime) {
+        const batchSel = $('liveCatalogBatchSelect');
+        const status = $('liveCatalogStatus');
+        const rt = runtime || {};
+        const sig = [rt.running ? 1 : 0, rt.login || '', rt.page || ''].join('|');
+        const loginNowOk = rt.login === 'ok';
+        const prevLoginOk = this._catalogPrevLoginOk === true;
+        if (!batchSel || !batchSel.isConnected || !status || !status.isConnected) {
+          this._catalogRuntimeSig = sig;
+          this._catalogPrevLoginOk = loginNowOk;
+          return;
+        }
+        const prevSig = this._catalogRuntimeSig || '';
+        this._catalogRuntimeSig = sig;
+        this._catalogPrevLoginOk = loginNowOk;
+        if (sig === prevSig && prevLoginOk === loginNowOk) return;
+        const loadedBatches = (this.liveCatalogContext && Array.isArray(this.liveCatalogContext.batches)) ? this.liveCatalogContext.batches.length : 0;
+        const needsContext = batchSel.dataset.contextOk !== '1' || loadedBatches === 0;
+        const loginJustReady = loginNowOk && !prevLoginOk;
+        if (!(rt.running || loginNowOk) || (!needsContext && !loginJustReady)) return;
+        this.loadCatalogLiveContext({ reason: 'auto-login', preserveSelection: true });
+      },
+
+      loadCatalogLiveContext(options = {}) {
+        const opts = { ...options };
+        opts._modalToken = options.modalToken || this._catalogModalToken;
+        opts._profileId = this.state?.activeProfileId || null;
+        opts._statusEl = $('liveCatalogStatus');
+        opts._batchEl = $('liveCatalogBatchSelect');
+        opts._typeEl = $('liveCatalogTypeSelect');
+        opts._campusEl = $('liveCatalogCampusInfo');
+        opts._refreshBtn = $('refreshCatalogBatchButton');
+        const prevChain = this._catalogCtxChain || Promise.resolve();
+        const run = prevChain.catch(() => {}).then(() => this._fetchCatalogLiveContext(opts));
+        this._catalogCtxChain = run.catch(() => null);
+        return run;
+      },
+
+      async _fetchCatalogLiveContext(opts) {
+        const { _statusEl: status, _batchEl: batchSel, _typeEl: typeSel, _campusEl: campusInfo, _refreshBtn: refreshBtn } = opts;
+        const modalToken = opts._modalToken;
+        const profileId = opts._profileId;
+        if (!status || !batchSel || !batchSel.isConnected) return { ok: false, skipped: true };
+        if (!profileId) {
+          if (status.isConnected && modalToken === this._catalogModalToken) {
+            status.classList.add('red');
+            status.textContent = '请先选择档案';
+            this._setCatalogNotice({ source: 'profile', label: '档案：', text: '请先新建或选择个人档案', kind: 'error', title: '本地档案状态检查：未选择个人档案' });
+          }
+          return { ok: false, error: '缺少个人档案' };
+        }
+        if (!this._catalogModalIsLive(status, batchSel, modalToken, profileId)) return { ok: false, skipped: true };
+
+        const isStale = () => !this._catalogModalIsLive(status, batchSel, modalToken, profileId);
+        status.classList.remove('red');
+        status.textContent = '正在读取批次…';
+        if (opts.reason !== 'after-save') {
+          this._setCatalogNotice({ source: 'context', label: '批次：', text: '正在读取批次列表（不保存目录）…', kind: 'info', title: 'POST /api/catalogs/context（只读批次上下文，不保存快照）' });
+        }
+        if (refreshBtn && refreshBtn.isConnected) refreshBtn.disabled = true;
         try {
           const res = await api('/api/catalogs/context', 'POST', { profileId });
-          if (!status.isConnected || this.state?.activeProfileId !== profileId) return;
+          if (isStale()) return { ok: false, skipped: true };
           const ctx = (res && res.context) || {};
           this.liveCatalogContext = ctx;
-          if (Math.abs(ctx.clockOffsetMs) >= 5000) {
+          if (Number.isFinite(ctx.clockOffsetMs) && Math.abs(ctx.clockOffsetMs) >= 5000) {
             this.toast('本机与学校时间相差约 ' + Math.round(Math.abs(ctx.clockOffsetMs) / 1000) + ' 秒，请核对预约时间', true);
           }
           const batches = Array.isArray(ctx.batches) ? ctx.batches : [];
+          const prevBatchCode = batchSel.value || '';
+          const prevType = typeSel ? typeSel.value : '';
           batchSel.replaceChildren();
+          batchSel.dataset.contextOk = batches.length ? '1' : '0';
           if (!batches.length) {
-            batchSel.appendChild(el('option', { value: '', text: '未找到可用批次' }));
-          } else {
-            for (const b of batches) {
-              const stateText = b.typeCode === '01' ? '预选' : (b.typeCode === '02' ? '正选' : (b.typeCode || ''));
-              const label = `${batchLabel(b.name, b.code)}${stateText ? ' [' + stateText + ']' : ''}${b.beginTime ? ' · ' + formatDateTime(b.beginTime) : ''}`;
-              batchSel.appendChild(el('option', { value: b.code, text: label }));
-            }
-            const prefer = batches.find(b => b.code === ctx.currentBatchCode) || batches[0];
-            batchSel.value = prefer.code;
+            batchSel.appendChild(el('option', { value: '', text: '未读到批次（点刷新重试）' }));
+            status.classList.add('red');
+            status.textContent = '未读到批次';
+            this._setCatalogNotice({
+              source: 'context', label: opts.reason === 'after-save' ? '批次刷新：' : '批次：',
+              text: opts.reason === 'after-save' ? '目录已保存，但未读到批次列表' : '未读到可用批次，可点刷新批次重试',
+              kind: 'error', title: 'POST /api/catalogs/context：接口成功但批次列表为 0 项',
+            });
+            if (opts.reason !== 'after-save') this.toast('未读到可用批次，请点「刷新批次」重试', true);
+            return { ok: false, batches, context: ctx };
           }
-          const campusInfo = $('liveCatalogCampusInfo');
-          if (campusInfo) {
-            campusInfo.textContent = '校区：' + (ctx.campusName || (ctx.campus ? '校区 ' + ctx.campus : '待读取')) + (ctx.campus && ctx.campusName ? '（' + ctx.campus + '）' : '');
-            campusInfo.title = ctx.campusName || '';
+          for (const b of batches) {
+            const stateText = b.typeCode === '01' ? '预选' : (b.typeCode === '02' ? '正选' : (b.typeCode || ''));
+            const label = `${batchLabel(b.name, b.code)}${stateText ? ' [' + stateText + ']' : ''}${b.beginTime ? ' · ' + formatDateTime(b.beginTime) : ''}`;
+            batchSel.appendChild(el('option', { value: b.code, text: label }));
           }
-          const typeSel = $('liveCatalogTypeSelect');
-          if (typeSel && ctx.hintType && Array.from(typeSel.options).some(o => o.value === ctx.hintType)) typeSel.value = ctx.hintType;
-          status.textContent = `已连接选课系统（${ctx.campusName || ('校区 ' + (ctx.campus || '—'))}），选择批次/类别后读取；默认演练不会提交选课。`;
+          const prevStillValid = prevBatchCode && batches.some(b => b.code === prevBatchCode);
+          const currentStillValid = ctx.currentBatchCode && batches.some(b => b.code === ctx.currentBatchCode);
+          if (prevStillValid && (opts.preserveSelection || batchSel.dataset.userChosen === '1')) batchSel.value = prevBatchCode;
+          else if (currentStillValid) batchSel.value = ctx.currentBatchCode;
+          else batchSel.value = batches[0].code;
+
+          if (typeSel) {
+            const prevTypeValid = prevType && Array.from(typeSel.options).some(o => o.value === prevType);
+            const hintValid = ctx.hintType && Array.from(typeSel.options).some(o => o.value === ctx.hintType);
+            if (opts.preserveSelection && prevTypeValid) typeSel.value = prevType;
+            else if (typeSel.dataset.userChosen === '1' && prevTypeValid) typeSel.value = prevType;
+            else if (hintValid) typeSel.value = ctx.hintType;
+            else if (prevTypeValid) typeSel.value = prevType;
+          }
+
+          if (campusInfo && campusInfo.isConnected) {
+            const selBatch = batches.find(b => b.code === batchSel.value) || {};
+            const cName = selBatch.campusName || ctx.campusName || '';
+            const cCode = selBatch.campus || ctx.campus || '';
+            campusInfo.textContent = '校区：' + (cName || (cCode ? '校区 ' + cCode : '待读取')) + (cCode && cName ? '（' + cCode + '）' : '');
+            campusInfo.title = cName;
+          }
+          status.classList.remove('red');
+          status.textContent = opts.reason === 'after-save' ? (opts.savedStatusText || `已保存，${batches.length} 个批次可选`) : `已加载 ${batches.length} 个批次`;
+          if (opts.reason !== 'after-save') {
+            this._setCatalogNotice({ source: 'context', label: '批次：', text: `已加载 ${batches.length} 个批次`, kind: 'ok', title: 'POST /api/catalogs/context：只读加载批次列表，未保存目录快照' });
+          }
+          return { ok: true, batches, context: ctx };
         } catch (e) {
+          if (isStale()) return { ok: false, skipped: true };
+          batchSel.dataset.contextOk = '0';
+          const msg = (e && e.message) || String(e || '未知错误');
+          const isNetwork = !e || !e.status;
+          const afterSave = opts.reason === 'after-save';
           status.classList.add('red');
-          status.textContent = '读取选课系统信息失败：' + (e.message || e);
+          status.textContent = afterSave ? '目录已保存，刷新失败' : '批次读取失败';
+          if (isNetwork) {
+            this._setCatalogNotice({
+              source: 'local-service', label: afterSave ? '已保存，' : '本地服务：',
+              text: afterSave ? '目录已保存，但本地服务响应中断' : '本机服务未响应，请检查工作台服务',
+              kind: 'error', title: `POST /api/catalogs/context · 无 HTTP 状态（本地网络异常）：${msg}`,
+            });
+            if (!afterSave) this.toast('批次列表读取失败：本机服务未响应', true);
+          } else {
+            const loginOkHint = this.state?.runtime?.login === 'ok' ? '（当前登录正常）' : '';
+            this._setCatalogNotice({
+              source: 'context', label: afterSave ? '批次刷新：' : '批次：',
+              text: afterSave ? `目录已保存，批次刷新失败：${msg}` : `批次读取失败${loginOkHint}：${msg}`,
+              kind: 'error', title: `POST /api/catalogs/context · HTTP ${e.status} · ${msg}（可点刷新批次重试）`,
+            });
+            if (!afterSave) this.toast(`批次列表读取失败：${msg}`, true);
+          }
+          return { ok: false, error: msg, status: e?.status || 0 };
+        } finally {
+          if (refreshBtn && refreshBtn.isConnected) refreshBtn.disabled = false;
         }
       },
 
       async readCatalogFromSchool() {
         const btn = $('readLiveCatalogButton');
         const status = $('liveCatalogStatus');
-        if (btn) btn.disabled = true;
+        const batchSel = $('liveCatalogBatchSelect');
+        const typeSel = $('liveCatalogTypeSelect');
+        if (this._catalogReadInFlight) {
+          this.toast('正在读取目录，请等待当前批次完成', true);
+          return { ok: false, busy: true };
+        }
+        if (!btn || !status || !batchSel) return { ok: false };
         const profileId = this.state?.activeProfileId || null;
+        const modalToken = this._catalogModalToken;
+        const aliveNow = () => this._catalogModalIsLive(status, batchSel, modalToken, profileId);
+        this._catalogReadInFlight = true;
+        btn.disabled = true;
         try {
-          if (!profileId) throw new Error('请先新建或选择个人档案');
-          const batchCode = ($('liveCatalogBatchSelect') && $('liveCatalogBatchSelect').value) || '';
+          if (!profileId) {
+            if (aliveNow()) {
+              this._setCatalogNotice({ source: 'profile', label: '档案：', text: '请先选择个人档案', kind: 'error', title: '本地档案检查：未发起目录读取' });
+              status.classList.add('red');
+              status.textContent = '请先选择档案';
+              this.toast('读取目录失败：请先选择个人档案', true);
+            }
+            return { ok: false, error: '缺少个人档案' };
+          }
+
+          let batchCode = (batchSel.value || '').trim();
+          if (!batchCode || batchSel.dataset.contextOk !== '1') {
+            status.textContent = '正在准备批次…';
+            const pre = await this.loadCatalogLiveContext({ reason: 'before-read', preserveSelection: true });
+            if (!aliveNow()) return { ok: false, skipped: true };
+            if (pre && (pre.skipped || !pre.ok)) return { ok: false, error: pre?.error, fromContext: true, skipped: Boolean(pre?.skipped) };
+            batchCode = (batchSel.value || '').trim();
+          }
+
+          if (!batchCode || batchSel.dataset.contextOk !== '1') {
+            if (aliveNow()) {
+              this._setCatalogNotice({
+                source: 'batch-check', label: '批次：', text: '未获取到选课批次，未发起读取（请点刷新批次）',
+                kind: 'error', title: '请刷新批次并选择要导入的批次',
+              });
+              status.classList.add('red');
+              status.textContent = '未获取到批次';
+              this.toast('未获取到选课批次，已取消读取（请点刷新批次）', true);
+            }
+            return { ok: false, noBatch: true };
+          }
+
           const ctx = this.liveCatalogContext || {};
           const batch = (Array.isArray(ctx.batches) ? ctx.batches : []).find(b => b && b.code === batchCode);
+          const typeCode = (typeSel && typeSel.value) || '';
           const body = {
-            profileId,
-            batchCode,
-            teachingClassType: ($('liveCatalogTypeSelect') && $('liveCatalogTypeSelect').value) || '',
+            profileId, batchCode, batchName: batch?.name || '', teachingClassType: typeCode,
             campus: (batch && batch.campus) || ctx.campus || '',
           };
-          if (status) { status.classList.remove('red'); status.textContent = '正在读取选课系统课程列表（分页并发读取中）…'; }
+          status.classList.remove('red');
+          status.textContent = `正在读取 ${batchCode}…`;
+          this._setCatalogNotice({ source: 'read', label: '目录：', text: `正在读取批次 ${batchCode}（${typeCode}）…`, kind: 'info', title: `POST /api/catalogs/read · batchCode=${batchCode} · teachingClassType=${typeCode}` });
+
           const res = await api('/api/catalogs/read', 'POST', body);
-          if (this.state?.activeProfileId !== profileId) return;
+          if (!aliveNow()) return { ok: false, skipped: true };
           if (Array.isArray(res.items)) this.catalogsCache = res.items;
           const catalog = res.catalog;
           if (catalog && res.catalogId) this.loadedCatalogs.set(res.catalogId, catalog);
           if (res.catalogId) this.selectedCatalogIds = [res.catalogId];
-          if (!await this.applyBackendResult(res, profileId, 'catalogs')) return;
-          if ($('catalogSourceList')) {
-            this.renderCatalogSourceList();
-            this.renderCatalogRows();
-          }
+          if (!await this.applyBackendResult(res, profileId, 'catalogs')) return { ok: false, skipped: true };
+
           const count = catalog && Array.isArray(catalog.rows) ? catalog.rows.length : 0;
           const incomplete = catalog && catalog.complete === false;
-          if (status) {
+          const savedCode = (catalog && catalog.batchCode) || batchCode;
+          const savedText = `已保存 ${count} 个教学班 · ${incomplete ? '不完整' : '完整'}`;
+          if (aliveNow()) {
+            if ($('catalogSourceList')) {
+              this.renderCatalogSourceList();
+              this.renderCatalogRows();
+            }
             status.classList.remove('red');
-            status.textContent = `已保存 ${count} 个教学班 · ${incomplete ? '快照不完整' : '完整快照'}`;
+            status.textContent = savedText;
             status.title = res.fileName || '';
+            this._setCatalogNotice({
+              source: 'read', label: '目录：', text: `已保存批次 ${savedCode}：${count} 个教学班（可继续换批导入）`,
+              kind: 'ok', title: `POST /api/catalogs/read · 已保存快照 ${res.fileName || ''} · ${incomplete ? '快照不完整' : '完整快照'}`,
+            });
+            this.toast(`已保存批次 ${savedCode} 的 ${count} 个教学班`);
+            await this.loadCatalogLiveContext({ reason: 'after-save', preserveSelection: true, savedStatusText: savedText, modalToken });
           }
-          this.toast(`已从选课系统读取 ${count} 个教学班${incomplete ? '（不完整快照）' : ''}`);
+          return { ok: true, catalog, res };
         } catch (e) {
-          if (status) { status.classList.add('red'); status.textContent = '读取课程列表失败：' + (e.message || e); }
-          this.toast('读取课程列表失败：' + (e.message || e), true);
+          const msg = (e && e.message) || String(e || '未知错误');
+          if (aliveNow()) {
+            status.classList.add('red');
+            status.textContent = '目录读取失败';
+            this._setCatalogNotice({
+              source: !e || !e.status ? 'local-service' : 'read', label: '目录：', text: `目录读取失败：${msg}`,
+              kind: 'error', title: `POST /api/catalogs/read · ${e && e.status ? 'HTTP ' + e.status : '本地网络异常'} · 未保存快照：${msg}`,
+            });
+            this.toast(`目录读取失败：${msg}`, true);
+          }
+          return { ok: false, error: msg };
         } finally {
-          if (btn) btn.disabled = false;
+          this._catalogReadInFlight = false;
+          if (btn && btn.isConnected) btn.disabled = false;
         }
       },
 

@@ -61,7 +61,7 @@
 以下仅记录协议形状；尖括号为运行时来源说明，不包含真实值。凭据、Cookie、真实学号与运行数据不进入仓库、TODO 或文档。
 
 - **提交（真实提交，仅 `dryRun=false` 且 `autoConfirm=true` 才调用）**：
-  - `POST {location.origin}{pathPrefix}/elective/volunteer.do`，`pathPrefix` 本科生为 `/xsxkapp/sys/xsxkapp`、研究生为 `/yjsxkapp/sys/xsxkapp`。
+  - `POST {location.origin}{pathPrefix}/elective/volunteer.do`，`pathPrefix` 为 `/xsxkapp/sys/xsxkapp`。
   - 同源 `fetch`：`credentials: include`（浏览器 Cookie）、`redirect: manual`、`cache: no-store`；请求头带页面会话 `token`、`language`、`X-Requested-With: XMLHttpRequest`、`Content-Type: application/x-www-form-urlencoded; charset=UTF-8`。`token` 只从页面 `sessionStorage.token` 取，不写入任务。
   - 表单：`addParam=JSON.stringify({ data })` 经 URL 编码。`data` 字段：
     - `operationType`: 固定 `"1"`。

@@ -1,6 +1,6 @@
 # 暨大选课工作台（JNU-course-grab）
 
-面向暨南大学选课系统（`jwxk.jnu.edu.cn`，另有研究生系统入口）的 Windows 助手：本地网页工作台 + Electron 桌面窗口，支持按个人档案管理清单、只读课程目录、选课预设、蹲课、定时抢课和应用内单次预约。新档案默认演练（0 提交），登录认证由本人在受控浏览器中完成。
+面向暨南大学本科生选课系统（`jwxk.jnu.edu.cn`）的 Windows 助手：本地网页工作台 + Electron 桌面窗口，支持按个人档案管理清单、只读课程目录、选课预设、蹲课、定时抢课和应用内单次预约。新档案默认演练（0 提交），登录认证由本人在受控浏览器中完成。
 
 > 本项目不是暨南大学官方产品，与学校及选课系统开发方无隶属关系。请先确认学校规则允许自动化辅助，并自行核对课程、教师、时间冲突与教学班。真实选退课需要本人在软件中明确关闭演练并确认。
 
@@ -67,7 +67,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 
 1. **新建/导入个人档案**：顶部档案区新建或导入（需预览并确认）；当前档案名显示在顶部，账号脱敏显示。
 2. **导入 114 清单**：在独立的学分/planner 工具生成 `course-list` v1；回到工作台「导入清单 / 清单预览」，核对差异后确认。也可导入本地教学班目录 JSON（数组或带 `rows` 对象），编号一律按字符串保留前导零。
-3. **读取教务课程目录**：保持默认演练并点击「启动全部 / 开始蹲课 / 开始抢课」任一入口，在受控浏览器中本人登录并进入选课系统；回到工作台打开「课程目录与选班」，选择学期、批次和常用课型（推荐班/专业课 `TJKC`、通识选修 `XGXK`、方案内 `FANKC`、全校 `QXKC`），校区由批次与选课上下文自动带出（不提供手填跨校区入口），点击「从选课系统读取并保存」。读取结果按 `course-catalog` v1 保存在当前档案的 `catalogs/`，文件名 `catalog-YYYYMMDD-HHmmss.json`（北京时间，同秒加序号）。旧课型（如 `FXKC`）或旧快照/预设/任务中的类别仍可兼容读取与使用。
+3. **读取教务课程目录**：保持默认演练并点击「启动全部 / 开始蹲课 / 开始抢课」任一入口，在受控浏览器中本人登录并进入选课系统；回到工作台打开「课程目录与选班」，选择批次和常用课型（推荐班/专业课 `TJKC`、通识选修 `XGXK`、方案内 `FANKC`、全校 `QXKC`），校区由批次与选课上下文自动带出（不提供手填跨校区入口），点击「从选课系统读取并保存」。保存后批次列表自动刷新，保留有效选择。切换左上角批次可继续读取，列表为空时点「刷新批次」。读取结果按 `course-catalog` v1 保存在当前档案的 `catalogs/`，文件名 `catalog-YYYYMMDD-HHmmss.json`（北京时间，同秒加序号）。旧课型（如 `FXKC`）或旧快照/预设/任务中的类别仍可兼容读取与使用。
 4. **筛选与勾选**：可勾「只看清单课程」按清单课程名+学分匹配，并叠加课程号/班号/课程名/教师筛选；同一课程下不同教师/时间的多个教学班各占一行，选择具体教学班；含实验班时需选定具体实验班（缺班号时跳过并提示）。
 5. **加入目标篮 → 预设或任务**。勾选跨快照的教学班加入底部目标篮，可拖动排序或上下移动，设置默认模式（snip/garb）、开抢时间与学期。可直接加入任务表、生成选课预设，或点「并入已有预设」追加到同学期的预设。合并会跳过重复班级，沿用已有预设的开抢时间，点「保存」后生效。活动任务栏的「编辑预设」可打开管理界面，侧栏可直接改名。
 6. **选课预设**：编辑/命名/排序/另存/删除；可导入预览确认或导出 JSON。预设记录 `term`、`batchCode`、可选 `startAt`、`campus`、`isMajor`（字符串）、`beginTime/endTime/serverTime`（带时区 ISO 或北京时间字符串，缺失为空串）与有序 `targets`（含 `order`、mode、课程号、教学班号、实验班号、课型上下文及同名字段）。预设 `startAt` 留空时按目标批次 `beginTime` 计算开抢时间（重启后仍生效）；应用预设到任务表时保留上述字段、默认演练与待核验记录，并对已选、不可选和时间冲突做预检。
@@ -97,6 +97,9 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 - 已满、尚未开放等明确业务暂拒在有截止时间且未显式设次数上限时按正常间隔重试到截止。限流按退避和学校指定的等待时间处理。HTTP 302 或 HTML 触发只读结果核验，明确登录失效时提示登录。
 - 正式执行带批次快照的任务前重新读取批次。批次失效、校区、主辅修标记或时间变化时转人工核对。旧任务缺少快照时只能核对已有信息。
 - 在「课程目录与选班」中选择批次，点击「同步已选」可查看课程数和已知学分。结果按课程号去重，学分缺失单独计数。缓存命中时执行前会再查学校结果。
+- 导入目录时遇到「理论课选课轮次」弹窗，工作台会选择与所选批次唯一匹配的可用轮次并确认。匹配不明确时，请在学校页面手动确认后点「刷新批次」。读目录报错时可展开「日志/诊断」，查看失败阶段和耗时。
+- 启动任务并在受控浏览器登录本科选课系统后，在「课程目录与选班」点「学业完成查询」。工作台会打开或复用学校学业查询标签页，自动点击唯一可用的蓝色「查看详情」，等待原页或新标签页加载详情后读取学分。如需再次登录或有多个培养方案，请本人登录、打开对应详情，再回工作台重新查询。
+- 学业查询显示培养方案总计和一级分类的要求学分、已修学分及本学期已选学分，缺失值显示「未知」。推荐班从课程目录的「推荐班/专业课」读取，单批次数据用「同步已选」查看。
 - 含实验班但拿不到 `testTeachingClassId`：任务停在 `manual` 跳过、不猜测；明确指定实验班号后才带该字段直发（该直发字段尚待实站验证）。
 - 无课型上下文的旧任务/手填任务：回退调用学校页面自带 `window.addVolunteer(window.buildAddVolunteerParam(tcId))`（仍是 JS 请求而非点击），并用页面结果函数确认。
 - `source` 只读页面会话：`token` 从页面 `sessionStorage` 读取，只用于页面内同源请求，不写入磁盘/日志、不打包。请求头包含 `token`、`language`、`X-Requested-With: XMLHttpRequest`、表单 `Content-Type`，同源 Cookie 由浏览器自动携带。
@@ -145,7 +148,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 ## 设置与默认值
 
 - 默认演练 `dryRun: true`、`autoConfirm: true`、`autoPickExperiment: false`；蹲课间隔 `watchMinSeconds: 20` / `watchMaxSeconds: 30`（允许 15–180）；`rushActionGapMs: 0`；`maxAttempts: 8`（任务或设置可配 1–100）；`baseBackoffMs: 1000`；`batchDeadlineAt: null`。
-- `PATCH /api/settings` 可改 `portal`、`watchMinSeconds`、`watchMaxSeconds`、`rushActionGapMs`、`autoConfirm`、`autoPickExperiment`、`dryRun`、`maxAttempts`、`baseBackoffMs`、`batchDeadlineAt`。
+- `PATCH /api/settings` 仅接受本科入口 `portal=standard`，可改 `watchMinSeconds`、`watchMaxSeconds`、`rushActionGapMs`、`autoConfirm`、`autoPickExperiment`、`dryRun`、`maxAttempts`、`baseBackoffMs`、`batchDeadlineAt`。
 - 任务字段：`courseNumber`、`teachingClassId`（字符串 1–64 位，保留前导零）、`testTeachingClassId`、`mode`（请求用 snip/garb，v1 返回 watch/rush）、`startAt`、`term`、`batchCode`、`courseName`、`teacher`、`place`、`teachingClassType/queryType/submitType/typeCode`、`confirmed`、`dryRun`、`maxAttempts`、`order`、`presetId` 等。
 
 ## 任务状态与核验
@@ -166,7 +169,8 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 
 - 顶部显示引擎、登录、当前档案、预约状态；「展开日志/诊断」可看浏览器/登录/选课页面/课程返回分类（网络、人工认证、访问未授权、页面适配、课程数据、学校返回、本机程序）。
 - 「复制诊断信息」只含脱敏结构摘要，不含 Cookie/token/密码/学号；请勿提交原始凭据。
-- 原选课系统（`jwxk.jnu.edu.cn`）已按实际 DOM 适配；研究生系统（`yjsxk.jnu.edu.cn`）为尽力兼容的独立入口，未经研究生账号验证，**大概率不可用**，失败会显示 `graduate_page_unknown` 等脱敏诊断。
+- 旧档案如果使用其他入口，打开后将切换至本科生入口并开启演练，已安排的预约转为待本人确认。请核对档案、批次和教学班后再启用真实提交。[研究生入口归档](docs/graduate-portal.md)按文件和原行号保留旧实现。
+- 学校返回「当前未在选课开放时间」时，工作台记录为开放时间限制。该回复只能确认请求收到了业务响应，选课成功仍需核验选课结果。
 
 ## 本地路由与 API 概览
 
@@ -175,7 +179,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 - HTTP 和 SSE 通过 `runtime.snipRunning` 和 `runtime.garbRunning` 返回运行状态。启停、添加、切换、历史筛选和预设导入兼容 `watch`（snip）和 `rush`（garb）。任务与预设的 v1 返回值、`runtime.runningModes`、任务文件沿用旧格式。任务文件损坏时会提示文件路径并停止加载，修复原文件后再打开。
 - 停止某一模式后，已发出的请求可能仍在学校处理。结果未确认的任务会保留为待核验，重启后先查选课结果。
 - 档案：`GET/POST /api/profiles`、`POST /api/profiles/import/preview|import`、`POST /api/profiles/:profileId/activate`（`default` 回旧默认工作区）、`GET /api/profiles/:profileId/export`、`POST /api/profiles/:profileId/course-list/preview|apply`。
-- 目录：`GET /api/catalogs`、`GET /api/catalogs/:catalogId`、`GET /api/catalogs/:catalogId/export`、`DELETE /api/catalogs/:catalogId`、`POST /api/catalogs/import/preview|import`、`POST /api/catalogs/read`（登录后只读读取并保存）、`POST /api/catalogs/context`。
+- 目录：`GET /api/catalogs`、`GET /api/catalogs/:catalogId`、`GET /api/catalogs/:catalogId/export`、`DELETE /api/catalogs/:catalogId`、`POST /api/catalogs/import/preview|import`、`POST /api/catalogs/read`（登录后传入当前档案 `profileId` 和所选批次 `batchCode`，课程或教学班批次不符时拒绝保存）、`POST /api/catalogs/context`。
 - 预设：`GET /api/presets`、`POST /api/presets`、`PUT /api/presets/:id`、`DELETE /api/presets/:id`、`POST /api/presets/import/preview|import`、`GET /api/presets/:id/export`。
 - 任务：`POST /api/courses/batch-add`、`POST /api/courses/batch-delete`、`POST /api/courses/batch-status`（pause/resume）、`POST /api/courses/batch`、`PATCH /api/courses/:id {paused}` 或 `{mode:'snip'|'garb', startAt?}`（`PATCH /api/courses/:id/mode` 同义）、`POST /api/courses/:id/verify`、`POST /api/courses/:id/clear-pending`。切换到 `garb` 需要具体教学班号和有效的 `startAt`。工作台按顺序取未来的任务时间、批次开始时间，两者均不可用时提议 5 分钟后开抢。弹窗显示北京时间，确认后生效。检查、提交或核验期间暂缓切换。切换保留原班号、批次、校区、课型、演练及暂停和待核验状态。
 - 历史：`GET /api/completed?q=&mode=&status=&from=&to=&limit=&offset=`、`DELETE /api/completed`。

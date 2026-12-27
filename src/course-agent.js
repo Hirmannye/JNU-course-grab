@@ -4,6 +4,7 @@ const { execFileSync, spawn } = require('node:child_process');
 const { chromium } = require('playwright-core');
 const CourseRules = require('../public/lib/course-rules');
 const CatalogReader = require('./catalog-reader');
+const { readAcademicProgress, academicPages } = require('./academic-progress');
 const EnrollApi = require('./enroll-api');
 
 const TERMINAL_TASK_STATUSES = new Set(['paused', 'manual', 'permanent-failed', 'max-attempts', 'deadline']);
@@ -13,16 +14,9 @@ const SUBMIT_TYPE_ROTATION = ['QXKC', 'XGXK', 'FANKC', 'TJKC'];
 const PORTALS = Object.freeze({
   standard: {
     id: 'standard',
-    label: '原选课系统',
+    label: '本科生选课系统',
     hostname: 'jwxk.jnu.edu.cn',
     startUrl: 'https://jwxk.jnu.edu.cn/',
-  },
-  graduate: {
-    id: 'graduate',
-    label: '研究生选课系统',
-    hostname: 'yjsxk.jnu.edu.cn',
-    startUrl: 'https://yjsxk.jnu.edu.cn/yjsxkapp/sys/xsxkapp/index.html',
-    legacyProfileId: 'freshman',
   },
 });
 const WATCH_ACTION_GAP_MS = 1_500;
@@ -54,14 +48,6 @@ const safeUrl = value => {
   }
 };
 
-const SAFE_UI_TEXT = /统一认证|研究生选课|开始选课|进入选课系统|登录|认证|选课|课程|查询|搜索|确认|取消|提交|进入|开始|退出|关闭|返回|下一步|确定/g;
-const IDENTIFIER = /^[A-Za-z_$][\w$-]{0,79}$/;
-const SENSITIVE_NAME = /password|passwd|cookie|authorization|student(?:id|number)?|user(?:id|number)?|token|ticket|captcha|verifycode/i;
-
-function boundedUnique(values, limit) {
-  return [...new Set((Array.isArray(values) ? values : []).map(value => String(value || '').trim()).filter(Boolean))].slice(0, limit);
-}
-
 function scrubDiagnosticText(value, limit) {
   return String(value || '')
     .replace(/[\w.+-]+@[\w.-]+/g, '[redacted]')
@@ -89,63 +75,6 @@ function scrubLogData(value, depth = 0) {
     return out;
   }
   return '';
-}
-
-function safeUiTextHint(value, limit) {
-  const matches = String(value || '').match(SAFE_UI_TEXT) || [];
-  return boundedUnique(matches, 12).join(' · ').slice(0, limit);
-}
-
-function safeDiagnosticIdentifier(value) {
-  const text = String(value || '');
-  return IDENTIFIER.test(text) && !SENSITIVE_NAME.test(text) && !/\d{5,}/.test(text);
-}
-
-function sanitizeDiagnosticUrl(value) {
-  try {
-    const url = new URL(String(value || ''));
-    const segments = url.pathname.split('/').map(segment =>
-      segment.length > 80 || /\d{5,}/.test(segment) || SENSITIVE_NAME.test(segment) ? '[redacted]' : segment,
-    );
-    return `${url.protocol}//${url.host}${segments.join('/')}`;
-  } catch (_) {
-    return '';
-  }
-}
-
-function sanitizeGraduatePageDiagnostic(raw = {}) {
-  const sanitizeControl = control => ({
-    tag: ['button', 'a'].includes(String(control?.tag || '').toLowerCase()) ? String(control.tag).toLowerCase() : 'unknown',
-    id: safeDiagnosticIdentifier(control?.id) ? String(control.id) : '',
-    classes: boundedUnique(control?.classes, 12).filter(safeDiagnosticIdentifier),
-    textHint: safeUiTextHint(control?.text ?? control?.textHint, 40),
-  });
-  return {
-    timestamp: nowIso(),
-    url: sanitizeDiagnosticUrl(raw.url),
-    title: safeUiTextHint(scrubDiagnosticText(raw.title, 120), 120),
-    frames: boundedUnique((Array.isArray(raw.frames) ? raw.frames : []).map(sanitizeDiagnosticUrl), 20),
-    ids: boundedUnique(raw.ids, 120).filter(safeDiagnosticIdentifier),
-    classes: boundedUnique(raw.classes, 160).filter(safeDiagnosticIdentifier),
-    controls: (Array.isArray(raw.controls) ? raw.controls : []).slice(0, 80).map(sanitizeControl),
-    formActions: boundedUnique((Array.isArray(raw.formActions) ? raw.formActions : []).map(sanitizeDiagnosticUrl), 30),
-    scriptPaths: boundedUnique((Array.isArray(raw.scriptPaths) ? raw.scriptPaths : []).map(sanitizeDiagnosticUrl), 80),
-    functionNames: boundedUnique(raw.functionNames, 80).filter(safeDiagnosticIdentifier),
-    network: (Array.isArray(raw.network) ? raw.network : []).slice(-50).map(item => ({
-      method: /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/i.test(String(item?.method || '')) ? String(item.method).toUpperCase() : 'UNKNOWN',
-      pathname: (() => { try { return new URL(sanitizeDiagnosticUrl(new URL(String(item?.url || ''), 'https://yjsxk.jnu.edu.cn').href)).pathname; } catch (_) { return '/'; } })(),
-      resourceType: ['xhr', 'fetch'].includes(item?.resourceType) ? item.resourceType : 'unknown',
-      status: Number.isInteger(item?.status) ? item.status : null,
-    })),
-  };
-}
-
-function graduateUnsupportedError(capability) {
-  const error = new Error(capability === 'rush'
-    ? '研究生系统抢课流程尚未完成真实页面适配'
-    : '研究生系统课程搜索尚未完成真实页面适配');
-  error.code = 'graduate_unadapted';
-  return error;
 }
 
 function nowIso() {
@@ -321,8 +250,6 @@ const DIAGNOSTIC_CATALOG = {
   rush_preheated: ['ok', '抢课预热', '教学班已预热', '到达设定时间后将跳过搜索，直接调用学校页面的选课逻辑。'],
   auth_recovering: ['warn', '登录状态', '正在恢复登录', '程序正在自动点击登录入口或“开始选课”。'],
   auth_manual: ['warn', '人工认证', '需要你完成认证', '请在受控浏览器中完成账号、验证码或短信验证，完成后程序自动继续。'],
-  graduate_page_unknown: ['warn', '页面适配', '已进入研究生选课域名，但当前页面尚未适配', '请复制脱敏诊断信息并提交给维护者；当前不会搜索或提交课程。'],
-  graduate_unadapted: ['warn', '页面适配', '研究生选课功能尚未完成真实页面适配', '当前不会监控或提交课程；请先提供研究生账号环境下生成的脱敏诊断信息。'],
   access_denied: ['error', '学校系统', '当前账号未获得选课系统访问授权', '请用同一账号手动打开暨大选课官网；若仍显示该提示，请确认选课批次或联系教务部门开通权限。'],
   site_network: ['error', '学校网站/网络', '学校网站暂时无法访问', '检查网络、VPN 和学校网站；程序会降低频率后重试。'],
   page_changed: ['error', '页面适配', '无法识别选课页面', '学校页面结构可能更新，请停止任务并提交脱敏诊断信息。'],
@@ -363,15 +290,55 @@ function classifyError(error) {
   if (/无法进入全校课程页面|locator|selector|找不到.*页面|页面结构/i.test(message)) {
     return makeDiagnostic('page_changed', message);
   }
-  if (error?.code === 'graduate_unadapted' || /研究生系统.*尚未完成真实页面适配/.test(message)) {
-    return makeDiagnostic('graduate_unadapted', message);
-  }
   if (/验证码|短信|人工登录|账号|认证/i.test(message)) return makeDiagnostic('auth_manual', message);
   if (/冲突|不可选|已满|超过|失败|拒绝|学分|上限|重复|限制|不能|无法选择/i.test(message)) {
     return makeDiagnostic('site_rejected', message);
   }
   if (/未在.*确认成功|无法确认/i.test(message)) return makeDiagnostic('result_unconfirmed', message);
   return makeDiagnostic('program_error', message, error?.stack || '');
+}
+
+const SELECTION_CONTROLS = '#cvSplitSchoolCourse, #cvSchoolCourse, #cvRecommendCourse, #aSplitSchoolCourse';
+const CATALOG_PATH = '/xsxkapp/sys/xsxkapp';
+
+// 仅在用户读取目录时操作轮次弹窗。登录检查、对时和后台刷新均只读。
+async function selectCatalogRound({ batchCode, batchName }) {
+  const visible = node => node.isConnected && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
+  const label = node => (node.innerText || node.value || '').trim();
+  const dialogs = [...document.querySelectorAll('#cvDialog, dialog, [role="dialog"], .bh-dialog, .modal, .layui-layer, .ui-dialog, .window, .dialog')]
+    .filter(node => visible(node) && node.innerText.includes('理论课选课轮次'));
+  if (!dialogs.length && !document.body.innerText.includes('理论课选课轮次')) return { ok: true };
+  const manual = { ok: false, error: '请在选课页手动选择并确认理论课选课轮次，再刷新批次' };
+  const inner = dialogs.filter(node => !dialogs.some(other => other !== node && node.contains(other)));
+  if (inner.length !== 1) return manual;
+  const dialog = inner[0];
+  const buttons = [...dialog.querySelectorAll('button, a, [role="button"], input[type="button"], .cv-sure, [type="sure"]')]
+    .filter(node => visible(node) && /^(确认|确定)$/.test(label(node)));
+  if (buttons.length !== 1) return manual;
+  const disabled = node => node.closest(':disabled, [aria-disabled="true"], .disabled');
+  const checked = input => input.matches(':checked, [aria-checked="true"]');
+  const choices = [...dialog.querySelectorAll('input[type="radio"], [role="radio"]')]
+    .filter(input => visible(input.closest('tr, [role="row"], label') || input));
+  const rows = choices.map(input => {
+    const row = input.closest('tr, [role="row"], label') || input;
+    const code = input.dataset.batchCode || row.dataset.batchCode || input.getAttribute('value');
+    const cells = [...row.querySelectorAll('td, [role="cell"]')].filter(visible).map(label);
+    return { input, row, code, cells };
+  });
+  let matches = rows.filter(({ code, cells }) => batchCode && (code === batchCode || cells.includes(batchCode)));
+  if (!matches.length && batchName) {
+    matches = rows.filter(({ row, code, cells }) => !code && (cells.includes(batchName) || label(row) === batchName));
+  }
+  if (!batchCode && !batchName) matches = rows.filter(({ input }) => checked(input));
+  if (matches.length !== 1) return manual;
+  const { input, row } = matches[0];
+  if (disabled(input) || row.innerText.includes('不在选课轮次范围内')) return manual;
+  if (!checked(input)) input.click();
+  const confirm = buttons[0];
+  if (!input.isConnected || !checked(input) || choices.filter(checked).length !== 1 || !visible(confirm) || disabled(confirm)) return manual;
+  confirm.click();
+  for (let i = 0; i < 20 && visible(dialog); i++) await new Promise(resolve => setTimeout(resolve, 50));
+  return visible(dialog) ? manual : { ok: true };
 }
 
 class CourseAgent {
@@ -404,7 +371,6 @@ class CourseAgent {
     this.entryWarmupAttempts = new Map();
     this.selectionGeneration = 0;
     this.selectionReady = false;
-    this.graduateNetwork = [];
     this.runtime = {
       running: false,
       runningModes: [],
@@ -419,7 +385,6 @@ class CourseAgent {
       currentCourseId: null,
       lastCheckAt: null,
       message: '尚未启动',
-      pageDiagnostic: null,
       diagnostic: makeDiagnostic('idle'),
     };
   }
@@ -461,26 +426,10 @@ class CourseAgent {
   }
 
   portalConfig() {
-    const portalId = this.store.state.settings.portal === 'freshman' ? 'graduate' : this.store.state.settings.portal;
-    return PORTALS[portalId] || PORTALS.standard;
+    return PORTALS.standard;
   }
 
   portalAdapter() {
-    if (this.portalConfig().id === 'graduate') {
-      return {
-        id: 'graduate',
-        verified: false,
-        capabilities: { detectSelectionPage: true, enterSelection: true, searchCourse: true, watch: true, rush: true, fastEnrollment: true },
-        // yjsxk 与 jwxk 使用相似的 xsxkapp 路径，先复用已验证流程做尽力兼容；
-        // adapter 仍保持独立，未来拿到真实诊断后可逐项替换，不影响 standard。
-        detectSelectionPage: page => this.adoptStandardSelectionPage(page),
-        enterSelectionIfNeeded: () => this.enterStandardSelectionIfNeeded(),
-        searchCourse: course => this.searchStandardCourse(course),
-        attemptEnrollment: (course, result) => this.attemptStandardEnrollment(course, result),
-        preheatRush: (course, phase) => this.preheatStandardRushCourse(course, phase),
-        attemptFastEnrollment: (course, warmup) => this.attemptStandardFastEnrollment(course, warmup),
-      };
-    }
     return {
       id: 'standard',
       verified: true,
@@ -495,117 +444,9 @@ class CourseAgent {
   }
 
   activeProfileDir() {
-    const portal = this.portalConfig();
-    const base = this.store.activeProfileId
+    return this.store.activeProfileId
       ? path.join(this.store.profilesDir, this.store.activeProfileId, 'browser-profile')
       : this.profileDir;
-    if (portal.id === 'standard') return base;
-    const profileDir = base + '-' + portal.id;
-    const legacyProfileDir = portal.legacyProfileId ? base + '-' + portal.legacyProfileId : '';
-    return legacyProfileDir && !fs.existsSync(profileDir) && fs.existsSync(legacyProfileDir)
-      ? legacyProfileDir
-      : profileDir;
-  }
-
-  observeGraduateNetwork(response) {
-    if (this.portalConfig().id !== 'graduate') return;
-    try {
-      const request = response.request();
-      const url = new URL(response.url());
-      if (url.hostname !== PORTALS.graduate.hostname || !['xhr', 'fetch'].includes(request.resourceType())) return;
-      const item = {
-        method: request.method(),
-        url: safeUrl(url.href),
-        resourceType: request.resourceType(),
-        status: response.status(),
-      };
-      const key = JSON.stringify(item);
-      this.graduateNetwork = this.graduateNetwork.filter(value => JSON.stringify(value) !== key);
-      this.graduateNetwork.push(item);
-      this.graduateNetwork = this.graduateNetwork.slice(-50);
-    } catch (_) {}
-  }
-
-  async graduateDomainPage() {
-    if (this.portalConfig().id !== 'graduate') return null;
-    const pages = this.context?.pages() || (this.page ? [this.page] : []);
-    for (const candidate of pages.slice().reverse()) {
-      if (candidate.isClosed()) continue;
-      try {
-        if (new URL(candidate.url()).hostname === PORTALS.graduate.hostname) return candidate;
-      } catch (_) {}
-    }
-    return null;
-  }
-
-  async captureGraduatePageDiagnostic(page = this.page) {
-    if (!page || page.isClosed()) return sanitizeGraduatePageDiagnostic({ network: this.graduateNetwork });
-    const raw = await page.evaluate(() => {
-      const list = selector => Array.from(document.querySelectorAll(selector));
-      const absolute = value => { try { return new URL(value, location.href).href; } catch (_) { return ''; } };
-      const controls = list('button, a').slice(0, 80).map(element => ({
-        tag: element.tagName.toLowerCase(),
-        id: element.id || '',
-        classes: Array.from(element.classList || []),
-        text: (element.innerText || element.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80),
-      }));
-      return {
-        url: location.href,
-        title: document.title,
-        frames: list('iframe, frame').map(element => absolute(element.src)),
-        ids: list('[id]').map(element => element.id),
-        classes: list('[class]').flatMap(element => Array.from(element.classList || [])),
-        controls,
-        formActions: list('form').map(element => absolute(element.action || location.href)),
-        scriptPaths: list('script[src]').map(element => absolute(element.src)),
-        functionNames: Object.entries(Object.getOwnPropertyDescriptors(window))
-          .filter(([name, descriptor]) => /course|select|elective|volunteer|choose/i.test(name) && typeof descriptor.value === 'function')
-          .map(([name]) => name),
-      };
-    }).catch(() => ({ url: page.url(), network: [] }));
-    raw.frames = page.frames().map(frame => frame.url());
-    return sanitizeGraduatePageDiagnostic({ ...raw, network: this.graduateNetwork });
-  }
-
-  async isManualAuthenticationPage() {
-    const pages = this.context?.pages() || (this.page ? [this.page] : []);
-    for (const candidate of pages) {
-      if (candidate.isClosed()) continue;
-      try {
-        const url = new URL(candidate.url());
-        if (/(?:^|\.)(?:auth|cas|sso)[^.]*\./i.test(url.hostname) || /\/(?:auth|cas|sso|login)(?:\/|$)/i.test(url.pathname)) return true;
-      } catch (_) {}
-      for (const frame of candidate.frames()) {
-        const hasCredentialControl = await frame.locator(
-          'input[type="password"], input[name*="captcha" i], input[id*="captcha" i], input[name*="verify" i]',
-        ).count().catch(() => 0);
-        if (hasCredentialControl) return true;
-      }
-    }
-    return false;
-  }
-
-  async reportGraduateUnknown(page) {
-    if (page && page !== this.page) await this.keepOnlyPage(page, '进入研究生选课域名');
-    const pageDiagnostic = await this.captureGraduatePageDiagnostic(page || this.page);
-    const diagnostic = makeDiagnostic('graduate_page_unknown', safeUrl((page || this.page)?.url()), JSON.stringify(pageDiagnostic));
-    for (const course of this.store.state.courses) {
-      if (course.status === 'paused') continue;
-      const error = graduateUnsupportedError(course.mode);
-      const capabilityDiagnostic = makeDiagnostic('graduate_unadapted', error.message);
-      course.status = 'unadapted';
-      course.lastError = error.message;
-      course.lastResult = { checkedAt: nowIso(), message: capabilityDiagnostic.title, diagnostic: capabilityDiagnostic };
-    }
-    if (this.store.state.courses.length) this.store.save();
-    this.updateRuntime({
-      login: 'unknown',
-      page: 'graduate-unadapted',
-      message: diagnostic.title,
-      diagnostic,
-      pageDiagnostic,
-    });
-    return false;
   }
 
   updateRuntime(patch) {
@@ -768,7 +609,7 @@ class CourseAgent {
     this.runSeq += 1;
     this.running = true;
     const dryRun = this.isDryRun();
-    this.updateRuntime({ running: true, ...this.runningModesPatch(), message: dryRun ? '正在启动浏览器（默认演练模式，0 提交）' : '正在启动浏览器（非演练模式）', pageDiagnostic: null, diagnostic: makeDiagnostic('starting') });
+    this.updateRuntime({ running: true, ...this.runningModesPatch(), message: dryRun ? '正在启动浏览器（默认演练模式，0 提交）' : '正在启动浏览器（非演练模式）', diagnostic: makeDiagnostic('starting') });
     this.loopPromise = this.runLoop().catch(error => {
       this.log('error', `主循环异常退出: ${error.message}`);
       this.running = false;
@@ -812,7 +653,7 @@ class CourseAgent {
     this.context = null;
     this.page = null;
     if (this.loopPromise) await Promise.race([this.loopPromise, sleep(2_000)]).catch(() => {});
-    this.updateRuntime({ running: false, ...this.runningModesPatch(), browser: 'closed', browserTabs: 0, login: 'unknown', page: 'unknown', message: '已停止', pageDiagnostic: null, diagnostic: makeDiagnostic('idle') });
+    this.updateRuntime({ running: false, ...this.runningModesPatch(), browser: 'closed', browserTabs: 0, login: 'unknown', page: 'unknown', message: '已停止', diagnostic: makeDiagnostic('idle') });
   }
 
   isDryRun(course) {
@@ -861,9 +702,9 @@ class CourseAgent {
     return this.store.profile || this.store.state.profile || this.store.activeProfile || null;
   }
 
-  async getSessionStudentCode() {
-    if (!this.page || typeof this.page.evaluate !== 'function') return '';
-    return this.page.evaluate(() => {
+  async getSessionStudentCode(frame = this.page) {
+    if (!frame || typeof frame.evaluate !== 'function') return '';
+    return frame.evaluate(() => {
       try {
         const info = JSON.parse(sessionStorage.getItem('studentInfo') || 'null');
         return info && info.code != null ? String(info.code) : '';
@@ -928,7 +769,7 @@ class CourseAgent {
     if (!this.page || typeof this.page.evaluate !== 'function') {
       return { ok: false, rows: [], transient: true, code: 'NO_PAGE', message: '未连接选课页面，无法核验结果' };
     }
-    const prefix = this.portalConfig().id === 'graduate' ? '/yjsxkapp/sys/xsxkapp' : '/xsxkapp/sys/xsxkapp';
+    const prefix = '/xsxkapp/sys/xsxkapp';
     try {
       return await this.page.evaluate(async ({ pathPrefix, batchCode }) => {
         const s = v => v === null || v === undefined ? '' : String(v);
@@ -1052,22 +893,55 @@ class CourseAgent {
     }
   }
 
+  async catalogFrame() {
+    if (!this.running) return { stage: 'task', error: '任务已停止，请先启动任务' };
+    const page = this.page;
+    if (!page || page.isClosed?.()) return { stage: 'page', error: '受控浏览器未启动或页面已关闭，请重新启动任务' };
+    if (!page.frames) return { frame: page };
+    let fallback;
+    for (const frame of page.frames()) {
+      if (frame.isDetached?.() || !URL.canParse(frame.url())) continue;
+      const url = new URL(frame.url());
+      if (url.origin !== 'https://jwxk.jnu.edu.cn') continue;
+      const appPath = /^\/xsxkapp\/sys\/xsxkapp(?:\/|$)/.test(url.pathname);
+      if (!appPath && url.pathname !== '/') continue;
+      if (frame.locator && await frame.locator(SELECTION_CONTROLS).count().catch(() => 0)) return { frame };
+      if (appPath && (!fallback || url.pathname.endsWith('/index.html'))) fallback = frame;
+    }
+    if (fallback) return { frame: fallback };
+    return { stage: 'frame', code: 'NO_CATALOG_FRAME', error: '未找到本科选课页面，请确认受控浏览器已进入选课系统' };
+  }
+
   async readCatalogContext() {
-    if (!this.running || !this.page || (typeof this.page.isClosed === 'function' && this.page.isClosed())) {
-      return { ok: false, error: '请先启动任务，让受控浏览器登录并进入选课系统后再读取' };
+    const { frame, ...failure } = await this.catalogFrame();
+    if (!frame) return { ok: false, ...failure };
+    const started = this.now();
+    const result = await frame.evaluate(CatalogReader.readContextInPage, { pathPrefix: CATALOG_PATH }).catch(() => null);
+    if (!result) return { ok: false, stage: 'frame', error: '选课页面已变化，请刷新批次' };
+    if (!result.ok) return { ...result, stage: 'context', error: result.error || '读取选课系统上下文失败' };
+    const schoolTime = CourseRules.parseBeijingTime(result.context?.serverTime);
+    if (Number.isFinite(schoolTime)) {
+      result.context.clockOffsetMs = Math.round(schoolTime - (started + this.now()) / 2);
     }
-    const pathPrefix = this.portalConfig().id === 'graduate' ? '/yjsxkapp/sys/xsxkapp' : '/xsxkapp/sys/xsxkapp';
-    try {
-      const started = this.now();
-      const result = await this.page.evaluate(CatalogReader.readContextInPage, { pathPrefix });
-      const schoolTime = CourseRules.parseBeijingTime(result?.context?.serverTime);
-      if (Number.isFinite(schoolTime)) {
-        result.context.clockOffsetMs = Math.round(schoolTime - (started + this.now()) / 2);
-      }
-      return result || { ok: false, error: '读取选课系统上下文失败' };
-    } catch (error) {
-      return { ok: false, error: '读取选课系统上下文失败：' + (error && error.message || error) };
+    return result;
+  }
+
+  async readAcademicProgress() {
+    const context = this.context;
+    const run = this.runSeq;
+    const state = this.store.state;
+    const current = () => this.running && this.runSeq === run && this.context === context && this.store.state === state;
+    const { frame, error } = await this.catalogFrame();
+    if (!frame || !context) return { ok: false, error: error || '请先启动并登录选课系统' };
+    const expected = String(this.activeProfileInfo()?.accountId || '').trim();
+    if (!expected || await this.getSessionStudentCode(frame) !== expected || !current()) {
+      return { ok: false, error: '请先使用当前档案对应的账号登录选课系统' };
     }
+    const result = await readAcademicProgress(context, expected);
+    if (!current() || await this.getSessionStudentCode(frame) !== expected || !current()) {
+      return { ok: false, error: '档案或登录身份已变化，请重新查询' };
+    }
+    return result;
   }
 
   async syncSelectedCourses(batchCode) {
@@ -1111,29 +985,21 @@ class CourseAgent {
     }
   }
 
-  async readCatalog(args = {}) {
-    if (!this.running || !this.page || (typeof this.page.isClosed === 'function' && this.page.isClosed())) {
-      return { ok: false, error: '请先启动任务，让受控浏览器登录并进入选课系统后再读取' };
-    }
-    const pathPrefix = this.portalConfig().id === 'graduate' ? '/yjsxkapp/sys/xsxkapp' : '/xsxkapp/sys/xsxkapp';
-    const options = {
-      pathPrefix,
-      batchCode: typeof args.batchCode === 'string' ? args.batchCode : '',
-      teachingClassType: typeof args.teachingClassType === 'string' ? args.teachingClassType : '',
-      campus: typeof args.campus === 'string' ? args.campus : '',
-      term: typeof args.term === 'string' ? args.term : '',
-    };
-    try {
-      const raw = await this.page.evaluate(CatalogReader.readCatalogInPage, options);
-      if (!raw || raw.ok !== true) return { ok: false, error: (raw && raw.error) || '读取选课系统课程列表失败' };
-      const built = CatalogReader.buildCatalogFromPages(raw);
-      if (built.ok) {
-        this.log('info', `已读取选课系统课程列表：${built.catalog.batchName || built.catalog.batchCode} · ${built.catalog.typeName} 共 ${built.catalog.rows.length} 个教学班${built.catalog.complete ? '' : '（不完整）'}`);
-      }
-      return built;
-    } catch (error) {
-      return { ok: false, error: '读取课程列表失败：' + (error && error.message || error) };
-    }
+  async readCatalog({ batchCode = '', batchName = '', teachingClassType = '', campus = '', term = '' } = {}) {
+    const run = this.runSeq;
+    const { frame, ...failure } = await this.catalogFrame();
+    if (!frame) return { ok: false, ...failure };
+    const stale = () => !this.running || run !== this.runSeq || frame.isDetached?.();
+    const changed = { ok: false, stage: 'frame', error: '任务或选课页面已变化，请刷新批次' };
+    if (stale()) return changed;
+    const round = await frame.evaluate(selectCatalogRound, { batchCode, batchName }).catch(() => null);
+    if (!round || stale()) return changed;
+    if (!round.ok) return { ...round, stage: 'round' };
+    const options = { pathPrefix: CATALOG_PATH, batchCode, teachingClassType, campus, term };
+    const raw = await frame.evaluate(CatalogReader.readCatalogInPage, options).catch(() => null);
+    if (!raw || stale()) return changed;
+    if (!raw.ok) return { ...raw, stage: raw.stage || 'query', error: raw.error || '读取选课系统课程列表失败' };
+    return CatalogReader.buildCatalogFromPages(raw);
   }
 
   async verifyCourseResult(course, { timeoutMs = this.verifyTimeoutMs, pollMs = this.verifyPollMs, runToken, stateRef, modeToken } = {}) {
@@ -1305,7 +1171,7 @@ class CourseAgent {
   async accessDeniedText() {
     const pages = this.context?.pages() || (this.page ? [this.page] : []);
     for (const candidate of pages) {
-      if (candidate.isClosed()) continue;
+      if (candidate.isClosed() || academicPages.has(candidate)) continue;
       if (isLoginGuideUrl(candidate.url())) continue;
       for (const frame of candidate.frames()) {
         const text = await frame.locator('body').innerText({ timeout: 600 }).catch(() => '');
@@ -1375,7 +1241,7 @@ class CourseAgent {
     if (!this.context || !preferred || preferred.isClosed()) return false;
     if (this.page && this.page !== preferred) this.markSelectionUnavailable('选课页面已切换');
     const pages = this.context.pages();
-    const extras = pages.filter(candidate => candidate !== preferred && !candidate.isClosed());
+    const extras = pages.filter(candidate => candidate !== preferred && !academicPages.has(candidate) && !candidate.isClosed());
     for (const candidate of extras) {
       await candidate.close({ runBeforeUnload: false }).catch(() => {});
     }
@@ -1406,7 +1272,6 @@ class CourseAgent {
         '--proxy-bypass-list=<-loopback>;*.jnu.edu.cn;jnu.edu.cn',
       ],
     });
-    this.context.on('response', response => this.observeGraduateNetwork(response));
     const launchedContext = this.context;
     launchedContext.once('close', () => {
       if (this.context === launchedContext) {
@@ -1431,7 +1296,6 @@ class CourseAgent {
         page: 'unknown',
         currentCourseId: null,
         message: '受控浏览器已关闭，任务已停止',
-        pageDiagnostic: null,
         diagnostic: makeDiagnostic('stopped_by_browser'),
       });
     });
@@ -1441,7 +1305,11 @@ class CourseAgent {
     this.context.on('page', candidate => {
       candidate.setDefaultTimeout(DEFAULT_TIMEOUT);
       candidate.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => null).then(async () => {
-        if (!this.running || !this.context || candidate.isClosed()) return;
+        if (!this.running || !this.context || candidate.isClosed() || academicPages.has(candidate)) return;
+        if (academicPages.has(await candidate.opener())) {
+          academicPages.add(candidate);
+          return;
+        }
         const url = candidate.url();
         if (isLoginGuideUrl(url)) {
           this.log('info', '统一认证打开了登录指南页，已关闭指南并保留身份验证页');
@@ -1451,7 +1319,9 @@ class CourseAgent {
         }
         // 统一认证也可能在新标签打开。只有适配器确认是已支持的选课页面后才替换主页面，
         // 避免按“最新标签”误关真正的身份验证页面。
-        if (await this.portalAdapter().detectSelectionPage(candidate)) {
+        const selectionPage = await this.portalAdapter().detectSelectionPage(candidate);
+        if (!this.running || !this.context || candidate.isClosed() || academicPages.has(candidate)) return;
+        if (selectionPage) {
           await this.keepOnlyPage(candidate, '网站打开选课页面');
           return;
         }
@@ -1476,12 +1346,10 @@ class CourseAgent {
   async adoptStandardSelectionPage(preferredPage = null) {
     const pages = preferredPage ? [preferredPage] : (this.context ? this.context.pages().slice().reverse() : []);
     for (const candidate of pages) {
-      if (candidate.isClosed()) continue;
+      if (candidate.isClosed() || academicPages.has(candidate)) continue;
       let hasApp = false;
       for (const frame of candidate.frames()) {
-        hasApp = (await frame.locator(
-          '#cvSplitSchoolCourse, #cvSchoolCourse, #cvRecommendCourse, #aSplitSchoolCourse',
-        ).count().catch(() => 0)) > 0;
+        hasApp = (await frame.locator(SELECTION_CONTROLS).count().catch(() => 0)) > 0;
         if (hasApp) break;
       }
       if (hasApp) {
@@ -1539,10 +1407,6 @@ class CourseAgent {
       this.updateRuntime({ login: 'ok', diagnostic: makeDiagnostic('ready') });
       return true;
     }
-    if (portal.id === 'graduate' && this.runtime.page === 'graduate-unadapted') {
-      const currentGraduatePage = await this.graduateDomainPage();
-      if (currentGraduatePage) return this.reportGraduateUnknown(currentGraduatePage);
-    }
 
     this.markSelectionUnavailable('未检测到有效选课页面');
     this.updateRuntime({ login: 'recovering', message: '正在恢复登录', diagnostic: makeDiagnostic('auth_recovering') });
@@ -1569,10 +1433,7 @@ class CourseAgent {
         this.log('success', '登录状态已恢复');
         return true;
       }
-      const graduatePage = await this.graduateDomainPage();
-      if (graduatePage) return this.reportGraduateUnknown(graduatePage);
-      const manualAuthentication = portal.id === 'standard' || await this.isManualAuthenticationPage();
-      if (!announcedManual && manualAuthentication) {
+      if (!announcedManual) {
         announcedManual = true;
         this.updateRuntime({ login: 'manual', message: '请在浏览器中完成人工登录', diagnostic: makeDiagnostic('auth_manual') });
         this.log('warn', '需要人工登录、验证码或统一认证；完成后将自动继续');
@@ -1883,7 +1744,8 @@ class CourseAgent {
     if (!await dialog.isVisible({ timeout: 2_000 }).catch(() => false)) return;
     const dialogText = (await dialog.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
     if (!this.modeTokenValid(modeToken)) return;
-    if (/失败|不可选|冲突|已满|超过|上限|学分|重复|限制|不能|不符合|禁止/.test(dialogText) && !/确认选择/.test(dialogText)) {
+    const notOpen = CourseRules.classifyFailure('', dialogText) === 'not_open';
+    if (notOpen || (/失败|不可选|冲突|已满|超过|上限|学分|重复|限制|不能|不符合|禁止/.test(dialogText) && !/确认选择/.test(dialogText))) {
       await dialog.locator('.cv-sure, [type="sure"]').first().click().catch(() => {});
       throw new Error(dialogText.slice(0, 240));
     }
@@ -1980,14 +1842,16 @@ class CourseAgent {
 
         const failure = [...networkEvidence].reverse().find(item =>
           item.code === '-1' || item.code === '302' ||
+          (item.url.endsWith('/elective/volunteer.do') && item.code === '0' && CourseRules.classifyFailure(item.code, item.message) === 'not_open') ||
           (item.message && /失败|不可选|冲突|已满|超过|上限|学分|重复|限制|不能|不符合|禁止|已选/.test(item.message)),
         );
         if (failure) {
           const cls = CourseRules.classifyFailure(failure.code, failure.message);
+          const rejectedByTime = cls === 'not_open' && ['0', '-1'].includes(failure.code) && failure.url.endsWith('/elective/volunteer.do');
           return {
             success: false,
             code: failure.code,
-            kind: cls === 'ambiguous' || cls === 'temporary' || cls === 'not_open' ? 'ambiguous' : cls,
+            kind: cls === 'temporary' || (cls === 'not_open' && !rejectedByTime) ? 'ambiguous' : cls,
             message: failure.message || (failure.code === '302' ? '学校返回登录状态失效' : `学校返回错误码 ${failure.code}`),
             evidence: networkEvidence,
           };
@@ -1996,6 +1860,9 @@ class CourseAgent {
         const visibleTip = this.page.locator('.bh-tip:visible').last();
         if (await visibleTip.count().catch(() => 0)) {
           const text = (await visibleTip.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+          if (CourseRules.classifyFailure('', text) === 'not_open') {
+            return { success: false, uncertain: true, kind: 'ambiguous', message: text.slice(0, 240), evidence: networkEvidence };
+          }
           if (/成功/.test(text)) return { success: true, toastOnly: true, kind: 'toast-only', message: text.slice(0, 240), evidence: networkEvidence };
           if (/失败|不可选|冲突|已满|超过|上限|学分|重复|限制|不能|不符合|禁止|已选/.test(text)) {
             return { success: false, kind: 'server-rejected', message: text.slice(0, 240), evidence: networkEvidence };
@@ -2005,6 +1872,9 @@ class CourseAgent {
         const visibleDialog = this.page.locator('#cvDialog:visible');
         if (await visibleDialog.count().catch(() => 0)) {
           const text = (await visibleDialog.last().innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+          if (CourseRules.classifyFailure('', text) === 'not_open') {
+            return { success: false, uncertain: true, kind: 'ambiguous', message: text.slice(0, 240), evidence: networkEvidence };
+          }
           if (/成功/.test(text)) {
             await visibleDialog.last().locator('.cv-sure, [type="sure"]').first().click().catch(() => {});
             return { success: true, toastOnly: true, kind: 'toast-only', message: text.slice(0, 200), evidence: networkEvidence };
@@ -2239,7 +2109,7 @@ class CourseAgent {
   async attemptStandardFastEnrollment(course, warmup) {
     const modeToken = this.modeToken(this.modeOf(course));
     const startedAt = Date.now();
-    const pathPrefix = this.portalConfig().id === 'graduate' ? '/yjsxkapp/sys/xsxkapp' : '/xsxkapp/sys/xsxkapp';
+    const pathPrefix = '/xsxkapp/sys/xsxkapp';
     if (this.isDryRun(course)) {
       return { success: false, dryRun: true, kind: 'dry-run', message: '演练模式：未发送选课提交（0 提交）', durationMs: 0 };
     }
@@ -3056,6 +2926,4 @@ module.exports = {
   isChromiumExecutable,
   PORTALS,
   safeUrl,
-  sanitizeGraduatePageDiagnostic,
-  graduateUnsupportedError,
 };

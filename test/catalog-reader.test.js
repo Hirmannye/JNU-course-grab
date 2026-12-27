@@ -88,7 +88,38 @@ test('catalog refuses an unknown campus instead of manufacturing a campus code',
   const catalog = await Reader.readCatalogInPage({ batchCode: 'B1', teachingClassType: 'XGXK' });
   assert.equal(catalog.ok, false);
   assert.match(catalog.error, /校区/);
+  const stale = await Reader.readCatalogInPage({ batchCode: 'B0', campus: '2', teachingClassType: 'XGXK' });
+  assert.equal(stale.stage, 'batch');
+  assert.match(stale.error, /刷新批次/);
   assert.equal(queries, 0);
+});
+
+test('switching batches uses the selected campus without inheriting a different campus name', async () => {
+  const payload = studentPayload();
+  const batch = payload.data.electiveBatchList[1];
+  batch.campus = '3';
+  installPage(async url => jsonResponse(url.includes('/student/') ? payload : { code: '1', totalCount: 1, dataList: [sampleRow('000111')] }));
+  for (const name of ['第二校区', '']) {
+    batch.campusName = name;
+    const raw = await Reader.readCatalogInPage({ batchCode: 'B2', teachingClassType: 'XGXK' });
+    assert.equal(raw.campus, '3');
+    assert.equal(raw.campusName, name);
+    assert.equal(raw.context.batches[1].campusName, name);
+  }
+});
+
+test('catalog rejects a different batch on a course or nested class before deduplication', () => {
+  const row = sampleRow('000112', { batchCode: 'B2' });
+  for (const stale of [
+    { ...row, electiveBatchCode: 'B1' },
+    { batchCode: 'B1', tcList: [row] },
+    { batchCode: 'B2', tcList: [{ ...row, electiveBatchCode: 'B1' }] },
+  ]) {
+    const result = Reader.buildCatalogFromPages({ ok: true, batchCode: 'B2', pages: [[row], [stale]] });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, 'batch');
+    assert.match(result.error, /刷新批次/);
+  }
 });
 
 test('readContextInPage reports missing login and auth redirects cleanly', async () => {
@@ -101,6 +132,15 @@ test('readContextInPage reports missing login and auth redirects cleanly', async
   assert.equal(res.ok, false);
   assert.equal(res.auth, true);
   assert.match(res.error, /登录态已失效/);
+  let queries = 0;
+  installPage(async url => {
+    if (url.includes('/student/')) return jsonResponse(studentPayload());
+    queries++;
+    return jsonResponse({ code: '302' });
+  });
+  const catalog = await Reader.readCatalogInPage({ batchCode: 'B1', teachingClassType: 'TJKC' });
+  assert.equal(catalog.auth, true);
+  assert.equal(queries, 1);
 });
 
 test('readCatalogInPage + buildCatalogFromPages: tcList flatten, parent fields, explicit zero people and complete total', async () => {

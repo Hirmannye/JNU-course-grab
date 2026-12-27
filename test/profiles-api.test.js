@@ -14,6 +14,7 @@ class FakeCourseAgent {
     this.runtime = { running: false, message: 'idle' };
   }
   publicState() { return { ...this.store.snapshot(), runtime: { ...this.runtime } }; }
+  log(level, message) { this.emit('log', { level, message }); }
   async start(options) {
     this.lastStart = options;
     this.runtime.running = true;
@@ -119,7 +120,7 @@ test('state keeps legacy data, exposes profile fields, dryRun default and enrich
   assert.equal(initial.body.activeProfileId, null);
   assert.equal(initial.body.profile, null);
   assert.deepEqual(initial.body.profiles, []);
-  assert.equal(initial.body.settings.portal, 'graduate');
+  assert.equal(initial.body.settings.portal, 'standard');
   assert.equal(initial.body.settings.dryRun, true);
   assert.equal(initial.body.settings.maxAttempts, 8);
   assert.equal(initial.body.settings.baseBackoffMs, 1000);
@@ -130,28 +131,28 @@ test('state keeps legacy data, exposes profile fields, dryRun default and enrich
 
   const unconfirmedRealSubmission = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: false },
+    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: false },
   });
   assert.equal(unconfirmedRealSubmission.status, 409);
   const patched = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: false, realSubmissionConfirmed: true },
+    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: false, realSubmissionConfirmed: true },
   });
   assert.equal(patched.status, 200);
   assert.equal(patched.body.settings.dryRun, false);  const patchedAgain = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 },
+    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 },
   });
   assert.equal(patchedAgain.status, 200);
   assert.equal(patchedAgain.body.settings.dryRun, false);
   const backToDryRun = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: true },
+    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: true },
   });
   assert.equal(backToDryRun.body.settings.dryRun, true);
   const extended = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, maxAttempts: 5, baseBackoffMs: 250, batchDeadlineAt: '2026-12-31T00:00:00.000Z' },
+    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, maxAttempts: 5, baseBackoffMs: 250, batchDeadlineAt: '2026-12-31T00:00:00.000Z' },
   });
   assert.equal(extended.status, 200);
   assert.equal(extended.body.settings.maxAttempts, 5);
@@ -159,13 +160,13 @@ test('state keeps legacy data, exposes profile fields, dryRun default and enrich
   assert.equal(extended.body.settings.batchDeadlineAt, '2026-12-31T00:00:00.000Z');
   const clearedDeadline = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, batchDeadlineAt: null },
+    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, batchDeadlineAt: null },
   });
   assert.equal(clearedDeadline.body.settings.batchDeadlineAt, null);
   for (const bad of [{ dryRun: 'yes' }, { maxAttempts: 0 }, { baseBackoffMs: -1 }, { batchDeadlineAt: 'not-a-date' }]) {
     const rejected = await request('/api/settings', {
       method: 'PATCH',
-      body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, ...bad },
+      body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, ...bad },
     });
     assert.equal(rejected.status, 400, JSON.stringify(bad));
   }
@@ -575,10 +576,18 @@ test('reconfirmation preserves the original task subset, checks stale IDs and co
   await request('/api/stop', { method: 'POST', body: {} });
 });
 
-test('live catalog read endpoints call the agent, save timestamped snapshots and validate profile/input', async () => {
+test('live catalog read endpoints call the agent, save timestamped snapshots and validate profile/input', async t => {
   const created = await request('/api/profiles', { method: 'POST', body: { displayName: '样例己', accountId: '006' } });
   assert.equal(created.status, 200);
   const profileId = created.body.profile.profileId;
+  const log = t.mock.method(service.agent, 'log');
+  const failure = t.mock.method(service.agent, 'readCatalog', async () => ({
+    ok: false, stage: 'query', error: '请先连接（模拟学校原文）',
+  }));
+  assert.equal((await request('/api/catalogs/read', { method: 'POST', body: { profileId, batchCode: 'B1' } })).status, 409);
+  const message = log.mock.calls.at(-1).arguments[1];
+  assert.match(message, /^导入目录 · 课程查询 · 学校提示请先连接（[0-9]+ ms）$/);
+  failure.mock.restore();
   const ctxBeforeStart = await request('/api/catalogs/context', { method: 'POST', body: { profileId } });
   assert.equal(ctxBeforeStart.status, 409);
   assert.equal((await request('/api/start', { method: 'POST', body: {} })).status, 200);
@@ -592,12 +601,15 @@ test('live catalog read endpoints call the agent, save timestamped snapshots and
   }
   assert.equal((await request('/api/catalogs/read', { method: 'POST', body: { profileId: 'other', batchCode: 'B1' } })).status, 409);
   assert.equal((await request('/api/catalogs/read', { method: 'POST', body: { profileId, batchCode: 12 } })).status, 400);
-  const first = await request('/api/catalogs/read', { method: 'POST', body: { profileId, batchCode: 'B1', teachingClassType: 'XGXK', campus: '2' } });
+  assert.equal((await request('/api/catalogs/read', { method: 'POST', body: { profileId, batchName: 12 } })).status, 400);
+  assert.equal((await request('/api/catalogs/read', { method: 'POST', body: { profileId, batchCode: '  ' } })).status, 400);
+  assert.equal((await request('/api/catalogs/read', { method: 'POST', body: { profileId, batchCode: 'B2' } })).status, 409);
+  const first = await request('/api/catalogs/read', { method: 'POST', body: { profileId, batchCode: 'B1', batchName: '虚设第一轮预选', teachingClassType: 'XGXK', campus: '2' } });
   assert.equal(first.status, 200, JSON.stringify(first.body));
   assert.equal(first.body.fileName, 'catalog-20261229-100000.json');
   assert.equal(first.body.catalog.complete, true);
   assert.equal(first.body.catalog.rows.length, 2);
-  assert.deepEqual(service.agent.lastCatalogArgs, { batchCode: 'B1', teachingClassType: 'XGXK', campus: '2' });
+  assert.deepEqual(service.agent.lastCatalogArgs, { batchCode: 'B1', batchName: '虚设第一轮预选', teachingClassType: 'XGXK', campus: '2' });
   const firstFile = path.join(runtimeDir, 'profiles', profileId, 'catalogs', first.body.fileName);
   assert.ok(fs.existsSync(firstFile));
   const second = await request('/api/catalogs/read', { method: 'POST', body: { profileId, batchCode: 'B1', teachingClassType: 'XGXK' } });

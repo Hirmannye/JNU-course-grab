@@ -51,7 +51,7 @@ test('keeps legacy state.json as default workspace and recovers old tasks and co
   try {
     assert.equal(store.activeProfileId, null);
     assert.equal(store.profile, null);
-    assert.equal(store.state.settings.portal, 'graduate');
+    assert.equal(store.state.settings.portal, 'standard');
     assert.equal(store.state.settings.dryRun, true);
     assert.equal(store.state.courses[0].id, 'legacy-1');
     assert.equal(store.state.completed[0].id, 'old-done');

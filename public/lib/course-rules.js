@@ -502,7 +502,7 @@
     if (/学分.{0,16}(上限|限制|超过)|超过.{0,10}学分上限/i.test(m)) return 'credit_limit';
     if (c === '429' || /请求过于频繁|限流|稍后重试/i.test(m)) return 'rate_limit';
     if (/已满|人数已满|容量已满|没有余量|无余量/.test(m)) return 'full';
-    if (/未开放|尚未开放|不在选课开放时间|时间未到/.test(m)) return 'not_open';
+    if (/未开放|(?:不|未)在选课(?:开放)?时间|非选课时间|时间未到/.test(m)) return 'not_open';
     if (/不可选|冲突|不符合|无权限|受限|参数错误|非法|不能选|不允许|资格|专业受限/.test(m)) return 'permanent';
     return 'temporary';
   }

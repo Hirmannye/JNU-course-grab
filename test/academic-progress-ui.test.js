@@ -1,0 +1,342 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const crypto = require('node:crypto');
+const path = require('node:path');
+const { chromium } = require('playwright-core');
+
+const publicDir = path.resolve(__dirname, '../public');
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml' };
+
+function findEdge() {
+  return [
+    process.env.PLAYWRIGHT_EDGE_PATH,
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+  ].filter(Boolean).find(p => fs.existsSync(p)) || null;
+}
+
+async function launchEdge(t) {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge'); return null; }
+  return chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+}
+
+async function startStubServer() {
+  const state = {
+    profiles: [],
+    activeProfileId: '',
+    academicCalls: [],
+    responder: () => ({ status: 200, body: { ok: true, progress: { requiredCredits: 1, earnedCredits: 0, currentCredits: 0, categories: [] } } }),
+  };
+  const sseClients = new Set();
+
+  const buildState = () => {
+    const active = state.profiles.find(p => p.profileId === state.activeProfileId) || null;
+    return {
+      settings: { dryRun: true, portal: 'standard' },
+      courses: [], completed: [],
+      runtime: { running: true, login: 'ok' },
+      activeProfileId: state.activeProfileId || null,
+      profile: active ? { ...active, maskedAccountId: '***' } : null,
+      profiles: state.profiles.map(p => ({ ...p, maskedAccountId: '***' })),
+      catalogs: [], presets: [], appointment: null, logs: [],
+    };
+  };
+  const broadcastState = () => {
+    const frame = `event: state\ndata: ${JSON.stringify(buildState())}\n\n`;
+    for (const res of sseClients) res.write(frame);
+  };
+
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'");
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const p = u.pathname;
+    const sendJson = (status, body) => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(body));
+    };
+    const readBody = () => new Promise(resolve => {
+      let raw = '';
+      req.on('data', c => { raw += c; });
+      req.on('end', () => { try { resolve(raw ? JSON.parse(raw) : {}); } catch (_) { resolve({}); } });
+    });
+
+    if (p === '/api/events') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+      res.write(': ok\n\n');
+      sseClients.add(res);
+      req.on('close', () => sseClients.delete(res));
+      return;
+    }
+    if (p === '/api/state') return sendJson(200, buildState());
+    if (p === '/api/catalogs' && req.method === 'GET') return sendJson(200, { items: [], total: 0 });
+    if (p === '/api/catalogs/context' && req.method === 'POST') {
+      await readBody();
+      return sendJson(200, { ok: true, context: {
+        batches: [{ code: 'B-AC1', name: '本科测试批次甲', typeCode: '01', campus: '2', campusName: '番禺（虚构）', isMajor: '1' }],
+        campus: '2', campusName: '番禺（虚构）', currentBatchCode: 'B-AC1', hintType: 'TJKC', serverTime: '2026-12-28T10:00:00+08:00',
+      } });
+    }
+    if (p === '/api/profiles' && req.method === 'POST') {
+      const body = await readBody();
+      const profile = { profileId: crypto.randomUUID(), displayName: body.displayName || '虚构档案', accountId: String(body.accountId || ''), courses: [] };
+      state.profiles.push(profile);
+      state.activeProfileId = profile.profileId;
+      broadcastState();
+      return sendJson(200, { ok: true, profile, activeProfileId: state.activeProfileId, profiles: state.profiles });
+    }
+    if (p === '/api/academic-progress' && req.method === 'POST') {
+      const body = await readBody();
+      state.academicCalls.push({ method: req.method, body });
+      const out = state.responder(body) || {};
+      if (out.delayMs) await new Promise(r => setTimeout(r, out.delayMs));
+      return sendJson(out.status || 200, out.body);
+    }
+    if (p.startsWith('/api/')) {
+      if (req.method === 'GET') return sendJson(200, { items: [], presets: [], courses: [], completed: [] });
+      return sendJson(200, {});
+    }
+
+    const rel = p === '/' ? '/index.html' : decodeURIComponent(p);
+    const filePath = path.resolve(publicDir, '.' + rel);
+    if (!filePath.startsWith(publicDir + path.sep) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      res.writeHead(404); res.end('not found'); return;
+    }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(filePath)] || 'application/octet-stream' });
+    res.end(fs.readFileSync(filePath));
+  });
+
+  for (let attempt = 0; attempt < 30; attempt++) {
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(20000 + Math.floor(Math.random() * 20000), '127.0.0.1', resolve);
+      });
+      break;
+    } catch (e) { if (!e || e.code !== 'EADDRINUSE') throw e; }
+  }
+  if (!server.listening) throw new Error('测试服务端口分配失败');
+  return {
+    base: `http://127.0.0.1:${server.address().port}`,
+    state,
+    createProfile: async (displayName, accountId) => {
+      const res = await fetch(`http://127.0.0.1:${server.address().port}/api/profiles`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' },
+        body: JSON.stringify({ displayName, accountId }),
+      });
+      const json = await res.json();
+      assert.equal(res.status, 200);
+      return json.profile.profileId;
+    },
+    close: async () => {
+      for (const r of sseClients) { try { r.end(); } catch (_) {} }
+      sseClients.clear();
+      if (server.closeAllConnections) server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    },
+  };
+}
+
+test('学业完成查询 UI①：显式手动查询不自动请求、学校三项汇总与一级分类、null 未知、无本地副本', async t => {
+  const stub = await startStubServer();
+  let browser = null;
+  try {
+    const profileId = await stub.createProfile('学业测试甲', '009950');
+    browser = await launchEdge(t);
+    if (!browser) { await stub.close(); return; }
+    const page = await browser.newPage({ viewport: { width: 1360, height: 920 } });
+    page.setDefaultTimeout(12000);
+    const jsErrors = [];
+    const cspErrors = [];
+    page.on('pageerror', e => jsErrors.push(e.message));
+    page.on('console', m => { if (m.type() === 'error') cspErrors.push(m.text()); });
+
+    stub.state.responder = () => ({
+      status: 200,
+      body: {
+        ok: true,
+        progress: {
+          requiredCredits: 160, earnedCredits: 95.5, currentCredits: 12, calculatedAt: '2026-12-20 12:00:00',
+          studentName: '不应显示的学生姓名XYZ', accountId: '999888777666', token: 'secret-should-never-show',
+          categories: [
+            { name: '公共必修', requiredCredits: 40, earnedCredits: 35, currentCredits: 4 },
+            { name: '通识<实验>选修', requiredCredits: 20, earnedCredits: null, currentCredits: null },
+          ],
+        },
+      },
+    });
+
+    await page.goto(stub.base, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.activeProfileId);
+    await page.click('#openCatalogsButton');
+    await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
+    await page.waitForTimeout(200);
+
+    assert.equal(await page.locator('#academicProgressButton').textContent(), '学业完成查询');
+    assert.equal(await page.locator('#academicProgressBox').isHidden(), true, '未点击查询前结果面板隐藏不占高度');
+    assert.equal(stub.state.academicCalls.length, 0, '打开弹窗与加载批次不自动调用学业完成查询接口');
+
+    await page.click('#academicProgressButton');
+    await page.waitForSelector('#academicProgressBox[data-status="ok"]', { state: 'visible' });
+    assert.equal(stub.state.academicCalls.length, 1, '点击按钮发起且只发起 1 次显式查询');
+    assert.equal(stub.state.academicCalls[0].method, 'POST');
+    assert.deepEqual(Object.keys(stub.state.academicCalls[0].body), ['profileId'], '请求体仅 { profileId }');
+    assert.equal(stub.state.academicCalls[0].body.profileId, profileId);
+
+    const metricVal = key => page.locator(`[data-metric="${key}"] .ap-metric-value`).textContent();
+    assert.match(await page.locator('#academicProgressStatus').textContent(), /学校上次计算时间 2026-12-20 12:00:00/);
+    assert.equal(await metricVal('required'), '160');
+    assert.equal(await metricVal('earned'), '95.5');
+    assert.equal(await metricVal('current'), '12');
+    assert.equal(await page.locator('[data-metric="current"] .ap-metric-label').textContent(), '本学期已选');
+
+    const catRow = page.locator('tr[data-cat-name="通识<实验>选修"]');
+    assert.equal(await catRow.count(), 1);
+    assert.equal(await catRow.locator('.ap-cat-req').textContent(), '20');
+    assert.equal(await catRow.locator('.ap-cat-earned').textContent(), '未知');
+    assert.equal(await catRow.locator('.ap-cat-current').textContent(), '未知', 'null 显示未知而非 0');
+    assert.equal(await page.locator('tr[data-cat-name="公共必修"] .ap-cat-earned').textContent(), '35');
+
+    const boxText = await page.locator('#academicProgressBox').textContent();
+    assert.ok(!boxText.includes('不应显示的学生姓名XYZ') && !boxText.includes('999888777666') && !boxText.includes('secret-should-never-show'), '非白名单身份/凭据字段不渲染');
+    assert.equal(await page.locator('#academicProgressBox script, #academicProgressBox style').count(), 0);
+
+    // 精简口径：仅学校 3 项汇总与分类表，不重复本地“本批次已选”副本或下拉
+    assert.equal(await page.locator('#academicProgressBox .ap-metric').count(), 3, '只有要求/已修/本学期已选 3 个学校汇总卡片');
+    assert.equal(await page.locator('#academicLocalTypeSelect, #academicLocalBatchText, .ap-local-batch').count(), 0, '不包含本地副本下拉或本地合计行');
+    assert.equal(stub.state.academicCalls.length, 1, '查看汇总分类不发额外请求');
+
+    await page.click('#academicProgressCloseButton');
+    assert.equal(await page.locator('#academicProgressBox').isHidden(), true);
+    assert.deepEqual(jsErrors, []);
+    assert.deepEqual(cspErrors.filter(x => /Content Security Policy|Refused to/.test(x)), [], `无 CSP 违规：${cspErrors.join(' | ')}`);
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    await stub.close();
+  }
+});
+
+test('学业完成查询 UI②：{error} 失败、全 null 未知、切档/关窗丢弃迟到响应且不自动补查', async t => {
+  const stub = await startStubServer();
+  let browser = null;
+  try {
+    await stub.createProfile('学业测试乙', '009951');
+    browser = await launchEdge(t);
+    if (!browser) { await stub.close(); return; }
+    const page = await browser.newPage({ viewport: { width: 1360, height: 920 } });
+    page.setDefaultTimeout(12000);
+    const jsErrors = [];
+    page.on('pageerror', e => jsErrors.push(e.message));
+
+    stub.state.responder = () => ({ status: 409, body: { error: '学业完成查询页未就绪（模拟）' } });
+    await page.goto(stub.base, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.activeProfileId);
+    await page.click('#openCatalogsButton');
+    await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
+
+    await page.click('#academicProgressButton');
+    await page.waitForSelector('#academicProgressBox[data-status="error"]', { state: 'visible' });
+    assert.match(await page.locator('#academicProgressBox .ap-error-text').textContent(), /学业完成查询页未就绪（模拟）/);
+    assert.match(await page.locator('#academicProgressStatus').getAttribute('title'), /\/api\/academic-progress/);
+    assert.match(await page.locator('#academicProgressStatus').getAttribute('title'), /HTTP 409/);
+
+    stub.state.responder = () => ({ status: 200, body: { error: '学校返回业务错误码 code=0' } });
+    await page.click('#academicProgressButton');
+    await page.waitForFunction(() => {
+      const box = document.getElementById('academicProgressBox');
+      return box && box.dataset.status === 'error' && box.textContent.includes('code=0');
+    });
+
+    stub.state.responder = () => ({ status: 200, body: { ok: true, progress: { requiredCredits: null, earnedCredits: null, currentCredits: null, categories: [] } } });
+    await page.click('#academicProgressButton');
+    await page.waitForSelector('#academicProgressBox[data-status="ok"]', { state: 'visible' });
+    for (const key of ['required', 'earned', 'current']) assert.equal(await page.locator(`[data-metric="${key}"] .ap-metric-value`).textContent(), '未知');
+    assert.match(await page.locator('#academicProgressCategories').textContent(), /未返回分类明细/);
+
+    // 关窗丢弃迟到响应
+    stub.state.responder = () => ({ status: 200, delayMs: 600, body: { ok: true, progress: { requiredCredits: 99, earnedCredits: 1, currentCredits: 1, categories: [{ name: '迟到关窗分类', requiredCredits: 99, earnedCredits: 1, currentCredits: 1 }] } } });
+    await page.click('#academicProgressButton');
+    await page.waitForTimeout(100);
+    await page.click('#modalCloseButton');
+    await page.waitForTimeout(800);
+    assert.equal(await page.locator('#modalBackdrop').evaluate(n => n.classList.contains('hidden')), true);
+
+    await page.click('#openCatalogsButton');
+    await page.waitForSelector('#academicProgressButton');
+    const callsBeforeReopen = stub.state.academicCalls.length;
+    await page.waitForTimeout(250);
+    assert.equal(stub.state.academicCalls.length, callsBeforeReopen, '重开目录弹窗不自动查学业');
+
+    stub.state.responder = () => ({ status: 200, delayMs: 700, body: { ok: true, progress: { requiredCredits: 180, earnedCredits: 10, currentCredits: 1, categories: [{ name: '迟到旧档案专属分类Z', requiredCredits: 180, earnedCredits: 10, currentCredits: 1 }] } } });
+    await page.click('#academicProgressButton');
+    await page.waitForTimeout(120);
+    const newPid = await stub.createProfile('切档后新学业档案', '009952');
+    await page.waitForTimeout(1000);
+    const stateAfter = await page.evaluate(() => ({
+      activeId: window.jnuWorkbench.state?.activeProfileId,
+      modalClosed: document.getElementById('modalBackdrop').classList.contains('hidden'),
+      leaked: document.body.textContent.includes('迟到旧档案专属分类Z'),
+    }));
+    assert.equal(stateAfter.activeId, newPid);
+    assert.equal(stateAfter.modalClosed, true, '切档后旧弹窗关闭且不被旧响应重开');
+    assert.equal(stateAfter.leaked, false, '切档后旧档案学业结果不显示');
+
+    await page.click('#openCatalogsButton');
+    await page.waitForSelector('#academicProgressButton');
+    const callsAfterSwitchOpen = stub.state.academicCalls.length;
+    await page.waitForTimeout(300);
+    assert.equal(stub.state.academicCalls.length, callsAfterSwitchOpen, '切档后打开弹窗仍不自动查询学业');
+    assert.deepEqual(jsErrors, []);
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    await stub.close();
+  }
+});
+
+test('学业完成查询 UI③：新增按钮在未查询/已显示面板下不破坏目录弹窗三档视口布局', async t => {
+  const stub = await startStubServer();
+  let browser = null;
+  try {
+    await stub.createProfile('学业布局测试', '009953');
+    browser = await launchEdge(t);
+    if (!browser) { await stub.close(); return; }
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(12000);
+    await page.goto(stub.base, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.activeProfileId);
+    await page.click('#openCatalogsButton');
+    await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
+    assert.equal(await page.locator('#academicProgressButton').isVisible(), true, '学业完成查询按钮在目录弹窗内可见');
+
+    for (const [w, h] of [[980, 680], [1280, 860], [2821, 1486]]) {
+      await page.setViewportSize({ width: w, height: h });
+      await page.waitForTimeout(60);
+      const sizes = await page.evaluate(() => {
+        const r = s => document.querySelector(s).getBoundingClientRect();
+        return {
+          width: r('.modal-box').width, tableHeight: r('.catalog-table-wrap').height,
+          bottom: r('#basketApplyTasksButton').bottom, right: r('#addCheckedCatalogRowsButton').right,
+        };
+      });
+      assert.ok(sizes.width > w * 0.9 && sizes.tableHeight > h * 0.3, `未查询时 ${w}x${h} 布局正常：${JSON.stringify(sizes)}`);
+      assert.ok(sizes.bottom < h && sizes.right < w, `未查询时 ${w}x${h} 底部按钮在视口内：${JSON.stringify(sizes)}`);
+    }
+    assert.equal(stub.state.academicCalls.length, 0);
+    await page.click('#academicProgressButton');
+    await page.waitForSelector('#academicProgressSummary .ap-metric');
+    for (const [width, height] of [[980, 680], [1280, 860], [2821, 1486]]) {
+      await page.setViewportSize({ width, height });
+      const close = await page.locator('#academicProgressCloseButton').boundingBox();
+      const basket = await page.locator('#basketApplyTasksButton').boundingBox();
+      assert.ok(close.y >= 0 && close.x + close.width <= width);
+      assert.ok(basket.y + basket.height <= height, JSON.stringify({ width, height, basket }));
+    }
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    await stub.close();
+  }
+});
