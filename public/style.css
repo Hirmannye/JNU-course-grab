@@ -397,3 +397,7 @@ button.appt-chip { cursor: pointer; font: inherit; }
 .catalog-workspace .ap-table th { background: #f1f5f9; color: #334155; font-weight: 600; }
 .catalog-workspace .ap-error-text { margin: 0; color: #b91c1c; font-size: 12px; }
 .catalog-workspace .ap-empty { margin: 0; font-size: 12px; color: #64748b; }
+.mode-toggle { min-width: 92px; border-radius: 999px; border: 1px solid var(--line); background: #fff; cursor: pointer; font-weight: 700; }
+.mode-toggle.snip { color: #1d48b8; border-color: #b9c8e8; background: var(--blue-bg, #eef3ff); }
+.mode-toggle.garb { color: #a15c07; border-color: #f0cf95; background: #fff6e6; }
+.mode-toggle:focus-visible { outline: 3px solid #b7cfff; outline-offset: 2px; }

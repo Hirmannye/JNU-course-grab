@@ -5,6 +5,9 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
+  // 正式桌面版（Electron）不提供虚构演练数据；网页开发模式保留，便于离线自测与回归测试。
+  const DEMO_DATA_ENABLED = !(typeof window !== 'undefined' && window.jnuDesktop && window.jnuDesktop.isDesktop === true);
+
   const STATUS_LABELS = {
     queued: '等待检查', scheduled: '等待开抢', checking: '检查中', verifying: '核验中',
     'dry-run-ok': '演练通过', 'pending-verification': '待核验', 'retry-wait': '退避重试',
@@ -1167,9 +1170,9 @@
           el('div', { className: 'form-field' }, [el('label', { text: '学期 term' }), termInput]),
           el('div', { className: 'form-field' }, [el('label', { text: '批次 batchCode' }), batchInput]),
         ]);
-        nodes.push(el('div', { className: 'btn-bar' }, [
-          el('label', { text: '教学班目录 JSON', attrs: { for: 'catalogFile' } }), catalogInput, loadFictionalBtn,
-        ]));
+        const catalogBar = [el('label', { text: '教学班目录 JSON', attrs: { for: 'catalogFile' } }), catalogInput];
+        if (DEMO_DATA_ENABLED) catalogBar.push(loadFictionalBtn);
+        nodes.push(el('div', { className: 'btn-bar' }, catalogBar));
         if (demo) nodes.push(el('p', { className: 'banner-note warn', text: '虚构目录中的班级仅用于演练。' }));
         nodes.push(settingsRow);
 
@@ -1515,7 +1518,7 @@
           this.toast('已加入两份本地虚构演练快照（仅在页面内存，不落盘）');
         });
         sourceToolbar.appendChild(importBtn);
-        sourceToolbar.appendChild(demoBtn);
+        if (DEMO_DATA_ENABLED) sourceToolbar.appendChild(demoBtn);
         sourceToolbar.appendChild(fileInput);
         sources.append(sourceToolbar, el('div', { id: 'catalogSourceList' }));
 
@@ -2955,12 +2958,24 @@
           testInput.addEventListener('input', () => { t.testTeachingClassId = testInput.value; });
           tr.appendChild(el('td', {}, [testInput]));
 
-          const modeSel = el('select');
-          const modeName = Rules.taskModeName(t.mode);
-          modeSel.appendChild(option('snip', '蹲课 snip', modeName === 'snip'));
-          modeSel.appendChild(option('garb', '抢课 garb', modeName === 'garb'));
-          modeSel.addEventListener('change', () => { t.mode = modeSel.value; });
-          tr.appendChild(el('td', {}, [modeSel]));
+          // 蹲课/抢课用单击按钮切换（不再用下拉），点一下就在两种模式间翻转。
+          const initialMode = Rules.taskModeName(t.mode) || 'snip';
+          const modeBtn = el('button', {
+            className: 'btn tiny mode-toggle ' + initialMode,
+            type: 'button',
+            text: initialMode === 'garb' ? '抢课 garb' : '蹲课 snip',
+            title: '单击切换：蹲课 snip ↔ 抢课 garb',
+            attrs: { 'data-preset-mode': String(idx), 'aria-pressed': initialMode === 'garb' ? 'true' : 'false' },
+          });
+          modeBtn.addEventListener('click', () => {
+            const next = (Rules.taskModeName(t.mode) || 'snip') === 'snip' ? 'garb' : 'snip';
+            t.mode = next;
+            modeBtn.textContent = next === 'garb' ? '抢课 garb' : '蹲课 snip';
+            modeBtn.className = 'btn tiny mode-toggle ' + next;
+            modeBtn.setAttribute('aria-pressed', next === 'garb' ? 'true' : 'false');
+            this.toast('第 ' + (idx + 1) + ' 个目标已切换为' + (next === 'garb' ? '抢课 garb（需设定开抢时间）' : '蹲课 snip'));
+          });
+          tr.appendChild(el('td', {}, [modeBtn]));
 
           const bInput = el('input', { className: 'batch-input', type: 'text', value: t.batchCode || '', placeholder: draft.batchCode || '默认' });
           bInput.addEventListener('input', () => { t.batchCode = bInput.value; });
