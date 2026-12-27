@@ -910,6 +910,7 @@
 
   return {
     CANDIDATE_STATUS,
+    DEFAULT_RUSH_ACTION_GAP_MS: 300,
     storedTaskMode,
     taskModeName,
     UUID_RE,

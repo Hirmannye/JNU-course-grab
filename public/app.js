@@ -587,7 +587,6 @@
           portal: s.portal || 'standard',
           watchMinSeconds: Number(s.watchMinSeconds) || 20,
           watchMaxSeconds: Number(s.watchMaxSeconds) || 30,
-          rushActionGapMs: Number(s.rushActionGapMs) || 0,
           autoConfirm: extra.autoConfirm !== undefined ? extra.autoConfirm : s.autoConfirm !== false,
           autoPickExperiment: s.autoPickExperiment === true,
           ...extra,
@@ -1389,7 +1388,10 @@
         const s = (this.state && this.state.settings) || {};
         const minS = el('input', { type: 'number', value: s.watchMinSeconds || 20 });
         const maxS = el('input', { type: 'number', value: s.watchMaxSeconds || 30 });
-        const gap = el('input', { type: 'number', value: s.rushActionGapMs || 0 });
+        const gap = el('input', {
+          type: 'number', id: 'rushActionGapMs', value: s.rushActionGapMs ?? Rules.DEFAULT_RUSH_ACTION_GAP_MS,
+          attrs: { min: 0, step: 'any', required: '' },
+        });
         const autoConfirm = el('input', { type: 'checkbox', checked: s.autoConfirm !== false });
         const keepAlive = el('input', { type: 'checkbox', checked: s.keepAlive === true });
         const dryRun = el('input', { type: 'checkbox', checked: s.dryRun !== false });
@@ -1397,12 +1399,15 @@
         const grid = el('div', { className: 'form-grid' }, [
           el('div', { className: 'form-field' }, [el('label', { text: '蹲课最短间隔（秒）' }), minS]),
           el('div', { className: 'form-field' }, [el('label', { text: '蹲课最长间隔（秒）' }), maxS]),
-          el('div', { className: 'form-field' }, [el('label', { text: '抢课动作间隔（ms）' }), gap]),
+          el('div', { className: 'form-field' }, [
+            el('label', { text: `抢课动作间隔（ms，默认 ${Rules.DEFAULT_RUSH_ACTION_GAP_MS}）`, attrs: { for: gap.id } }), gap,
+          ]),
           el('div', { className: 'form-field' }, [el('label', { className: 'check-label' }, [dryRun, el('span', { text: ' 默认演练（0 提交）' })]), el('label', { className: 'check-label' }, [autoConfirm, el('span', { text: ' 自动点击确认弹窗' })])]),
           el('label', { className: 'check-label' }, [keepAlive, el('span', { text: ' 等待任务时每分钟只读检查登录状态' })]),
         ]);
         const saveBtn = el('button', { className: 'btn primary', type: 'button', text: '保存设置' });
         saveBtn.addEventListener('click', async () => {
+          if (!gap.reportValidity()) return;
           const wantDry = dryRun.checked;
           if (!wantDry && !confirmFn('关闭演练将允许真实提交，请确认已核对账号与目标。继续？')) return;
           const next = await this.patchSettings({

@@ -98,6 +98,17 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     await page.goto(`${base}/`, { waitUntil: 'domcontentloaded', timeout: 20000 });
     await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state && window.jnuWorkbench.state.courses.length === 28);
 
+    await page.click('#settingsButton');
+    const gap = page.locator('#rushActionGapMs');
+    assert.equal(await gap.inputValue(), '300');
+    assert.equal(await gap.getAttribute('min'), '0');
+    await gap.fill('0');
+    await page.getByRole('button', { name: '保存设置' }).click();
+    await gap.waitFor({ state: 'hidden' });
+    await page.click('#settingsButton');
+    assert.equal(await gap.inputValue(), '0');
+    await page.click('#modalCloseButton');
+
     const layout = await page.evaluate(() => {
       const rect = sel => {
         const r = document.querySelector(sel).getBoundingClientRect();

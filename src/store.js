@@ -1,13 +1,13 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const profileModel = require('./profile');
-const { storedTaskMode } = require('../public/lib/course-rules');
+const { storedTaskMode, DEFAULT_RUSH_ACTION_GAP_MS } = require('../public/lib/course-rules');
 
 const DEFAULT_SETTINGS = Object.freeze({
   portal: 'standard',
   watchMinSeconds: 20,
   watchMaxSeconds: 30,
-  rushActionGapMs: 0,
+  rushActionGapMs: DEFAULT_RUSH_ACTION_GAP_MS,
   autoConfirm: true,
   autoPickExperiment: false,
   dryRun: true,
@@ -27,6 +27,11 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+function parseRushActionGap(value) {
+  const gap = typeof value === 'string' && value.trim() ? Number(value) : value;
+  return Number.isFinite(gap) && gap >= 0 ? gap : null;
+}
+
 function normalizeSettings(savedSettings) {
   const source = savedSettings && typeof savedSettings === 'object' && !Array.isArray(savedSettings) ? savedSettings : {};
   const settings = { ...DEFAULT_SETTINGS, ...source };
@@ -35,7 +40,7 @@ function normalizeSettings(savedSettings) {
   const max = Number(source.watchMaxSeconds);
   settings.watchMinSeconds = Number.isFinite(min) && min > 0 ? min : DEFAULT_SETTINGS.watchMinSeconds;
   settings.watchMaxSeconds = Number.isFinite(max) && max >= settings.watchMinSeconds ? max : DEFAULT_SETTINGS.watchMaxSeconds;
-  settings.rushActionGapMs = Math.max(0, Number(source.rushActionGapMs) || 0);
+  settings.rushActionGapMs = parseRushActionGap(source.rushActionGapMs) ?? DEFAULT_RUSH_ACTION_GAP_MS;
   settings.autoConfirm = typeof source.autoConfirm === 'boolean' ? source.autoConfirm : DEFAULT_SETTINGS.autoConfirm;
   settings.autoPickExperiment = typeof source.autoPickExperiment === 'boolean' ? source.autoPickExperiment : DEFAULT_SETTINGS.autoPickExperiment;
   settings.dryRun = typeof source.dryRun === 'boolean' ? source.dryRun : DEFAULT_SETTINGS.dryRun;
@@ -602,6 +607,7 @@ module.exports = {
   DEFAULT_SETTINGS,
   normalizeState,
   normalizeSettings,
+  parseRushActionGap,
   normalizeCourseForLoad,
   mergePendingVerifications,
   summarizeProfile,

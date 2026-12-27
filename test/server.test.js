@@ -50,7 +50,17 @@ test('allows duplicate course tasks and returns both to the frontend', async () 
     assert.equal(state.courses.length, 2);
     assert.notEqual(state.courses[0].id, state.courses[1].id);
     assert.equal(Object.hasOwn(state.settings, 'rushRoundSeconds'), false);
-    assert.equal(state.settings.rushActionGapMs, 0);
+    assert.equal(state.settings.rushActionGapMs, 300);
+
+    for (const [patch, expected] of [[{}, 300], [{ rushActionGapMs: 450 }, 450], [{}, 450], [{ rushActionGapMs: 0 }, 0]]) {
+      const response = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Connection: 'close' },
+        body: JSON.stringify({ watchMinSeconds: 20, watchMaxSeconds: 30, ...patch }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).settings.rushActionGapMs, expected);
+    }
 
     const invalidSettings = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
       method: 'PATCH',

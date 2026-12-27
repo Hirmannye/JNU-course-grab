@@ -3,7 +3,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { Store } = require('../src/store');
+const { Store, normalizeSettings } = require('../src/store');
+
+test('抢课动作间隔缺省为 300 ms，旧档案保留显式零和自定义值', () => {
+  assert.equal(normalizeSettings({}).rushActionGapMs, 300);
+  assert.equal(normalizeSettings({ rushActionGapMs: 'invalid' }).rushActionGapMs, 300);
+  assert.equal(normalizeSettings({ rushActionGapMs: 0 }).rushActionGapMs, 0);
+  assert.equal(normalizeSettings({ rushActionGapMs: 600 }).rushActionGapMs, 600);
+});
 
 test('falls back to copy when Windows reports EXDEV during state replacement', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-store-test-'));

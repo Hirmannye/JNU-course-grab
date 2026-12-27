@@ -1601,7 +1601,7 @@ class CourseAgent {
 
   async throttle(mode) {
     const configuredGap = mode === 'rush'
-      ? Math.max(0, Number(this.store.state.settings.rushActionGapMs) || 0)
+      ? (this.store.state.settings.rushActionGapMs ?? CourseRules.DEFAULT_RUSH_ACTION_GAP_MS)
       : WATCH_ACTION_GAP_MS;
     const elapsed = Date.now() - this.lastActionAt;
     if (elapsed < configuredGap) await sleep(configuredGap - elapsed);

@@ -163,7 +163,10 @@ test('state keeps legacy data, exposes profile fields, dryRun default and enrich
     body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, batchDeadlineAt: null },
   });
   assert.equal(clearedDeadline.body.settings.batchDeadlineAt, null);
-  for (const bad of [{ dryRun: 'yes' }, { maxAttempts: 0 }, { baseBackoffMs: -1 }, { batchDeadlineAt: 'not-a-date' }]) {
+  for (const bad of [
+    { dryRun: 'yes' }, { maxAttempts: 0 }, { baseBackoffMs: -1 }, { batchDeadlineAt: 'not-a-date' },
+    { rushActionGapMs: -1 }, { rushActionGapMs: '' }, { rushActionGapMs: false },
+  ]) {
     const rejected = await request('/api/settings', {
       method: 'PATCH',
       body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, ...bad },

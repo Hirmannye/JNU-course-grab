@@ -1,7 +1,7 @@
 const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
-const { Store } = require('./store');
+const { Store, parseRushActionGap } = require('./store');
 const { storedTaskMode } = require('../public/lib/course-rules');
 const { CourseAgent } = require('./course-agent');
 const profileModel = require('./profile');
@@ -488,7 +488,6 @@ app.patch('/api/settings', (request, response) => {
   const portal = request.body.portal ?? 'standard';
   const watchMinSeconds = Number(request.body.watchMinSeconds);
   const watchMaxSeconds = Number(request.body.watchMaxSeconds);
-  const rushActionGapMs = Math.max(0, Number(request.body.rushActionGapMs) || 0);
   if (portal !== 'standard') {
     return response.status(400).json({ error: '当前仅支持本科生选课系统' });
   }
@@ -512,11 +511,17 @@ app.patch('/api/settings', (request, response) => {
     portal,
     watchMinSeconds,
     watchMaxSeconds,
-    rushActionGapMs,
     autoConfirm: body.autoConfirm !== false,
     autoPickExperiment: body.autoPickExperiment === true,
     dryRun: requestedDryRun,
   };
+  if (body.rushActionGapMs !== undefined) {
+    const gap = parseRushActionGap(body.rushActionGapMs);
+    if (gap === null) {
+      return response.status(400).json({ error: '抢课动作间隔必须是非负数字' });
+    }
+    nextSettings.rushActionGapMs = gap;
+  }
   if (body.keepAlive !== undefined) {
     if (typeof body.keepAlive !== 'boolean') return response.status(400).json({ error: 'keepAlive 必须是布尔值' });
     nextSettings.keepAlive = body.keepAlive;

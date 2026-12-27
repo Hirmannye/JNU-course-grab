@@ -149,7 +149,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 
 ## 设置与默认值
 
-- 默认演练 `dryRun: true`、`autoConfirm: true`、`autoPickExperiment: false`；蹲课间隔 `watchMinSeconds: 20` / `watchMaxSeconds: 30`（允许 15–180）；`rushActionGapMs: 0`；`maxAttempts: 8`（任务或设置可配 1–100）；`baseBackoffMs: 1000`；`batchDeadlineAt: null`。
+- 默认演练 `dryRun: true`、`autoConfirm: true`、`autoPickExperiment: false`；蹲课间隔 `watchMinSeconds: 20` / `watchMaxSeconds: 30`（允许 15–180）；`rushActionGapMs: 300`（毫秒，取 [jnu-course-grabber 的最小提交间隔](https://github.com/x1nghao/jnu-course-grabber/blob/82f61d8e6f668954c28ec0617727dad114aec288/jnu-course-grabber.user.js#L47-L48)，可设为 0，旧档案沿用已保存值）；`maxAttempts: 8`（任务或设置可配 1–100）；`baseBackoffMs: 1000`；`batchDeadlineAt: null`。
 - `PATCH /api/settings` 仅接受本科入口 `portal=standard`，可改 `watchMinSeconds`、`watchMaxSeconds`、`rushActionGapMs`、`autoConfirm`、`autoPickExperiment`、`dryRun`、`maxAttempts`、`baseBackoffMs`、`batchDeadlineAt`。
 - 任务字段：`courseNumber`、`teachingClassId`（字符串 1–64 位，保留前导零）、`testTeachingClassId`、`mode`（请求用 snip/garb，v1 返回 watch/rush）、`startAt`、`term`、`batchCode`、`courseName`、`teacher`、`place`、`teachingClassType/queryType/submitType/typeCode`、`confirmed`、`dryRun`、`maxAttempts`、`order`、`presetId` 等。
 
