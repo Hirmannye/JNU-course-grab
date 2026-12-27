@@ -588,6 +588,7 @@
       renderState(next) {
         if (!next) return;
         if (this.state && this.state.activeProfileId !== next.activeProfileId) {
+          this.timetable?.close();
           this.closeModal();
           this.selectedIds.clear();
           this.lastCourseListPayload = null;
@@ -643,6 +644,7 @@
         this.renderTaskTable();
         this.renderCompletedTable();
         this.renderAppointmentBadge();
+        this.timetable?.refresh();
 
         $('taskTableScroll').scrollTop = taskScroll;
         $('historyTableScroll').scrollTop = histScroll;
@@ -1377,8 +1379,12 @@
 
       // ================= 目录 / 预设 / 预约（t9i1ji） =================
       bindFeatureEvents() {
+        this.timetable = win.createTimetablePanel(this, { api, downloadFn, knownTerm });
+        $('openTimetableButton').addEventListener('click', () => this.timetable.open());
         $('openCatalogsButton').addEventListener('click', () => this.openCatalogBrowserModal());
         $('openPresetsButton').addEventListener('click', () => this.openPresetManagerModal());
+        const taskEditPresets = $('taskEditPresetsButton');
+        if (taskEditPresets) taskEditPresets.addEventListener('click', () => this.openPresetManagerModal());
         $('openAppointmentButton').addEventListener('click', () => this.openAppointmentModal());
         $('appointmentBadge').addEventListener('click', () => this.openAppointmentModal());
       },
@@ -2205,7 +2211,8 @@
         });
 
         const toPresetBtn = el('button', { className: 'btn primary-soft', type: 'button', text: '生成选课预设', attrs: { id: 'basketToPresetButton' } });
-        toPresetBtn.addEventListener('click', () => {
+        const preparePreset = (merge) => {
+          if (!this.catalogBasket.length) { this.toast('目标篮为空，先从课程目录勾选教学班', true); return; }
           if (termMismatch(this.catalogBasket, termInput.value)) {
             this.toast('目标篮学期不一致，请按学期分别生成预设', true);
             return;
@@ -2236,15 +2243,21 @@
             if (t.alreadySelected === true) out.alreadySelected = true;
             return out;
           });
+          if (merge) return this.openBasketMergeModal(targets);
           const draft = this.newPresetDraftObject(targets);
           draft.term = termInput.value.trim() || targets[0]?.term || '';
           draft.batchCode = this.catalogBasket.length ? (this.catalogBasket[0].batchCode || '') : '';
           draft.startAt = startIso;
           draft._startLocal = startInput.value || '';
           this.openPresetManagerModal(draft);
-        });
+        };
+        toPresetBtn.addEventListener('click', () => preparePreset(false));
 
         const clearBtn = el('button', { className: 'btn small', type: 'button', text: '清空目标篮' });
+        const mergeBtn = el('button', { className: 'btn small', type: 'button', text: '并入已有预设', title: '将目标篮并入同学期预设，按课程号、教学班号和实验班号去重', attrs: { id: 'basketMergePresetButton' } });
+        mergeBtn.addEventListener('click', () => preparePreset(true));
+        const preview = el('button', { id: 'basketTimetableButton', className: 'btn small', type: 'button', text: '查看课表' });
+        preview.addEventListener('click', () => this.timetable.open('basket'));
         clearBtn.addEventListener('click', () => { this.catalogBasket = []; this._basketNotes = []; this._basketIncompleteConfirm = false; this.renderCatalogBasket(); });
 
         const list = el('div', { className: 'basket-rows' });
@@ -2269,7 +2282,7 @@
         box.replaceChildren(
           el('strong', { text: `目标篮（${this.catalogBasket.length} 个）` }),
           el('div', { className: 'filter-inline' }, [el('span', { text: '默认模式' }), modeSel, el('span', { text: '开抢北京时间' }), startInput, termInput]),
-          el('div', { className: 'btn-bar' }, [toTaskBtn, toPresetBtn, clearBtn]), list,
+          el('div', { className: 'btn-bar' }, [toTaskBtn, toPresetBtn, mergeBtn, preview, clearBtn]), list,
         );
       },
 
@@ -2336,7 +2349,7 @@
         draft.targets.forEach((t, i) => { t.order = i + 1; });
       },
 
-      openPresetManagerModal(seedDraft = null, selectedPresetId = null) {
+      openPresetManagerModal(seedDraft = null) {
         const st = this.state || {};
         if (!st.activeProfileId) {
           const createBtn = el('button', { className: 'btn primary', type: 'button', text: '新建个人档案' });
@@ -2385,21 +2398,15 @@
         this.renderPresetEditor();
         this.renderPresetSidebar();
 
+        const profileId = st.activeProfileId;
         this.fetchPresetsList().then(items => {
-          if (!$('presetListBox') || $('modalTitle').textContent.indexOf('选课预设管理') === -1) return;
-          if (selectedPresetId) {
-            const found = items.find(p => p.presetId === selectedPresetId);
-            if (found) this.activePresetDraft = JSON.parse(JSON.stringify(found));
-          } else if (!this.activePresetDraft && items.length) {
+          if (!editor.isConnected || this.state?.activeProfileId !== profileId) return;
+          if (!this.activePresetDraft && items.length) {
             this.activePresetDraft = JSON.parse(JSON.stringify(items[0]));
+            this.renderPresetEditor();
           }
-          this.renderPresetEditor();
           this.renderPresetSidebar();
         });
-        if (!this.activePresetDraft) {
-          const list = this.getPresetsList();
-          if (list.length) this.activePresetDraft = JSON.parse(JSON.stringify(list[0]));
-        }
       },
 
       renderPresetSidebar() {
@@ -2408,17 +2415,96 @@
         const items = this.getPresetsList();
         const activeId = this.activePresetDraft?.presetId || null;
         const nodes = items.map(p => {
+          const row = el('div', { className: 'preset-row' });
           const b = el('button', { type: 'button', className: 'preset-item' + (p.presetId === activeId ? ' active' : ''), attrs: { 'data-preset-item': p.presetId } });
-          b.appendChild(el('span', { text: p.name || '未命名预设' }));
+          const label = el('span', { text: p.name || '未命名预设' });
+          b.appendChild(label);
           b.appendChild(el('small', { className: 'muted', text: `${(p.targets || []).length} 项` }));
           b.addEventListener('click', () => {
             this.activePresetDraft = JSON.parse(JSON.stringify(p));
             this.renderPresetEditor();
             this.renderPresetSidebar();
           });
-          return b;
+          const renameBtn = el('button', { type: 'button', className: 'btn tiny', text: '改名', title: '直接修改预设名称', attrs: { 'data-preset-rename': p.presetId } });
+          renameBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            const input = el('input', { type: 'text', className: 'preset-rename-mini', value: p.name || '', attrs: { 'aria-label': '预设名称' } });
+            b.replaceWith(input);
+            renameBtn.disabled = true;
+            input.focus();
+            input.select();
+            let done = false;
+            const commit = async (save) => {
+              if (done) return;
+              done = true;
+              if (!save || input.value.trim() === (p.name || '')) { this.renderPresetSidebar(); return; }
+              await this.renamePresetInline(p, input.value);
+            };
+            input.addEventListener('keydown', (e) => {
+              if (e.key === 'Enter') { e.preventDefault(); commit(true); }
+              else if (e.key === 'Escape') { e.preventDefault(); commit(false); }
+            });
+            input.addEventListener('blur', () => { commit(true); });
+          });
+          row.appendChild(b);
+          row.appendChild(renameBtn);
+          return row;
         });
         box.replaceChildren(...(nodes.length ? nodes : [el('p', { className: 'muted', text: '暂无已保存预设，可点上方“新建”创建。' })]));
+      },
+
+      // 合并结果只写进编辑器草稿，需本人核对后点“保存”才算落盘。
+      async openBasketMergeModal(basket) {
+        const profileId = this.state?.activeProfileId;
+        if (!profileId) { this.toast('请先激活个人档案再操作预设', true); return; }
+        const basketBox = $('catalogBasketBox');
+        const items = await this.fetchPresetsList();
+        if (this.state?.activeProfileId !== profileId || !basketBox?.isConnected) return;
+        if (!items.length) { this.toast('还没有已保存预设，请先用“生成选课预设”新建一个', true); return; }
+        const select = el('select', { id: 'basketMergePresetSelect', attrs: { 'aria-label': '选择要并入的预设' } });
+        for (const preset of items) {
+          select.append(option(preset.presetId, (preset.name || '未命名预设') + '（' + preset.term + '，' + preset.targets.length + ' 项）'));
+        }
+        const hint = el('p', { className: 'muted', text: '新增课程排在末尾，沿用已有预设的开抢时间。课程号、教学班号和实验班号都相同的目标会自动跳过。核对后点“保存”。' });
+        const okBtn = el('button', { className: 'btn primary', type: 'button', text: '并入并核对', attrs: { id: 'basketMergeConfirmButton' } });
+        okBtn.addEventListener('click', () => {
+          if (this.state?.activeProfileId !== profileId) return;
+          const preset = items.find(p => p.presetId === select.value);
+          if (!preset) { this.toast('请选择预设', true); return; }
+          if (termMismatch(basket, preset.term)) { this.toast('目标篮与预设学期不一致，请选择同学期预设', true); return; }
+          const merged = Rules.mergePresetTargets(preset.targets, basket);
+          this.closeModal();
+          if (!merged.added.length) {
+            this.toast('目标篮里的 ' + basket.length + ' 个教学班都已在「' + (preset.name || '') + '」中，无需并入');
+            return;
+          }
+          this.openPresetManagerModal({ ...preset, targets: merged.targets });
+          this.toast('已并入 ' + merged.added.length + ' 个目标到「' + (preset.name || '') + '」，核对后点“保存”');
+        });
+        const cancelBtn = el('button', { className: 'btn', type: 'button', text: '取消' });
+        cancelBtn.addEventListener('click', () => this.closeModal());
+        this.openModal('目标篮并入已有预设', [el('div', { className: 'form-field' }, [el('label', { text: '目标预设' }), select]), hint], [okBtn, cancelBtn]);
+      },
+
+
+      async renamePresetInline(preset, name) {
+        const next = String(name == null ? '' : name).trim();
+        if (!preset || !preset.presetId) return;
+        if (!next || next === (preset.name || '')) { this.renderPresetSidebar(); return; }
+        const profileId = this.state?.activeProfileId;
+        if (!profileId) { this.toast('请先激活个人档案再改名', true); return; }
+        try {
+          const payload = { ...JSON.parse(JSON.stringify(preset)), name: next };
+          const res = await api(`/api/presets/${encodeURIComponent(preset.presetId)}`, 'PUT', { preset: payload, profileId });
+          if (!await this.applyBackendResult(res, profileId, 'presets')) return;
+          if (this.activePresetDraft?.presetId === preset.presetId) this.activePresetDraft.name = next;
+          this.renderPresetSidebar();
+          if (this.activePresetDraft?.presetId === preset.presetId) this.renderPresetEditor();
+          this.toast('预设已改名为「' + next + '」');
+        } catch (e) {
+          this.toast('改名失败：' + e.message, true);
+          this.renderPresetSidebar();
+        }
       },
 
       renderPresetEditor() {
@@ -2510,7 +2596,9 @@
           const presetObj = this.buildPresetPayload(d);
           this.openAppointmentModal({ presetId: presetObj.presetId || null, presetStartLocal: draft._startLocal || isoToBeijingInput(d.startAt), presetDraft: presetObj });
         });
-        box.appendChild(el('div', { className: 'btn-bar' }, [saveBtn, copyBtn, delBtn, expBtn, applyBtn, apptBtn]));
+        const preview = el('button', { id: 'presetTimetableButton', className: 'btn small', type: 'button', text: '查看课表' });
+        preview.addEventListener('click', () => this.timetable.open('preset', this.collectPresetDraftFromDom()));
+        box.appendChild(el('div', { className: 'btn-bar' }, [saveBtn, copyBtn, delBtn, expBtn, preview, applyBtn, apptBtn]));
       },
 
       renderPresetTargetsTable() {
@@ -2569,7 +2657,7 @@
           up.addEventListener('click', () => { [draft.targets[idx - 1], draft.targets[idx]] = [draft.targets[idx], draft.targets[idx - 1]]; this.renderPresetTargetsTable(); });
           const down = el('button', { className: 'btn tiny', type: 'button', text: '下移', disabled: idx === draft.targets.length - 1, attrs: { 'data-preset-down': String(idx) } });
           down.addEventListener('click', () => { [draft.targets[idx + 1], draft.targets[idx]] = [draft.targets[idx], draft.targets[idx + 1]]; this.renderPresetTargetsTable(); });
-          const rm = el('button', { className: 'btn tiny danger-soft', type: 'button', text: '删', attrs: { 'data-preset-remove': String(idx) } });
+          const rm = el('button', { className: 'btn tiny danger-soft', type: 'button', text: '移出预设', attrs: { 'data-preset-remove': String(idx) } });
           rm.addEventListener('click', () => { draft.targets.splice(idx, 1); this.renderPresetTargetsTable(); });
           wrap.appendChild(up); wrap.appendChild(down); wrap.appendChild(rm);
           actTd.appendChild(wrap);

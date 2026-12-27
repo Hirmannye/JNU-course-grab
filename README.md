@@ -53,7 +53,15 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 ```
 
 - `npm run start:web` 默认使用仓库下的 `runtime/`。本机辅助脚本 `start-web.vbs` 和 `start-web.cmd` 默认使用 `%APPDATA%\JNU-course\grab\runtime`。两种网页启动方式均可在启动前设置 `JNU_RUNTIME_DIR` 指定数据目录。辅助脚本和 `stop-web.vbs` 仅供本地开发。
-- 打包产物命名：`dist\JNU-course-grab-Setup-<版本>-x64.exe`（发行主下载）与 `dist\JNU-course-grab-Portable-<版本>-x64.exe`（可选）。`build.files` 只打包 `electron-main.js`、`preload.js`、`src/**/*.js`、`public/**/*.js`、`public/index.html`、`public/style.css`、`public/icon.png`、`build/icon.png`、`package.json`，不会打包 `runtime/`、档案、快照或预设；应用图标为仓库 `build/icon.png`（暨大校徽样式）。
+- 打包产物命名：`dist\JNU-course-grab-Setup-<版本>-x64.exe`（发行主下载）与 `dist\JNU-course-grab-Portable-<版本>-x64.exe`（可选）。`build.files` 只打包 `electron-main.js`、`preload.js`、`src/**/*.js`、`public/**/*.js`、`public/index.html`、`public/style.css`、`public/timetable.css`、`public/icon.png`、`build/icon.png`、`package.json`，不会打包 `runtime/`、档案、快照或预设；应用图标为仓库 `build/icon.png`（暨大校徽样式）。
+
+## 我的课表
+
+从工作台打开「我的课表」，勾选学校已选、目标篮、活动任务或选课预设。同一学期可叠加查看，切换周次可查看当周的课程、冲突和空闲工作日。点击课程块查看班号、教师、教室和来源。目标篮与预设编辑器中的「查看课表」可直接预览当前草稿。
+
+学校已选来自「课程目录与选班」里的「同步已选」。缺少时间时，工作台会查找当前档案中的目录快照，无法确认的课程单独列出。纵轴显示节次。
+
+「导出离线 HTML」将当前学期勾选的课程保存为可切换周次的单文件课表。「打印课表」使用当前周次，支持横向打印和保存 PDF。
 
 ## 典型使用流程
 
@@ -61,7 +69,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 2. **导入 114 清单**：在独立的学分/planner 工具生成 `course-list` v1；回到工作台「导入清单 / 清单预览」，核对差异后确认。也可导入本地教学班目录 JSON（数组或带 `rows` 对象），编号一律按字符串保留前导零。
 3. **读取教务课程目录**：保持默认演练并点击「启动全部 / 开始蹲课 / 开始抢课」任一入口，在受控浏览器中本人登录并进入选课系统；回到工作台打开「课程目录与选班」，选择学期、批次和常用课型（推荐班/专业课 `TJKC`、通识选修 `XGXK`、方案内 `FANKC`、全校 `QXKC`），校区由批次与选课上下文自动带出（不提供手填跨校区入口），点击「从选课系统读取并保存」。读取结果按 `course-catalog` v1 保存在当前档案的 `catalogs/`，文件名 `catalog-YYYYMMDD-HHmmss.json`（北京时间，同秒加序号）。旧课型（如 `FXKC`）或旧快照/预设/任务中的类别仍可兼容读取与使用。
 4. **筛选与勾选**：可勾「只看清单课程」按清单课程名+学分匹配，并叠加课程号/班号/课程名/教师筛选；同一课程下不同教师/时间的多个教学班各占一行，选择具体教学班；含实验班时需选定具体实验班（缺班号时跳过并提示）。
-5. **加入目标篮 → 预设或任务**：勾选跨快照的教学班加入底部目标篮，可拖动排序/上下移动，设置默认模式（snip/garb）、开抢时间与学期；可「按目标顺序加入任务表」或「生成选课预设草稿」。
+5. **加入目标篮 → 预设或任务**。勾选跨快照的教学班加入底部目标篮，可拖动排序或上下移动，设置默认模式（snip/garb）、开抢时间与学期。可直接加入任务表、生成选课预设，或点「并入已有预设」追加到同学期的预设。合并会跳过重复班级，沿用已有预设的开抢时间，点「保存」后生效。活动任务栏的「编辑预设」可打开管理界面，侧栏可直接改名。
 6. **选课预设**：编辑/命名/排序/另存/删除；可导入预览确认或导出 JSON。预设记录 `term`、`batchCode`、可选 `startAt`、`campus`、`isMajor`（字符串）、`beginTime/endTime/serverTime`（带时区 ISO 或北京时间字符串，缺失为空串）与有序 `targets`（含 `order`、mode、课程号、教学班号、实验班号、课型上下文及同名字段）。预设 `startAt` 留空时按目标批次 `beginTime` 计算开抢时间（重启后仍生效）；应用预设到任务表时保留上述字段、默认演练与待核验记录，并对已选、不可选和时间冲突做预检。
 7. **预约**：可为选定任务创建一次性应用内预约（未来北京时间），显示所属档案、日期与倒计时；重启后预约信息保留，到点且程序在运行才触发。
 8. **运行任务**：点击「开始蹲课」「开始抢课」分别启动对应模式（顶部「启动全部」兼容旧行为）；两种模式复用同一受控浏览器与单调度器，可同时运行，各自停止不影响另一模式。首次需本人完成统一认证，程序开始检查/提交。

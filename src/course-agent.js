@@ -1007,6 +1007,11 @@ class CourseAgent {
                 credit: r.credit === undefined || r.credit === null ? null : r.credit,
                 batchCode: s(r.batchCode || r.electiveBatchCode || batchCode),
               };
+              row.teachingPlace = s(r.teachingPlace !== undefined ? r.teachingPlace
+                : (r.place !== undefined ? r.place : (r.time !== undefined ? r.time : '')));
+              const resultTerm = s(r.term !== undefined ? r.term
+                : (r.termName !== undefined ? r.termName : (r.yearTerm !== undefined ? r.yearTerm : '')));
+              if (resultTerm) row.term = resultTerm;
               if (!row.teachingClassId) continue;
               const key = row.batchCode + '|' + row.teachingClassId + '|' + row.testTeachingClassId;
               if (seen.has(key)) continue;

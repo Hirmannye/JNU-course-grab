@@ -1,0 +1,304 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const { chromium } = require('playwright-core');
+const Timetable = require('../public/lib/timetable.js');
+
+function sampleCourses() {
+  const all = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+  return [
+    {
+      courseNumber: '01001', teachingClassId: 'TC-101', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B1',
+      courseName: '数据结构(虚构)', teacherName: '教师甲', credits: 2.5, teachingPlace: '1-8周 星期一 第1-3节 A101',
+      meetings: [{ day: 1, weeks: [1,2,3,4,5,6,7,8], periods: [1,2,3], room: 'A101' }, { day: 1, weeks: [1,2,3,4,5,6,7,8], periods: [7], room: 'A102' }],
+      sources: ['目录快照', '目标篮'],
+    },
+    {
+      courseNumber: '01001', teachingClassId: 'TC-102', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B1',
+      courseName: '数据结构(另一班)', teacherName: '教师乙', credits: 2.5, teachingPlace: '1-8周 星期三 第5-6节 B202',
+      meetings: [{ day: 3, weeks: [1,2,3,4], periods: [5,6], room: 'B202' }], sources: ['候选'],
+    },
+    {
+      courseNumber: '02002', teachingClassId: 'TC-201', testTeachingClassId: 'LAB-01', term: '2026-2027-2', batchCode: 'B1',
+      courseName: '操作系统(虚构)', teacherName: '教师丙', credits: null, teachingPlace: '',
+      meetings: [{ day: 1, weeks: [1,2,3,4], periods: [2,3,4], room: 'C303' }], sources: ['计划清单'],
+    },
+    {
+      courseNumber: '03003', teachingClassId: 'TC-301', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B2',
+      courseName: '单周晚课(虚构)', teacherName: '教师丁', credits: 1.5, teachingPlace: '',
+      meetings: [{ day: 2, weeks: '1-16周(单)', periods: '9-10', room: 'D401' }], sources: ['目录快照'],
+    },
+    {
+      courseNumber: '03003', teachingClassId: 'TC-302', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B2',
+      courseName: '双周晚课(虚构)', teacherName: '教师戊', credits: 1.5, teachingPlace: '',
+      meetings: [{ day: 2, weeks: [2,4,6,8,10], periods: [2], room: 'D402' }], sources: ['目录快照'],
+    },
+    {
+      courseNumber: '04004', teachingClassId: 'TC-401', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B2',
+      courseName: '下午延时段课(虚构)', teacherName: '教师己', credits: 1, teachingPlace: '',
+      meetings: [{ day: 4, weeks: all, periods: [13,14], room: 'E501' }], sources: ['目录快照'],
+    },
+    {
+      courseNumber: '05005', teachingClassId: 'TC-501', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B3',
+      courseName: '时间待核对课(虚构)', teacherName: '教师庚', credits: 2, teachingPlace: '周八第20节（待本人核对）',
+      meetings: [], sources: ['手工录入'],
+    },
+  ];
+}
+
+test('timetable 纯模型：按周筛选、连续合并与离散分开、节次按需延至16、冲突周次交集判定', () => {
+  const courses = sampleCourses();
+
+  const m3 = Timetable.analyze(courses, 3);
+  assert.equal(m3.week, 3);
+  assert.equal(m3.displayPeriods, 14, '第 14 节课程使纵向节次从 12 按需延至 14');
+  const aBlocks = m3.courses.find(c => c.teachingClassId === 'TC-101').blocks;
+  assert.equal(aBlocks.length, 2, '第 1-3 节连续合并为一块，第 7 节离散分开为第二块');
+  assert.deepEqual(aBlocks.map(b => [b.startP, b.endP, b.span]), [[1, 3, 3], [7, 7, 1]]);
+  assert.ok(!aBlocks.some(b => b.day === 2 && b.startP === 9), '第 3 周（奇数周）周二晚课匹配保留，此处确认无混入其它周');
+  const oddCourse = m3.courses.find(c => c.teachingClassId === 'TC-301');
+  assert.equal(oddCourse.blocks.length, 1, '第 3 周为奇数周，单周晚课应出现');
+  const evenCourse = m3.courses.find(c => c.teachingClassId === 'TC-302');
+  assert.equal(evenCourse.blocks.length, 0, '第 3 周双周晚课不应排入网格');
+
+  // 第 2 周：单周晚课不出现，双周晚课出现在周二第 2 节
+  const m2 = Timetable.analyze(courses, 2);
+  assert.equal(m2.courses.find(c => c.teachingClassId === 'TC-301').blocks.length, 0);
+  assert.equal(m2.courses.find(c => c.teachingClassId === 'TC-302').blocks.length, 1);
+
+  // 冲突：TC-101（周一1-3节）与 TC-201（周一2-4节，第1-4周）在第1-3周重叠 -> 标冲突且明细含交集周
+  assert.ok(m3.conflictPairs.length >= 1);
+  const cf = m3.conflictPairs.find(c => c.day === 1);
+  assert.ok(cf, '周一存在冲突明细');
+  assert.equal(cf.startP, 2);
+  assert.equal(cf.endP, 3);
+  assert.equal(cf.weeksLabel, '3周', '指定第 3 周视图下冲突交集为第 3 周');
+
+  // 全部周次：TC-301（周二2节仅偶数周 [2,4,6,8,10]）与 TC-301? 验证 odd/even 不共享周时视觉并排但不误标红
+  const oddEven = [
+    { courseNumber: 'X1', teachingClassId: 'C1', courseName: '单周甲', credits: 2, meetings: [{ day: 2, weeks: [1,3], periods: [2], room: 'R1' }] },
+    { courseNumber: 'X2', teachingClassId: 'C2', courseName: '双周乙', credits: 2, meetings: [{ day: 2, weeks: [2,4], periods: [2], room: 'R2' }] },
+  ];
+  const mAll = Timetable.analyze(oddEven, 0);
+  assert.equal(mAll.conflictPairs.length, 0, '单双周错开课程在全部周次视图共享格子但不构成真实周冲突');
+  assert.equal(mAll.dayBlocks[2].length, 2, '两个错周课程都显示在周二第 2 节位置');
+});
+
+test('timetable 纯模型：学分按课程号去重、同课多班提示、时段/每日分布一致、空闲天数与未知时间单列', () => {
+  const m = Timetable.analyze(sampleCourses(), 3);
+  // 去重课程：01001(2.5)、02002(null)、03003(1.5 两个号不同 03003 合并 1.5)、04004(1)、05005(2) -> 5 门，学分 2.5+1.5+1+2 = 7
+  assert.equal(m.stats.dedupCourseCount, 5);
+  assert.equal(m.stats.dedupCredits, 7);
+  assert.equal(m.stats.unknownCreditsCount, 1);
+  assert.ok(m.multiClass.some(g => g.courseNumber === '01001' && g.count === 2 && g.classIds.includes('TC-101') && g.classIds.includes('TC-102')));
+
+  const sumBands = m.stats.bandPeriods.reduce((acc, x) => acc + x.periods, 0);
+  const sumDays = m.stats.dayPeriods.reduce((acc, x) => acc + x.periods, 0);
+  assert.equal(sumBands, m.stats.periodCount, '上午+下午+晚上节数之和等于当前周总节数');
+  assert.equal(sumDays, m.stats.periodCount, '每日节数之和等于当前周总节数');
+
+  // 手工核对周一第3周：TC-101 1-3节(3,上午) + 7节(1,下午) + TC-201 2-4节(3,上午) => 上午6 下午1
+  const mon = m.stats.dayPeriods[0].periods;
+  assert.equal(mon, 7);
+  assert.equal(m.stats.bandPeriods[0].periods, 6);
+  assert.equal(m.stats.bandPeriods[2].periods, 4, '晚上段含单周晚课 9-10(2) 与第 13-14 节延时段(2)');
+  assert.ok(m.stats.freeDayCount >= 1 && typeof m.stats.freeDaysLabel === 'string', '周日无课计入空闲天数');
+
+  const unk = m.unknownEntries.filter(u => u.courseNumber === '05005');
+  assert.equal(unk.length, 1);
+  assert.match(unk[0].teachingPlace, /待本人核对/);
+  const t05005 = m.courses.find(c => c.courseNumber === '05005');
+  assert.equal(t05005.blocks.length, 0, '未知时间不排入网格');
+
+  // 极端越界或空输入安全降级
+  const empty = Timetable.analyze(null, 99);
+  assert.equal(empty.week, 0);
+  assert.equal(empty.allBlocks.length, 0);
+  assert.equal(Timetable.analyze([], 25).week, 25);
+});
+
+function findEdge() {
+  return [
+    process.env.PLAYWRIGHT_EDGE_PATH,
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+  ].filter(Boolean).find(p => fs.existsSync(p)) || null;
+}
+
+test('timetable 浏览器集成：严格 CSP 外部 JS/CSS 渲染、零内联样式、并排标红、点击详情、安全文本与打印横版样式', { timeout: 60_000 }, async t => {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge'); return; }
+
+  const jsCode = fs.readFileSync(path.join(__dirname, '../public/lib/timetable.js'), 'utf8');
+  const cssCode = fs.readFileSync(path.join(__dirname, '../public/timetable.css'), 'utf8');
+  const htmlWithScript = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>timetable test</title><link rel="stylesheet" href="/timetable.css"></head><body><div id="host"></div><script src="/timetable.js"></script></body></html>';
+
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'");
+    if (req.url === '/timetable.js') { res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' }); res.end(jsCode); return; }
+    if (req.url === '/timetable.css') { res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' }); res.end(cssCode); return; }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(htmlWithScript);
+  });
+
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(20000 + Math.floor(Math.random() * 20000), '127.0.0.1', resolve);
+      });
+      break;
+    } catch (e) { if (!e || e.code !== 'EADDRINUSE') throw e; }
+  }
+  if (!server.listening) throw new Error('测试本地服务端口分配失败');
+
+  let browser = null;
+  try {
+    browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+    const page = await browser.newPage({ viewport: { width: 1200, height: 900 } });
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+    await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: 'networkidle' });
+    await page.evaluate(() => {
+      const host = document.getElementById('host');
+      host.style.width = '930px';
+      // 通过样式属性仅控制外层测试宿主宽度（不属于组件内部 DOM），再验证组件 100% 填充
+    });
+
+    const fixture = sampleCourses();
+    const info = await page.evaluate(courses => {
+      const host = document.getElementById('host');
+      host.style.width = '930px';
+      const ret = window.Timetable.render(host, courses, 3);
+      return {
+        hasApi: typeof window.Timetable.render === 'function',
+        retWeek: ret && ret.week,
+        viewClass: host.classList.contains('timetable-view'),
+        blockCount: host.querySelectorAll('.tt-block').length,
+      };
+    }, fixture);
+    assert.equal(info.hasApi, true);
+    assert.equal(info.viewClass, true);
+    assert.equal(info.retWeek, 3);
+    assert.ok(info.blockCount >= 5);
+
+    // 同步替换检查：立即再渲染第二周，不遗留第 3 周的单周晚课块
+    const replaced = await page.evaluate(courses => {
+      const host = document.getElementById('host');
+      window.Timetable.render(host, courses, 2);
+      const hasOdd = Array.from(host.querySelectorAll('.tt-b-name')).some(n => n.textContent.includes('单周晚课'));
+      window.Timetable.render(host, courses, 3);
+      const hasOddBack = Array.from(host.querySelectorAll('.tt-b-name')).some(n => n.textContent.includes('单周晚课'));
+      return { hasOdd, hasOddBack, roots: host.querySelectorAll('.tt-root').length };
+    }, fixture);
+    assert.deepEqual(replaced, { hasOdd: false, hasOddBack: true, roots: 1 }, '同步替换内容且无重复根节点');
+
+    // CSP 安全 DOM：组件内部无 style 属性、无内联事件、无 script/img 注入
+    const xssFixture = fixture.concat([{
+      courseNumber: 'XSS1', teachingClassId: 'TC-XSS', courseName: '<img src=x onerror="window.__pwned=1">测试课',
+      credits: 1, meetings: [{ day: 6, weeks: [3], periods: [5], room: '<b>教室</b>' }], sources: ['测试'],
+    }]);
+    const cspCheck = await page.evaluate(courses => {
+      const host = document.getElementById('host');
+      window.Timetable.render(host, courses, 3);
+      const all = Array.from(host.querySelectorAll('*'));
+      const inlineStyleCount = all.filter(n => n.hasAttribute('style')).length;
+      const inlineAttrCount = all.filter(n => Array.from(n.attributes).some(a => /^on/i.test(a.name))).length;
+      const gridCard = host.querySelector('.tt-grid-card');
+      return {
+        inlineStyleCount, inlineAttrCount,
+        injectedImgs: host.querySelectorAll('img, script, b').length,
+        pwned: Boolean(window.__pwned),
+        literalNamePresent: Array.from(host.querySelectorAll('.tt-b-name')).some(n => n.textContent.includes('<img src=x')),
+        overflowX: gridCard.scrollWidth - gridCard.clientWidth,
+      };
+    }, xssFixture);
+    assert.equal(cspCheck.inlineStyleCount, 0, '组件内部零内联 style 属性');
+    assert.equal(cspCheck.inlineAttrCount, 0, '组件内部零 on* 事件属性');
+    assert.equal(cspCheck.injectedImgs, 0);
+    assert.equal(cspCheck.pwned, false);
+    assert.equal(cspCheck.literalNamePresent, true, '恶意样式字符串按纯文本展示');
+    assert.ok(cspCheck.overflowX <= 1, `930px 容器下课表网格不横向溢出，实际 ${cspCheck.overflowX}px`);
+
+    // 并排车道位置不重叠 + 冲突标红计算样式 + 点击与键盘详情
+    const interact = await page.evaluate(courses => {
+      const host = document.getElementById('host');
+      window.Timetable.render(host, courses, 3);
+      const blocks = Array.from(host.querySelectorAll('.tt-block'));
+      const conflicts = blocks.filter(b => b.classList.contains('is-conflict'));
+      const monConflict = conflicts.filter(b => b.parentElement.getAttribute('data-day') === '1');
+      const rects = monConflict.map(b => b.getBoundingClientRect());
+      let laneOverlap = false;
+      for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
+        const horizOverlap = Math.min(rects[i].right, rects[j].right) - Math.max(rects[i].left, rects[j].left);
+        const vertOverlap = Math.min(rects[i].bottom, rects[j].bottom) - Math.max(rects[i].top, rects[j].top);
+        if (horizOverlap > 1 && vertOverlap > 1) laneOverlap = true;
+      }
+      const conflictColor = getComputedStyle(monConflict[0]).borderLeftColor;
+      // 点第 1 块
+      blocks[0].click();
+      const detail1 = host.querySelector('[data-role="detail"]').textContent;
+      // 键盘触发另一块
+      const other = blocks[blocks.length - 1];
+      other.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      const detail2 = host.querySelector('[data-role="detail"]').textContent;
+      // 第 1 节块顶对齐左侧第 1 节行
+      const p1Block = blocks.find(b => b.className.includes('tt-top-1'));
+      const slot1 = host.querySelector('.tt-period-slot');
+      const alignedDiff = Math.abs(p1Block.getBoundingClientRect().top - slot1.getBoundingClientRect().top);
+      const canvasHeight = host.querySelector('.tt-canvas-p14').getBoundingClientRect().height;
+      return {
+        conflictBlocks: conflicts.length, monConflictCount: monConflict.length, laneOverlap, conflictColor,
+        detail1, detail2, alignedDiff, canvasHeight, rowHeight: slot1.getBoundingClientRect().height,
+        unknownText: host.querySelector('[data-role="unknown"]').textContent,
+      };
+    }, xssFixture);
+    assert.ok(interact.monConflictCount >= 2);
+    assert.equal(interact.laneOverlap, false, '并排冲突车道在视觉上互不覆盖');
+    assert.equal(interact.conflictColor, 'rgb(220, 38, 38)', '冲突课块左边框为红色');
+    assert.match(interact.detail1, /课程详情/);
+    assert.notEqual(interact.detail1, interact.detail2, '点击不同课块切换详情');
+    assert.match(interact.detail2, /教室|TJKC|时段|来源|学分/);
+    assert.ok(interact.alignedDiff <= 6, `首节课块与左侧第 1 节标尺对齐（偏差 ${interact.alignedDiff}px）`);
+    assert.ok(Math.abs(interact.canvasHeight - 14 * interact.rowHeight) < 1, '14 节画布与标尺等高');
+    assert.match(interact.unknownText, /时间待核对课/);
+
+    // @media print 紧凑横版：step 变为 44px，详情隐藏，几何仍对齐
+    await page.emulateMedia({ media: 'print' });
+    const printInfo = await page.evaluate(() => {
+      const host = document.getElementById('host');
+      const canvas = host.querySelector('.tt-canvas-p14');
+      const p1Block = Array.from(host.querySelectorAll('.tt-block')).find(b => b.className.includes('tt-top-1'));
+      const slot1 = host.querySelector('.tt-period-slot');
+      let landscapeRule = false;
+      for (const sheet of Array.from(document.styleSheets)) {
+        for (const rule of Array.from(sheet.cssRules || [])) {
+          if (rule.cssText && rule.cssText.includes('landscape')) landscapeRule = true;
+        }
+      }
+      return {
+        canvasH: getComputedStyle(canvas).height,
+        blockTop: getComputedStyle(p1Block).top,
+        slotH: getComputedStyle(slot1).height,
+        detailDisplay: getComputedStyle(host.querySelector('[data-role="detail"]')).display,
+        landscapeRule,
+      };
+    });
+    assert.equal(printInfo.landscapeRule, true, '@page 包含 A4 landscape');
+    assert.equal(printInfo.canvasH, '616px', '打印态 14 节画布按 14*44=616px 紧凑收缩');
+    assert.equal(printInfo.slotH, '44px', '打印态标尺行高同步 44px');
+    assert.equal(printInfo.blockTop, '3px');
+    assert.equal(printInfo.detailDisplay, 'none', '打印态隐藏交互详情面板');
+
+    assert.deepEqual(errors, [], `页面与 CSP 零报错：${errors.join(' | ')}`);
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

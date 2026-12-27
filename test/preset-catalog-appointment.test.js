@@ -547,6 +547,173 @@ test('Edge 保存等待检查设置，按批次同步已选课程与学分', asy
   }
 });
 
+test('从目标篮并入已有预设保留草稿、模式和确认状态，改名后可重开', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  const service = await startServer(0);
+  const base = serviceUrl(service);
+  try {
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '合并测试人', accountId: '009931' });
+    const profileId = profile.json.activeProfileId;
+    const cat = makeCatalog('A', 'B-A', false);
+    await api(base, '/api/catalogs/import', 'POST', { profileId, payload: cat, confirm: true });
+    const target = { ...makeCatalog('B', 'B-B').rows[0], mode: 'snip' };
+    const saved = await api(base, '/api/presets', 'POST', { profileId, preset: {
+      kind: 'selection-preset', schemaVersion: 1, name: '原预设', term: cat.term, batchCode: 'B-B', targets: [target],
+    } });
+    const presetId = saved.json.preset.presetId;
+    const readPreset = async () => (await api(base, '/api/presets')).json.items.find(p => p.presetId === presetId);
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    await page.goto(base);
+    await page.click('#openCatalogsButton');
+    await page.check('input[data-cat-row*="|B-A|"]');
+    await page.click('#addCheckedCatalogRowsButton');
+    await page.selectOption('#basketModeSelect', 'garb');
+    await page.click('#basketMergePresetButton');
+    assert.match(await page.innerText('#toast'), /不完整目录/);
+    await page.check('#basketIncompleteConfirm');
+    await page.click('#basketMergePresetButton');
+    await page.selectOption('#basketMergePresetSelect', presetId);
+    const refreshed = page.waitForResponse(r => r.url() === base + '/api/presets');
+    await page.click('#basketMergeConfirmButton');
+    await (await refreshed).finished();
+    assert.equal(await page.locator('.preset-target-row').count(), 2);
+    await page.click('#presetTimetableButton');
+    await page.waitForSelector('#timetableView .tt-block');
+    assert.equal(await page.locator('#timetableView .tt-block').count(), 2);
+    await page.click('#closeTimetableButton');
+    assert.equal((await readPreset()).targets.length, 1);
+    await page.click('#presetSaveButton');
+    await page.locator('#toast', { hasText: '预设已保存' }).waitFor();
+    const result = await readPreset();
+    assert.deepEqual(result.targets.map(t => [t.teachingClassId, t.mode]), [['TC-B-1', 'watch'], ['TC-A-1', 'rush']]);
+    assert.equal(result.targets[1].catalogConfirmed, true);
+    await page.click('[data-preset-rename="' + presetId + '"]');
+    await page.fill('.preset-rename-mini', '合并后');
+    await page.press('.preset-rename-mini', 'Enter');
+    await page.locator('#toast', { hasText: '预设已改名' }).waitFor();
+    await page.reload();
+    await page.click('#taskEditPresetsButton');
+    await page.click('[data-preset-item="' + presetId + '"]');
+    assert.equal(await page.inputValue('#presetNameInput'), '合并后');
+    assert.equal(await page.locator('.preset-target-row').count(), 2);
+    await page.click('[data-preset-remove="1"]');
+    assert.equal(await page.locator('.preset-target-row').count(), 1);
+    assert.equal((await readPreset()).targets.length, 2);
+    await page.click('#presetSaveButton');
+    await page.locator('#toast', { hasText: '预设已保存' }).waitFor();
+    assert.deepEqual((await readPreset()).targets.map(t => t.teachingClassId), ['TC-B-1']);
+  } finally {
+    await browser.close();
+    await service.shutdown();
+  }
+});
+
+test('课表在工作台和离线文件中按周查看、打印，预览保留草稿并隔离档案', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  const service = await startServer(0);
+  const base = serviceUrl(service);
+  try {
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '课表隔离测试人', accountId: '009939' });
+    const profileId = profile.json.activeProfileId;
+    const cat = makeCatalog('A', 'B-A');
+    cat.rows[0].teachingPlace = '1-16周(单) 星期一 第1节-第2节 虚构楼201';
+    await api(base, '/api/catalogs/import', 'POST', { profileId, payload: cat, confirm: true });
+    const title = '测试课</script><script>window.injected=true</script>';
+    service.agent.knownSelectedRows = [{ ...cat.rows[0], courseName: title, teachingPlace: '' }];
+    const olderTerm = '2026-2027-1';
+    const earlier = { ...makeCatalog('B', 'B-B').rows[0], term: olderTerm, mode: 'snip', courseName: '上学期预设' };
+    const savedPreset = await api(base, '/api/presets', 'POST', { profileId, preset: {
+      kind: 'selection-preset', schemaVersion: 1, term: olderTerm, batchCode: 'B-B', name: '早期预设', targets: [earlier],
+    } });
+    const presetId = savedPreset.json.preset.presetId;
+    await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks: [{
+      mode: 'snip', courseNumber: 'X123', teachingClassId: 'CLASS-X', term: olderTerm, batchCode: 'B-B',
+      courseName: '上学期任务', place: '1-8周 周五 第2节 A101',
+    }] });
+    const page = await browser.newPage({ viewport: { width: 980, height: 680 } });
+    page.setDefaultTimeout(6000);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(base);
+    await page.click('#openTimetableButton');
+    await page.waitForSelector('#timetableView .tt-block');
+    assert.match(await page.innerText('.tt-block'), /虚构楼201/);
+    await page.selectOption('#timetablePreset', presetId);
+    await page.locator('.tt-b-name', { hasText: '上学期预设' }).waitFor();
+    assert.equal(await page.inputValue('#timetableTerm'), olderTerm);
+    assert.deepEqual((await page.locator('.tt-b-name').allTextContents()).sort(), ['上学期任务', '上学期预设']);
+    await page.selectOption('#timetableTerm', cat.term);
+    for (const [width, height] of [[1280, 860], [1366, 768], [980, 600], [980, 680]]) {
+      await page.setViewportSize({ width, height });
+      const fits = await page.evaluate(() => {
+        const pane = document.querySelector('.schedule-scroll');
+        const last = document.querySelectorAll('.tt-period-slot')[11];
+        return last.getBoundingClientRect().bottom <= pane.getBoundingClientRect().bottom && pane.scrollWidth <= pane.clientWidth;
+      });
+      assert.ok(fits, width + '×' + height + ' 首屏完整显示 12 节、七天');
+    }
+    await page.selectOption('#timetableWeek', '2');
+    assert.equal(await page.locator('.tt-block').count(), 0);
+    await page.selectOption('#timetableWeek', '1');
+    const download = page.waitForEvent('download');
+    await page.click('#exportTimetableButton');
+    const file = await download;
+    assert.match(file.suggestedFilename(), /\.html$/);
+    const saved = path.join(runtimeDir, file.suggestedFilename());
+    await file.saveAs(saved);
+    const html = fs.readFileSync(saved, 'utf8');
+    for (const excluded of ['009939', '课表隔离测试人', '目录示例乙', '上学期任务', '上学期预设']) {
+      assert.ok(!html.includes(excluded) && !html.includes(encodeURIComponent(excluded)));
+    }
+    const offline = await browser.newPage({ offline: true });
+    offline.on('pageerror', error => errors.push(error.message));
+    offline.setDefaultTimeout(5000);
+    await offline.goto(require('node:url').pathToFileURL(saved).href);
+    assert.deepEqual(errors, []);
+    assert.equal(await offline.evaluate(() => window.injected), undefined);
+    assert.equal(await offline.textContent('.tt-b-name'), title);
+    await offline.selectOption('select', '2');
+    assert.equal(await offline.locator('.tt-block').count(), 0);
+    for (const tab of [page, offline]) {
+      await tab.evaluate(() => { window.print = () => { window.printRequested = true; }; });
+      await tab.getByRole('button', { name: '打印课表' }).click();
+      assert.equal(await tab.evaluate(() => window.printRequested), true);
+      await tab.emulateMedia({ media: 'print' });
+      assert.equal(await tab.locator('.tt-grid-card').isVisible(), true);
+      assert.equal(await tab.locator('#appShell').isVisible(), false);
+      assert.ok((await tab.pdf({ preferCSSPageSize: true })).length > 2000);
+      await tab.emulateMedia({ media: 'screen' });
+    }
+    await page.keyboard.press('Escape');
+    await page.click('#openCatalogsButton');
+    await page.check('input[data-cat-row*="|B-A|"] >> nth=1');
+    await page.click('#addCheckedCatalogRowsButton');
+    await page.click('#basketTimetableButton');
+    assert.equal(await page.textContent('.tt-b-name'), '目录示例乙');
+    await page.check('#timetableDialog input[value="selected"]');
+    await page.waitForFunction(() => document.querySelectorAll('.tt-block').length === 2);
+    await page.click('#closeTimetableButton');
+    await page.click('#basketToPresetButton');
+    await page.fill('#presetNameInput', '未保存的组合');
+    await page.click('#presetTimetableButton');
+    assert.equal(await page.textContent('.tt-b-name'), '目录示例乙');
+    await page.click('#closeTimetableButton');
+    assert.equal(await page.inputValue('#presetNameInput'), '未保存的组合');
+    await page.click('#presetTimetableButton');
+    await api(base, '/api/profiles/activate', 'POST', { profileId: null });
+    await page.waitForSelector('#timetableDialog', { state: 'hidden' });
+    assert.equal(await page.textContent('#timetableView'), '');
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    service.agent.knownSelectedRows = [];
+    await service.shutdown();
+  }
+});
+
 function serviceUrl(service) {
   return `http://127.0.0.1:${service.port}`;
 }

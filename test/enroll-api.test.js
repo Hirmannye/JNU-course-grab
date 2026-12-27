@@ -551,6 +551,29 @@ test('repeated or unreadable result rows cannot establish a complete miss', asyn
   }
 });
 
+test('queryCourseResults 保留教学地点与学期，供课表解析使用', async () => {
+  installPage(async (url) => {
+    const pageNo = Number(new URL(url).searchParams.get('pageNumber'));
+    if (pageNo > 0) return jsonResponse({ code: '1', totalCount: '3', pageSize: '50', dataList: [] });
+    return jsonResponse({ code: '1', totalCount: '3', pageSize: '50', dataList: [
+      { teachingClassID: 'TC-A', testTeachingClassID: '', courseNumber: 'CN01', courseName: '虚构课甲', teacherName: '虚构教师', credit: '3', batchCode: 'B1', term: '2026-2027学年 第1学期', teachingPlace: '1-17周 星期一 第1节-第2节 虚设101' },
+      { teachingClassID: 'TC-B', courseNumber: 'CN02', courseName: '虚构课乙', place: '2-16周 星期二 第5节 虚设205' },
+      { teachingClassID: 'TC-C', courseNumber: 'CN03', courseName: '虚构课丙' },
+    ] });
+  });
+  const { agent } = makeAgent({ evaluate: (fn, arg) => fn(arg) });
+  const res = await agent.queryCourseResults({ batchCode: 'B1' });
+  assert.equal(res.ok, true);
+  const byId = Object.fromEntries(res.rows.map((row) => [row.teachingClassId, row]));
+  assert.equal(byId['TC-A'].teachingPlace, '1-17周 星期一 第1节-第2节 虚设101');
+  assert.equal(byId['TC-A'].term, '2026-2027学年 第1学期');
+  assert.equal(byId['TC-A'].batchCode, 'B1');
+  assert.equal(byId['TC-B'].teachingPlace, '2-16周 星期二 第5节 虚设205', 'place 作为教学地点别名保留');
+  assert.equal(byId['TC-B'].term, undefined, '缺失的学期不编造字段');
+  assert.equal(byId['TC-C'].teachingPlace, '');
+  assert.equal(agent.findExactResultRow(rushCourse({ teachingClassId: 'TC-A', testTeachingClassId: '' }), res.rows).teachingClassId, 'TC-A');
+});
+
 test('queryCourseResults treats manual redirect/html first page as read-only failure without throwing', async () => {
   const inits = [];
   installPage(async (url, init = {}) => {

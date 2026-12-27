@@ -230,3 +230,234 @@ test('目录候选中转 campus/isMajor/时间字段；已选、不可选和已�
   assert.equal(incomplete.ok, false);
   assert.ok(incomplete.blockers.some(b => b.code === 'catalog_incomplete'));
 });
+
+test('课表解析：每个 meeting 带教室，保留星期/周次/节次，兼容单双周、多段、离散节次与缺教室', () => {
+  const one = R.parseTeachingPlace('1-17周 星期一 第10节-第11节 虚设430');
+  assert.equal(one.ok, true);
+  assert.deepEqual(one.meetings, [{ day: 1, weeks: Array.from({ length: 17 }, (_, i) => i + 1), periods: [10, 11], room: '虚设430' }]);
+
+  const odd = R.parseTeachingPlace('1-8周(单) 周一 第1-2节 虚设211, 9-16周(双) 周三 第3-4节 虚设305');
+  assert.equal(odd.meetings.length, 2);
+  assert.deepEqual(odd.meetings.map((m) => [m.day, m.room]), [[1, '虚设211'], [3, '虚设305']]);
+  assert.deepEqual(odd.meetings[0].weeks, [1, 3, 5, 7]);
+  assert.deepEqual(odd.meetings[1].weeks, [10, 12, 14, 16]);
+
+  const discrete = R.parseTeachingPlace('1-16周 星期四 第1节,第3节 虚设101');
+  assert.deepEqual(discrete.meetings[0].periods, [1, 3]);
+  assert.equal(discrete.meetings[0].room, '虚设101');
+
+  for (const text of ['第1、2节A101', '第 1 - 2 节 A101', '第1节-第2节（A101）']) {
+    assert.deepEqual(R.parseTeachingPlace('1周 周一 ' + text).meetings, [
+      { day: 1, weeks: [1], periods: [1, 2], room: 'A101' },
+    ]);
+  }
+
+  const noRoom = R.parseTeachingPlace('2-16周 星期二 第5节');
+  assert.deepEqual(noRoom.meetings, [{ day: 2, weeks: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], periods: [5], room: '' }]);
+
+  assert.equal(R.parseTeachingPlace('').ok, false);
+});
+
+test('buildTimetableCourses：合并同班多来源、按目录精确补时间、歧义保留未知、实验班不串班', () => {
+  const rows = [
+    { source: '已选课程', courseNumber: 'CN01', teachingClassId: 'TC1', testTeachingClassId: '', term: '2026-2027学年 第1学期', batchCode: 'B1', courseName: '虚构课甲', teacher: '虚构教师', credits: '3', teachingPlace: '1-17周 星期一 第1节-第2节 虚设101' },
+    { source: '选课任务', courseNumber: 'CN01', teachingClassId: 'TC1', courseName: '虚构课甲' },
+    { source: '选班预设', courseNumber: 'CN02', teachingClassId: 'TC2', batchCode: 'B1', term: '2026-2027学年 第1学期', courseName: '虚构课乙' },
+    { source: '选班预设', courseNumber: 'CN03', teachingClassId: 'TC3', batchCode: 'B1', term: '2026-2027学年 第1学期', courseName: '虚构课丙' },
+    { source: '选班预设', courseNumber: 'CN04', teachingClassId: 'TC4', testTeachingClassId: 'EX1', batchCode: 'B1', term: '2026-2027学年 第1学期', courseName: '虚构课丁' },
+    { source: '选班预设', courseNumber: 'CN05', teachingClassId: 'TC5', batchCode: 'B1', term: '2026-2027学年 第1学期', courseName: '虚构课戊', teachingPlace: '时间待定请联系教务' },
+    { courseNumber: 'CN06', courseName: '缺班号的行' },
+  ];
+  const catalogs = [{
+    complete: true, term: '2026-2027学年 第1学期', batchCode: 'B1',
+    rows: [
+      { teachingClassId: 'TC2', testTeachingClassId: '', teachingPlace: '2-16周 星期二 第5节 虚设205' },
+      { teachingClassId: 'TC3', testTeachingClassId: '', teachingPlace: '1-8周 周三 第1-2节 虚设301' },
+      { teachingClassId: 'TC3', testTeachingClassId: '', teachingPlace: '9-16周 周三 第1-2节 虚设302' },
+      { teachingClassId: 'TC4', testTeachingClassId: 'EX1', teachingPlace: '1-16周 周四 第3-4节 虚设EX' },
+      { teachingClassId: 'TC4', testTeachingClassId: '', teachingPlace: '1-16周 周五 第3-4节 虚设NOEX' },
+    ],
+  }];
+  const out = R.buildTimetableCourses(rows, catalogs);
+  const byId = Object.fromEntries(out.map((item) => [item.teachingClassId, item]));
+  assert.deepEqual(Object.keys(byId).sort(), ['TC1', 'TC2', 'TC3', 'TC4', 'TC5'], '缺班号的行被丢弃');
+
+  assert.deepEqual(byId.TC1.sources, ['已选课程', '选课任务']);
+  assert.equal(byId.TC1.courseName, '虚构课甲');
+  assert.equal(byId.TC1.teacherName, '虚构教师');
+  assert.equal(byId.TC1.credits, 3);
+  assert.deepEqual(byId.TC1.meetings.map((m) => m.room), ['虚设101']);
+
+  assert.equal(byId.TC2.credits, null, '未知学分保持 null');
+  assert.equal(byId.TC2.teachingPlace, '2-16周 星期二 第5节 虚设205');
+  assert.deepEqual(byId.TC2.meetings, [{ day: 2, weeks: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], periods: [5], room: '虚设205' }]);
+
+  assert.equal(byId.TC3.teachingPlace, '', '同一班号两个不同地点属于歧义，保留未知');
+  assert.deepEqual(byId.TC3.meetings, []);
+
+  assert.equal(byId.TC4.teachingPlace, '1-16周 周四 第3-4节 虚设EX', '实验班只用精确实验班号那一行');
+  assert.deepEqual(byId.TC4.meetings[0].room, '虚设EX');
+
+  assert.equal(byId.TC5.teachingPlace, '时间待定请联系教务');
+  assert.deepEqual(byId.TC5.meetings, [], '无法解析的上课时间保留原文且 meetings 为空');
+
+  for (const item of out) {
+    assert.deepEqual(Object.keys(item).sort(), ['batchCode', 'courseName', 'courseNumber', 'credits', 'meetings', 'sources', 'teacherName', 'teachingClassId', 'teachingPlace', 'term', 'testTeachingClassId']);
+    assert.ok(Array.isArray(item.sources));
+    assert.ok(Array.isArray(item.meetings));
+  }
+});
+
+test('buildTimetableCourses：批次或学期冲突时不合并，避免跨学期串课', () => {
+  const rows = [
+    { source: '已选课程', courseNumber: 'CN09', teachingClassId: 'TC9', term: '2025-2026学年 第2学期', batchCode: 'B1', courseName: '虚构课' },
+    { source: '选课任务', courseNumber: 'CN09', teachingClassId: 'TC9', term: '2026-2027学年 第1学期', batchCode: 'B1', courseName: '虚构课' },
+  ];
+  const out = R.buildTimetableCourses(rows, []);
+  assert.equal(out.length, 2);
+  assert.deepEqual(out.map((item) => item.term).sort(), ['2025-2026学年 第2学期', '2026-2027学年 第1学期']);
+});
+
+test('buildTimetableCourses：空输入与非法数据返回空数组，不抛错', () => {
+  assert.deepEqual(R.buildTimetableCourses([], []), []);
+  assert.deepEqual(R.buildTimetableCourses(null, null), []);
+  assert.deepEqual(R.buildTimetableCourses([null, 'x', 1], [null, {}]), []);
+});
+
+test('buildGapBoard：还差=要求−已修−本学期已选−已预选，同课号只计一次，附候选课数', () => {
+  const board = R.buildGapBoard({
+    requirements: [
+      { id: 'gen', name: '通识教育必修课', dimension: 'category', match: { category: ['通识教育必修课'] }, minCredits: 40 },
+      { id: 'kj', name: '财会管理知识群', dimension: 'group', match: { group: ['财会管理知识群'] }, minCredits: 12 },
+      { id: 'free', name: '自由选修', dimension: 'free', match: {}, minCredits: 10 },
+    ],
+    attempts: [
+      { courseNumber: 'C1', courseName: '甲', category: '通识教育必修课', credit: 3, passed: true },
+      { courseNumber: 'C1', courseName: '甲', category: '通识教育必修课', credit: 3, passed: true },
+      { courseNumber: 'C2', courseName: '乙', category: '通识教育必修课', credit: 4, passed: false },
+    ],
+    currentTermSelected: [{ courseNumber: 'C3', courseName: '丙', category: '通识教育必修课', credit: 2 }],
+    picked: [{ courseNumber: 'C4', courseName: '丁', category: '通识教育必修课', credit: 2 }],
+    candidates: [
+      { courseNumber: 'C5', courseName: '戊', category: '通识教育必修课', teachingClassId: 'T5' },
+      { courseNumber: 'C5', courseName: '戊', category: '通识教育必修课', teachingClassId: 'T6' },
+      { courseNumber: 'C6', courseName: '己', group: '财会管理知识群', category: '专业选修课', teachingClassId: 'T7' },
+    ],
+    maxCredits: 22,
+  });
+  assert.equal(board.categories.length, 2, 'free 维度不入板');
+  const gen = board.categories[0];
+  assert.deepEqual([gen.required, gen.earned, gen.currentTermSelected, gen.picked, gen.remaining], [40, 3, 2, 2, 33]);
+  assert.equal(gen.courseCount, 1, '候选按课号去重计门数');
+  assert.equal(gen.classCount, 2);
+  assert.deepEqual(gen.candidateCourseNumbers, ['C5']);
+  const kj = board.categories[1];
+  assert.deepEqual([kj.required, kj.earned, kj.remaining], [12, 0, 12]);
+  assert.equal(board.creditCap.max, 22);
+  assert.equal(board.creditCap.picked, 2);
+  assert.equal(board.creditCap.left, 20);
+
+  const enough = R.buildGapBoard({
+    requirements: [{ id: 'x', name: 'X', dimension: 'category', match: { category: ['A'] }, minCredits: 3 }],
+    attempts: [{ courseNumber: 'K1', courseName: '课', category: 'A', credit: 3, passed: true }, { courseNumber: 'K2', courseName: '课2', category: 'A', credit: 3, passed: true }],
+  });
+  assert.equal(enough.categories[0].remaining, 0, '超出要求不倒扣');
+  assert.equal(enough.categories[0].sufficient, true);
+});
+
+test('缺口跨来源按已修、已选、预选去重，缺失要求不能判作修满', () => {
+  const same = { courseNumber: '001', category: 'A', credit: 3, passed: true };
+  const req = { match: { category: ['A'] }, minCredits: 9 };
+  const board = R.buildGapBoard({
+    requirements: [req, { match: req.match }, { ...req, match: { category: [] } }],
+    attempts: [same], currentTermSelected: [same], picked: [same], maxCredits: 5,
+  });
+  const [valid, unknown, empty] = board.categories;
+  assert.deepEqual([valid.earned, valid.currentTermSelected, valid.picked, valid.remaining], [3, 0, 0, 6]);
+  assert.equal(board.creditCap.left, 2);
+  assert.deepEqual([unknown.required, unknown.remaining, unknown.sufficient, board.totalRemaining], [null, null, false, null]);
+  assert.equal(empty.earned, 0);
+  const course = { name: '甲', credits: 2, category: 'A' };
+  const byName = R.buildGapBoard({ requirements: [req], currentTermSelected: [course],
+    picked: [{ ...course, name: ' 甲 ' }, { ...course, name: '乙' }, { ...course, name: '丙' }] });
+  assert.equal(byName.categories[0].remaining, 3);
+});
+
+test('候选统计和快速选课共同排除已满、不可选、冲突、已选、缺实验班的班级', () => {
+  const row = { courseNumber: '001', teachingClassId: 'T1', category: 'A', credit: 2, teachingPlace: '1-16周 周一 第1-2节' };
+  const match = { category: ['A'] };
+  const invalid = [{ isFull: true }, { canSelect: '0' }, { disabled: true }, { isConflict: '1' },
+    { selected: true }, { alreadySelected: true }, { hasTest: true }, { testClasses: [{ id: 'L' }] },
+    { category: 'B' }, { teachingClassId: '' }];
+  for (const flags of invalid) {
+    const candidates = [{ ...row, ...flags }];
+    const board = R.buildGapBoard({ candidates, requirements: [{ match, minCredits: 3 }] });
+    assert.equal(board.categories[0].classCount, 0, JSON.stringify(flags));
+    assert.deepEqual(R.quickPickCategory({ remaining: 3, match, candidates }).added, [], JSON.stringify(flags));
+  }
+  const selected = { ...row, courseNumber: '002', teachingClassId: 'T2', place: row.teachingPlace, teachingPlace: '' };
+  const valid = { ...row, teachingClassId: 'T3', teachingPlace: '1-16周 周二 第1-2节', hasTest: true, testTeachingClassId: 'L' };
+  const options = { currentTermSelected: [selected], candidates: [row, valid, valid, { ...valid, courseNumber: '002', teachingClassId: 'T4' }] };
+  const gap = R.buildGapBoard({ ...options, requirements: [{ match, minCredits: 5 }] }).categories[0];
+  assert.deepEqual([gap.courseCount, gap.classCount, gap.candidateCourseNumbers], [1, 1, ['001']]);
+  assert.deepEqual(R.quickPickCategory({ ...options, remaining: 3 }).added, [valid]);
+});
+
+test('同课不同班按实际选中学分检查上限并扣减缺口', () => {
+  const small = { courseNumber: 'C', teachingClassId: 'A', credit: 1, teachingPlace: '1-16周 周一 第1节' };
+  const large = { ...small, teachingClassId: 'B', credit: 3 };
+  for (const maxCredits of [1, 4]) {
+    const result = R.quickPickCategory({ remaining: 3, candidates: [small, { ...large, isFull: maxCredits === 4 }], maxCredits });
+    assert.deepEqual([result.added, result.addedCredits, result.remaining, result.capReached], [[small], 1, 2, maxCredits === 1]);
+  }
+  for (const picked of [[{ courseNumber: 'X' }], [{ credit: 2 }]]) {
+    const options = { remaining: 3, maxCredits: 2, picked, candidates: [small] };
+    assert.equal(R.buildGapBoard(options).creditCap.left, null);
+    assert.equal(R.quickPickCategory(options).added.length, 0);
+  }
+});
+
+test('quickPickCategory：同课号只选一个班、跳过冲突/已满/不可选，受缺口与学分上限约束', () => {
+  const picked = [{ courseNumber: 'P1', courseName: '已选课', credit: 2, teachingClassId: 'TP1', teachingPlace: '1-16周 星期一 第1-2节 虚设A' }];
+  const candidates = [
+    { courseNumber: 'N1', courseName: '大三学分课', credit: 3, teachingClassId: 'TA', canSelect: '1', teachingPlace: '1-16周 星期一 第1-2节 虚设B' },
+    { courseNumber: 'N1', courseName: '大三学分课', credit: 3, teachingClassId: 'TB', canSelect: '1', teachingPlace: '1-16周 星期二 第3-4节 虚设B' },
+    { courseNumber: 'N2', courseName: '满班课', credit: 3, teachingClassId: 'TC', canSelect: '1', isFull: true, teachingPlace: '1-16周 星期三 第1-2节 虚设C' },
+    { courseNumber: 'N3', courseName: '不可选课', credit: 2, teachingClassId: 'TD', canSelect: '0', teachingPlace: '1-16周 星期四 第1-2节 虚设D' },
+    { courseNumber: 'N4', courseName: '两学分课', credit: 2, teachingClassId: 'TE', canSelect: '1', teachingPlace: '1-16周 星期五 第1-2节 虚设E' },
+  ];
+  const result = R.quickPickCategory({ remaining: 4, candidates, picked, maxCredits: 22 });
+  assert.deepEqual(result.added.map((row) => [row.courseNumber, row.teachingClassId]), [['N1', 'TB'], ['N4', 'TE']], '同课号只一个班：TA 与已选冲突，改用 TB；先选学分高的');
+  assert.equal(result.addedCredits, 5);
+  assert.equal(result.remaining, 0);
+  assert.ok(result.skipped.some((text) => text.includes('满班课') && text.includes('无可选教学班')), '满班/不可选的课要在跳过清单里说明原因');
+  assert.equal(result.capSkipped.length, 0);
+
+  const capped = R.quickPickCategory({ remaining: 40, candidates, picked: [{ courseNumber: 'Z', courseName: '占位', credit: 20, teachingClassId: 'TZ', teachingPlace: '1-16周 星期六 第1-2节 虚设Z' }], maxCredits: 22 });
+  assert.equal(capped.added.length, 1, '上限内还能加 2 学分的一门');
+  assert.equal(capped.added[0].courseNumber, 'N4');
+  assert.equal(capped.capReached, true);
+});
+
+test('mergePresetTargets：目标篮并入已有预设时按班号去重、保留原顺序、新增追加在后', () => {
+  const existing = [
+    { courseNumber: 'C1', teachingClassId: 'T1', testTeachingClassId: '', courseName: '甲' },
+    { courseNumber: 'C2', teachingClassId: 'T2', testTeachingClassId: 'EX2', courseName: '乙' },
+  ];
+  const incoming = [
+    { courseNumber: 'C1', teachingClassId: 'T1', testTeachingClassId: '', courseName: '甲' },
+    { courseNumber: 'C3', teachingClassId: 'T3', testTeachingClassId: '', courseName: '丙' },
+    { courseNumber: 'C2', teachingClassId: 'T2', testTeachingClassId: '', courseName: '乙（普通班）' },
+  ];
+  const merged = R.mergePresetTargets(existing, incoming, {});
+  assert.deepEqual(merged.targets.map((t) => t.teachingClassId), ['T1', 'T2', 'T3', 'T2'], '原顺序保留，新目标追加在后');
+  assert.deepEqual(merged.targets.map((t) => t.testTeachingClassId), ['', 'EX2', '', ''], '同班不同实验班是不同目标');
+  assert.equal(merged.added.length, 2);
+  assert.equal(merged.duplicates.length, 1, '同班号+同实验班号判重');
+  assert.equal(merged.unchanged, false);
+
+  const noChange = R.mergePresetTargets(existing, [{ courseNumber: 'C1', teachingClassId: 'T1', testTeachingClassId: '' }], {});
+  assert.equal(noChange.unchanged, true);
+  assert.equal(noChange.targets.length, 2);
+  assert.deepEqual(R.mergePresetTargets([], [], {}).targets, []);
+});

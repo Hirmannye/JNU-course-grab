@@ -161,6 +161,26 @@
     return Array.from(set).sort((x, y) => x - y);
   }
 
+  const ROOM_MAX = 40;
+
+  function trimRoom(text) {
+    let room = sstr(text).replace(/^[\s,，、;；:：]+/, '').replace(/[\s,，、;；:：]+$/, '');
+    for (let guard = 0; guard < 4; guard++) {
+      const next = room.replace(/^[（(]\s*([^()（）]*)\s*[)）]$/, '$1').trim();
+      if (next === room) break;
+      room = next;
+    }
+    return room.replace(/\s+/g, ' ').trim().slice(0, ROOM_MAX);
+  }
+
+  // 教室可能直接紧跟“节”，如“第1、2节A101”。只在节次部分补全省略的“节”。
+  function splitPeriodsAndRoom(rest) {
+    const end = rest.lastIndexOf('节');
+    if (end < 0) return { periods: [], room: '' };
+    const expression = rest.slice(0, end + 1).replace(/(\d)\s*[,，、]\s*(?=第?\s*\d)/g, '$1节,');
+    return { periods: parsePeriods(expression), room: trimRoom(rest.slice(end + 1)) };
+  }
+
   function parseTeachingPlace(text) {
     const raw = sstr(text).trim();
     if (!raw) return { ok: false, raw, meetings: [], reason: '上课时间文本为空，需人工复核' };
@@ -168,18 +188,22 @@
     const re = new RegExp(SEG_RE.source, 'g');
     const segs = [];
     let m;
-    while ((m = re.exec(cleaned)) !== null) segs.push({ index: m.index, length: m[0].length, weeksText: m[1], dayText: m[2] });
+    while ((m = re.exec(cleaned)) !== null) {
+      segs.push({ index: m.index, length: m[0].length, weeksText: m[1], dayText: m[2] });
+      if (m[0].length === 0) re.lastIndex++;
+    }
     const meetings = [];
     for (let i = 0; i < segs.length; i++) {
       const seg = segs[i];
       const after = seg.index + seg.length;
       const next = i + 1 < segs.length ? segs[i + 1].index : cleaned.length;
-      const rest = cleaned.slice(after, next).replace(/^\s+/, '').slice(0, 30);
-      const periods = parsePeriods(rest);
+      const rest = cleaned.slice(after, next).replace(/^\s+/, '');
+      const split = splitPeriodsAndRoom(rest);
+      const periods = split.periods;
       const weeks = parseWeeks(seg.weeksText);
       const dayChar = seg.dayText.slice(-1);
       const day = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7, '天': 7 }[dayChar] || 0;
-      if (weeks.length && periods.length && day) meetings.push({ day, weeks, periods });
+      if (weeks.length && periods.length && day) meetings.push({ day, weeks, periods, room: split.room });
     }
     if (!meetings.length) return { ok: false, raw, meetings: [], reason: '无法解析周次、星期或节次，需人工复核' };
     return { ok: true, raw, meetings, reason: '' };
@@ -518,6 +542,365 @@
     return sstr(row.teachingClassId || row.id) === sstr(target.teachingClassId) && rt === tt;
   }
 
+  // ---------- 课表数据解析（P0/P2） ----------
+  function pickText(source, keys) {
+    if (!isObj(source)) return '';
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(source, key)) continue;
+      const value = source[key];
+      if (value === null || value === undefined) continue;
+      const text = sstr(value).trim();
+      if (text) return text;
+    }
+    return '';
+  }
+
+  function pickCredits(source) {
+    if (!isObj(source)) return null;
+    for (const key of ['credit', 'credits']) {
+      if (!Object.prototype.hasOwnProperty.call(source, key)) continue;
+      const value = source[key];
+      if (value === null || value === undefined || value === '') continue;
+      const num = Number(value);
+      if (Number.isFinite(num)) return num;
+    }
+    return null;
+  }
+
+  function buildCatalogIndex(catalogs) {
+    const byId = new Map();
+    const list = Array.isArray(catalogs) ? catalogs : (isObj(catalogs) ? [catalogs] : []);
+    for (const catalog of list) {
+      if (!isObj(catalog) || !Array.isArray(catalog.rows)) continue;
+      const catalogTerm = sstr(catalog.term).trim();
+      const catalogBatch = sstr(catalog.batchCode).trim();
+      const trustworthy = catalog.complete !== false && catalog.truncated !== true;
+      for (const row of catalog.rows) {
+        if (!isObj(row)) continue;
+        const id = sstr(row.teachingClassId === undefined ? row.teachingClassID : row.teachingClassId).trim();
+        if (!id) continue;
+        const entry = {
+          teachingPlace: sstr(row.teachingPlace).trim(),
+          testTeachingClassId: sstr(row.testTeachingClassId === undefined ? row.testTeachingClassID : row.testTeachingClassId).trim(),
+          batchCode: sstr(row.batchCode).trim() || catalogBatch,
+          term: sstr(row.term).trim() || catalogTerm,
+          trustworthy,
+        };
+        if (!entry.teachingPlace) continue;
+        if (!byId.has(id)) byId.set(id, []);
+        byId.get(id).push(entry);
+      }
+    }
+    return byId;
+  }
+
+  // 只在精确班号、批次、学期、实验班全部对得上、且结论唯一时才补时间；有歧义就保留未知。
+  function resolveTeachingPlace(course, index) {
+    const candidates = index.get(course.teachingClassId);
+    if (!candidates || !candidates.length) return '';
+    const scored = [];
+    for (const candidate of candidates) {
+      if (candidate.testTeachingClassId !== course.testTeachingClassId) continue;
+      let score = candidate.trustworthy ? 1 : 0;
+      if (course.batchCode) {
+        if (candidate.batchCode && candidate.batchCode !== course.batchCode) continue;
+        if (candidate.batchCode === course.batchCode) score += 4;
+      }
+      if (course.term) {
+        if (candidate.term && candidate.term !== course.term) continue;
+        if (candidate.term === course.term) score += 2;
+      }
+      scored.push({ teachingPlace: candidate.teachingPlace, score });
+    }
+    if (!scored.length) return '';
+    const places = Array.from(new Set(scored.map((item) => item.teachingPlace)));
+    if (places.length === 1) return places[0];
+    const top = Math.max.apply(null, scored.map((item) => item.score));
+    const best = Array.from(new Set(scored.filter((item) => item.score === top).map((item) => item.teachingPlace)));
+    return best.length === 1 ? best[0] : '';
+  }
+
+  function meetingsOf(teachingPlace) {
+    if (!teachingPlace) return [];
+    const parsed = parseTeachingPlace(teachingPlace);
+    if (!parsed.ok) return [];
+    return parsed.meetings.map((m) => ({ day: m.day, weeks: m.weeks.slice(), periods: m.periods.slice(), room: sstr(m.room) }));
+  }
+
+  function timetableKey(course) {
+    return [course.teachingClassId, course.testTeachingClassId].join('|');
+  }
+
+  // 批次或学期在两边都有值且不一致时不算同一门，避免把跨学期的同名班合并。
+  function sameTimetableCourse(existing, course) {
+    if (existing.batchCode && course.batchCode && existing.batchCode !== course.batchCode) return false;
+    if (existing.term && course.term && existing.term !== course.term) return false;
+    return true;
+  }
+
+  function buildTimetableCourses(rows, catalogs) {
+    const index = buildCatalogIndex(catalogs);
+    const map = new Map();
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (!isObj(row)) continue;
+      const course = {
+        courseNumber: pickText(row, ['courseNumber', 'courseNo']),
+        teachingClassId: pickText(row, ['teachingClassId', 'teachingClassID', 'id']),
+        testTeachingClassId: pickText(row, ['testTeachingClassId', 'testTeachingClassID']),
+        term: pickText(row, ['term', 'termName', 'yearTerm']),
+        batchCode: pickText(row, ['batchCode', 'electiveBatchCode']),
+        courseName: pickText(row, ['courseName', 'name']),
+        teacherName: pickText(row, ['teacherName', 'teacher']),
+        credits: pickCredits(row),
+        teachingPlace: pickText(row, ['teachingPlace', 'place', 'time']),
+      };
+      if (!course.teachingClassId) continue;
+      const source = pickText(row, ['source']);
+      if (!course.teachingPlace) course.teachingPlace = resolveTeachingPlace(course, index);
+      const key = timetableKey(course);
+      if (!map.has(key)) map.set(key, []);
+      const bucket = map.get(key);
+      const existing = bucket.find((item) => sameTimetableCourse(item, course));
+      if (!existing) {
+        bucket.push({
+          courseNumber: course.courseNumber,
+          teachingClassId: course.teachingClassId,
+          testTeachingClassId: course.testTeachingClassId,
+          term: course.term,
+          batchCode: course.batchCode,
+          courseName: course.courseName,
+          teacherName: course.teacherName,
+          credits: course.credits,
+          teachingPlace: course.teachingPlace,
+          meetings: meetingsOf(course.teachingPlace),
+          sources: source ? [source] : [],
+        });
+        continue;
+      }
+      for (const field of ['courseNumber', 'term', 'batchCode', 'courseName', 'teacherName', 'teachingPlace']) {
+        if (!existing[field] && course[field]) existing[field] = course[field];
+      }
+      if (existing.credits === null && course.credits !== null) existing.credits = course.credits;
+      if (!existing.meetings.length) existing.meetings = meetingsOf(existing.teachingPlace);
+      if (source && existing.sources.indexOf(source) === -1) existing.sources.push(source);
+    }
+    const list = [];
+    for (const bucket of map.values()) for (const item of bucket) list.push(item);
+    list.sort((a, b) => {
+      const left = [a.term, a.courseNumber, a.teachingClassId, a.testTeachingClassId].join('\u0000');
+      const right = [b.term, b.courseNumber, b.teachingClassId, b.testTeachingClassId].join('\u0000');
+      return left < right ? -1 : (left > right ? 1 : 0);
+    });
+    return list;
+  }
+
+  // ---------- 按培养方案缺口组织候选（参考 full-v10 预选规划页的口径） ----------
+  // 还差 = max(0, 要求 − 已修 − 本学期已选 − 属于该分类的已预选学分)；同一门课只计一次，不倒扣。
+  function creditOf(item) {
+    const value = pickCredits(item);
+    return isValidCredit(value) ? value : 0;
+  }
+
+  function courseNumberOf(item) {
+    return sstr(item && (item.courseNumber !== undefined ? item.courseNumber : item.code)).trim();
+  }
+
+  function planningKey(row) {
+    const number = courseNumberOf(row);
+    if (number) return number;
+    const name = pickText(row, ['courseName', 'name']);
+    return name ? 'name:' + courseKey(name, creditOf(row)) : '';
+  }
+
+  function sumUniqueCredits(rows, seen = new Set()) {
+    let total = 0;
+    for (const row of rows) {
+      const key = planningKey(row);
+      const credit = creditOf(row);
+      if (!credit || !key || seen.has(key)) continue;
+      seen.add(key);
+      total += credit;
+    }
+    return Math.round(total * 100) / 100;
+  }
+
+  function matchesCategory(item, match) {
+    if (!isObj(item) || !isObj(match)) return false;
+    const categories = Array.isArray(match.category) ? match.category : [];
+    const groups = Array.isArray(match.group) ? match.group : [];
+    if (!categories.length && !groups.length) return false;
+    return (!categories.length || categories.includes(sstr(item.category).trim())) &&
+      (!groups.length || groups.includes(sstr(item.group).trim()));
+  }
+
+  function planningCourse(row) {
+    return {
+      ...row, courseNumber: planningKey(row),
+      meetings: Array.isArray(row.meetings) && row.meetings.length ? row.meetings : meetingsOf(row.teachingPlace || row.place || row.classTime),
+    };
+  }
+
+  function planningCap(picked, maxCredits) {
+    const limit = Number(maxCredits);
+    const max = Number.isFinite(limit) && limit > 0 ? limit : 0;
+    const total = sumUniqueCredits(picked);
+    const known = picked.every(row => planningKey(row) && creditOf(row));
+    return {
+      max,
+      picked: total,
+      left: max && known ? Math.max(0, Math.round((max - total) * 100) / 100) : null,
+      reached: max > 0 && total >= max - 0.001,
+    };
+  }
+
+  function availableClass(row, selectedCourses, requireTime) {
+    if (!isObj(row) || !sstr(row.teachingClassId).trim() || !planningKey(row)) return false;
+    if (row.catalogComplete === false && row.catalogConfirmed !== true) return false;
+    if (row.testClasses != null && (!Array.isArray(row.testClasses) || !row.testClasses.every(isObj))) return false;
+    const candidate = normalizeCandidateRow({ ...planningCourse(row), canSelect: row.canSelect === 1 ? true : row.canSelect });
+    if (candidate.isFull || (requireTime && !candidate.meetings.length)) return false;
+    if (candidate.hasTest && !candidate.testTeachingClassId.trim()) return false;
+    return preflightPlanTargets([candidate], { selectedCourses }).ok;
+  }
+
+  function buildGapBoard(options) {
+    const opts = isObj(options) ? options : {};
+    const requirements = Array.isArray(opts.requirements) ? opts.requirements : [];
+    const attempts = Array.isArray(opts.attempts) ? opts.attempts : [];
+    const currentTerm = Array.isArray(opts.currentTermSelected) ? opts.currentTermSelected : [];
+    const picked = Array.isArray(opts.picked) ? opts.picked : [];
+    const candidates = Array.isArray(opts.candidates) ? opts.candidates : [];
+    const earnedRows = attempts.filter((row) => row && row.passed === true);
+    const selected = [...currentTerm, ...picked].filter(isObj).map(planningCourse);
+    const available = candidates.filter(row => availableClass(row, selected, false));
+    const board = requirements
+      .filter((req) => isObj(req) && req.dimension !== 'free')
+      .map((req) => {
+        const match = isObj(req.match) ? req.match : {};
+        const minimum = Number(req.minCredits);
+        const required = sstr(req.minCredits).trim() && Number.isFinite(minimum) && minimum >= 0 ? minimum : null;
+        const seen = new Set();
+        const credits = rows => sumUniqueCredits(rows.filter(row => matchesCategory(row, match)), seen);
+        const earned = credits(earnedRows);
+        const current = credits(currentTerm);
+        const pickedCredits = credits(picked);
+        const remaining = required === null ? null : Math.max(0, Math.round((required - earned - current - pickedCredits) * 100) / 100);
+        const pool = available.filter(row => matchesCategory(row, match) && !seen.has(planningKey(row)));
+        const numbers = new Set(pool.map(courseNumberOf).filter(Boolean));
+        return {
+          requirementId: sstr(req.id),
+          name: sstr(req.name),
+          dimension: sstr(req.dimension) || 'category',
+          required,
+          earned,
+          currentTermSelected: current,
+          picked: pickedCredits,
+          remaining,
+          sufficient: remaining === 0,
+          courseCount: new Set(pool.map(planningKey)).size,
+          classCount: new Set(pool.map(row => row.teachingClassId)).size,
+          candidateCourseNumbers: Array.from(numbers),
+        };
+      });
+    return {
+      categories: board,
+      creditCap: planningCap(picked, opts.maxCredits),
+      totalRemaining: board.some(item => item.remaining === null) ? null :
+        Math.round(board.reduce((sum, item) => sum + item.remaining, 0) * 100) / 100,
+    };
+  }
+
+  // 从一个分类的候选里自动挑课：同课号只选一个班、跳过已满/不可选/时间冲突/已预选，
+  // 学分高的先选，受剩余缺口与学分上限约束。
+  function quickPickCategory(options) {
+    const opts = isObj(options) ? options : {};
+    const required = Number(opts.remaining);
+    const candidates = Array.isArray(opts.candidates) ? opts.candidates : [];
+    const picked = Array.isArray(opts.picked) ? opts.picked : [];
+    const currentTerm = Array.isArray(opts.currentTermSelected) ? opts.currentTermSelected : [];
+    const selected = [...currentTerm, ...picked].filter(isObj).map(planningCourse);
+    const cap = planningCap(picked, opts.maxCredits);
+    let left = Number.isFinite(required) && required > 0 ? required : 0;
+    const added = [];
+    const skipped = [];
+    const capSkipped = [];
+    const byCourse = new Map();
+    for (const row of candidates) {
+      if (!isObj(row) || (opts.match && !matchesCategory(row, opts.match))) continue;
+      const code = planningKey(row);
+      if (!code) continue;
+      if (!byCourse.has(code)) byCourse.set(code, []);
+      byCourse.get(code).push(row);
+    }
+    const alreadyPicked = new Set(selected.map(row => row.courseNumber));
+    const ordered = Array.from(byCourse.entries())
+      .filter(([code]) => !alreadyPicked.has(code))
+      .map(([code, classes]) => ({
+        code,
+        credit: Math.max.apply(null, classes.map(creditOf)),
+        classes: classes.slice().sort((a, b) => {
+          const left = a && a.teacherName ? sstr(a.teacherName) : '';
+          const right = b && b.teacherName ? sstr(b.teacherName) : '';
+          return left < right ? -1 : (left > right ? 1 : 0);
+        }),
+      }))
+      .filter((item) => item.credit > 0)
+      .sort((a, b) => (b.credit - a.credit) || (a.code < b.code ? -1 : (a.code > b.code ? 1 : 0)));
+    let addedCredits = 0;
+    for (const item of ordered) {
+      if (left <= 0.001) break;
+      const available = item.classes.filter(row => creditOf(row) && availableClass(row, selected, true));
+      if (!available.length) {
+        skipped.push(sstr(item.classes[0].courseName) + '（无可选教学班或时间冲突）');
+        continue;
+      }
+      const chosen = available.find(row => !cap.max ||
+        (cap.left !== null && addedCredits + creditOf(row) <= cap.left + 0.001));
+      if (!chosen) {
+        const reason = cap.left === null ? '预选学分未知，无法核对上限' : '超出 ' + cap.max + ' 学分上限';
+        capSkipped.push(sstr(item.classes[0].courseName) + '（' + reason + '）');
+        continue;
+      }
+      added.push(chosen);
+      selected.push(planningCourse(chosen));
+      addedCredits += creditOf(chosen);
+      left = Math.max(0, Math.round((required - addedCredits) * 100) / 100);
+    }
+    return {
+      added,
+      addedCredits: Math.round(addedCredits * 100) / 100,
+      remaining: left,
+      skipped,
+      capSkipped,
+      capReached: cap.max > 0 && cap.picked + addedCredits >= cap.max - 0.001,
+    };
+  }
+
+  // 与服务端预设校验共用课程号、教学班号和实验班号的判重规则。
+  function mergePresetTargets(existing, incoming, options) {
+    const opts = isObj(options) ? options : {};
+    const base = Array.isArray(existing) ? existing.filter(isObj) : [];
+    const extra = Array.isArray(incoming) ? incoming.filter(isObj) : [];
+    const keyOf = (item) => [sstr(item.courseNumber), sstr(item.teachingClassId), sstr(item.testTeachingClassId)].join('|');
+    const seen = new Set(base.map(keyOf));
+    const targets = base.map((item) => ({ ...item }));
+    const added = [];
+    const duplicates = [];
+    for (const item of extra) {
+      const key = keyOf(item);
+      if (!sstr(item.teachingClassId)) continue;
+      if (seen.has(key)) { duplicates.push(item); continue; }
+      seen.add(key);
+      targets.push({ ...item });
+      added.push(item);
+    }
+    if (opts.replace === true) {
+      const allowed = new Set(extra.map(keyOf));
+      return { targets: targets.filter((item) => allowed.has(keyOf(item))), added, duplicates, unchanged: false };
+    }
+    return { targets, added, duplicates, unchanged: added.length === 0 };
+  }
+
   function hasAnyPending(pendingList, course) {
     return (pendingList || []).some((p) =>
       sstr(p.batchCode) === sstr(course.batchCode) &&
@@ -552,5 +935,9 @@
     computeBackoffMs,
     isExactResultMatch,
     hasAnyPending,
+    buildTimetableCourses,
+    buildGapBoard,
+    quickPickCategory,
+    mergePresetTargets,
   };
 });

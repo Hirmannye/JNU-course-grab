@@ -307,3 +307,46 @@ button.appt-chip { cursor: pointer; font: inherit; }
   .diagnostic-card { padding-block: 5px; }
   .tech-details { display: none; }
 }
+
+#timetableDialog {
+  width: min(1560px, 98vw); height: 96vh; max-width: 98vw; max-height: 96vh;
+  padding: 0; border: 1px solid var(--line); border-radius: 12px;
+  color: var(--ink); background: var(--bg); overflow: hidden;
+}
+#timetableDialog[open] { display: flex; flex-direction: column; }
+#timetableDialog::backdrop { background: rgb(15 36 62 / 42%); }
+.schedule-head, .schedule-filters {
+  display: flex; gap: 10px; flex-wrap: wrap; align-items: center; padding: 10px 16px;
+  background: white; border-bottom: 1px solid var(--line-soft);
+}
+.schedule-head h2 { font-size: 18px; margin: 0 10px 0 0; }
+.schedule-head select, .schedule-filters select { padding: 6px; max-width: 25vw; }
+#exportTimetableButton { margin-left: auto; }
+.schedule-filters { padding-block: 7px; gap: 14px; }
+.schedule-filters label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.schedule-filters input { accent-color: var(--teal); }
+#timetableStatus { color: var(--muted); margin-left: auto; }
+.schedule-scroll { padding: 12px; overflow: auto; flex: 1; }
+@media screen {
+  .schedule-scroll { container-type: size; }
+  #timetableView { --tt-step: clamp(34px, (100cqh - 68px) / 12, 52px); }
+}
+@media screen and (max-height: 650px) {
+  .schedule-head, .schedule-filters, .schedule-scroll { padding-block: 4px; }
+}
+#timetablePrintTitle { display: none; }
+@media print {
+  html:has(#timetableDialog[open]), body:has(#timetableDialog[open]) { height: auto; overflow: visible; background: white; }
+  body:has(#timetableDialog[open]) > :not(#timetableDialog),
+  #timetableDialog .schedule-head, #timetableDialog .schedule-filters { display: none !important; }
+  #timetableDialog[open], #timetableDialog .schedule-scroll {
+    display: block; position: static; width: auto; height: auto; max-width: none; max-height: none;
+    padding: 0; margin: 0; border: 0; overflow: visible; background: white;
+  }
+  #timetableDialog::backdrop { display: none; }
+  #timetablePrintTitle { display: block; margin: 0 0 2mm; font-size: 12pt; }
+}
+
+.preset-row { display: flex; gap: 6px; align-items: center; }
+.preset-row .preset-item { flex: 1; min-width: 0; }
+.preset-rename-mini { flex: 1; min-width: 90px; }

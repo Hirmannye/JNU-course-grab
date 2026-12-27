@@ -7,7 +7,10 @@
   <title>暨大选课工作台</title>
   <link rel="icon" type="image/png" href="/icon.png">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/timetable.css">
   <script src="/lib/course-rules.js" defer></script>
+  <script src="/lib/timetable.js" defer></script>
+  <script src="/lib/timetable-panel.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -51,6 +54,7 @@
           <input type="file" id="courseListFileInput" accept=".json,application/json" class="hidden">
           <button type="button" class="btn primary" id="openCatalogsButton">课程目录与选班</button>
           <button type="button" class="btn primary-soft" id="openPresetsButton">选课预设</button>
+          <button type="button" class="btn primary-soft" id="openTimetableButton">我的课表</button>
           <button type="button" class="btn primary-soft" id="openAppointmentButton">预约</button>
           <label class="check-label" title="默认演练只读核对，不提交选课">
             <input type="checkbox" id="dryRunCheckbox" checked> 默认演练
@@ -94,6 +98,7 @@
             <button type="button" class="btn small primary" id="startRushButton">开始抢课</button>
             <button type="button" class="btn small danger" id="stopRushButton" disabled>停止抢课</button>
             <span class="hint-inline">蹲课/抢课可同时运行 · 单浏览器 · 单调度器 · 按模式过滤</span>
+            <button type="button" class="btn small" id="taskEditPresetsButton" title="打开选课预设管理：改名、移除目标、重新排序、应用到任务表">编辑预设</button>
           </div>
           <div class="table-scroll" id="taskTableScroll">
             <table class="data-table" aria-label="活动任务表">
@@ -184,6 +189,28 @@
     </div>
   </div>
 
+  <dialog id="timetableDialog" aria-labelledby="timetableTitle">
+    <header class="schedule-head">
+      <h2 id="timetableTitle">我的课表</h2>
+      <select id="timetableTerm" aria-label="课表学期"></select>
+      <select id="timetableWeek" aria-label="课表周次"></select>
+      <button class="btn primary-soft" id="exportTimetableButton" type="button">导出离线 HTML</button>
+      <button class="btn primary" id="printTimetableButton" type="button">打印课表</button>
+      <button class="btn" id="closeTimetableButton" type="button" autofocus>关闭课表</button>
+    </header>
+    <div class="schedule-filters">
+      <label><input type="checkbox" value="selected">学校已选</label>
+      <label><input type="checkbox" value="basket">目标篮</label>
+      <label><input type="checkbox" value="tasks">活动任务</label>
+      <label><input type="checkbox" value="preset">选课预设</label>
+      <select id="timetablePreset" aria-label="课表预设"></select>
+      <span id="timetableStatus" role="status"></span>
+    </div>
+    <div class="schedule-scroll">
+      <h2 id="timetablePrintTitle"></h2>
+      <div class="timetable-view" id="timetableView"></div>
+    </div>
+  </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>
