@@ -77,11 +77,18 @@ async function createWindow() {
   const { startServer } = require('./src/server');
   service = await startServer(0);
 
+  // 默认按 1920x1080 设计尺寸打开，并优先全屏（最大化）启动：
+  // 屏幕不足 1920x1080 时按可用工作区收缩，避免窗口超出屏幕。
+  const workArea = require('electron').screen.getPrimaryDisplay().workAreaSize;
+  const targetWidth = Math.min(1920, workArea.width);
+  const targetHeight = Math.min(1080, workArea.height);
   mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 860,
+    width: targetWidth,
+    height: targetHeight,
     minWidth: 980,
     minHeight: 680,
+    frame: true,
+    show: false,
     backgroundColor: '#f4f7fb',
     icon: path.join(__dirname, 'build', 'icon.png'),
     autoHideMenuBar: true,
@@ -105,7 +112,11 @@ async function createWindow() {
     event.preventDefault();
     if (/^https?:/i.test(url)) shell.openExternal(url);
   });
+  // 优先全屏启动：加载完成后先最大化（保留任务栏可切回），再显示窗口，避免白屏闪烁。
   await mainWindow.loadURL(appUrl);
+  mainWindow.maximize();
+  mainWindow.show();
+  mainWindow.focus();
 }
 
 if (hasSingleInstanceLock) {
