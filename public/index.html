@@ -31,8 +31,8 @@
         <button type="button" class="chip appt-chip" id="appointmentBadge" title="应用内单次预约：点击查看、取消或过期重确认">无预约</button>
       </div>
       <div class="top-actions">
-        <button type="button" class="btn primary" id="startButton">启动全部</button>
-        <button type="button" class="btn danger" id="stopButton" disabled>停止全部</button>
+        <button type="button" class="btn primary" id="startButton" title="打开选课系统，抢课和蹲课由活动任务栏控制">登入</button>
+        <button type="button" class="btn danger" id="stopButton" title="停止抢课和蹲课并关闭受控浏览器" disabled>停止全部</button>
         <button type="button" class="btn" id="settingsButton">参数设置</button>
         <button type="button" class="btn ghost" id="toggleDrawerButton" aria-expanded="false" aria-controls="sideDrawer">展开日志/诊断</button>
       </div>
@@ -53,7 +53,7 @@
           <button type="button" class="btn primary-soft" id="importCourseListButton">导入清单 / 清单预览</button>
           <input type="file" id="courseListFileInput" accept=".json,application/json" class="hidden">
           <button type="button" class="btn primary" id="openCatalogsButton">课程目录与选班</button>
-          <button type="button" class="btn primary-soft" id="academicProgressButton" aria-controls="academicProgressBox" title="先启动任务并登录本科选课系统，点击后打开学业详情并读取学分">学业完成查询</button>
+          <button type="button" class="btn primary-soft" id="academicProgressButton" aria-controls="academicProgressBox" title="登入本科选课系统后，点击打开学业详情并读取学分">学业完成查询</button>
           <button type="button" class="btn primary-soft" id="openPresetsButton">选课预设</button>
           <button type="button" class="btn primary-soft" id="openTimetableButton">我的课表</button>
           <button type="button" class="btn primary-soft" id="openAppointmentButton">预约</button>
@@ -154,9 +154,9 @@
           </div>
         </div>
         <div class="diagnostic-card" id="diagnosticPanel" data-level="info">
-          <div class="diag-meta"><span class="pill" id="diagnosticSource">本机程序</span><strong id="diagnosticTitle">等待启动</strong></div>
+          <div class="diag-meta"><span class="pill" id="diagnosticSource">本机程序</span><strong id="diagnosticTitle">等待登入</strong></div>
           <p class="diag-detail" id="diagnosticDetail">尚未执行网站检测。</p>
-          <p class="diag-action"><strong>建议：</strong><span id="diagnosticAction">添加已确认目标后启动演练。</span></p>
+          <p class="diag-action"><strong>建议：</strong><span id="diagnosticAction">点击右上角“登入”，在浏览器中进入本科选课系统。</span></p>
           <div class="health-row" aria-label="运行链路健康状态">
             <div class="health-cell" id="healthBrowser"><small>浏览器</small><b>未启动</b></div>
             <div class="health-cell" id="healthLogin"><small>登录</small><b>未知</b></div>

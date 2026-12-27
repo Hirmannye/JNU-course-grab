@@ -27,6 +27,54 @@ async function makeAgent(courses) {
   return { agent, store };
 }
 
+test('单独登入只读目录，已有非演练任务保持原状，启停模式后仍可预约指定子集', async () => {
+  const store = makeStore([
+    { id: 'w1', mode: 'watch', status: 'checking', submissionInFlight: true },
+    { id: 'r1', mode: 'rush', status: 'queued', nextCheckAt: 0 },
+  ]);
+  store.state.settings.dryRun = false;
+  const agent = new CourseAgent({ store, profileDir: '' });
+  const calls = [];
+  agent.clearBrowserSessionRestore = () => {};
+  agent.ensureBrowser = async () => {
+    agent.page = { evaluate: async () => ({ ok: true, context: { batches: ['A', 'B'] } }) };
+  };
+  agent.recoverLogin = async () => {
+    agent.updateRuntime({ login: 'ok', browser: 'open' });
+    return true;
+  };
+  agent.preheatRushAfterEntry = async () => calls.push('preheat');
+  agent.checkCourse = async course => calls.push(course.id);
+  try {
+    await agent.login();
+    const loop = agent.loopPromise;
+    await agent.login();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(agent.loopPromise, loop);
+    const { runtime } = agent.publicState();
+    assert.equal(runtime.loginOnly, true);
+    assert.equal(runtime.running, false);
+    assert.deepEqual(runtime.runningModes, []);
+    assert.deepEqual(calls, []);
+    assert.equal(store.saves, 0);
+    assert.equal(store.state.courses[0].submissionInFlight, true);
+    assert.deepEqual((await agent.readCatalogContext()).context.batches, ['A', 'B']);
+    await agent.start({ mode: 'rush' });
+    assert.deepEqual(agent.publicState().runtime.runningModes, ['rush']);
+    await agent.stop({ mode: 'rush' });
+    assert.equal(agent.publicState().runtime.loginOnly, true);
+    assert.equal((await agent.readCatalogContext()).ok, true);
+    await agent.start({ taskIds: ['r1'] });
+    assert.deepEqual(agent.runCourses().map(c => c.id), ['r1']);
+    assert.deepEqual(agent.publicState().runtime.runningModes, ['rush']);
+    assert.equal(agent.loopPromise, loop);
+  } finally {
+    await agent.stop();
+  }
+  assert.equal(agent.publicState().runtime.loginOnly, false);
+  assert.equal(agent.page, null);
+});
+
 test('watch and rush can start together on one loop and stop independently', async () => {
   const { agent, store } = await makeAgent([
     { id: 'w1', courseNumber: 'W100', mode: 'watch', status: 'queued', nextCheckAt: 0 },

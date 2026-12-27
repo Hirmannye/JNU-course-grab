@@ -367,7 +367,7 @@
         try {
           const es = eventSourceFactory('/api/events');
           this.eventSource = es;
-          const onState = ev => { try { this.renderState(JSON.parse(ev.data)); } catch (_) {} };
+          const onState = ev => { try { this._sseStateSeq = (this._sseStateSeq || 0) + 1; this.renderState(JSON.parse(ev.data)); } catch (_) {} };
           const onLog = ev => { try { this.pushLog(JSON.parse(ev.data)); } catch (_) {} };
           if (typeof es.addEventListener === 'function') {
             es.addEventListener('state', onState);
@@ -379,18 +379,30 @@
         this._clockTimer = setInterval(() => this.refreshCountdowns(), 1000);
       },
 
+      async applyActionState(next, sseSeqBefore) {
+        if ((this._sseStateSeq || 0) === (sseSeqBefore || 0)) {
+          this.renderState(next);
+          return;
+        }
+        // 请求在途期间 SSE 已推入更新的后端状态，避免用序列化较早的 HTTP 响应覆盖回旧登录/运行态
+        try { this.renderState(await api('/api/state')); }
+        catch (_) { this.renderState(next); }
+      },
+
       bindEvents() {
         $('startButton').addEventListener('click', async () => {
           try {
-            const next = await api('/api/start', 'POST', {});
-            this.renderState(next);
-            this.toast((next.settings || {}).dryRun !== false ? '已启动演练：只读核对，不发送选课提交' : '已启动非演练任务，请注意受控浏览器');
+            const sseSeqBefore = this._sseStateSeq || 0;
+            const next = await api('/api/login', 'POST', {});
+            await this.applyActionState(next, sseSeqBefore);
+            this.toast('请在浏览器中登入本科选课系统');
           } catch (e) { this.toast(e.message, true); }
         });
         $('stopButton').addEventListener('click', async () => {
           try {
+            const sseSeqBefore = this._sseStateSeq || 0;
             const next = await api('/api/stop', 'POST', {});
-            this.renderState(next);
+            await this.applyActionState(next, sseSeqBefore);
             this.toast('已停止；后续不再发起提交，迟到结果保留原档案待核验');
           } catch (e) { this.toast(e.message, true); }
         });
@@ -399,8 +411,9 @@
           if (!button) return;
           button.addEventListener('click', async () => {
             try {
+              const sseSeqBefore = this._sseStateSeq || 0;
               const next = await api(path, 'POST', { mode });
-              this.renderState(next);
+              await this.applyActionState(next, sseSeqBefore);
               this.toast(message);
             } catch (e) { this.toast(e.message, true); }
           });
@@ -649,11 +662,12 @@
         const runningModes = Array.isArray(runtime.runningModes) ? runtime.runningModes : (runtime.running ? ['watch', 'rush'] : []);
         const snipRunning = runtime.snipRunning ?? (runtime.watchRunning === true || runtime.modes?.watch?.running === true || runningModes.includes('watch'));
         const garbRunning = runtime.garbRunning ?? (runtime.rushRunning === true || runtime.modes?.rush?.running === true || runningModes.includes('rush'));
-        $('runtimeStatus').textContent = snipRunning && garbRunning ? '运行中（蹲课+抢课）' : (snipRunning ? '蹲课运行中' : (garbRunning ? '抢课运行中' : '已停止'));
+        const idleStatus = runtime.loginOnly ? (runtime.login === 'ok' ? '待命' : '等待登入') : '已停止';
+        $('runtimeStatus').textContent = snipRunning && garbRunning ? '运行中（蹲课+抢课）' : (snipRunning ? '蹲课运行中' : (garbRunning ? '抢课运行中' : idleStatus));
         $('loginStatus').textContent = ({ ok: '正常', manual: '需人工', recovering: '恢复中', denied: '未授权', unknown: '未知' })[runtime.login] || runtime.login || '未知';
         this._handleCatalogAutoRefresh(runtime);
-        $('startButton').disabled = !!runtime.running;
-        $('stopButton').disabled = !runtime.running;
+        $('startButton').disabled = !!(runtime.running || runtime.loginOnly);
+        $('stopButton').disabled = !runtime.running && !runtime.loginOnly && runtime.browser !== 'open';
         const setModeButtonDisabled = (id, disabled) => { const button = $(id); if (button) button.disabled = disabled; };
         setModeButtonDisabled('startWatchButton', snipRunning);
         setModeButtonDisabled('stopWatchButton', !snipRunning);
@@ -867,7 +881,7 @@
       },
 
       renderDiagnostic(runtime, courses) {
-        const d = runtime.diagnostic || { level: 'info', source: '本机程序', title: '等待启动', detail: '', action: '添加课程后可启动演练' };
+        const d = runtime.diagnostic || { level: 'info', source: '本机程序', title: '等待登入', detail: '', action: '点击右上角“登入”，在浏览器中进入本科选课系统。' };
         $('diagnosticPanel').setAttribute('data-level', d.level || 'info');
         $('diagnosticSource').textContent = d.source || '运行诊断';
         $('diagnosticTitle').textContent = d.title || runtime.message || '状态未知';
@@ -886,7 +900,8 @@
           cell.className = 'health-cell' + (level ? ' ' + level : '');
           cell.querySelector('b').textContent = text;
         };
-        setCell('healthBrowser', runtime.browser === 'open' ? 'ok' : (runtime.running ? 'warn' : ''), runtime.browser === 'open' ? '已连接' : (runtime.running ? '启动中' : '关闭'));
+        const opening = runtime.running || runtime.loginOnly;
+        setCell('healthBrowser', runtime.browser === 'open' ? 'ok' : (opening ? 'warn' : ''), runtime.browser === 'open' ? '已连接' : (opening ? '启动中' : '关闭'));
         setCell('healthLogin', runtime.login === 'ok' ? 'ok' : (runtime.login === 'denied' ? 'error' : (['manual', 'recovering'].includes(runtime.login) ? 'warn' : '')), ({ ok: '有效', manual: '需人工', recovering: '恢复中', denied: '未授权' })[runtime.login] || '未知');
         setCell('healthPage', ['all-courses', 'selection'].includes(runtime.page) ? 'ok' : (runtime.login === 'ok' ? 'warn' : ''), ['all-courses', 'selection'].includes(runtime.page) ? '已就绪' : '未进入');
         const firstDiag = courses.find(c => c.lastResult && c.lastResult.diagnostic);

@@ -244,9 +244,9 @@ const DIAGNOSTIC_CATALOG = {
   browser_missing: ['error', '浏览器', '未找到可用浏览器', '请安装 Edge、Chrome 或 Playwright Chromium 后重试。'],
   clock_skew: ['warn', '预约时间', '本机与学校时间偏差较大', '请核对电脑时间并检查预约时间。'],
   batch_changed: ['warn', '选课批次', '批次信息需要确认', '请重新读取目录，核对批次、校区与选课时间后重新创建任务。'],
-  idle: ['info', '本机程序', '等待启动', '添加课程后点击“启动任务”。'],
+  idle: ['info', '本机程序', '等待登入', '点击右上角“登入”，在浏览器中进入本科选课系统。'],
   starting: ['info', '本机程序', '正在启动', '正在打开可见的受控浏览器。'],
-  ready: ['ok', '运行正常', '选课系统已就绪', '程序会按任务时间自动检查。'],
+  ready: ['ok', '运行正常', '选课系统已就绪', '可读取课程目录，或在活动任务栏启动抢课、蹲课。'],
   rush_preheated: ['ok', '抢课预热', '教学班已预热', '到达设定时间后将跳过搜索，直接调用学校页面的选课逻辑。'],
   auth_recovering: ['warn', '登录状态', '正在恢复登录', '程序正在自动点击登录入口或“开始选课”。'],
   auth_manual: ['warn', '人工认证', '需要你完成认证', '请在受控浏览器中完成账号、验证码或短信验证，完成后程序自动继续。'],
@@ -361,6 +361,8 @@ class CourseAgent {
     this.context = null;
     this.page = null;
     this.running = false;
+    this.keepBrowserOpen = false;
+    this.resumeLoop = null;
     this.loopPromise = null;
     this.lastActionAt = 0;
     this.lastRushReadinessRefreshAt = 0;
@@ -415,7 +417,7 @@ class CourseAgent {
     const modes = this.runningModesPatch(activeModes.length || !running ? activeModes : ['watch', 'rush']);
     return {
       ...snapshot,
-      runtime: { ...this.runtime, running, ...modes },
+      runtime: { ...this.runtime, running, loginOnly: this.keepBrowserOpen && !running, ...modes },
       runningModes: modes.runningModes,
       watchRunning: modes.watchRunning,
       rushRunning: modes.rushRunning,
@@ -575,6 +577,27 @@ class CourseAgent {
     });
   }
 
+  get browserActive() {
+    return this.keepBrowserOpen || this.running;
+  }
+
+  get schedulerBusy() {
+    return this.running || Boolean(this.loopPromise && !this.keepBrowserOpen);
+  }
+
+  async login() {
+    if (this.browserActive) return;
+    this.requireIdleLoop();
+    const retry = this.runtime.login === 'denied';
+    this.keepBrowserOpen = true;
+    this.updateRuntime({ login: 'unknown', message: '正在打开登录页面', diagnostic: makeDiagnostic('starting') });
+    this.startLoop(retry);
+  }
+
+  requireIdleLoop() {
+    if (this.schedulerBusy) throw Object.assign(new Error('上次任务正在停止，请稍后重试'), { statusCode: 409 });
+  }
+
   async start({ taskIds, mode } = {}) {
     const startMode = this._normalizeRunMode(mode);
     if (this.running) {
@@ -594,6 +617,7 @@ class CourseAgent {
       }
       return;
     }
+    this.requireIdleLoop();
     if (taskIds !== undefined) {
       const currentIds = new Set((this.store.state.courses || []).map(course => course.id));
       if (!Array.isArray(taskIds) || !taskIds.length || taskIds.some(id => typeof id !== 'string') || new Set(taskIds).size !== taskIds.length || taskIds.some(id => !currentIds.has(id))) {
@@ -604,18 +628,42 @@ class CourseAgent {
       this.runTaskIds = null;
     }
     this.runningModes = new Set(startMode ? [startMode] : ['watch', 'rush']);
+    if (this.runTaskIds && !startMode) {
+      this.runningModes = new Set(this.runCourses().map(course => this.modeOf(course)));
+    }
     for (const item of this.runningModes) this.modeGenerations.set(item, this.modeGeneration(item) + 1);
     this.recoverInterruptedChecks(this.runTaskIds, startMode ? new Set([startMode]) : null);
-    this.runSeq += 1;
     this.running = true;
+    if (this.keepBrowserOpen) {
+      this.updateRuntime({ running: true, ...this.runningModesPatch(), message: '已启动所选任务' });
+      this.resumeLoop?.();
+      return;
+    }
     const dryRun = this.isDryRun();
     this.updateRuntime({ running: true, ...this.runningModesPatch(), message: dryRun ? '正在启动浏览器（默认演练模式，0 提交）' : '正在启动浏览器（非演练模式）', diagnostic: makeDiagnostic('starting') });
-    this.loopPromise = this.runLoop().catch(error => {
+    this.startLoop();
+  }
+
+  startLoop(reopen = false) {
+    this.runSeq += 1;
+    this.loopPromise = this.runLoop(reopen).catch(error => {
+      if (!this.browserActive) return;
       this.log('error', `主循环异常退出: ${error.message}`);
       this.running = false;
+      this.keepBrowserOpen = false;
       this.runningModes.clear();
       this.updateRuntime({ running: false, ...this.runningModesPatch(), message: '异常停止', diagnostic: classifyError(error) });
     }).finally(() => { this.loopPromise = null; this.runTaskIds = null; });
+  }
+
+  finishTasks() {
+    this.running = false;
+    this.runningModes.clear();
+    this.runTaskIds = null;
+    this.rushWarmups.clear();
+    this.entryWarmupAttempts.clear();
+    const message = this.keepBrowserOpen ? '任务已停止，保持登录' : '已停止';
+    this.updateRuntime({ running: false, ...this.runningModesPatch(), currentCourseId: null, message });
   }
 
   async stop({ mode } = {}) {
@@ -637,12 +685,18 @@ class CourseAgent {
         this.updateRuntime({ running: true, ...this.runningModesPatch(), currentCourseId: null, message: `已停止${label}模式；${remaining}模式继续运行` });
         return;
       }
+      if (this.keepBrowserOpen) {
+        this.finishTasks();
+        return;
+      }
     }
     if (!stopMode) {
       for (const item of ['watch', 'rush']) this.modeGenerations.set(item, this.modeGeneration(item) + 1);
     }
     this.runningModes.clear();
     this.running = false;
+    this.keepBrowserOpen = false;
+    this.resumeLoop?.();
     this.runSeq += 1; // 使停止前发出的在途请求回包失效，不触发重排或误写新工作区
     this.rushWarmups.clear();
     this.entryWarmupAttempts.clear();
@@ -894,9 +948,9 @@ class CourseAgent {
   }
 
   async catalogFrame() {
-    if (!this.running) return { stage: 'task', error: '任务已停止，请先启动任务' };
+    if (!this.browserActive) return { stage: 'task', error: '任务已停止，请点击右上角“登入”打开选课系统' };
     const page = this.page;
-    if (!page || page.isClosed?.()) return { stage: 'page', error: '受控浏览器未启动或页面已关闭，请重新启动任务' };
+    if (!page || page.isClosed?.()) return { stage: 'page', error: '受控浏览器未启动或页面已关闭，请重新登入' };
     if (!page.frames) return { frame: page };
     let fallback;
     for (const frame of page.frames()) {
@@ -930,9 +984,9 @@ class CourseAgent {
     const context = this.context;
     const run = this.runSeq;
     const state = this.store.state;
-    const current = () => this.running && this.runSeq === run && this.context === context && this.store.state === state;
+    const current = () => this.browserActive && this.runSeq === run && this.context === context && this.store.state === state;
     const { frame, error } = await this.catalogFrame();
-    if (!frame || !context) return { ok: false, error: error || '请先启动并登录选课系统' };
+    if (!frame || !context) return { ok: false, error: error || '请先登入选课系统' };
     const expected = String(this.activeProfileInfo()?.accountId || '').trim();
     if (!expected || await this.getSessionStudentCode(frame) !== expected || !current()) {
       return { ok: false, error: '请先使用当前档案对应的账号登录选课系统' };
@@ -947,9 +1001,9 @@ class CourseAgent {
   async syncSelectedCourses(batchCode) {
     const state = this.store.state;
     const run = this.runSeq;
-    const isCurrent = () => this.running && run === this.runSeq && this.store.state === state;
+    const isCurrent = () => this.browserActive && run === this.runSeq && this.store.state === state;
     if (!isCurrent() || !await this.sessionIdentityMatchesProfile() || !isCurrent()) {
-      return { ok: false, error: '请启动引擎并登录当前档案对应的账号' };
+      return { ok: false, error: '请点击“登入”并使用当前档案对应的账号' };
     }
     const result = await this.queryCourseResults({ batchCode });
     if (!result?.ok || !result.complete || !Array.isArray(result.rows)) return { ok: false, error: '已选结果读取不完整，请稍后重试' };
@@ -989,7 +1043,7 @@ class CourseAgent {
     const run = this.runSeq;
     const { frame, ...failure } = await this.catalogFrame();
     if (!frame) return { ok: false, ...failure };
-    const stale = () => !this.running || run !== this.runSeq || frame.isDetached?.();
+    const stale = () => !this.browserActive || run !== this.runSeq || frame.isDetached?.();
     const changed = { ok: false, stage: 'frame', error: '任务或选课页面已变化，请刷新批次' };
     if (stale()) return changed;
     const round = await frame.evaluate(selectCatalogRound, { batchCode, batchName }).catch(() => null);
@@ -1186,6 +1240,7 @@ class CourseAgent {
 
   haltForAccessDenied(detail) {
     this.running = false;
+    this.keepBrowserOpen = false;
     this.runningModes.clear();
     this.markSelectionUnavailable('学校拒绝当前账号访问');
     const diagnostic = makeDiagnostic('access_denied', detail);
@@ -1262,7 +1317,7 @@ class CourseAgent {
     const activeProfileDir = this.activeProfileDir();
     fs.mkdirSync(activeProfileDir, { recursive: true });
     this.clearBrowserSessionRestore();
-    this.context = await chromium.launchPersistentContext(activeProfileDir, {
+    const launchedContext = await chromium.launchPersistentContext(activeProfileDir, {
       executablePath,
       headless: false,
       chromiumSandbox: true,
@@ -1272,19 +1327,24 @@ class CourseAgent {
         '--proxy-bypass-list=<-loopback>;*.jnu.edu.cn;jnu.edu.cn',
       ],
     });
-    const launchedContext = this.context;
+    if (!this.browserActive) {
+      await launchedContext.close();
+      return;
+    }
+    this.context = launchedContext;
     launchedContext.once('close', () => {
-      if (this.context === launchedContext) {
-        this.context = null;
-        this.page = null;
-        this.rushWarmups.clear();
-        this.entryWarmupAttempts.clear();
-        this.selectionReady = false;
-      }
+      if (this.context !== launchedContext) return;
+      this.context = null;
+      this.page = null;
+      this.rushWarmups.clear();
+      this.entryWarmupAttempts.clear();
+      this.selectionReady = false;
       this.clearBrowserSessionRestore(activeProfileDir);
       setTimeout(() => this.clearBrowserSessionRestore(activeProfileDir), 750);
-      if (!this.running) return;
+      if (!this.browserActive) return;
       this.running = false;
+      this.keepBrowserOpen = false;
+      this.resumeLoop?.();
       this.runningModes.clear();
       this.log('info', '检测到受控浏览器已关闭，任务自动停止');
       this.updateRuntime({
@@ -1305,7 +1365,7 @@ class CourseAgent {
     this.context.on('page', candidate => {
       candidate.setDefaultTimeout(DEFAULT_TIMEOUT);
       candidate.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => null).then(async () => {
-        if (!this.running || !this.context || candidate.isClosed() || academicPages.has(candidate)) return;
+        if (!this.browserActive || this.context !== launchedContext || candidate.isClosed() || academicPages.has(candidate)) return;
         if (academicPages.has(await candidate.opener())) {
           academicPages.add(candidate);
           return;
@@ -1320,7 +1380,7 @@ class CourseAgent {
         // 统一认证也可能在新标签打开。只有适配器确认是已支持的选课页面后才替换主页面，
         // 避免按“最新标签”误关真正的身份验证页面。
         const selectionPage = await this.portalAdapter().detectSelectionPage(candidate);
-        if (!this.running || !this.context || candidate.isClosed() || academicPages.has(candidate)) return;
+        if (!this.browserActive || this.context !== launchedContext || candidate.isClosed() || academicPages.has(candidate)) return;
         if (selectionPage) {
           await this.keepOnlyPage(candidate, '网站打开选课页面');
           return;
@@ -1421,7 +1481,7 @@ class CourseAgent {
 
     const deadline = Date.now() + 30 * 60_000;
     let announcedManual = false;
-    while (this.running && Date.now() < deadline) {
+    while (this.browserActive && Date.now() < deadline) {
       const denied = await this.accessDeniedText();
       if (denied) {
         this.haltForAccessDenied(denied);
@@ -1438,7 +1498,7 @@ class CourseAgent {
         this.updateRuntime({ login: 'manual', message: '请在浏览器中完成人工登录', diagnostic: makeDiagnostic('auth_manual') });
         this.log('warn', '需要人工登录、验证码或统一认证；完成后将自动继续');
         this.beep(8);
-        this.notify('需要人工认证', '请在受控浏览器窗口完成登录、验证码或短信验证；完成后任务会自动继续。');
+        this.notify('需要人工认证', '请在受控浏览器窗口完成登录、验证码或短信验证。');
       }
       await sleep(2_000);
     }
@@ -2804,33 +2864,55 @@ class CourseAgent {
     this.notify('任务已停止：达到学分上限', detail);
   }
 
-  async runLoop() {
+  async runLoop(reopen = false) {
+    if (reopen && this.page && !this.page.isClosed()) {
+      await this.page.goto(this.portalConfig().startUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      if (!this.browserActive) return;
+    }
     await this.ensureBrowser();
-    while (this.running) {
+    while (this.browserActive) {
       try {
+        if (!this.running && this.runtime.login === 'ok') {
+          // 仅登入时等待显式启动、预约到点或关闭浏览器，不轮询课程。
+          await new Promise(resolve => { this.resumeLoop = resolve; });
+          this.resumeLoop = null;
+          continue;
+        }
         await this.ensureBrowser();
+        if (!this.browserActive) break;
         if (!await this.recoverLogin()) {
+          if (!this.browserActive) break;
           await sleep(5_000);
           continue;
         }
+        if (!this.running) continue;
         const notStoppedTask = course => !TERMINAL_TASK_STATUSES.has(course.status);
         let active = this.runCourses().filter(notStoppedTask);
         if (!active.length) {
-          if (this.runTaskIds) { this.running = false; this.runningModes.clear(); break; }
+          if (this.runTaskIds) {
+            this.finishTasks();
+            continue;
+          }
           this.updateRuntime({ currentCourseId: null, message: '等待添加课程（或所有目标已暂停/到达终态）' });
           await sleep(1_000);
           continue;
         }
         await this.preheatRushAfterEntry(active.filter(course => !course.pendingVerification && !this.isDryRun(course)));
+        if (!this.running) continue;
         active = this.runCourses().filter(notStoppedTask);
         if (!active.length) {
-          if (this.runTaskIds) { this.running = false; this.runningModes.clear(); break; }
+          if (this.runTaskIds) {
+            this.finishTasks();
+            continue;
+          }
           this.updateRuntime({ currentCourseId: null, message: '等待添加课程' });
           await sleep(250);
           continue;
         }
         await this.maintainRushReadiness(active);
+        if (!this.running) continue;
         await this.preheatRushCourses(active.filter(course => !course.pendingVerification));
+        if (!this.running) continue;
         active = this.runCourses().filter(notStoppedTask);
         for (const course of active) {
           if (course.pendingVerification || course.status === 'pending-verification') continue; // 待核验只查结果，由 nextCheckAt 控制频率
@@ -2849,7 +2931,7 @@ class CourseAgent {
         }
         for (const course of due) {
           if (!this.running || !this.store.state.courses.some(item => item.id === course.id)) break;
-          if (!this.modeRunning(this.modeOf(course))) continue;
+          if (!this.modeRunning(this.modeOf(course)) || (this.runTaskIds && !this.runTaskIds.has(course.id))) continue;
           try {
             await this.checkCourse(course);
           } catch (error) {
@@ -2872,13 +2954,13 @@ class CourseAgent {
           this.emit('state', this.publicState());
         }
       } catch (error) {
-        if (!this.running) break;
+        if (!this.browserActive) break;
         this.updateRuntime({ diagnostic: classifyError(error) });
         this.log('error', `循环恢复中: ${error.message}`);
         await sleep(10_000);
       }
     }
-    if (!this.running) {
+    if (this.runtime.running) {
       this.runningModes.clear();
       this.updateRuntime({ running: false, ...this.runningModesPatch(), currentCourseId: null, message: '已停止' });
     }

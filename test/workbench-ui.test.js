@@ -285,32 +285,17 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
   // server.js 为模块单例，因此这里直接清理现有工作区 courses/completed
   const service = await startServer(0);
   const base = `http://127.0.0.1:${service.port}`;
-  const origStart2 = service.agent.start.bind(service.agent);
-  const origStop2 = service.agent.stop.bind(service.agent);
   service.agent.store.state.courses = [];
   service.agent.store.state.completed = [];
   service.agent.store.save();
-  service.agent.start = async ({ mode } = {}) => {
-    if (mode) service.agent.runningModes.add(mode);
-    else { service.agent.runningModes.add('watch'); service.agent.runningModes.add('rush'); }
-    service.agent.running = true;
-    service.agent.runtime.running = true;
-    service.agent.updateRuntime({ running: true, ...service.agent.runningModesPatch() });
-  };
-  service.agent.stop = async ({ mode } = {}) => {
-    if (mode) {
-      service.agent.runningModes.delete(mode);
-      if (service.agent.runningModes.size) {
-        service.agent.updateRuntime({ running: true, ...service.agent.runningModesPatch() });
-        return;
-      }
-    } else {
-      service.agent.runningModes.clear();
-    }
-    service.agent.running = false;
-    service.agent.runtime.running = false;
-    service.agent.updateRuntime({ running: false, ...service.agent.runningModesPatch() });
-  };
+  t.mock.method(service.agent, 'ensureBrowser', async () => {
+    service.agent.page = { evaluate: async () => ({ ok: true, context: { batches: [{ code: 'B1' }] } }) };
+  });
+  t.mock.method(service.agent, 'recoverLogin', async () => {
+    service.agent.updateRuntime({ login: 'ok', browser: 'open' });
+    return true;
+  });
+  t.mock.method(service.agent, 'checkCourse', async course => { course.nextCheckAt = Date.now() + 5000; });
 
   const browser = await launchBrowser(t);
   if (!browser) { await service.shutdown(); return; }
@@ -427,13 +412,19 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.equal(await page.locator('[data-cat-row]').count(), 5);
     await page.click('#modalCloseButton');
 
-    // 4) 默认演练下点击启动（agent.start 被桩）只更新运行状态，0 提交
+    // 登入使用真实本地 HTTP 和调度循环，仅学校交互使用桩。
+    assert.equal(await page.textContent('#startButton'), '登入');
     await page.click('#startButton');
-    await page.waitForFunction(() => window.jnuWorkbench.state.runtime.running === true);
-    assert.equal(await page.locator('#stopButton').isDisabled(), false);
-    await page.click('#stopButton');
-    await page.waitForFunction(() => window.jnuWorkbench.state.runtime.running === false);
-    assert.equal(service.agent.submitCount || 0, 0);
+    await page.waitForFunction(() => window.jnuWorkbench.state.runtime.login === 'ok');
+    assert.equal(await page.textContent('#runtimeStatus'), '待命');
+    assert.deepEqual(service.agent.publicState().runtime.runningModes, []);
+    assert.equal(service.agent.checkCourse.mock.callCount(), 0);
+    assert.equal(await page.isDisabled('#startButton'), true);
+    assert.equal(await page.isDisabled('#stopButton'), false);
+    assert.equal(await page.isDisabled('#startRushButton'), false);
+    assert.equal(await page.isDisabled('#startWatchButton'), false);
+    const batches = await api(base, '/api/catalogs/context', 'POST', { profileId: st.activeProfileId });
+    assert.equal(batches.context.batches.length, 1);
 
     // 分模式独立运行/停止按钮与任务行快速切换
     const controls = await page.locator('.mode-run-bar button').evaluateAll(buttons =>
@@ -456,6 +447,10 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.equal(await page.locator('#stopRushButton').isDisabled(), false);
     await page.click('#stopRushButton');
     await page.waitForFunction(() => !window.jnuWorkbench.state.runtime.running);
+    assert.equal(await page.textContent('#runtimeStatus'), '待命');
+    await page.click('#stopButton');
+    await page.waitForFunction(() => !window.jnuWorkbench.state.runtime.loginOnly);
+    assert.equal(await page.isDisabled('#startButton'), false);
 
     const beforeSwitch = await page.evaluate(() => {
       const c = window.jnuWorkbench.state.courses[0];
@@ -555,8 +550,6 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await context.close();
   } finally {
     await browser.close().catch(() => {});
-    service.agent.start = origStart2;
-    service.agent.stop = origStop2;
     await service.shutdown();
   }
 });

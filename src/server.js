@@ -919,7 +919,7 @@ function armAppointment(appointment) {
     const validScope = Array.isArray(appointment.taskIds) && appointment.taskIds.length > 0 && appointment.taskIds.every(id => currentIds.includes(id));
     const changed = !validScope || appointment.snapshot !== appointmentSnapshot(appointment.taskIds);
     try {
-      if (changed || agent.running || agent.loopPromise) {
+      if (changed || agent.schedulerBusy) {
         saveAppointment({ ...appointment, status: 'expired-pending-confirm', note: '预约到点时任务范围、演练/门户设置已变化或引擎正忙，未自动运行（不自动补跑），请本人确认后重约' });
         return;
       }
@@ -962,7 +962,7 @@ async function createAppointment(req, res, isReconfirm = false) {
     }
   }
   requireValue(store.state.courses.length > 0, '请先添加任务');
-  requireValue(!agent.running && !agent.loopPromise, '请先停止运行中的任务', 409);
+  requireValue(!agent.schedulerBusy, '请先停止运行中的任务', 409);
   const { dryRun, portal } = store.state.settings;
   let taskIds = store.state.courses.map(task => task.id);
   const requestedTaskIds = isReconfirm ? previous.taskIds : req.body.taskIds;
@@ -1025,6 +1025,14 @@ async function postModeOnly(operation, request, response, next) {
     next(error);
   }
 }
+app.post('/api/login', async (_request, response, next) => {
+  try {
+    await agent.login();
+    sendState(response);
+  } catch (error) {
+    next(error);
+  }
+});
 app.post('/api/start', postStart);
 app.post('/api/start-mode', (request, response, next) => postModeOnly(agent.start.bind(agent), request, response, next));
 app.post('/api/stop', postStop);
@@ -1047,7 +1055,7 @@ function startServer(port = PORT) {
       const actualPort = server.address().port;
       restoreAppointment();
       console.log(`暨大选课工作台: http://127.0.0.1:${actualPort}`);
-      console.log('仅监听本机。添加课程后点击“开始蹲课”“开始抢课”或“启动全部”。');
+      console.log('仅监听本机。点击“登入”进入选课系统，在活动任务栏开始抢课或蹲课。');
       resolve({ server, port: actualPort, agent, store, shutdown });
     });
   });
