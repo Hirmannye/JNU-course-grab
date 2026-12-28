@@ -50,6 +50,42 @@ function sampleCourses() {
   ];
 }
 
+test('课表学期预算按首选去重，排除已选与备选，保留缺失和冲突学分', () => {
+  const rows = [
+    { courseNumber: '01', credits: 2, selected: true },
+    { courseNumber: '01', credits: 2 },
+    { courseNumber: '02', credits: null },
+    { courseNumber: '02', credits: 0.1 },
+    { courseNumber: '03', credits: 5, fallbackOnly: true },
+  ];
+  const stats = () => Timetable.analyze(rows, 3).stats;
+  assert.equal(stats().newCredits, 0.1);
+  assert.equal(stats().unknownNewCount, 0);
+  assert.equal(stats().dedupCredits, 2.1);
+  rows.push({ courseNumber: '02', credits: 3 });
+  assert.equal(stats().unknownNewCount, 1);
+  assert.equal(stats().newCredits, 0);
+});
+
+test('只看首选：纯备选不参与渲染与冲突统计，独立与已选课程保留，学分合计不变', () => {
+  const rows = [
+    { courseNumber: 'A1', teachingClassId: 'A1-1', courseName: '首选课', credits: 3, teachingPlace: '1-16周 星期一 第1-2节 A101', meetings: [{ day: 1, weeks: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16], periods: [1, 2], room: 'A101' }] },
+    { courseNumber: 'A1', teachingClassId: 'A1-2', courseName: '首选课备选', credits: 3, fallbackOnly: true, teachingPlace: '1-16周 星期一 第1-2节 A102', meetings: [{ day: 1, weeks: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16], periods: [1, 2], room: 'A102' }] },
+    { courseNumber: 'B2', teachingClassId: 'B2-1', courseName: '独立课', credits: 2, teachingPlace: '1-16周 星期二 第3-4节 B201', meetings: [{ day: 2, weeks: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16], periods: [3, 4], room: 'B201' }] },
+    { courseNumber: 'C3', teachingClassId: 'C3-1', courseName: '已选上的备选', credits: 1, fallbackOnly: true, selected: true, teachingPlace: '1-16周 星期三 第5节 C301', meetings: [{ day: 3, weeks: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16], periods: [5], room: 'C301' }] },
+  ];
+  const kept = Timetable.primaryOnly(rows);
+  assert.deepEqual(kept.map(row => row.teachingClassId), ['A1-1', 'B2-1'], '课号命中已选仍排除纯备选');
+  const all = Timetable.analyze(rows, 0);
+  const only = Timetable.analyze(kept, 0);
+  assert.ok(all.conflictPairs.length >= 1, '全部视图里首选与同段备选会报冲突');
+  assert.equal(only.conflictPairs.length, 0, '只看首选时不再报备选冲突');
+  assert.equal(only.courses.length, 2);
+  assert.equal(only.stats.dedupCredits, 5, '学分只算首选：3 + 2');
+  assert.equal(only.stats.dedupCredits, all.stats.dedupCredits, '切换视图不改变首选学分合计');
+  assert.equal(Timetable.primaryOnly([]).length, 0);
+  assert.equal(Timetable.primaryOnly([null, 1, {}]).length, 1, '非对象与空输入被忽略');
+});
 test('timetable 纯模型：按周筛选、连续合并与离散分开、节次按需延至16、冲突周次交集判定', () => {
   const courses = sampleCourses();
 
@@ -268,6 +304,86 @@ test('timetable 浏览器集成：严格 CSP 外部 JS/CSS 渲染、零内联样
     assert.ok(Math.abs(interact.canvasHeight - 14 * interact.rowHeight) < 1, '14 节画布与标尺等高');
     assert.match(interact.unknownText, /时间待核对课/);
 
+    // 课块学分：每个彩块直接显示学分（含未知），单节/最窄车道/冲突块内完整可见，aria-label 同步
+    const creditCheck = await page.evaluate(courses => {
+      const host = document.getElementById('host');
+      window.Timetable.render(host, courses, 3);
+      const blocks = Array.from(host.querySelectorAll('.tt-block'));
+      const creditOf = b => b.querySelector('.tt-b-credit');
+      const inside = (child, parent) => {
+        const c = child.getBoundingClientRect();
+        const p = parent.getBoundingClientRect();
+        return c.width > 0 && c.height > 0 && c.left >= p.left - 1 && c.right <= p.right + 1 && c.top >= p.top - 1 && c.bottom <= p.bottom + 1;
+      };
+      const unknownBlock = blocks.find(b => creditOf(b) && creditOf(b).getAttribute('data-credits') === 'unknown');
+      const singles = blocks.filter(b => b.classList.contains('tt-h-1'));
+      const narrowest = blocks.slice().sort((a, b) => a.getBoundingClientRect().width - b.getBoundingClientRect().width)[0];
+      const conflict = blocks.find(b => b.classList.contains('is-conflict'));
+      const names = blocks.map(b => b.querySelector('.tt-b-name').textContent);
+      return {
+        blockCount: blocks.length,
+        missing: blocks.filter(b => !creditOf(b)).length,
+        duplicate: blocks.filter(b => b.querySelectorAll('.tt-b-credit').length > 1).length,
+        ariaSynced: blocks.filter(b => !b.getAttribute('aria-label').includes(creditOf(b).textContent)).length,
+        knownSample: creditOf(blocks[0]).textContent,
+        unknownText: unknownBlock ? creditOf(unknownBlock).textContent : '',
+        unknownAria: unknownBlock ? unknownBlock.getAttribute('aria-label') : '',
+        singleCount: singles.length,
+        singleInside: singles.every(b => inside(creditOf(b), b)),
+        narrowestWidth: Math.round(narrowest.getBoundingClientRect().width),
+        narrowestInside: inside(creditOf(narrowest), narrowest),
+        narrowestFontSize: parseFloat(getComputedStyle(creditOf(narrowest)).fontSize),
+        conflictInside: conflict ? inside(creditOf(conflict), conflict) : false,
+        conflictAria: conflict ? conflict.getAttribute('aria-label') : '',
+        conflictCredit: conflict ? creditOf(conflict).textContent : '',
+        nameKept: names.includes('数据结构(虚构)'),
+        overflowBlocks: blocks.filter(b => b.scrollWidth > b.clientWidth + 1).length,
+      };
+    }, fixture);
+    assert.ok(creditCheck.blockCount >= 5);
+    assert.equal(creditCheck.missing, 0, '每个彩色课块都有 .tt-b-credit');
+    assert.equal(creditCheck.duplicate, 0, '每个课块只有一个学分元素');
+    assert.equal(creditCheck.ariaSynced, 0, 'aria-label 含与可见文本一致的学分');
+    assert.equal(creditCheck.knownSample, '2.5 学分', '已知学分按 n 学分显示');
+    assert.equal(creditCheck.unknownText, '学分未知', '未知学分不猜 0');
+    assert.match(creditCheck.unknownAria, /学分未知/, '未知学分的 aria-label 同步');
+    assert.ok(creditCheck.singleCount >= 1, '存在单节块的用例');
+    assert.equal(creditCheck.singleInside, true, '单节课块的学分完整落在块内');
+    assert.equal(creditCheck.narrowestInside, true, '最窄车道的学分未被横向裁切');
+    assert.ok(creditCheck.narrowestFontSize >= 9, '窄道学分不低于 9px 仍可读');
+    assert.equal(creditCheck.conflictInside, true, '冲突课块的学分仍完整可见');
+    assert.match(creditCheck.conflictAria, /学分/);
+    assert.match(creditCheck.conflictAria, /存在时间冲突/);
+    assert.match(creditCheck.conflictCredit, /学分/);
+    assert.equal(creditCheck.nameKept, true, '原 tt-b-name 内容保持');
+    assert.equal(creditCheck.overflowBlocks, 0, '学分元素未把课块撑出横向溢出');
+
+    // 窄屏（720px 宿主）：学分仍完整落在块内，不依赖悬浮或点开
+    await page.setViewportSize({ width: 780, height: 900 });
+    const narrowCheck = await page.evaluate(courses => {
+      const host = document.getElementById('host');
+      host.style.width = '720px';
+      window.Timetable.render(host, courses, 3);
+      const blocks = Array.from(host.querySelectorAll('.tt-block'));
+      const inside = (child, parent) => {
+        const c = child.getBoundingClientRect();
+        const p = parent.getBoundingClientRect();
+        return c.width > 0 && c.height > 0 && c.left >= p.left - 1 && c.right <= p.right + 1 && c.top >= p.top - 1 && c.bottom <= p.bottom + 1;
+      };
+      return {
+        total: blocks.length,
+        missing: blocks.filter(b => !b.querySelector('.tt-b-credit')).length,
+        clipped: blocks.filter(b => !inside(b.querySelector('.tt-b-credit'), b)).length,
+        minFont: Math.min(...blocks.map(b => parseFloat(getComputedStyle(b.querySelector('.tt-b-credit')).fontSize))),
+        overflow: blocks.filter(b => b.scrollWidth > b.clientWidth + 1).length,
+      };
+    }, fixture);
+    assert.equal(narrowCheck.missing, 0, '窄屏下每个课块仍有学分');
+    assert.equal(narrowCheck.clipped, 0, '窄屏下学分完整落在块内');
+    assert.ok(narrowCheck.minFont >= 9, '窄屏学分字号不低于 9px');
+    assert.equal(narrowCheck.overflow, 0, '窄屏下学分不撑破课块');
+    await page.setViewportSize({ width: 1200, height: 900 });
+    await page.evaluate(() => { document.getElementById('host').style.width = '930px'; });
     // @media print 紧凑横版：step 变为 44px，详情隐藏，几何仍对齐
     await page.emulateMedia({ media: 'print' });
     const printInfo = await page.evaluate(() => {

@@ -7,9 +7,13 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
   const term = document.getElementById('timetableTerm');
   const week = document.getElementById('timetableWeek');
   const preset = document.getElementById('timetablePreset');
-  const filters = Array.from(dialog.querySelectorAll('.schedule-filters input'));
+  const filters = Array.from(dialog.querySelectorAll('.schedule-filters input[value]'));
   const exportButton = document.getElementById('exportTimetableButton');
   const printButton = document.getElementById('printTimetableButton');
+  const readButton = document.getElementById('readTimetableCredits');
+  const primaryOnlyToggle = document.getElementById('timetablePrimaryOnly');
+  let schoolCredits = null;
+  let savedCredits = '';
   let generation = 0;
   let draft = null;
   let courses = [];
@@ -29,6 +33,7 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
     status.textContent = '';
     document.getElementById('timetablePrintTitle').textContent = '';
     draft = null;
+    schoolCredits = null;
     visible = [];
     courses = [];
     lastRows = '';
@@ -62,16 +67,51 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
       input.checked = source ? input.value === source : input.value !== 'preset' || (!hasRows && !preset.disabled);
     }
     week.value = '0';
+    primaryOnlyToggle.checked = true;
     term.replaceChildren();
     dialog.showModal();
     dialog.querySelector('.schedule-scroll').scrollTop = 0;
     refresh();
   }
 
+  function budget() {
+    const saved = workbench.state?.settings;
+    const local = window.CourseRules.sameTerm(saved?.creditTerm, term.value) ? saved : null;
+    const school = window.CourseRules.sameTerm(schoolCredits?.creditTerm, term.value) ? schoolCredits : null;
+    return {
+      hasFallbacks: courses.some(course => course.term === term.value && course.fallbackOnly),
+      termCreditLimit: school?.termCreditLimit ?? local?.termCreditLimit,
+      termCredits: school?.termCredits ?? local?.termCredits,
+    };
+  }
+
+  readButton.addEventListener('click', async () => {
+    const request = generation;
+    const selectedTerm = term.value;
+    readButton.disabled = true;
+    status.textContent = '正在读取学分…';
+    try {
+      const result = await workbench.readTermCredits(workbench.state.activeProfileId);
+      if (request !== generation || selectedTerm !== term.value) return;
+      if (!window.CourseRules.sameTerm(result.creditTerm, selectedTerm)) {
+        status.textContent = '官网学期为 ' + result.creditTerm + '，请核对课表学期';
+        return;
+      }
+      schoolCredits = result;
+      status.textContent = result.note || '已读取，仅用于本次预览';
+      draw();
+    } catch (error) {
+      if (request === generation) status.textContent = error.message;
+    } finally {
+      readButton.disabled = false;
+    }
+  });
+
   function draw() {
-    visible = courses.filter(course => course.term === term.value);
+    const scope = primaryOnlyToggle.checked ? window.Timetable.primaryOnly(courses) : courses;
+    visible = scope.filter(course => course.term === term.value);
     document.getElementById('timetablePrintTitle').textContent = '我的课表 · ' + term.selectedOptions[0].textContent;
-    window.Timetable.render(view, visible, Number(week.value));
+    window.Timetable.render(view, visible, Number(week.value), budget());
     printButton.disabled = !visible.length;
     exportButton.disabled = !visible.length || exporting;
   }
@@ -80,6 +120,8 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
     if (!dialog.open) return;
     const groups = sources();
     const showPreset = event?.target === preset || (event?.target?.value === 'preset' && event.target.checked);
+    const selected = [...groups.selected, ...(workbench.state?.completed || []).filter(row => row.status === 'selected')]
+      .map(row => ({ term: knownTerm(row.term), batchCode: row.batchCode, courseNumber: row.courseNumber, teachingClassId: row.teachingClassId }));
     const rows = [];
     for (const input of filters) {
       if (!input.checked) continue;
@@ -89,13 +131,18 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
           courseNumber: row.courseNumber, teachingClassId: row.teachingClassId, testTeachingClassId: row.testTeachingClassId,
           courseName: row.courseName, credits: row.credits ?? row.credit, teacherName: row.teacherName || row.teacher,
           teachingPlace: row.teachingPlace || row.place,
+          fallbackOnly: input.value !== 'selected' && !!(row.fallbackForOrder || row.fallbackFor),
         });
       }
     }
-    const missing = rows.filter(row => row.teachingClassId && (!row.teachingPlace || !row.term));
+    const missing = rows.filter(row => row.teachingClassId && (!row.teachingPlace || !row.term || row.credits == null || row.credits === ''));
     const summaries = (workbench.state?.catalogs || []).filter(cat => missing.some(row =>
       (!row.batchCode || row.batchCode === cat.batchCode) && (!row.term || row.term === cat.term)));
-    const fingerprint = JSON.stringify([rows, summaries.map(cat => cat.catalogId)]);
+    const { creditTerm, termCredits, termCreditLimit } = workbench.state?.settings || {};
+    const settings = JSON.stringify([creditTerm, termCredits, termCreditLimit]);
+    if (settings !== savedCredits) schoolCredits = null;
+    savedCredits = settings;
+    const fingerprint = JSON.stringify([rows, selected, summaries.map(cat => cat.catalogId), settings]);
     if (lastRows === fingerprint) return;
     lastRows = fingerprint;
     const request = ++generation;
@@ -119,12 +166,12 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
     }
     // 学校结果可能只给批次。只在批次唯一对应一个学期时补全。
     const termsByBatch = new Map();
-    for (const item of [...rows, ...catalogs]) {
+    for (const item of [...rows, ...selected, ...(workbench.state?.catalogs || [])]) {
       if (!item.batchCode || !knownTerm(item.term)) continue;
       if (!termsByBatch.has(item.batchCode)) termsByBatch.set(item.batchCode, new Set());
       termsByBatch.get(item.batchCode).add(knownTerm(item.term));
     }
-    for (const row of missing) {
+    for (const row of [...missing, ...selected]) {
       const matches = termsByBatch.get(row.batchCode);
       if (!row.term && matches?.size === 1) row.term = [...matches][0];
     }
@@ -137,6 +184,11 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
     term.disabled = terms.length < 2;
     week.disabled = false;
     courses = terms.flatMap(value => window.CourseRules.buildTimetableCourses(rows.filter(row => row.term === value), catalogs));
+    for (const course of courses) {
+      course.selected = selected.some(row => row.term === course.term && (row.courseNumber && course.courseNumber
+        ? row.courseNumber === course.courseNumber
+        : row.batchCode === course.batchCode && row.teachingClassId === course.teachingClassId));
+    }
     const messages = [];
     if (failures) messages.push(failures + ' 份目录读取失败');
     if (filters[0].checked && !groups.selected.length) messages.push('可在课程目录中同步已选');
@@ -149,8 +201,12 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
   document.getElementById('closeTimetableButton').addEventListener('click', close);
   dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
   for (const input of filters) input.addEventListener('change', refresh);
-  term.addEventListener('change', draw);
+  term.addEventListener('change', () => {
+    status.textContent = '';
+    draw();
+  });
   week.addEventListener('change', draw);
+  primaryOnlyToggle.addEventListener('change', draw);
   preset.addEventListener('change', event => {
     dialog.querySelector('input[value="preset"]').checked = true;
     lastRows = '';
@@ -161,7 +217,7 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
     const request = generation;
     exporting = exportButton.disabled = true;
     try {
-      const html = await offlineTimetable(visible, term.selectedOptions[0].textContent, week.value);
+      const html = await offlineTimetable(visible, term.selectedOptions[0].textContent, week.value, budget());
       if (request === generation) await downloadFn('课表-' + Date.now() + '.html', html, 'text/html;charset=utf-8');
     } catch (error) {
       if (request === generation) status.textContent = '导出失败，请重试。' + error.message;
@@ -173,14 +229,14 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
   return { open, close, refresh };
 }
 
-async function offlineTimetable(courses, term, week) {
+async function offlineTimetable(courses, term, week, budget) {
   const [css, script] = await Promise.all(['/timetable.css', '/lib/timetable.js'].map(async path => {
     const response = await fetch(path);
     if (!response.ok) throw new Error('课表组件加载失败');
     return response.text();
   }));
   // JSON 中的课程名与教室可能包含 HTML 结束标签。
-  const data = encodeURIComponent(JSON.stringify({ courses, term, week }));
+  const data = encodeURIComponent(JSON.stringify({ courses, term, week, budget }));
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -202,7 +258,7 @@ const week = document.querySelector('select');
 week.add(new Option('全部周次', '0'));
 for (let i = 1; i <= 30; i++) week.add(new Option('第 ' + i + ' 周', String(i)));
 week.value = snapshot.week;
-function draw() { Timetable.render(document.querySelector('main'), snapshot.courses, Number(week.value)); }
+function draw() { Timetable.render(document.querySelector('main'), snapshot.courses, Number(week.value), snapshot.budget); }
 week.addEventListener('change', draw);
 document.querySelector('button').addEventListener('click', () => window.print());
 draw();

@@ -163,6 +163,14 @@ function groupBusy(course) {
   return store.state.courses.some(item => item !== course && (item.fallbackFor || item.id) === group && pendingResult(item));
 }
 
+function includesWholeGroups(selected) {
+  return store.state.courses.every(item => {
+    const included = selected.has(item.id);
+    if (item.fallbackFor && selected.has(item.fallbackFor) !== included) return false;
+    return !item.fallbackIds?.some(id => selected.has(id) !== included);
+  });
+}
+
 function mutateCourses(ids, action) {
   if (!Array.isArray(ids) || ids.length === 0 || !ids.every(id => typeof id === 'string' && id.trim())) {
     return { ok: false, status: 400, error: 'ids 必须是非空字符串数组' };
@@ -183,10 +191,11 @@ function mutateCourses(ids, action) {
   }
   const backups = new Map(previous.map(item => [item.id, JSON.parse(JSON.stringify(item))]));
   if (action === 'delete') {
-    if (previous.some(item => idSet.has(item.id) && (item.fallbackFor || item.fallbackIds?.length))) {
-      return { ok: false, status: 409, error: '请先解除备选分组再删除任务' };
+    if (!includesWholeGroups(idSet)) {
+      return { ok: false, status: 409, error: '请展开并勾选首选及其全部备选，或先解除分组再单独删除' };
     }
-    if (previous.some(item => idSet.has(item.id) && (item.submissionInFlight || (item.creditPending && pendingResult(item))))) {
+    if (previous.some(item => idSet.has(item.id) && (item.submissionInFlight ||
+        ((item.creditPending || item.fallbackFor || item.fallbackIds?.length) && pendingResult(item))))) {
       return { ok: false, status: 409, error: '请先核验提交结果再删除任务' };
     }
     store.state.courses = previous.filter(item => !idSet.has(item.id));
@@ -849,11 +858,22 @@ app.post('/api/selected-courses/sync', async (request, response, next) => {
   } catch (error) { next(error); }
 });
 
-app.post('/api/academic-progress', async (request, response, next) => {
+app.post('/api/term-credits', async (request, response, next) => {
   try {
     const { profileId } = request.body || {};
     requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
-    const result = await agent.readAcademicProgress();
+    const result = await agent.readTermCredits();
+    requireValue(profileId === store.activeProfileId, '档案已切换，请重新查询', 409);
+    response.status(result.ok ? 200 : 409).json(result);
+  } catch (error) { next(error); }
+});
+
+app.post('/api/academic-progress', async (request, response, next) => {
+  try {
+    const { profileId, includeDetails = false } = request.body || {};
+    requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
+    requireValue(typeof includeDetails === 'boolean', '明细开关必须为布尔值', 400);
+    const result = await agent.readAcademicProgress(includeDetails);
     requireValue(profileId === store.activeProfileId, '档案已切换，请重新查询', 409);
     agent.log(result.ok ? 'info' : 'warn', result.ok ? '已读取学业进度' : '学业进度读取失败，请查看查询面板');
     response.status(result.ok ? 200 : 409).json(result);
@@ -1090,7 +1110,7 @@ async function createAppointment(req, res, isReconfirm = false) {
     taskIds = requestedTaskIds.slice();
   }
   const selected = new Set(taskIds);
-  requireValue(store.state.courses.every(item => !item.fallbackFor || selected.has(item.id) === selected.has(item.fallbackFor)), '预约必须整组选择首选与备选', 409);
+  requireValue(includesWholeGroups(selected), '预约必须整组选择首选与备选', 409);
   requireValue(hasRunnableTarget(taskIds), '预约范围内没有可执行的任务，请先恢复任务或重新选择', 409);
   if (isReconfirm && req.body.runNow === true) {
     requireValue(appointmentMatches(previous), '任务或执行设置已变化，请核对后重新预约', 409);

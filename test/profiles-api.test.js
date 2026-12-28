@@ -556,6 +556,29 @@ test('preset round trip preserves lab and demo restrictions and excludes book se
   assert.equal(row.hasBook, undefined);
 });
 
+test('preset import keeps teacher and class time from legacy aliases and still rejects unknown credits', async () => {
+  const created = await request('/api/profiles', { method: 'POST', body: { displayName: '预设别名字段', accountId: '0081' } });
+  const profileId = created.body.activeProfileId;
+  const legacy = { order: 1, mode: 'watch', courseNumber: '901', courseName: '旧档课程', teachingClassId: '902', teachingClassType: 'TJKC', credits: 2, teacher: '旧版教师', place: '1-16周 星期三 第3-4节 番禺B202' };
+  const payload = name => ({ schemaVersion: 1, kind: 'selection-preset', name, term: 'T', batchCode: 'B', targets: [legacy] });
+  const preview = await request('/api/presets/import/preview', { method: 'POST', body: { profileId, payload: payload('旧档别名') } });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.body.preset.targets[0].teacherName, '旧版教师', 'teacher 别名映射为 teacherName');
+  assert.equal(preview.body.preset.targets[0].teachingPlace, '1-16周 星期三 第3-4节 番禺B202', 'place 别名映射为 teachingPlace');
+
+  // 原有正数契约保持：缺失或 null 学分仍拒绝，不把未知当 0
+  const noCredits = await request('/api/presets/import/preview', { method: 'POST', body: { profileId, payload: { ...payload('缺学分'), targets: [{ ...legacy, credits: null }] } } });
+  assert.equal(noCredits.status, 400, '学分未知必须拒绝，不能按 0 保存');
+  const negative = await request('/api/presets/import/preview', { method: 'POST', body: { profileId, payload: { ...payload('负数'), targets: [{ ...legacy, credits: -1 }] } } });
+  assert.equal(negative.status, 400);
+  // 缺失教师/时间不臆造（仍为空串）
+  const bare = await request('/api/presets/import/preview', { method: 'POST', body: { profileId, payload: { ...payload('无额外字段'), targets: [{ ...legacy, teacher: undefined, place: undefined }] } } });
+  assert.equal(bare.status, 200);
+  assert.equal(bare.body.preset.targets[0].teacherName, '', '缺失教师不臆造');
+  assert.equal(bare.body.preset.targets[0].teachingPlace, '', '缺失时间不臆造');
+});
+
+
 test('reconfirmation preserves the original task subset, checks stale IDs and consumes once', async () => {
   const created = await request('/api/profiles', { method: 'POST', body: { displayName: '预约测试', accountId: '007' } });
   const profileId = created.body.activeProfileId;
@@ -920,6 +943,9 @@ test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过�
   assert.equal((await group(d, [b])).status, 400);
   assert.equal((await request('/api/courses/' + b, { method: 'PATCH', body: { mode: 'snip' } })).status, 409);
   assert.equal((await request('/api/courses/' + a, { method: 'DELETE' })).status, 409);
+  const remove = ids => request('/api/courses/batch-delete', { method: 'POST', body: { ids } });
+  for (const ids of [[a, b, d], [b, c], [c]]) assert.equal((await remove(ids)).status, 409);
+  assert.ok(service.store.state.courses.some(item => item.id === d));
   const reopened = new (require('../src/store').Store)(path.join(runtimeDir, 'state.json'));
   assert.equal(reopened.state.settings.termCredits, 15.25);
   assert.deepEqual(reopened.state.courses.find(row => row.id === a).fallbackIds, [c, b]);
@@ -940,6 +966,7 @@ test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过�
   assert.equal(pending.submissionInFlight, true);
   delete pending.submissionInFlight;
   pending.pendingVerification = { reason: '待核验' };
+  assert.equal((await remove([a, b, c])).status, 409);
   assert.equal((await group(a, [])).status, 409);
   assert.equal((await request('/api/courses/' + a, { method: 'PATCH', body: { paused: false } })).status, 409);
   assert.equal((await request('/api/courses/batch-status', { method: 'POST', body: { action: 'resume', ids: [a, c] } })).status, 409);
@@ -951,6 +978,10 @@ test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过�
   delete pending.verifyBeforeRetry;
   assert.equal(service.store.state.courses.find(row => row.id === b).status, 'paused');
   assert.equal((await settings({ creditTerm: '', termCreditLimit: null, termCredits: null })).status, 200);
+  assert.equal((await group(a, [b, c, d])).status, 200);
+  const removed = await remove([d, b, a, c, e]);
+  assert.equal(removed.status, 200);
+  assert.ok(removed.body.courses.every(item => ![a, b, c, d, e].includes(item.id)));
 });
 
 test('预约不接受全部暂停的范围，自动确认设置变化时要求重新确认', async t => {

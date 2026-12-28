@@ -323,6 +323,21 @@ test('buildTimetableCourses：合并同班多来源、按目录精确补时间�
   }
 });
 
+test('课表只补同学期同批次同班唯一学分，多来源重合时优先保留首选', () => {
+  const row = { courseNumber: 'C1', teachingClassId: 'T1', term: '秋', batchCode: 'B1', fallbackOnly: true };
+  const catalog = { term: '秋', batchCode: 'B1', rows: [
+    { ...row, credit: 1.25 }, { ...row, term: '春', credit: 4 }, { ...row, testTeachingClassId: 'L1', credit: 2 },
+  ] };
+  const [backup] = R.buildTimetableCourses([row], [catalog]);
+  assert.equal(backup.credits, 1.25);
+  assert.equal(backup.fallbackOnly, true);
+  catalog.rows.push({ ...row, credit: 3 });
+  assert.equal(R.buildTimetableCourses([row], [catalog])[0].credits, null);
+  const [merged] = R.buildTimetableCourses([row, { ...row, fallbackOnly: false, credit: 2 }, { ...row, credit: 3 }]);
+  assert.equal(merged.fallbackOnly, undefined);
+  assert.equal(merged.credits, null);
+});
+
 test('buildTimetableCourses：批次或学期冲突时不合并，避免跨学期串课', () => {
   const rows = [
     { source: '已选课程', courseNumber: 'CN09', teachingClassId: 'TC9', term: '2025-2026学年 第2学期', batchCode: 'B1', courseName: '虚构课' },
@@ -780,4 +795,368 @@ test('preflightPlanTargets 把只解析出一部分的排课时间当成时间�
   const completeSelected = [{ teachingClassId: 'S2', courseNumber: '901', teachingPlace: '1-16周 星期一 第1-2节' }];
   const conflicted = R.preflightPlanTargets([full], { selectedCourses: completeSelected });
   assert.equal(conflicted.blockers.some((b) => b.code === 'time_conflict'), true);
+});
+
+test('buildAcademicPlan 只计首选（含独立任务）不计备选、按课程号去重匹配池并汇总父级', () => {
+  const nodes = [
+    { id: 'g1', parentId: '-1', name: '专业必修', requiredCredits: 10, earnedCredits: 4, currentCredits: 2, courses: null },
+    { id: 'c1', parentId: 'g1', name: '知识群A', requiredCredits: 6, earnedCredits: 2, currentCredits: 0, courses: [
+      { courseNumber: '0001', courseName: '课甲', credits: 2, status: '方案池' },
+      { courseNumber: '0002', courseName: '课乙', credits: 2.5, status: '未通过' },
+    ] },
+  ];
+  const p1 = { courseNumber: '0001', teachingClassId: 'TC1', credits: 2, mode: 'garb', order: 1 };
+  const f1 = { courseNumber: '0001', teachingClassId: 'TC1B', credits: 2, mode: 'garb', order: 2, fallbackForOrder: 1 };
+  const p2 = { courseNumber: '0002', teachingClassId: 'TC2', credits: 2.5, mode: 'snip', order: 3 };
+  const dup = { courseNumber: '0001', teachingClassId: 'TC1-DUP', credits: 2, mode: 'snip', order: 4 };
+  const outOfPool = { courseNumber: '9999', courseName: '池外课', credits: 3, mode: 'snip', order: 5 };
+  const res = R.buildAcademicPlan(nodes, [p1, f1, p2, dup, outOfPool]);
+
+  assert.deepEqual(res.picked, [p1, p2, outOfPool], '备选与重复课程号不入去重首选，独立任务计入');
+  assert.deepEqual(res.unmatched, [outOfPool], '只计首选里的未归类项');
+  assert.equal(res.pickedCredits, 7.5, '顶层首选学分合计');
+
+  const rowG = res.rows.find(r => r.id === 'g1');
+  const rowC = res.rows.find(r => r.id === 'c1');
+  assert.deepEqual(res.rows.map(r => r.id), ['g1', 'c1'], '前序输出父在子前');
+  assert.deepEqual([rowG.depth, rowC.depth], [0, 1]);
+  assert.deepEqual(rowC.picked, [p1, p2], '未通过 status 不当在读，可抵扣重修补足');
+  assert.equal(rowC.pickedCredits, 4.5);
+  assert.equal(rowC.remaining, 0, 'max(0, 6-2-0-4.5)=0');
+  assert.deepEqual(rowC.picked, rowG.picked, '父级按后代汇总且父池 courses:null 不影响子树汇总');
+  assert.equal(rowG.pickedCredits, 4.5, '父子不重复累计');
+  assert.equal(rowG.remaining, 0, 'max(0, 10-4-2-4.5)=0');
+});
+
+test('buildAcademicPlan 父子链重复命中只归最深节点，父独有池项与子项并集不累计父子', () => {
+  const nodes = [
+    { id: 'P', parentId: '-1', name: '模块', requiredCredits: 8, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: 'A1', credits: 3, status: '方案池' }, { courseNumber: 'B1', credits: 2, status: '方案池' },
+    ] },
+    { id: 'C1', parentId: 'P', name: '子类', requiredCredits: 5, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: 'A1', credits: 3, status: '方案池' },
+    ] },
+  ];
+  const a = { courseNumber: 'A1', teachingClassId: 'T-A', credits: 3, mode: 'snip' };
+  const b = { courseNumber: 'B1', teachingClassId: 'T-B', credits: 2, mode: 'snip' };
+  const res = R.buildAcademicPlan(nodes, [a, b]);
+  const rowP = res.rows.find(r => r.id === 'P');
+  const rowC = res.rows.find(r => r.id === 'C1');
+  assert.deepEqual(rowC.picked, [a]);
+  assert.deepEqual(rowP.picked, [a, b], 'A1 在父子池均出现只计一次，B1 仅父池命中仍归入父级汇总');
+  assert.equal(rowP.pickedCredits, 5);
+  assert.equal(rowC.pickedCredits, 3);
+  assert.equal(rowP.remaining, 3);
+  assert.equal(rowC.remaining, 2);
+});
+
+test('buildAcademicPlan 多支歧义不重复抵扣、放入 unmatched，无课程号也入 unmatched', () => {
+  const nodes = [
+    { id: 'top', parentId: '-1', name: '通选', requiredCredits: 4, earnedCredits: 0, currentCredits: 0, courses: null },
+    { id: 'K1', parentId: 'top', name: '群1', requiredCredits: 2, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: '0007', credits: 2, status: '方案池' },
+    ] },
+    { id: 'K2', parentId: 'top', name: '群2', requiredCredits: 2, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: '0007', credits: 2, status: '方案池' },
+    ] },
+  ];
+  const amb = { courseNumber: '0007', teachingClassId: 'T7', credits: 2, mode: 'snip' };
+  const noCode = { courseNumber: '', teachingClassId: 'T-NC', credits: 1.5, mode: 'snip' };
+  const res = R.buildAcademicPlan(nodes, [amb, noCode]);
+  assert.deepEqual(res.picked, [amb, noCode]);
+  assert.deepEqual(res.unmatched, [amb, noCode]);
+  assert.equal(res.pickedCredits, 3.5);
+  for (const r of res.rows) {
+    assert.deepEqual(r.picked, [], '多支歧义不扣任何分支也不扣共同父类');
+    assert.equal(r.pickedCredits, 0);
+  }
+});
+
+test('buildAcademicPlan 明确已通过/已选不重复抵扣，未通过不当在读', () => {
+  const nodes = [
+    { id: 'N', parentId: '-1', name: '分类', requiredCredits: 16, earnedCredits: 4, currentCredits: 2, courses: [
+      { courseNumber: '1001', credits: 2, status: '已通过' },
+      { courseNumber: '1002', credits: 2, status: '已选' },
+      { courseNumber: '1003', credits: 2, status: '未通过' },
+      { courseNumber: '1004', credits: 2, status: '方案池' },
+    ] },
+  ];
+  const mk = (cn, extra = {}) => ({ courseNumber: cn, teachingClassId: 'TC-' + cn, credits: 2, mode: 'snip', ...extra });
+  const list = [mk('1001'), mk('1002'), mk('1003'), mk('1004'), mk('2001', { alreadySelected: true, credits: 3 })];
+  const res = R.buildAcademicPlan(nodes, list);
+  const row = res.rows[0];
+  assert.deepEqual(row.picked.map(t => t.courseNumber), ['1003', '1004']);
+  assert.equal(row.pickedCredits, 4);
+  assert.equal(row.remaining, 6, '16 - 已修4 - 本学期已选2 - 首选补4 = 6，不把已通过/已选再扣一次');
+  assert.deepEqual(res.unmatched, [], '已通过/已选不算未归类');
+  assert.deepEqual(res.picked, list, '顶层 picked 仍是全部去重首选');
+});
+
+test('buildAcademicPlan 未知学分/未知进度保留 null 区分 0，池内学分可补充未知目标学分', () => {
+  const nodes = [
+    { id: 'N1', parentId: '-1', name: '未知要求', requiredCredits: null, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: '2001', credits: 2, status: '方案池' },
+    ] },
+    { id: 'N2', parentId: '-1', name: '未知课学分', requiredCredits: 4, earnedCredits: 0, currentCredits: 1, courses: [
+      { courseNumber: '2002', credits: null, status: '方案池' },
+    ] },
+    { id: 'N3', parentId: '-1', name: '池学分回退', requiredCredits: 3, earnedCredits: 0, currentCredits: 0.5, courses: [
+      { courseNumber: '2003', credits: 1.5, status: '方案池' },
+    ] },
+  ];
+  const t1 = { courseNumber: '2001', credits: 2, mode: 'snip' };
+  const t2 = { courseNumber: '2002', credits: null, mode: 'snip' };
+  const t3 = { courseNumber: '2003', mode: 'snip' };
+  const res = R.buildAcademicPlan(nodes, [t1, t2, t3]);
+  const [r1, r2, r3] = res.rows;
+  assert.equal(r1.pickedCredits, 2);
+  assert.equal(r1.remaining, null, 'requiredCredits 未知不拿 0 代入');
+  assert.equal(r2.pickedCredits, null, '首选学分未知时 pickedCredits 为 null');
+  assert.equal(r2.remaining, null);
+  assert.equal(r3.pickedCredits, 1.5, '目标缺学分时用唯一课程池正学分');
+  assert.equal(r3.remaining, 1, '3 - 0 - 0.5 - 1.5 = 1');
+  assert.equal(res.pickedCredits, null, '含未知学分首选时顶层 pickedCredits 保留 null');
+});
+
+test('buildAcademicPlan 学分用整数分运算避免浮点误差', () => {
+  const nodes = [
+    { id: 'N1', parentId: '-1', name: '浮点1', requiredCredits: 0.3, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: 'F1', credits: 0.1, status: '方案池' },
+    ] },
+    { id: 'N2', parentId: '-1', name: '浮点2', requiredCredits: 1, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: 'F2', credits: 0.2, status: '方案池' },
+    ] },
+  ];
+  const res = R.buildAcademicPlan(nodes, [
+    { courseNumber: 'F1', credits: 0.1, mode: 'snip' },
+    { courseNumber: 'F2', credits: 0.2, mode: 'snip' },
+  ]);
+  assert.equal(res.pickedCredits, 0.3, '0.1+0.2 不为 0.30000000000000004');
+  assert.equal(res.rows[0].pickedCredits, 0.1);
+  assert.equal(res.rows[0].remaining, 0.2, '0.3-0.1 不为 0.19999999999999998');
+});
+
+test('buildAcademicPlan 异常树防循环、孤儿与重复 id 各只出现一次，空输入安全', () => {
+  const nodes = [
+    { id: 'a', parentId: 'b', name: '环A', courses: [] },
+    { id: 'b', parentId: 'a', name: '环B', courses: [] },
+    { id: 'c', parentId: 'c', name: '自环', courses: [] },
+    { id: 'orphan', parentId: 'missing', name: '孤儿', courses: [] },
+    { id: 'root', parentId: '-1', name: '根', requiredCredits: 0, earnedCredits: 0, currentCredits: 0, courses: [] },
+    { id: 'r1', parentId: 'root', name: '子', requiredCredits: 0, earnedCredits: 0, currentCredits: 0, courses: [] },
+    { id: 'root', parentId: '-1', name: '重复根忽略', courses: [] },
+  ];
+  const res = R.buildAcademicPlan(nodes, null);
+  const ids = res.rows.map(r => r.id);
+  assert.equal(ids.length, 6);
+  assert.equal(new Set(ids).size, 6, '每个唯一节点恰出现一次');
+  assert.ok(ids.indexOf('root') < ids.indexOf('r1'), '正常树前序');
+  assert.ok(ids.indexOf('a') < ids.indexOf('b'), '环内按遍历树边前序');
+  assert.equal(res.rows.find(r => r.id === 'r1').depth, 1);
+  assert.deepEqual(res.picked, []);
+  assert.equal(res.pickedCredits, 0);
+  assert.deepEqual(res.unmatched, []);
+  assert.deepEqual(R.buildAcademicPlan(null, []), { picked: [], pickedCredits: 0, unmatched: [], rows: [] });
+});
+
+test('buildAcademicPlan pool 按本节点与后代去重、排除已通过已选和已预选首选、保留代码3计划候选', () => {
+  const nodes = [
+    { id: 'root', parentId: '-1', name: '必修总类', kind: '必修', availableCount: 4, requiredCredits: 10, courses: [] },
+    { id: 'b1', parentId: 'root', name: '知识群1', kind: '必修', availableCount: 3, requiredCredits: 6, courses: [
+      { courseNumber: '3001', credits: 2, status: '方案池' },
+      { courseNumber: '3002', credits: 2.5, status: '3' },
+      { courseNumber: '3003', credits: 3, status: '已通过' },
+      { courseNumber: '3004', credits: 1.5, status: '方案池' },
+    ] },
+    { id: 'b2', parentId: 'root', name: '知识群2', kind: '选修', availableCount: 3, requiredCredits: 4, courses: [
+      { courseNumber: '3004', credits: 1.5, status: '方案池' },
+      { courseNumber: '3005', credits: 2, status: '已选' },
+      { courseNumber: '3006', credits: 1, status: '方案池' },
+      { courseNumber: '3003', credits: 3, status: '方案池' },
+    ] },
+  ];
+  const targets = [
+    { courseNumber: '3001', teachingClassId: 'T1', credits: 2, mode: 'snip' },
+    { courseNumber: '3006', teachingClassId: 'T6', credits: 1, mode: 'snip', fallbackForOrder: 1 },
+  ];
+  const res = R.buildAcademicPlan(nodes, targets);
+  const [root, b1, b2] = res.rows;
+  assert.equal(root.kind, '必修');
+  assert.equal(root.availableCount, 4, '节点新增字段经 ...node 透传');
+  assert.deepEqual(b1.pool.map(c => c.courseNumber), ['3002', '3004']);
+  assert.equal(b1.poolCredits, 4, '3002 代码3计划候选保留且按 2.5 计入');
+  assert.deepEqual(b2.pool.map(c => c.courseNumber), ['3004', '3006'], '已选排除、备选未计入已预选排除');
+  assert.equal(b2.poolCredits, 2.5);
+  assert.deepEqual(root.pool.map(c => c.courseNumber), ['3002', '3004', '3006'], '跨分支共享课程 3004 在父行去重一次，全局已通过 3003 不出现');
+  assert.equal(root.poolCredits, 5, '2.5+1.5+1 按整数分精确求和');
+  assert.equal(b1.pool.find(c => c.courseNumber === '3002').status, '3', '状态代码3原文保留');
+});
+
+test('buildAcademicPlan poolCredits 遇未知学分或子树缺明细保留 null，确知空池为 0 不断言刚好', () => {
+  const nodes = [
+    { id: 'g', parentId: '-1', name: '父缺明细', requiredCredits: 4, earnedCredits: 0, currentCredits: 0, courses: null },
+    { id: 'k', parentId: 'g', name: '子已知', requiredCredits: 2, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: 'A', credits: 2, status: '3' },
+    ] },
+    { id: 'u', parentId: '-1', name: '含未知学分', requiredCredits: 4, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: 'B', credits: null, status: '3' }, { courseNumber: 'C', credits: 1.5, status: '方案池' },
+    ] },
+    { id: 'empty', parentId: '-1', name: '确知空池', requiredCredits: 2, earnedCredits: 0, currentCredits: 0, courses: [] },
+  ];
+  const res = R.buildAcademicPlan(nodes, []);
+  const byId = Object.fromEntries(res.rows.map(r => [r.id, r]));
+  assert.deepEqual(byId.g.pool.map(c => c.courseNumber), ['A'], '父缺明细时已知子池仍列出供参考');
+  assert.equal(byId.g.poolCredits, null, '父自身 courses:null 缺明细，不把部分池合计当总池学分');
+  assert.equal(byId.k.poolCredits, 2, '叶子自身明细齐全则正常合计');
+  assert.equal(byId.u.pool.length, 2);
+  assert.equal(byId.u.poolCredits, null, '池内含 credits:null 未知学分则合计为 null');
+  assert.deepEqual(byId.empty.pool, []);
+  assert.equal(byId.empty.poolCredits, 0, '明细成功但空池为已知 0');
+});
+
+test('buildAcademicPlan retakes 仅明确不及格/需重修/待重修且排除后续已通过、按子树去重', () => {
+  const nodes = [
+    { id: 'rootR', parentId: '-1', name: '必修', requiredCredits: 10, courses: null },
+    { id: 'sub1', parentId: 'rootR', name: '必修1', requiredCredits: 6, courses: [
+      { courseNumber: 'R1', courseName: '重修甲', credits: 2, status: '不及格' },
+      { courseNumber: 'R2', courseName: '重修乙', credits: 3, status: '需重修' },
+      { courseNumber: 'R3', courseName: '重修丙', credits: 2, status: '待重修' },
+      { courseNumber: 'R4', courseName: '未通过丁', credits: 2, status: '未通过' },
+      { courseNumber: 'R5', courseName: '计划戊', credits: 2, status: '3' },
+    ] },
+    { id: 'sub2', parentId: 'rootR', name: '必修2', requiredCredits: 6, courses: [
+      { courseNumber: 'R3', courseName: '重修丙', credits: 2, status: '已通过' },
+      { courseNumber: 'R6', courseName: '另支重修己', credits: 2, status: '需重修' },
+      { courseNumber: 'R1', courseName: '重修甲', credits: 2, status: '不及格' },
+    ] },
+  ];
+  const res = R.buildAcademicPlan(nodes, []);
+  const [rootR, sub1, sub2] = res.rows;
+  assert.deepEqual(sub1.retakes.map(c => c.courseNumber), ['R1', 'R2'], '仅不及格/需重修/待重修，R3 后续已通过排除，未通过与代码3不误列');
+  assert.deepEqual(sub2.retakes.map(c => c.courseNumber), ['R6', 'R1']);
+  assert.deepEqual(rootR.retakes.map(c => c.courseNumber), ['R1', 'R2', 'R6'], '父行取本节点+后代并集按课程号去重、不含后续已通过 R3');
+});
+
+test('buildAcademicPlan positiveCredit 忽略布尔学分', () => {
+  const nodes = [
+    { id: 'B1N', parentId: '-1', name: '布尔目标', requiredCredits: 5, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: 'B1', credits: 2, status: '方案池' },
+    ] },
+    { id: 'B2N', parentId: '-1', name: '布尔池', requiredCredits: 5, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: 'B2', credits: true, status: '方案池' },
+    ] },
+  ];
+  const res = R.buildAcademicPlan(nodes, [
+    { courseNumber: 'B1', credits: true, mode: 'snip' },
+    { courseNumber: 'B2', credits: true, mode: 'snip' },
+  ]);
+  assert.equal(res.rows[0].pickedCredits, 2, '目标 true 被忽略后回退池内 2 学分，而非 Boolean->1');
+  assert.equal(res.rows[1].pickedCredits, null, '目标与池均为布尔时不产生 1 学分');
+});
+
+test('buildAcademicPlan 叶子 availableCount 大于明细去重数按缺明细处理 poolCredits=null 并向父传递', () => {
+  const nodes = [
+    { id: 'p', parentId: '-1', name: '父', availableCount: 0, requiredCredits: 10, courses: [] },
+    { id: 'leafShort', parentId: 'p', name: '缺明细叶', availableCount: 3, requiredCredits: 5, courses: [
+      { courseNumber: 'A1', credits: 2, status: '方案池' }, { courseNumber: 'A2', credits: 2, status: '方案池' },
+    ] },
+    { id: 'partial', parentId: '-1', coursesComplete: false, courses: [{ courseNumber: 'F1', credits: 1 }] },
+    { id: 'okRoot', parentId: '-1', name: '正常父非叶', availableCount: 99, requiredCredits: 6, courses: [] },
+    { id: 'leafEq', parentId: 'okRoot', name: '刚好相等叶', availableCount: 2, requiredCredits: 3, courses: [
+      { courseNumber: 'E1', credits: 1.5, status: '方案池' }, { courseNumber: 'E2', credits: 1.5, status: '方案池' },
+    ] },
+    { id: 'leafNull', parentId: 'okRoot', name: '无可用数叶', availableCount: null, requiredCredits: 3, courses: [
+      { courseNumber: 'N1', credits: 2, status: '方案池' },
+    ] },
+  ];
+  const res = R.buildAcademicPlan(nodes, []);
+  const byId = Object.fromEntries(res.rows.map(r => [r.id, r]));
+  assert.equal(byId.leafShort.pool.length, 2);
+  assert.equal(byId.partial.poolCredits, null, '分页不完整不可判定必修是否够分');
+  assert.equal(byId.leafShort.poolCredits, null, '叶子可用数 3 > 明细去重 2 视为明细不全');
+  assert.equal(byId.p.poolCredits, null, '缺明细向祖先行传递 poolCredits=null');
+  assert.equal(byId.leafEq.poolCredits, 3, 'availableCount == 明细去重数不算缺失');
+  assert.equal(byId.leafNull.poolCredits, 2, 'availableCount 为 null 不触发比较');
+  assert.equal(byId.okRoot.poolCredits, 5, '非叶子节点即使 availableCount 大于明细也不触发该检查');
+});
+
+test('buildAcademicPlan passed 与 enrolled 含子级去重且已通过优先已选并保留原字段', () => {
+  const nodes = [
+    { id: 'top', parentId: '-1', name: '总类', requiredCredits: 10, earnedCredits: 4, currentCredits: 3, courses: [] },
+    { id: 'x', parentId: 'top', name: '子X', requiredCredits: 5, courses: [
+      { courseNumber: 'S1', credits: 2, status: '已通过' },
+      { courseNumber: 'S2', credits: 3, status: '已选' },
+      { courseNumber: 'S3', credits: 2, status: '已选' },
+    ] },
+    { id: 'y', parentId: 'top', name: '子Y', requiredCredits: 5, courses: [
+      { courseNumber: 'S2', credits: 3, status: '已选' },
+      { courseNumber: 'S3', credits: 2, status: '已通过' },
+      { courseNumber: 'S4', credits: 1, status: '方案池' },
+    ] },
+  ];
+  const res = R.buildAcademicPlan(nodes, []);
+  const [top, x, y] = res.rows;
+  assert.deepEqual(x.passed.map(c => c.courseNumber), ['S1']);
+  assert.deepEqual(x.enrolled.map(c => c.courseNumber), ['S2'], 'S3 在另一子类已通过，本行 enrolled 也不列');
+  assert.deepEqual(y.passed.map(c => c.courseNumber), ['S3']);
+  assert.deepEqual(y.enrolled.map(c => c.courseNumber), ['S2']);
+  assert.deepEqual(top.passed.map(c => c.courseNumber), ['S1', 'S3']);
+  assert.deepEqual(top.enrolled.map(c => c.courseNumber), ['S2'], '父子与跨子类合并去重，S2 只一次');
+  assert.deepEqual(top.pool.map(c => c.courseNumber), ['S4'], 'pool 原有排除口径不变');
+  for (const k of ['depth', 'pickedCredits', 'remaining', 'picked', 'pool', 'poolCredits', 'retakes']) assert.ok(k in top, '保留已有字段 ' + k);
+});
+
+test('academicRecordCourses 按 courseCode 去重与曾通过优先、空分跳过、无号逐行保留不按名合并或抵扣', () => {
+  const record = {
+    schemaVersion: 1, kind: 'student-academic-record', recordId: 'rec-sim-1', studentLabel: '虚构学生甲',
+    attempts: [
+      { courseCode: 'A001', courseName: '会计学', credits: 2, category: '专业必修', group: '组A', score: 55, passed: false },
+      { courseCode: 'A001', courseName: '会计学', credits: 2, category: '专业必修', group: '组A', score: 76, passed: true },
+      { courseCode: 'B002', courseName: '统计学', credits: 3, category: '学科基础', group: '', score: null, passed: false },
+      { courseCode: 'B002', courseName: '统计学', credits: 3, category: '学科基础', group: '', score: 48, passed: false },
+      { courseCode: 'C003', courseName: '空分课', credits: 2, score: null, passed: false },
+      { courseCode: 'C003', courseName: '空分课', credits: 2, score: '60', passed: false },
+      { courseCode: 'D004', courseName: '无标志课', credits: 2, score: 50 },
+      { courseName: '无号重修课', credits: 2, score: 40, passed: false },
+      { courseName: '无号重修课', credits: 2, score: 80, passed: true },
+      { courseName: '无号未过课', credits: 1.5, category: '选修', score: 45, passed: false },
+    ],
+    enrollments: [{ courseCode: 'E009', courseName: '在修未出分课', credits: 2, status: 'enrolled' }],
+  };
+  const list = R.academicRecordCourses(record);
+  assert.deepEqual(list.map(c => [c.courseNumber, c.status]), [
+    ['A001', '已通过'], ['B002', '未通过'], ['', '未通过'], ['', '已通过'], ['', '未通过'],
+  ], '有课号曾通过优先、空分跳过、enrollments 不混入；无课号同名两条逐行不合并');
+  const a1 = list[0];
+  assert.deepEqual(Object.keys(a1).sort(), ['category', 'courseName', 'courseNumber', 'credits', 'group', 'status']);
+  assert.equal(a1.courseName, '会计学');
+  assert.equal(a1.credits, 2);
+  assert.equal(a1.category, '专业必修');
+  assert.equal(a1.group, '组A');
+  assert.equal(list[1].credits, 3);
+  assert.equal(list[2].courseName, '无号重修课');
+  assert.equal(list[3].courseName, '无号重修课');
+  assert.equal(list[4].category, '选修');
+
+  // 缺课号条目绝不按课程名抵扣：池里有同名但不同课号的课程也不匹配
+  const sim = R.buildAcademicPlan([
+    { id: 'N', parentId: '-1', name: '池', requiredCredits: 2, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: 'REAL9', courseName: '无号未过课', credits: 1.5, status: '方案池' },
+    ] },
+  ], [list[4]]);
+  assert.equal(sim.rows[0].picked.length, 0, 'courseNumber 为空绝不按 courseName 抵扣');
+  assert.deepEqual(sim.unmatched, [list[4]]);
+});
+
+test('academicRecordCourses 非法结构抛简明中文错误且不泄露个人标签', () => {
+  for (const bad of [null, 123, 'not-json', {}, { schemaVersion: 2, kind: 'student-academic-record' }, { schemaVersion: 1, kind: 'other' }]) {
+    assert.throws(() => R.academicRecordCourses(bad), /student-academic-record v1/);
+  }
+  assert.throws(() => R.academicRecordCourses({ schemaVersion: 1, kind: 'student-academic-record', attempts: [], recordId: '', studentLabel: '虚构姓名张三' }), (err) => {
+    assert.match(err.message, /recordId/);
+    assert.ok(!err.message.includes('张三'), '错误信息不回显个人标签');
+    return true;
+  });
+  assert.throws(() => R.academicRecordCourses({ schemaVersion: 1, kind: 'student-academic-record', recordId: 'r1', attempts: 'x' }), /attempts/);
+  assert.throws(() => R.academicRecordCourses({ schemaVersion: 1, kind: 'student-academic-record', recordId: 'r1', attempts: [null] }), /attempts/);
 });

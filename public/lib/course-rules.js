@@ -43,6 +43,13 @@
   }
   function isValidCredit(c) { return typeof c === 'number' && Number.isFinite(c) && c > 0; }
 
+  function sameTerm(left, right) {
+    const key = value => sstr(value).trim().replace(/^(\d{4}-\d{4})\s*学年\s*第?\s*([0-9一二])\s*学期$/, (_, year, index) =>
+      year + '-' + ({ 一: 1, 二: 2 }[index] || index));
+    const term = key(left);
+    return !!term && term !== '未识别学期' && term === key(right);
+  }
+
   function validateCourseItem(item, label, onlyFive) {
     const errors = [];
     const p = label || '课程';
@@ -554,7 +561,8 @@
         blockers.push({ code: 'already_selected', teachingClassId: t.teachingClassId, message: `${label} 标记为已选，不可加入或重复执行` });
       }
       if (t.isConflict || t.canSelect === false || t.disabled === true) {
-        blockers.push({ code: 'not_selectable', teachingClassId: t.teachingClassId, message: `${label} 教务标记不可选或冲突` });
+        const reason = t.isConflict ? '教务标记上课冲突' : '教务标记不可选';
+        blockers.push({ code: 'not_selectable', teachingClassId: t.teachingClassId, message: label + ' ' + reason + '，请刷新目录核对' });
       }
       if (t.hasTest && !t.testTeachingClassId) {
         blockers.push({ code: 'missing_test_class', teachingClassId: t.teachingClassId, message: `${label} 含实验班但未由本人确认具体实验班` });
@@ -705,12 +713,14 @@
         if (!id) continue;
         const entry = {
           teachingPlace: sstr(row.teachingPlace).trim(),
+          credits: pickCredits(row),
+          courseNumber: sstr(row.courseNumber).trim(),
           testTeachingClassId: sstr(row.testTeachingClassId === undefined ? row.testTeachingClassID : row.testTeachingClassId).trim(),
           batchCode: sstr(row.batchCode).trim() || catalogBatch,
           term: sstr(row.term).trim() || catalogTerm,
           trustworthy,
         };
-        if (!entry.teachingPlace) continue;
+        if (!entry.teachingPlace && entry.credits === null) continue;
         if (!byId.has(id)) byId.set(id, []);
         byId.get(id).push(entry);
       }
@@ -724,7 +734,7 @@
     if (!candidates || !candidates.length) return '';
     const scored = [];
     for (const candidate of candidates) {
-      if (candidate.testTeachingClassId !== course.testTeachingClassId) continue;
+      if (!candidate.teachingPlace || candidate.testTeachingClassId !== course.testTeachingClassId) continue;
       let score = candidate.trustworthy ? 1 : 0;
       if (course.batchCode) {
         if (candidate.batchCode && candidate.batchCode !== course.batchCode) continue;
@@ -781,6 +791,13 @@
       if (!course.teachingClassId) continue;
       const source = pickText(row, ['source']);
       if (!course.teachingPlace) course.teachingPlace = resolveTeachingPlace(course, index);
+      if (course.credits === null && course.term && course.batchCode) {
+        const matches = (index.get(course.teachingClassId) || []).filter(row => row.term === course.term &&
+          row.batchCode === course.batchCode && row.testTeachingClassId === course.testTeachingClassId &&
+          (!course.courseNumber || row.courseNumber === course.courseNumber) && row.credits !== null);
+        const values = new Set(matches.map(row => row.credits));
+        if (values.size === 1) course.credits = matches[0].credits;
+      }
       const key = timetableKey(course);
       if (!map.has(key)) map.set(key, []);
       const bucket = map.get(key);
@@ -795,6 +812,7 @@
           courseName: course.courseName,
           teacherName: course.teacherName,
           credits: course.credits,
+          ...(row.fallbackOnly ? { fallbackOnly: true } : {}),
           teachingPlace: course.teachingPlace,
           meetings: meetingsOf(course.teachingPlace),
           sources: source ? [source] : [],
@@ -804,7 +822,13 @@
       for (const field of ['courseNumber', 'term', 'batchCode', 'courseName', 'teacherName', 'teachingPlace']) {
         if (!existing[field] && course[field]) existing[field] = course[field];
       }
-      if (existing.credits === null && course.credits !== null) existing.credits = course.credits;
+      if (!row.fallbackOnly) delete existing.fallbackOnly;
+      if (course.credits !== null && !existing.creditConflict) {
+        if (existing.credits !== null && existing.credits !== course.credits) {
+          existing.creditConflict = true;
+          existing.credits = null;
+        } else existing.credits = course.credits;
+      }
       if (!existing.meetings.length) existing.meetings = meetingsOf(existing.teachingPlace);
       if (source && existing.sources.indexOf(source) === -1) existing.sources.push(source);
     }
@@ -1109,12 +1133,290 @@
       sstr(p.testTeachingClassId || '') === sstr(course.testTeachingClassId || ''));
   }
 
+  // 培养方案/知识群首选学分归类：只计非备选首选，按课程号匹配已知课程池，父级对后代按课程号去重并集。
+  // courses===null 视为明细失败（池不可核实）；status 仅 '已通过'/'已选' 视为已在已修/本学期已选不重复抵扣，'未通过' 不当在读。
+  function buildAcademicPlan(nodes, targets) {
+    const DONE_STATUS = new Set(['已通过', '已选']);
+    const RETAKE_STATUS = new Set(['不及格', '需重修', '待重修']);
+    const isDoneStatus = (s) => DONE_STATUS.has(sstr(s).trim());
+    const isRetakeStatus = (s) => RETAKE_STATUS.has(sstr(s).trim());
+    const progressNum = (v) => {
+      if (v === null || v === undefined || (typeof v !== 'number' && typeof v !== 'string')) return null;
+      if (typeof v === 'string' && !v.trim()) return null;
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+    const positiveCredit = (...vals) => {
+      for (const v of vals) {
+        if (v === null || v === undefined || v === '' || typeof v === 'boolean') continue;
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 0) return n;
+      }
+      return null;
+    };
+    const codeOf = (item) => (isObj(item) ? sstr(item.courseNumber).trim() : '');
+    const isFallback = (t) => (t.fallbackForOrder !== undefined && t.fallbackForOrder !== null)
+      || (t.fallbackFor !== undefined && t.fallbackFor !== null && t.fallbackFor !== '');
+    const cents = (n) => Math.round(n * 100);
+
+    const byId = new Map();
+    const nodeOrder = [];
+    for (const raw of Array.isArray(nodes) ? nodes : []) {
+      if (!isObj(raw)) continue;
+      const id = sstr(raw.id).trim();
+      if (!id || byId.has(id)) continue;
+      const parentId = raw.parentId === null || raw.parentId === undefined ? '' : String(raw.parentId).trim();
+      byId.set(id, { raw, parentId, courses: Array.isArray(raw.courses) ? raw.courses.filter(isObj) : null });
+      nodeOrder.push(id);
+    }
+
+    const poolByCode = new Map();
+    const codeToNodes = new Map();
+    const doneCodes = new Set();
+    const passedCodes = new Set();
+    for (const id of nodeOrder) {
+      const courses = byId.get(id).courses;
+      if (!courses) continue;
+      const map = new Map();
+      for (const c of courses) {
+        const code = codeOf(c);
+        if (isDoneStatus(c.status) && code) doneCodes.add(code);
+        if (code && sstr(c.status).trim() === '已通过') passedCodes.add(code);
+        if (!code || map.has(code)) continue;
+        map.set(code, c);
+        if (!codeToNodes.has(code)) codeToNodes.set(code, []);
+        codeToNodes.get(code).push(id);
+      }
+      poolByCode.set(id, map);
+    }
+
+    const ancOf = new Map();
+    for (const id of nodeOrder) {
+      const set = new Set();
+      const seen = new Set([id]);
+      let cur = byId.get(id).parentId;
+      while (cur && cur !== '-1' && byId.has(cur) && !seen.has(cur)) {
+        seen.add(cur);
+        set.add(cur);
+        cur = byId.get(cur).parentId;
+      }
+      ancOf.set(id, set);
+    }
+
+    const rawKids = new Map();
+    const roots = [];
+    for (const id of nodeOrder) {
+      const p = byId.get(id).parentId;
+      if (p && p !== '-1' && byId.has(p)) {
+        if (!rawKids.has(p)) rawKids.set(p, []);
+        rawKids.get(p).push(id);
+      } else {
+        roots.push(id);
+      }
+    }
+    const visited = new Set();
+    const treeKids = new Map();
+    const orderEntries = [];
+    const emit = (startId, startDepth) => {
+      const stack = [[startId, startDepth]];
+      while (stack.length) {
+        const [id, depth] = stack.pop();
+        if (visited.has(id)) continue;
+        visited.add(id);
+        orderEntries.push({ id, depth });
+        const kids = (rawKids.get(id) || []).filter(k => !visited.has(k));
+        treeKids.set(id, kids);
+        for (let i = kids.length - 1; i >= 0; i--) stack.push([kids[i], depth + 1]);
+      }
+    };
+    for (const r of roots) emit(r, 0);
+    for (const id of nodeOrder) if (!visited.has(id)) emit(id, 0);
+
+    // 去重首选（含独立任务；有首选关联号的备选跳过），按课程号去重，无课程号时按班号兜底。
+    const picked = [];
+    const seenPrimary = new Set();
+    for (let i = 0; i < (Array.isArray(targets) ? targets.length : 0); i++) {
+      const t = targets[i];
+      if (!isObj(t) || isFallback(t)) continue;
+      const code = codeOf(t);
+      const tc = sstr(t.teachingClassId).trim();
+      const testTc = sstr(t.testTeachingClassId).trim();
+      const key = code ? 'cn:' + code : (tc ? 'tc:' + tc + '|' + testTc : 'obj:' + i);
+      if (seenPrimary.has(key)) continue;
+      seenPrimary.add(key);
+      picked.push(t);
+    }
+
+    const ownCodes = new Map();
+    const assignedCredit = new Map();
+    const unmatched = [];
+    const pushOwn = (nodeId, code) => {
+      if (!ownCodes.has(nodeId)) ownCodes.set(nodeId, new Set());
+      ownCodes.get(nodeId).add(code);
+    };
+    const poolCreditAt = (nodeId, code) => {
+      const m = poolByCode.get(nodeId);
+      const row = m ? m.get(code) : null;
+      return positiveCredit(row && row.credits);
+    };
+
+    for (const t of picked) {
+      const code = codeOf(t);
+      const targetDone = t.alreadySelected === true || t.selected === true || isDoneStatus(t.status);
+      if (code && (targetDone || doneCodes.has(code))) continue;
+      if (!code) { unmatched.push(t); continue; }
+      const matched = codeToNodes.get(code) || [];
+      const deepest = matched.filter(id => !matched.some(other => other !== id && ancOf.get(other).has(id)));
+      if (deepest.length !== 1) { unmatched.push(t); continue; }
+      pushOwn(deepest[0], code);
+      assignedCredit.set(code, positiveCredit(t.credits, t.credit) ?? poolCreditAt(deepest[0], code));
+    }
+
+    const creditForPrimary = (t, preferredNodeId) => {
+      const code = codeOf(t);
+      if (code && assignedCredit.has(code)) return assignedCredit.get(code);
+      const own = positiveCredit(t.credits, t.credit);
+      if (own !== null) return own;
+      if (preferredNodeId) return poolCreditAt(preferredNodeId, code);
+      const found = new Set();
+      for (const id of (codeToNodes.get(code) || [])) {
+        const c = poolCreditAt(id, code);
+        if (c !== null) found.add(c);
+      }
+      return found.size === 1 ? Array.from(found)[0] : null;
+    };
+    const sumPickedCredits = (items, preferredNodeId) => {
+      let totalCents = 0;
+      for (const t of items) {
+        const c = creditForPrimary(t, preferredNodeId);
+        if (c === null) return null;
+        totalCents += cents(c);
+      }
+      return totalCents / 100;
+    };
+
+    const pickedCodes = new Set(picked.map(codeOf).filter(Boolean));
+    const rowCodes = new Map();
+    const rowById = new Map();
+    const rowPoolMaps = new Map();
+    const rowRetakeMaps = new Map();
+    const rowPassedMaps = new Map();
+    const rowEnrolledMaps = new Map();
+    const missingPoolMap = new Map();
+    for (let i = orderEntries.length - 1; i >= 0; i--) {
+      const { id, depth } = orderEntries[i];
+      const rec = byId.get(id).raw;
+      const kids = treeKids.get(id) || [];
+      const courses = byId.get(id).courses;
+      const codes = new Set(ownCodes.get(id) || []);
+      const detailCodes = new Set();
+      const poolMap = new Map();
+      const retakeMap = new Map();
+      const passedMap = new Map();
+      const enrolledMap = new Map();
+      let missingPool = courses === null || rec.coursesComplete === false;
+      for (const c of (courses || [])) {
+        const code = codeOf(c);
+        if (!code) continue;
+        detailCodes.add(code);
+        if (!doneCodes.has(code) && !pickedCodes.has(code) && !poolMap.has(code)) poolMap.set(code, c);
+        if (isRetakeStatus(c.status) && !passedCodes.has(code) && !retakeMap.has(code)) retakeMap.set(code, c);
+        if (sstr(c.status).trim() === '已通过' && !passedMap.has(code)) passedMap.set(code, c);
+        if (sstr(c.status).trim() === '已选' && !passedCodes.has(code) && !enrolledMap.has(code)) enrolledMap.set(code, c);
+      }
+      for (const kid of kids) {
+        for (const c of (rowCodes.get(kid) || [])) codes.add(c);
+        for (const [code, item] of (rowPoolMaps.get(kid) || new Map())) if (!poolMap.has(code)) poolMap.set(code, item);
+        for (const [code, item] of (rowRetakeMaps.get(kid) || new Map())) if (!retakeMap.has(code)) retakeMap.set(code, item);
+        for (const [code, item] of (rowPassedMaps.get(kid) || new Map())) if (!passedMap.has(code)) passedMap.set(code, item);
+        for (const [code, item] of (rowEnrolledMaps.get(kid) || new Map())) if (!enrolledMap.has(code)) enrolledMap.set(code, item);
+        if (missingPoolMap.get(kid)) missingPool = true;
+      }
+      if (kids.length === 0) {
+        const av = rec.availableCount;
+        const avNum = typeof av === 'number' ? av : (typeof av === 'string' && av.trim() !== '' ? Number(av) : NaN);
+        if (Number.isInteger(avNum) && avNum >= 0 && avNum > detailCodes.size) missingPool = true;
+      }
+      rowCodes.set(id, codes);
+      rowPoolMaps.set(id, poolMap);
+      rowRetakeMaps.set(id, retakeMap);
+      rowPassedMaps.set(id, passedMap);
+      rowEnrolledMaps.set(id, enrolledMap);
+      missingPoolMap.set(id, missingPool);
+      const pool = Array.from(poolMap.values());
+      const retakes = Array.from(retakeMap.values());
+      const passed = Array.from(passedMap.values());
+      const enrolled = Array.from(enrolledMap.values()).filter(item => !passedMap.has(codeOf(item)));
+      let poolCredits = missingPool ? null : 0;
+      if (poolCredits !== null) {
+        let totalCents = 0;
+        for (const item of pool) {
+          const c = progressNum(item.credits);
+          if (c === null) { poolCredits = null; break; }
+          totalCents += cents(c);
+        }
+        if (poolCredits !== null) poolCredits = totalCents / 100;
+      }
+      const rowPicked = picked.filter(t => codes.has(codeOf(t)));
+      const pickedCredits = sumPickedCredits(rowPicked, id);
+      const req = progressNum(rec.requiredCredits);
+      const earned = progressNum(rec.earnedCredits);
+      const current = progressNum(rec.currentCredits);
+      const remaining = req === null || earned === null || current === null || pickedCredits === null
+        ? null
+        : Math.max(0, cents(req) - cents(earned) - cents(current) - cents(pickedCredits)) / 100;
+      rowById.set(id, { ...rec, depth, pickedCredits, remaining, picked: rowPicked, pool, poolCredits, retakes, passed, enrolled });
+    }
+
+    const rows = orderEntries.map(({ id }) => rowById.get(id));
+    const pickedCredits = sumPickedCredits(picked, null);
+    return { picked, pickedCredits, unmatched, rows };
+  }
+
+  // 手选 114 student-academic-record v1 归并：有课号按 courseCode 去重；无课号逐行保留空 courseNumber 供本人参考，绝不按名抵扣。
+  function academicRecordCourses(record) {
+    if (!isObj(record) || record.schemaVersion !== 1 || record.kind !== 'student-academic-record') {
+      throw new Error('成绩记录必须是 student-academic-record v1 JSON');
+    }
+    if (!record.recordId) throw new Error('成绩记录缺少 recordId');
+    if (!Array.isArray(record.attempts)) throw new Error('成绩记录 attempts 必须是数组');
+    for (const a of record.attempts) if (!isObj(a)) throw new Error('成绩记录 attempts 元素必须是对象');
+
+    const readCredits = (v) => {
+      if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+    const slots = [];
+    const byCode = new Map();
+    for (const a of record.attempts) {
+      const code = sstr(a.courseCode).trim();
+      let slot = code ? byCode.get(code) : null;
+      if (!slot) {
+        slot = { row: { courseNumber: code, courseName: '', credits: null, category: '', group: '', status: '' }, passed: false, failed: false };
+        if (code) byCode.set(code, slot);
+        slots.push(slot);
+      }
+      const r = slot.row;
+      if (!r.courseName) r.courseName = sstr(a.courseName).trim();
+      if (r.credits === null) r.credits = readCredits(a.credits);
+      if (!r.category) r.category = sstr(a.category).trim();
+      if (!r.group) r.group = sstr(a.group).trim();
+      if (a.passed === true) slot.passed = true;
+      if (a.passed === false && typeof a.score === 'number' && Number.isFinite(a.score)) slot.failed = true;
+    }
+    return slots
+      .filter(s => s.passed || s.failed)
+      .map(s => ({ ...s.row, status: s.passed ? '已通过' : '未通过' }));
+  }
+
   return {
     CANDIDATE_STATUS,
     DEFAULT_RUSH_ACTION_GAP_MS: 300,
     TERMINAL_TASK_STATUSES: new Set(['paused', 'manual', 'permanent-failed', 'max-attempts', 'deadline']),
     storedTaskMode,
     taskModeName,
+    sameTerm,
     UUID_RE,
     isObj,
     sstr,
@@ -1149,5 +1451,7 @@
     isCapacityRejection,
     scheduleRelation,
     planWatchRotation,
+    buildAcademicPlan,
+    academicRecordCourses,
   };
 });

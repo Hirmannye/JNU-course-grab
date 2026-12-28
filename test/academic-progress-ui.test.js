@@ -43,7 +43,7 @@ async function startStubServer() {
       activeProfileId: state.activeProfileId || null,
       profile: active ? { ...active, maskedAccountId: '***' } : null,
       profiles: state.profiles.map(p => ({ ...p, maskedAccountId: '***' })),
-      catalogs: [], presets: [], appointment: null, logs: [],
+      catalogs: state.catalogs || [], presets: state.presets || [], appointment: null, logs: [],
     };
   };
   const broadcastState = () => {
@@ -73,7 +73,8 @@ async function startStubServer() {
       return;
     }
     if (p === '/api/state') return sendJson(200, buildState());
-    if (p === '/api/catalogs' && req.method === 'GET') return sendJson(200, { items: [], total: 0 });
+    if (p === '/api/catalogs' && req.method === 'GET') return sendJson(200, { items: state.catalogs || [] });
+    if (p === '/api/catalogs/demo') return sendJson(200, { catalog: state.catalogs[0] });
     if (p === '/api/catalogs/context' && req.method === 'POST') {
       await readBody();
       return sendJson(200, { ok: true, context: {
@@ -155,11 +156,32 @@ test('学业完成查询 UI①：显式手动查询不自动请求、学校三�
     page.on('pageerror', e => jsErrors.push(e.message));
     page.on('console', m => { if (m.type() === 'error') cspErrors.push(m.text()); });
 
-    stub.state.responder = () => ({
+    const term = '2026-2027学年 第二学期';
+    const primary = { courseName: '虚构甲', courseNumber: 'A', credits: 2, teachingClassId: 'T1', teachingPlace: '1-16周 星期一 第1-2节 虚设A', order: 1 };
+    const backup = { courseName: '虚构乙', courseNumber: 'B', credits: 2, teachingClassId: 'T2', teachingPlace: '1-16周 星期二 第1-2节 虚设B', fallbackForOrder: 1 };
+    const presets = [{ presetId: 'future', name: '下学期计划', term, targets: [primary, backup] }, { presetId: 'past', name: '旧学期', term: '2026-2027-1', targets: [] }];
+    const catalog = { catalogId: 'demo', term, batchCode: '虚构批次', complete: true, rows: [
+      { ...backup, canSelect: '1', teacherName: '乙老师' },
+      { ...backup, canSelect: '1', teachingClassId: 'T0', isFull: true, teacherName: '已满老师' },
+    ] };
+    const nodes = [
+      { id: '1', parentId: '-1', name: '公共课', requiredCredits: 15, earnedCredits: 5, currentCredits: 2, courses: [] },
+      { id: '2', parentId: '1', name: '专业基础', kind: '必修', requiredCredits: 8, earnedCredits: 2, currentCredits: 2, courses: [
+        { courseNumber: 'A', courseName: primary.courseName, credits: 2, status: '3' },
+        { courseNumber: 'B', courseName: backup.courseName, credits: 2, status: '需重修' },
+      ] },
+      { id: '3', parentId: '1', name: '信息知识群', requiredCredits: 0, earnedCredits: 0, currentCredits: 0, courses: [] },
+      { id: '4', parentId: '1', name: '历史类', requiredCredits: 1, earnedCredits: 1, currentCredits: 0, courses: [] },
+      { id: '5', parentId: '1', name: '艺术素养', requiredCredits: 2, earnedCredits: 2, currentCredits: 0, courses: [] },
+    ];
+    stub.state.presets = presets;
+    stub.state.catalogs = [catalog, { ...catalog, catalogId: 'partial', complete: false }];
+    stub.state.responder = ({ includeDetails }) => ({
       status: 200,
       body: {
         ok: true,
         progress: {
+          currentTerm: '2026-2027-1', selectionTerm: '2026-2027-2', nodes: includeDetails ? nodes : undefined,
           requiredCredits: 160, earnedCredits: 95.5, currentCredits: 12, calculatedAt: '2026-12-20 12:00:00',
           studentName: '不应显示的学生姓名XYZ', accountId: '999888777666', token: 'secret-should-never-show',
           categories: [
@@ -211,6 +233,40 @@ test('学业完成查询 UI①：显式手动查询不自动请求、学校三�
     assert.equal(await page.locator('#academicProgressBox .ap-metric').count(), 3, '只有要求/已修/本学期已选 3 个学校汇总卡片');
     assert.equal(await page.locator('#academicLocalTypeSelect, #academicLocalBatchText, .ap-local-batch').count(), 0, '不包含本地副本下拉或本地合计行');
     assert.equal(stub.state.academicCalls.length, 1, '查看汇总分类不发额外请求');
+
+    await page.click('#academicDetailsButton');
+    await page.waitForSelector('.ap-scroll tbody');
+    assert.deepEqual(stub.state.academicCalls[1].body, { profileId, includeDetails: true });
+    assert.equal(await page.locator('#academicPreset option').count(), 2);
+    assert.equal(await page.locator('#academicCatalog option').count(), 2);
+    assert.match(await page.innerText('.ap-plan-info'), /预选首选 1 门 · 2 分/);
+    assert.match(await page.innerText('.ap-detail'), /刚好补齐.*需重修/s);
+    await page.selectOption('#academicCatalog', 'demo');
+    await page.getByText('目录推荐 · 1 门').waitFor();
+    assert.match(await page.innerText('.ap-detail'), /乙老师/);
+    assert.doesNotMatch(await page.innerText('.ap-detail'), /已满老师/);
+    await page.selectOption('#academicPreset', '');
+    assert.match(await page.innerText('.ap-plan-info'), /预选首选 0 门/);
+    await page.selectOption('#academicFilter', '已达标');
+    assert.deepEqual(await page.locator('.ap-scroll button').allInnerTexts().then(items => items.map(s => s.trim())), ['历史类', '艺术素养']);
+    await page.selectOption('#academicFilter', '知识群');
+    assert.match(await page.innerText('.ap-detail'), /按上级「公共课」/);
+    await page.selectOption('#academicFilter', '必修');
+    await page.setInputFiles('#academicRecord', { name: 'record.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({
+      kind: 'student-academic-record', schemaVersion: 1, recordId: 'sample', attempts: [
+        { courseCode: 'B', courseName: '虚构乙', credits: 2, passed: true },
+        { courseCode: 'A', courseName: '虚构甲', credits: 2, passed: false, score: 50 },
+        { courseName: '虚构丙', credits: 1, passed: false, score: 45 },
+      ],
+    })) });
+    await page.getByText('移除成绩参考').waitFor();
+    assert.match(await page.innerText('.ap-detail'), /已修 · 1 门/);
+    assert.match(await page.innerText('.ap-detail'), /114 未通过，核对重修.*虚构甲/s);
+    assert.doesNotMatch(await page.innerText('.ap-detail'), /需重修/);
+    assert.match(await page.textContent('.ap-plan-info'), /虚构丙.*核对重修.*缺课号/);
+    await page.getByText('移除成绩参考').click();
+    assert.match(await page.innerText('.ap-detail'), /需重修/);
+    await page.click('#modalCloseButton');
 
     await page.click('#academicProgressCloseButton');
     assert.equal(await page.locator('#academicProgressBox').isHidden(), true);

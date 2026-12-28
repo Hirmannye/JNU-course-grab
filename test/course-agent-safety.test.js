@@ -657,6 +657,14 @@ test('学分预算精确到百分位，拦截学期错误、未知和超额项�
   assert.deepEqual(tasks.slice(0, 3).map(item => item.status), ['manual', 'manual', 'manual']);
 });
 
+test('官网学期文字与目录代码对应同一学期，已完成课程不重复计分', () => {
+  const task = rushChoice('A', '一', { term: '2026-2027-2' });
+  const { agent, store } = runChoices([task], { creditTerm: '2026-2027学年 第二学期', termCredits: 2, termCreditLimit: 5 });
+  store.state.completed.push({ courseNumber: task.courseNumber, term: '2026-2027学年 第2学期' });
+  assert.equal(agent.completeCourse(task, bug02ExactRow(task)), true);
+  assert.equal(store.state.settings.termCredits, 2);
+});
+
 test('待核验预留学分，迟到精确结果只计一次，已选基数不重复累加', async () => {
   const a = rushChoice('A', '一');
   const b = rushChoice('B', '二');

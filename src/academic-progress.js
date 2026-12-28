@@ -32,8 +32,9 @@ function academicPageState({ entry, studentCode, openDetails, waitUntil }) {
   return 'ready';
 }
 
-// 与 full-v10 的 preselect_wccx.js 同源读取，只把汇总和一级分类带回工作台。
-async function queryProgress({ studentCode, entry }) {
+// 与 full-v10 的 preselect_wccx.js 同源读取：汇总与一级分类始终返回；
+// 明细另按选课学期读取课程池，已选学分按在读学期读取。
+async function queryProgress({ studentCode, entry, includeDetails }) {
   if (location.origin + location.pathname !== entry) return { ok: false, error: '请重新进入学业完成查询' };
   const viewer = () => String(window.CURRENT_PYFACX_USERID || window.pageMeta?.params?.USERID || window.pageMeta?.params?.XH || '').trim();
   const mismatch = { ok: false, error: '学业查询账号与当前档案不一致，请核对登录账号' };
@@ -41,7 +42,7 @@ async function queryProgress({ studentCode, entry }) {
   const term = window.CURRENT_XYWCCX_DQXNXQ;
   const selectionTerm = window.CURRENT_XYWCCX_XKXNXQ;
   let stage = '培养方案';
-  async function rows(action, params) {
+  async function fetchRows(action, params) {
     const path = window.WIS_EMAP_SERV.getAbsPath('/modules/xywccx/' + action + '.do');
     const endpoint = new URL(path, location.href);
     if (endpoint.origin !== location.origin || viewer() !== studentCode) throw new Error('学业页面变化');
@@ -51,16 +52,35 @@ async function queryProgress({ studentCode, entry }) {
       headers: { 'X-Requested-With': 'XMLHttpRequest' },
     });
     if (!response.ok) throw new Error('学业查询失败');
-    const result = (await response.json())?.datas?.[action]?.rows;
+    const payload = await response.json();
+    const node = payload?.datas?.[action];
+    const result = node?.rows;
     if (!Array.isArray(result) || result.some(row => !row || (row.XH && String(row.XH) !== studentCode))) {
       throw new Error('学业查询结果异常');
     }
-    return result;
+    // 分页总数沿用仓库既有别名（totalCount/total/totalRows）与 EMAP 的 extParams.totalSize；取不到为 null。
+    let total = null;
+    for (const value of [node?.totalCount, node?.total, node?.totalRows, node?.extParams?.totalSize]) {
+      const number = count(value);
+      if (number !== null) total = Math.max(total ?? 0, number);
+    }
+    return { rows: result, total };
+  }
+  async function rows(action, params) {
+    const page = await fetchRows(action, params);
+    if (page.total > page.rows.length) throw new Error('学业查询结果分页不完整');
+    return page.rows;
   }
   const credit = value => {
     if (!['number', 'string'].includes(typeof value) || String(value).trim() === '') return null;
     const number = Number(value);
     return Number.isFinite(number) && number >= 0 ? number : null;
+  };
+  // 与 buildAcademicPlan 的明确状态对齐，学校的数字代码原样保留。
+  const ranks = new Map([['已通过', 3], ['已选', 2], ['不及格', 1], ['需重修', 1], ['待重修', 1]]);
+  const count = value => {
+    const number = credit(value);
+    return Number.isSafeInteger(number) ? number : null;
   };
   try {
     const base = { XH: studentCode, PYFADM: window.CURRENT_PYFACX_PYFADM,
@@ -86,14 +106,23 @@ async function queryProgress({ studentCode, entry }) {
     }
     stage = '培养方案分类';
     const nodes = await rows('cxscfakz', { ...base, XNXQDM: selectionTerm });
-    async function currentCredits(scope = {}) {
-      const [row] = await rows('cxfakzyxxfgj', { ...base, XNXQDM: term, ...scope });
-      return credit(row?.XKXF);
+    // 按学号+节点作用域记忆，分类与节点明细共用一次查询，失败也缓存避免重复请求。
+    const creditCache = new Map();
+    function currentCredits(scope = {}) {
+      const key = String(scope.KZH ?? '') + '|' + String(scope.KZLXDM ?? '');
+      if (!creditCache.has(key)) {
+        creditCache.set(key, rows('cxfakzyxxfgj', { ...base, XNXQDM: term, ...scope }).then(list => credit(list[0]?.XKXF)));
+      }
+      return creditCache.get(key);
     }
     stage = '本学期已选学分';
     const progress = {
       requiredCredits, earnedCredits,
-      currentCredits: await currentCredits(), categories: [],
+      currentCredits: await currentCredits(),
+      // 学校原始学期代码：DQ 为成绩学期、XK 为选课学期，缺一不可就留 null，不臆造成当前学期。
+      currentTerm: String(term ?? '').trim() || null,
+      selectionTerm: String(selectionTerm ?? '').trim() || null,
+      categories: [],
     };
     if (typeof summary.CZSJ === 'string' && /^[0-9 :T./-]{8,30}$/.test(summary.CZSJ)) progress.calculatedAt = summary.CZSJ;
     const categories = nodes.filter(node => String(node.FKZH) === '-1' && node.KZM);
@@ -108,13 +137,65 @@ async function queryProgress({ studentCode, entry }) {
     for (let i = 0; i < categories.length; i += 4) {
       progress.categories.push(...await Promise.all(categories.slice(i, i + 4).map(readCategory)));
     }
+    if (includeDetails === true) {
+      stage = '培养方案节点明细';
+      const flatten = nodes.filter(node => node && node.KZH != null && String(node.KZH).trim() !== '');
+      async function readNode(node) {
+        const id = String(node.KZH).trim();
+        const parentText = node.FKZH == null ? '' : String(node.FKZH).trim();
+        const scope = { KZH: id, KZLXDM: node.KZLXDM ?? '' };
+        // 节点已选按 DQ（成绩学期）读；失败只影响本节点。
+        const current = await currentCredits(scope).catch(() => null);
+        let courses = null;
+        let coursesComplete = null;
+        try {
+          const page = await fetchRows('cxsxkqk', { ...base, XNXQDM: selectionTerm, KZH: id });
+          // 同一课程号可能出现多次（先不及格后重修通过等），按状态优先级合并，不丢后出现的好结果。
+          const byCourse = new Map();
+          for (const row of page.rows) {
+            const courseNumber = String(row?.KCH ?? '').trim();
+            if (!courseNumber) continue;
+            const courseName = String(row?.KCM ?? '').trim();
+            const status = String(row?.SFTG_DISPLAY ?? '').trim();
+            const candidate = { courseNumber, courseName: courseName || null, credits: credit(row?.XF), status: status || null };
+            const previous = byCourse.get(courseNumber);
+            if (!previous) {
+              byCourse.set(courseNumber, candidate);
+              continue;
+            }
+            previous.courseName ??= candidate.courseName;
+            previous.credits ??= candidate.credits;
+            if ((ranks.get(status) || 0) > (ranks.get(previous.status) || 0)) previous.status = status;
+          }
+          courses = [...byCourse.values()];
+          // 服务端分页总数大于本页行数时明细不完整，明确标 false，消费方不得据此断言必修刚好补齐。
+          coursesComplete = page.total === null ? null : page.rows.length >= page.total;
+        } catch {
+          courses = null;
+        }
+        const name = String(node.KZM ?? '').trim();
+        // 节点性质只取学校显示文本（必修/选修），缺失留 null；可修门数按非负整数校验。
+        const kindText = String(node.KCXZDM_DISPLAY ?? '').trim();
+        return {
+          id, parentId: parentText || null, name: name || null,
+          kind: kindText || null,
+          requiredCredits: credit(node.YQXF), earnedCredits: credit(node.WCXF), currentCredits: current,
+          availableCount: count(node.KXKCS),
+          courses, coursesComplete,
+        };
+      }
+      progress.nodes = [];
+      for (let i = 0; i < flatten.length; i += 4) {
+        progress.nodes.push(...await Promise.all(flatten.slice(i, i + 4).map(readNode)));
+      }
+    }
     return viewer() === studentCode ? { ok: true, progress } : mismatch;
   } catch {
     return { ok: false, error: stage + '查询失败，请核对学业完成查询页并重试' };
   }
 }
 
-async function readAcademicProgress(context, studentCode) {
+async function readAcademicProgress(context, studentCode, includeDetails = false) {
   try {
     let page = context.pages().reverse().find(isAcademicPage);
     if (!page) {
@@ -124,7 +205,7 @@ async function readAcademicProgress(context, studentCode) {
     } else {
       academicPages.add(page);
     }
-    const params = { entry: academicEntry, studentCode };
+    const params = { entry: academicEntry, studentCode, includeDetails: includeDetails === true };
     const waitForEntry = waitUntil => page.waitForFunction(academicPageState,
       { ...params, openDetails: true, waitUntil }, { timeout: 18000 });
     let state = await waitForEntry();

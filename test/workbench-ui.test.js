@@ -765,3 +765,89 @@ test('首选备选内联展开折叠：默认展开、单组与全部切换、�
     await browser.close().catch(() => {});
   }
 });
+
+test('整组删除：全选含首选与 3 个备选可批量删除，部分组原子拦截，折叠时仅选可见项不暗删备选', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  t.after(async () => {
+    await service.shutdown();
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${service.port}`;
+  await api(base, '/api/profiles', 'POST', { displayName: '整组删除测试', accountId: '009920', activate: true });
+  const profileId = service.agent.store.activeProfileId;
+  const term = '2026-2027学年 第1学期';
+  const startAt = new Date(Date.now() + 3600_000).toISOString();
+  const mk = (courseNumber, teachingClassId, mode = 'rush') => api(base, '/api/courses', 'POST', {
+    courseNumber, teachingClassId, mode, term, startAt, dryRun: true,
+  }).then(s => s.courses.find(c => c.teachingClassId === teachingClassId));
+  const p1 = await mk('GRP001', 'G101');
+  const f1 = await mk('GRP002', 'G102');
+  const f2 = await mk('GRP003', 'G103');
+  const f3 = await mk('GRP004', 'G104');
+  const plain = await mk('PLN001', 'P101', 'watch');
+  const p2 = await mk('GRP005', 'G105');
+  const f4 = await mk('GRP006', 'G106');
+  const plain2 = await mk('PLN002', 'P102', 'watch');
+  await api(base, `/api/courses/${p1.id}`, 'PATCH', { profileId, fallbackIds: [f1.id, f2.id, f3.id] });
+  await api(base, `/api/courses/${p2.id}`, 'PATCH', { profileId, fallbackIds: [f4.id] });
+
+  const browser = await launchBrowser(t);
+  if (!browser) return;
+  const errors = [];
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(15000);
+    page.on('dialog', d => d.accept());
+    page.on('pageerror', err => errors.push(`pageerror: ${err.message}`));
+    page.on('console', msg => { if (msg.type() === 'error') errors.push(`console: ${msg.text()}`); });
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded', timeout: 20000 });
+    await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.courses.length === 8);
+
+    const count = () => page.evaluate(() => window.jnuWorkbench.state.courses.length);
+    const ids = () => page.evaluate(() => window.jnuWorkbench.state.courses.map(c => c.id).sort());
+    const toggle = id => page.locator(`[data-action="toggle-fallbacks"][data-id="${id}"]`);
+    const deleteAndWaitError = async () => {
+      await page.evaluate(() => { document.getElementById('toast').textContent = ''; });
+      await page.click('#batchDeleteButton');
+      await page.waitForFunction(() => document.getElementById('toast').textContent.includes('请展开并勾选'));
+      return page.textContent('#toast');
+    };
+
+    // 1) 部分组：只勾首选，删除被原子拦截，8 条全部保留
+    await page.check(`[data-select-id="${p1.id}"]`);
+    assert.match(await deleteAndWaitError(), /请展开并勾选/);
+    assert.equal(await count(), 8, '仅选首选时不得删除任何任务');
+    await page.uncheck(`[data-select-id="${p1.id}"]`);
+
+    // 2) 折叠后全选：只勾可见行，隐藏的 3 个备选既不被勾选也不被暗删
+    await toggle(p1.id).click();
+    await page.check('#selectAllCheckbox');
+    const visibleSelection = await page.evaluate(() => Array.from(window.jnuWorkbench.selectedIds).sort());
+    assert.deepEqual(visibleSelection, [p1.id, p2.id, f4.id, plain.id, plain2.id].sort(), '全选只覆盖可见行');
+    assert.match(await deleteAndWaitError(), /请展开并勾选/);
+    assert.equal(await count(), 8, '折叠时全选删除同样被拦截');
+    await toggle(p1.id).click();
+    assert.equal(await page.locator(`#courseRows tr[data-fallback-for="${p1.id}"]`).count(), 3, '隐藏的备选没有被一并删除');
+    // 表头全选框此时可能处于半选，逐个取消勾选更可靠
+    for (const id of [p1.id, p2.id, f4.id, plain.id, plain2.id]) await page.uncheck(`[data-select-id="${id}"]`);
+    assert.equal(await page.textContent('#selectedCountLabel'), '0');
+
+    // 3) 整组 + 普通任务一起勾选：批量删除成功，其它组不受影响
+    for (const id of [p1.id, f1.id, f2.id, f3.id, plain.id]) await page.check(`[data-select-id="${id}"]`);
+    assert.equal(await page.textContent('#selectedCountLabel'), '5');
+    await page.click('#batchDeleteButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 3);
+    assert.deepEqual(await ids(), [p2.id, f4.id, plain2.id].sort(), '整组与普通任务一起删除');
+
+    // 4) 全选剩余单备选组和普通任务，整组删除
+    await page.check('#selectAllCheckbox');
+    await page.click('#batchDeleteButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 0);
+    // 前两步的拦截是预期内的 409，浏览器会记一条资源加载消息，这里只放行它
+    const unexpected = errors.filter(line => !/Failed to load resource.*409/.test(line));
+    assert.deepEqual(unexpected, [], '不得有预期外的浏览器脚本或 CSP 报错');
+    await page.close();
+  } finally {
+    await browser.close().catch(() => {});
+  }
+});

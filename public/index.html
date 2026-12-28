@@ -204,6 +204,7 @@
       <h2 id="timetableTitle">我的课表</h2>
       <select id="timetableTerm" aria-label="课表学期"></select>
       <select id="timetableWeek" aria-label="课表周次"></select>
+      <button class="btn" id="readTimetableCredits" type="button" title="从选课系统读取本学期学分，仅用于本次预览">读取学分</button>
       <button class="btn primary-soft" id="exportTimetableButton" type="button">导出离线 HTML</button>
       <button class="btn primary" id="printTimetableButton" type="button">打印课表</button>
       <button class="btn" id="closeTimetableButton" type="button" autofocus>关闭课表</button>
@@ -214,6 +215,7 @@
       <label><input type="checkbox" value="tasks">活动任务</label>
       <label><input type="checkbox" value="preset">选课预设</label>
       <select id="timetablePreset" aria-label="课表预设"></select>
+      <label class="schedule-primary-only" title="隐藏纯备选课程，只统计首选"><input type="checkbox" id="timetablePrimaryOnly" checked> 只看首选</label>
       <span id="timetableStatus" role="status"></span>
     </div>
     <div class="schedule-scroll">
