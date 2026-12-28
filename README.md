@@ -6,7 +6,7 @@
 
 ## 版本
 
-- **0.1.4 开发分支**基于本地主线 0.1.3，已发布版为 0.1.2。
+- **0.1.4 开发分支**基于已发布的 0.1.3。
 - 数据格式：`course-list`、`course-catalog` 和普通 `selection-preset` 使用 v1，含备选的 `selection-preset` 使用 v2；本地路由与 SSE 覆盖档案、目录、预设、预约、任务与诊断。
 - 桌面端将个人档案、快照、预设、预约、完成历史和浏览器数据保存在 `%APPDATA%\JNU-course\grab\runtime`，跨工具交换的课程 JSON 放在 `%APPDATA%\JNU-course\exchange`。
 
@@ -234,7 +234,8 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 - 预设：`GET /api/presets`、`POST /api/presets`、`PUT /api/presets/:id`、`DELETE /api/presets/:id`、`POST /api/presets/import/preview|import`、`GET /api/presets/:id/export`。
 - 任务：`POST /api/courses/batch-add`、`POST /api/courses/batch-delete`、`POST /api/courses/batch-status`（pause/resume）、`POST /api/courses/batch`、`PATCH /api/courses/:id {paused}` 或 `{mode:'snip'|'garb', startAt?}`（`PATCH /api/courses/:id/mode` 同义）、`POST /api/courses/:id/verify`、`POST /api/courses/:id/clear-pending`。切换到 `garb` 需要具体教学班号和有效的 `startAt`。工作台按顺序取未来的任务时间、批次开始时间，两者均不可用时提议 5 分钟后开抢。弹窗显示北京时间，确认后生效。检查、提交或核验期间暂缓切换。切换保留原班号、批次、校区、课型、演练及暂停和待核验状态。
 - 历史：`GET /api/completed?q=&mode=&status=&from=&to=&limit=&offset=`、`DELETE /api/completed`。
-- `POST /api/academic-progress` 提交当前档案 `profileId` 和 `includeDetails: true` 读取并保存明细。`GET /api/academic-progress?profileId=…` 读取该档案的本地进度。
+- `GET /api/academic-progress?profileId=…` 只读当前档案的本地学业进度。缺少有效存档时返回 `{ progress: null }`。
+- `POST /api/academic-progress` 传当前档案 `profileId` 和 `preferSaved: true`，优先返回存档及原保存时间。缺少有效存档时查询学校明细并保存。成功响应的 `source` 为 `local` 或 `school`。主动刷新时只传 `profileId` 和 `includeDetails: true`。仅传 `profileId` 时查询学校概要。写盘失败时返回本次数据和 `saveError`，原存档仍可读取。
 - 学分设置随 `PATCH /api/settings` 一起提交 `profileId`、`creditTerm`、`termCredits`、`termCreditLimit`。清空时学期传空字符串，两个学分值传 `null`。
 - 批量添加任务时，`POST /api/courses/batch-add` 接收与预设相同的 `fallbackForOrder`，引用本次请求内的首选。调整已有抢课分组用 `PATCH /api/courses/:id` 单独提交 `{profileId, fallbackIds}`，路径指定首选任务，数组按优先级列出备选任务 ID。空数组解除分组。组内有未决提交时先核验。
 - 预约使用 `GET/POST /api/appointment`、`POST /api/appointment/reconfirm`、`POST /api/appointment/cancel` 或 `DELETE /api/appointment`。创建时用 `mode` 限定抢课 `rush` 或蹲课 `watch`，兼容 `garb` 和 `snip`。混合预设可省略模式。过期重确认沿用原任务范围和模式。

@@ -256,10 +256,18 @@ test('学业进度存档：只写本人档案、原子替换，损坏与保存�
     const profileId = created.body.activeProfileId;
     const file = path.join(runtime, 'profiles', profileId, 'academic-progress.json');
     assert.equal(fs.existsSync(file), false);
-    service.agent.readAcademicProgress = async () => ({ ok: true, progress });
+    let schoolReads = 0;
+    service.agent.readAcademicProgress = async () => {
+      schoolReads++;
+      return { ok: true, progress };
+    };
+    const openDetails = (id = profileId) => post('/api/academic-progress', { profileId: id, preferSaved: true });
 
     // includeDetails 不是布尔、档案不符都要挡住
     assert.equal((await post('/api/academic-progress', { profileId, includeDetails: 'yes' })).status, 400);
+    assert.equal((await post('/api/academic-progress', { profileId, includeDetails: true, preferSaved: 'false' })).status, 400);
+    assert.equal((await post('/api/academic-progress', { profileId, includeDetails: false, preferSaved: true })).status, 400);
+    assert.equal(schoolReads, 0);
     assert.equal((await post('/api/academic-progress', { profileId: 'other', includeDetails: true })).status, 409);
 
     // 只查概要不存档
@@ -268,8 +276,10 @@ test('学业进度存档：只写本人档案、原子替换，损坏与保存�
     assert.deepEqual((await get('/api/academic-progress?profileId=' + profileId)).body, { progress: null });
 
     // 学校查询 + 明细：存档并回 savedAt，磁盘内容绑定本档案
-    const saved = await post('/api/academic-progress', { profileId, includeDetails: true });
+    const saved = await openDetails();
     assert.equal(saved.status, 200);
+    assert.equal(saved.body.source, 'school');
+    assert.equal(schoolReads, 2, '一次概要和一次首次读取明细');
     assert.equal(saved.body.ok, true);
     assert.ok(Number.isFinite(Date.parse(saved.body.savedAt)));
     assert.deepEqual(saved.body.progress, progress);
@@ -279,11 +289,17 @@ test('学业进度存档：只写本人档案、原子替换，损坏与保存�
     const got = await get('/api/academic-progress?profileId=' + profileId);
     assert.deepEqual(got.body.progress, progress);
     assert.equal(got.body.savedAt, saved.body.savedAt);
+    assert.deepEqual((await openDetails()).body, { ok: true, source: 'local', progress, savedAt: saved.body.savedAt });
+    assert.equal(schoolReads, 2, '打开已保存的明细不应查询学校');
 
     // 学校读取失败：整体 409，旧存档原样保留
     service.agent.readAcademicProgress = async () => ({ ok: false, error: '读取失败' });
     assert.equal((await post('/api/academic-progress', { profileId, includeDetails: true })).status, 409);
     assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).progress, progress);
+    assert.equal((await openDetails()).body.savedAt, saved.body.savedAt);
+    service.agent.readAcademicProgress = async () => ({ ok: true, progress: { nodes: [null] } });
+    assert.equal((await post('/api/academic-progress', { profileId, includeDetails: true })).status, 409);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), stored);
 
     // 保存失败：返回 progress 与中文 saveError，旧存档不被破坏
     service.agent.readAcademicProgress = async () => ({ ok: true, progress });
@@ -302,6 +318,12 @@ test('学业进度存档：只写本人档案、原子替换，损坏与保存�
     assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).progress, progress);
 
     // 存档损坏：当作没有记录，且不删除文件
+    for (const invalid of [{}, { nodes: 'bad' }, { nodes: [null] }, { nodes: [{ courses: {} }] }, { categories: [null] }]) {
+      const content = JSON.stringify({ profileId, progress: invalid });
+      fs.writeFileSync(file, content);
+      assert.deepEqual((await get('/api/academic-progress')).body, { progress: null });
+      assert.equal(fs.readFileSync(file, 'utf8'), content);
+    }
     fs.writeFileSync(file, '{broken', 'utf8');
     assert.deepEqual((await get('/api/academic-progress?profileId=' + profileId)).body, { progress: null });
     assert.ok(fs.existsSync(file));
@@ -325,6 +347,23 @@ test('学业进度存档：只写本人档案、原子替换，损坏与保存�
     base = 'http://127.0.0.1:' + service.port;
     const afterRestart = await get('/api/academic-progress?profileId=' + otherId);
     assert.deepEqual(afterRestart.body.progress, progress);
+    assert.equal((await openDetails()).status, 409);
+    assert.deepEqual((await openDetails(otherId)).body, { ok: true, source: 'local', ...afterRestart.body });
+
+    // 两次刷新按相反顺序返回，迟到的旧结果不能覆盖新存档。
+    let started;
+    const pending = new Promise(resolve => { started = resolve; });
+    service.agent.readAcademicProgress = () => new Promise(resolve => { started(resolve); });
+    const refresh = () => post('/api/academic-progress', { profileId: otherId, includeDetails: true });
+    const earlier = refresh();
+    const finish = await pending;
+    const latest = { ...progress, earnedCredits: 26 };
+    service.agent.readAcademicProgress = async () => ({ ok: true, progress: latest });
+    const updated = await refresh();
+    finish({ ok: true, progress });
+    assert.equal((await earlier).status, 409);
+    assert.equal(updated.status, 200);
+    assert.deepEqual((await openDetails(otherId)).body.progress, latest);
   } finally {
     await service.shutdown();
     fs.rmSync(runtime, { recursive: true, force: true });

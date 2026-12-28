@@ -874,25 +874,44 @@ function academicProgressFile(profileId) {
   return path.join(store.profilesDir, profileId, 'academic-progress.json');
 }
 
+function validAcademicProgress(progress) {
+  if (!profileModel.isPlainObject(progress)) return false;
+  const records = items => Array.isArray(items) && items.every(profileModel.isPlainObject);
+  const { nodes, categories } = progress;
+  if (categories != null && !records(categories)) return false;
+  if (nodes != null) return records(nodes) && nodes.every(node => node.courses == null || records(node.courses));
+  return categories != null || Number.isFinite(progress.requiredCredits) || Number.isFinite(progress.earnedCredits);
+}
+
 function readSavedAcademicProgress(profileId) {
   if (!profileId) return null;
   try {
     const raw = JSON.parse(fs.readFileSync(academicProgressFile(profileId), 'utf8'));
     // 损坏、结构不符或档案标记不符都按「没有记录」处理，绝不改写或删除文件。
     if (!raw || typeof raw !== 'object' || raw.profileId !== profileId) return null;
-    if (!raw.progress || typeof raw.progress !== 'object' || Array.isArray(raw.progress)) return null;
+    if (!validAcademicProgress(raw.progress)) return null;
     const savedAt = typeof raw.savedAt === 'string' && Number.isFinite(Date.parse(raw.savedAt)) ? raw.savedAt : null;
     return { progress: raw.progress, savedAt };
   } catch (_) { return null; }
 }
 
+let academicRefreshSeq = 0;
 app.post('/api/academic-progress', async (request, response, next) => {
   try {
-    const { profileId, includeDetails = false } = request.body || {};
+    const { profileId, preferSaved = false, includeDetails = preferSaved } = request.body || {};
     requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
+    requireValue(typeof preferSaved === 'boolean', '优先读取存档开关必须为布尔值', 400);
     requireValue(typeof includeDetails === 'boolean', '明细开关必须为布尔值', 400);
+    requireValue(!preferSaved || includeDetails, '优先读取存档需要开启明细', 400);
+    if (preferSaved) {
+      const saved = readSavedAcademicProgress(profileId);
+      if (saved) return response.json({ ok: true, source: 'local', ...saved });
+    }
+    const refreshSeq = includeDetails ? ++academicRefreshSeq : null;
     const result = await agent.readAcademicProgress(includeDetails);
     requireValue(profileId === store.activeProfileId, '档案已切换，请重新查询', 409);
+    requireValue(!includeDetails || refreshSeq === academicRefreshSeq, '已有更新的学业查询，请读取最新结果', 409);
+    if (result.ok) requireValue(validAcademicProgress(result.progress), '学业进度格式异常，请重新查询', 409);
     agent.log(result.ok ? 'info' : 'warn', result.ok ? '已读取学业进度' : '学业进度读取失败，请查看查询面板');
     // 只有本人档案里的学校查询结果才入库；读取失败、切档或写入异常都不污染上一次的存档。
     if (result.ok && includeDetails) {
@@ -904,6 +923,7 @@ app.post('/api/academic-progress', async (request, response, next) => {
         result.saveError = '已读取学业进度，但保存到本地失败，请稍后重试';
       }
     }
+    if (preferSaved && result.ok) result.source = 'school';
     response.status(result.ok ? 200 : 409).json(result);
   } catch (error) { next(error); }
 });
