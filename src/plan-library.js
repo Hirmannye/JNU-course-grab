@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { storedTaskMode } = require('../public/lib/course-rules');
+const { storedTaskMode, fallbackPlanError } = require('../public/lib/course-rules');
 const { isPlainObject, ID_RE, TYPE_RE, UUID_RE, normalizeTimeString, validateCatalog, catalogFileName } = require('./catalog-schema');
 
 function requireValue(ok, message, statusCode = 400) {
@@ -36,7 +36,7 @@ function optionalTimeField(source, label, key) {
 }
 
 function normalizePreset(raw) {
-  requireValue(isPlainObject(raw) && raw.schemaVersion === 1 && raw.kind === 'selection-preset', '需要 selection-preset v1');
+  requireValue(isPlainObject(raw) && [1, 2].includes(raw.schemaVersion) && raw.kind === 'selection-preset', '需要 selection-preset v1 或 v2');
   const name = readText(raw.name, '预设名称');
   const term = readText(raw.term, '学期');
   const batchCode = readText(raw.batchCode, '批次');
@@ -79,6 +79,7 @@ function normalizePreset(raw) {
     const endTime = optionalTimeField(item, label, 'endTime');
     const serverTime = optionalTimeField(item, label, 'serverTime');
     const flags = {};
+    if (item.fallbackForOrder !== undefined) flags.fallbackForOrder = item.fallbackForOrder;
     for (const flag of ['canSelect', 'isConflict', 'catalogComplete', 'catalogConfirmed', 'alreadySelected']) {
       if (item[flag] !== undefined) {
         const nullable = flag === 'canSelect' && item[flag] === null;
@@ -101,9 +102,14 @@ function normalizePreset(raw) {
     };
   });
   targets.sort((a, b) => a.order - b.order);
+  const groupError = fallbackPlanError(targets);
+  requireValue(!groupError, groupError);
+  const grouped = targets.some(t => t.fallbackForOrder);
+  requireValue(raw.schemaVersion !== 2 || grouped, '备选预设缺少首选关联');
+  if (grouped) requireValue(term !== '未识别学期', '请先确认备选学期');
   targets.forEach((target, i) => { target.order = i + 1; });
   const preset = {
-    schemaVersion: 1, kind: 'selection-preset', name, term, batchCode, startAt,
+    schemaVersion: grouped ? 2 : 1, kind: 'selection-preset', name, term, batchCode, startAt,
     campus: presetCampus, isMajor: presetIsMajor, beginTime: presetBeginTime, endTime: presetEndTime, serverTime: presetServerTime,
     targets,
   };

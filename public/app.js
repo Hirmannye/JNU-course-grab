@@ -321,6 +321,28 @@
       host.replaceChildren(content);
     }
 
+    function orderedCourses(courses) {
+      const byId = new Map(courses.map(task => [task.id, task]));
+      const ordered = new Set();
+      for (const task of courses) {
+        if (byId.get(task.fallbackFor)?.fallbackIds?.includes(task.id)) continue;
+        ordered.add(task);
+        for (const id of task.fallbackIds || []) {
+          if (byId.has(id)) ordered.add(byId.get(id));
+        }
+      }
+      return Array.from(ordered);
+    }
+
+    function taskTargets(courses) {
+      const orders = new Map(courses.map((course, i) => [course.id, i + 1]));
+      return courses.map(course => {
+        const target = taskToPresetTarget(course);
+        if (course.fallbackFor) target.fallbackForOrder = orders.get(course.fallbackFor) || 0;
+        return target;
+      });
+    }
+
     function taskToPresetTarget(course) {
       return {
         courseNumber: String(course.courseNumber || ''), courseName: course.courseName || String(course.courseNumber || ''),
@@ -333,18 +355,46 @@
       };
     }
 
-    function dragSorter(items, render) {
-      let from = null;
-      return (row, index) => {
+    function planEditor(items, render, basketMode) {
+      const groups = Rules.targetGroups(items);
+      const groupOf = new Map();
+      groups.forEach(group => group.forEach(item => groupOf.set(item, group)));
+      const rush = item => Rules.taskModeName(basketMode || item.mode) === 'garb';
+      const refresh = () => {
+        items.splice(0, items.length, ...Rules.flattenTargetGroups(groups));
+        render();
+      };
+      const move = (list, from, to) => {
+        list.splice(to, 0, list.splice(from, 1)[0]);
+        refresh();
+      };
+      let dragged;
+      return (row, item, up, down, remove) => {
+        const group = groupOf.get(item);
+        const rank = group.indexOf(item);
+        const groupIndex = groups.indexOf(group);
+        const list = rank ? group : groups;
+        const index = rank || groupIndex;
+        up.disabled = index === (rank ? 1 : 0);
+        down.disabled = index === list.length - 1;
+        up.onclick = () => move(list, index, index - 1);
+        down.onclick = () => move(list, index, index + 1);
+        remove.onclick = () => {
+          if (!rank && group.length > 1 && !confirmFn('移除首选和它的 ' + (group.length - 1) + ' 个备选？')) return;
+          list.splice(index, 1);
+          refresh();
+        };
         row.draggable = true;
         row.addEventListener('dragstart', ev => {
-          from = index;
+          dragged = item;
           ev.dataTransfer.effectAllowed = 'move';
-          ev.dataTransfer.setData('text/plain', String(index));
+          ev.dataTransfer.setData('text/plain', String(items.indexOf(item)));
         });
-        row.addEventListener('dragend', () => { from = null; });
+        row.addEventListener('dragend', () => { dragged = null; });
+        const canDrop = () => dragged && dragged !== item && (rank
+          ? dragged.fallbackForOrder === item.fallbackForOrder : !dragged.fallbackForOrder);
         row.addEventListener('dragover', ev => {
-          if (from === null) return;
+          if (!canDrop()) return;
           ev.preventDefault();
           row.classList.add('drag-over');
         });
@@ -352,11 +402,34 @@
         row.addEventListener('drop', ev => {
           ev.preventDefault();
           row.classList.remove('drag-over');
-          if (from === null || from === index) return;
-          const [moved] = items.splice(from, 1);
-          items.splice(index, 0, moved);
-          render();
+          if (canDrop()) move(list, list.indexOf(rank ? dragged : groupOf.get(dragged)), index);
         });
+        const grouped = group.length > 1;
+        if (rank) row.classList.add('plan-fallback');
+        const role = el('span', { className: 'plan-role' });
+        if (rush(item) && items.length > 1) {
+          if (!rank && grouped) role.textContent = '首选 · ' + (group.length - 1) + ' 个备选';
+          else {
+            const select = el('select', { attrs: { 'aria-label': (item.courseName || item.courseNumber) + ' 班 ' + item.teachingClassId + ' 的首选或备选归属' } });
+            select.append(option('', rank ? '改为独立首选' : '首选 · 改为备选…', !rank));
+            groups.forEach((candidate, i) => {
+              const parent = candidate[0];
+              const current = rank && candidate === group;
+              if (parent === item || !rush(parent) || (!current && candidate.length >= 4)) return;
+              const label = (current ? '备选 ' + rank + ' → ' : '备选 → ') + (parent.courseName || parent.courseNumber) + ' · ' + parent.teachingClassId + (parent.testTeachingClassId ? ' / ' + parent.testTeachingClassId : '');
+              select.append(option(String(i), label, current));
+            });
+            select.onchange = () => {
+              const parent = select.value === '' ? null : groups[Number(select.value)];
+              list.splice(index, 1);
+              if (parent) parent.push(item);
+              else groups.splice(groupIndex + 1, 0, [item]);
+              refresh();
+            };
+            if (select.options.length > 1) role.append(select);
+          }
+        }
+        return { role, grouped, group };
       };
     }
 
@@ -909,16 +982,7 @@
         const courses = (this.state && Array.isArray(this.state.courses)) ? this.state.courses : [];
         const q = String(($('taskSearchInput') || {}).value || '').trim().toLowerCase();
         const filter = ($('taskStatusFilter') || {}).value || 'all';
-        const byId = new Map(courses.map(task => [task.id, task]));
-        const ordered = new Set();
-        for (const task of courses) {
-          if (byId.get(task.fallbackFor)?.fallbackIds?.includes(task.id)) continue;
-          ordered.add(task);
-          for (const id of task.fallbackIds || []) {
-            if (byId.has(id)) ordered.add(byId.get(id));
-          }
-        }
-        const filtered = Array.from(ordered).filter(c => {
+        const filtered = orderedCourses(courses).filter(c => {
           const pending = this.taskNeedsVerification(c);
           if (filter === 'pending' && !pending) return false;
           if (filter === 'running' && (pending || ['manual', 'paused', 'permanent-failed', 'max-attempts', 'deadline'].includes(c.status))) return false;
@@ -2751,7 +2815,12 @@
         }
       },
 
-      addCheckedCatalogRowsToBasket() {
+      addCheckedCatalogRowsToBasket(primary = null) {
+        if (primary && !this.catalogCheckedKeys.size) {
+          this.toast('先在目录勾选教学班，再点首选行的「＋备选」', true);
+          return;
+        }
+        const backups = [];
         const skipped = [];
         let added = 0;
         for (const key of Array.from(this.catalogCheckedKeys)) {
@@ -2797,14 +2866,37 @@
             timeOk: cand.timeOk !== false,
           };
           const existIdx = this.catalogBasket.findIndex(x => x.term === item.term && x.batchCode === item.batchCode && x.teachingClassId === item.teachingClassId && (x.testTeachingClassId || '') === item.testTeachingClassId);
-          if (existIdx >= 0) this.catalogBasket[existIdx] = { ...this.catalogBasket[existIdx], ...item };
+          if (primary) {
+            if (existIdx >= 0 || backups.some(b => b.batchCode === item.batchCode && b.teachingClassId === item.teachingClassId && b.testTeachingClassId === item.testTeachingClassId)) {
+              skipped.push('班号 ' + item.teachingClassId + ' 重复，篮内已有的班可直接调整归属');
+              continue;
+            }
+            backups.push(item);
+          } else if (existIdx >= 0) this.catalogBasket[existIdx] = { ...this.catalogBasket[existIdx], ...item };
           else this.catalogBasket.push(item);
-          if (catalogComplete === false) this._basketIncompleteConfirm = false;
+          if (!primary && catalogComplete === false) this._basketIncompleteConfirm = false;
           added += 1;
+        }
+        if (primary) {
+          const groups = Rules.targetGroups(this.catalogBasket);
+          const group = groups.find(rows => rows[0] === primary);
+          if (skipped.length) return this.toast(skipped[0], true);
+          if (!group || !backups.length) return this.toast('请重新选择首选与备选教学班', true);
+          if (group.length + backups.length > 4) return this.toast('此首选还能添加 ' + (4 - group.length) + ' 个备选，请减少勾选', true);
+          if (termMismatch([...this.catalogBasket, ...backups], this._basketTermValue)) return this.toast('请选同一学期的备选', true);
+          if (this._basketMode !== 'garb' && !confirmFn('备选仅用于定时抢课。将整个目标篮切换为抢课并添加备选？')) return;
+          this._basketMode = 'garb';
+          group.push(...backups);
+          this.catalogBasket = Rules.flattenTargetGroups(groups);
+          if (backups.some(item => !item.catalogComplete)) this._basketIncompleteConfirm = false;
         }
         this.catalogCheckedKeys.clear();
         this._basketNotes = skipped;
         this.renderCatalogBasket();
+        if (primary) {
+          this.renderCatalogRows();
+          return this.toast('已为 ' + primary.teachingClassId + ' 按勾选顺序添加 ' + added + ' 个备选');
+        }
         if (added) this.toast(`已将 ${added} 个教学班加入跨目录目标篮（共 ${this.catalogBasket.length} 个）`);
         else if (skipped.length) this.toast('所选行含未确认实验班的课程，未加入目标篮', true);
       },
@@ -2881,18 +2973,23 @@
         const prevMode = this._basketMode || 'snip';
         modeSel.appendChild(option('snip', '蹲课 snip', prevMode === 'snip'));
         modeSel.appendChild(option('garb', '定时抢课 garb', prevMode === 'garb'));
-        modeSel.addEventListener('change', () => { this._basketMode = modeSel.value; });
+        modeSel.addEventListener('change', () => {
+          if (modeSel.value !== 'garb' && this.catalogBasket.some(t => t.fallbackForOrder)) {
+            modeSel.value = 'garb';
+            return this.toast('请先把备选改为独立首选，再切换蹲课', true);
+          }
+          this._basketMode = modeSel.value;
+          this.renderCatalogBasket();
+        });
         const startInput = el('input', { type: 'datetime-local', id: 'basketStartInput', value: this._basketStartValue || this._basketStartDefault });
         startInput.addEventListener('input', () => { this._basketStartValue = startInput.value; });
         const termInput = el('input', { type: 'text', id: 'basketTermInput', value: this._basketTermValue || this.catalogBasket[0]?.term || '', placeholder: '学期 term' });
         termInput.addEventListener('input', () => { this._basketTermValue = termInput.value; });
 
-        const pf = Rules.preflightPlanTargets(this.catalogBasket, { maxBlockers: 6, selectedCourses });
-
-        const sortable = dragSorter(this.catalogBasket, () => this.renderCatalogBasket());
+        const pf = Rules.preflightPlanTargets(this.catalogBasket, { mode: prevMode, maxBlockers: 6, selectedCourses });
+        const edit = planEditor(this.catalogBasket, () => this.renderCatalogBasket(), prevMode);
         const items = this.catalogBasket.map((t, idx) => {
           const row = el('div', { className: 'basket-item' });
-          sortable(row, idx);
           row.appendChild(el('span', { className: 'drag-handle', text: '⋮⋮', title: '按住拖拽调整顺序' }));
           row.appendChild(el('span', { className: 'order-badge', text: idx + 1 }));
           row.appendChild(el('strong', { className: 'basket-main', text: t.courseName || t.courseNumber }));
@@ -2901,13 +2998,19 @@
           row.appendChild(el('div', { className: 'basket-ids', text: ids + (t.testTeachingClassId ? ' · 实验 ' + t.testTeachingClassId : '') }));
           const batch = batchLabel(t.batchName, t.batchCode) + ' · ' + t.teachingClassType;
           row.appendChild(el('span', { className: 'cell-sub', title: batch + ' · ' + t.batchCode, text: batch }));
-          const up = el('button', { className: 'btn tiny', type: 'button', text: '上移', disabled: idx === 0 });
-          up.addEventListener('click', () => { [this.catalogBasket[idx - 1], this.catalogBasket[idx]] = [this.catalogBasket[idx], this.catalogBasket[idx - 1]]; this.renderCatalogBasket(); });
-          const down = el('button', { className: 'btn tiny', type: 'button', text: '下移', disabled: idx === this.catalogBasket.length - 1 });
-          down.addEventListener('click', () => { [this.catalogBasket[idx + 1], this.catalogBasket[idx]] = [this.catalogBasket[idx], this.catalogBasket[idx + 1]]; this.renderCatalogBasket(); });
+          const up = el('button', { className: 'btn tiny', type: 'button', text: '上移' });
+          const down = el('button', { className: 'btn tiny', type: 'button', text: '下移' });
           const rm = el('button', { className: 'btn tiny danger-soft', type: 'button', text: '移除', attrs: { 'data-remove-basket': String(idx) } });
-          rm.addEventListener('click', () => { this.catalogBasket.splice(idx, 1); this.renderCatalogBasket(); });
-          row.appendChild(up); row.appendChild(down); row.appendChild(rm);
+          const { role, group } = edit(row, t, up, down, rm);
+          if (role.childNodes.length) row.append(role);
+          if (!t.fallbackForOrder) {
+            const add = el('button', { className: 'btn tiny primary-soft', type: 'button', text: '＋备选',
+              disabled: group.length === 4, title: '按目录勾选顺序添加备选，最多三个（定时抢课）',
+              attrs: { 'data-add-fallback': String(idx) } });
+            add.onclick = () => this.addCheckedCatalogRowsToBasket(t);
+            row.append(add);
+          }
+          row.append(up, down, rm);
           return row;
         });
 
@@ -2943,7 +3046,7 @@
           const startIso = beijingInputToIso(startInput.value);
           const targets = this.catalogBasket.map((t, i) => {
             const out = {
-              order: i + 1, mode,
+              order: i + 1, mode, fallbackForOrder: t.fallbackForOrder,
               batchCode: t.batchCode || undefined,
               term: t.term || termInput.value.trim() || undefined,
               ...selectionContext(t),
@@ -3033,7 +3136,7 @@
         const startIso = beijingInputToIso(startInputValue);
         if (mode === 'garb' && !startIso) { this.toast('抢课模式需要填写有效的开抢北京时间', true); return null; }
         const pf = Rules.preflightPlanTargets(this.catalogBasket, {
-          maxBlockers: 1,
+          mode, maxBlockers: 1,
           selectedCourses: this.getSelectedCoursesFor(this.catalogBasket),
         });
         if (!pf.ok) {
@@ -3043,7 +3146,7 @@
         return this.catalogBasket.map((t, i) => {
           const selection = selectionContext(t);
           const task = {
-            ...selection, credit: t.credits,
+            ...selection, credit: t.credits, fallbackForOrder: t.fallbackForOrder,
             courseNumber: String(t.courseNumber), teachingClassId: String(t.teachingClassId),
             testTeachingClassId: t.testTeachingClassId || '', courseName: t.courseName || '', teacher: t.teacherName || '',
             place: t.teachingPlace || '', mode, order: i + 1, confirmed: true, timeUnparseable: t.timeOk === false,
@@ -3068,7 +3171,7 @@
       // ---------- 选课预设编辑、排序、导入导出与应用 ----------
       newPresetDraftObject(targets = []) {
         return {
-          schemaVersion: 1, kind: 'selection-preset',
+          schemaVersion: targets.some(t => t.fallbackForOrder) ? 2 : 1, kind: 'selection-preset',
           name: '新建选课预设', term: '', batchCode: '', startAt: null,
           targets: (targets || []).map((t, i) => ({ ...t, order: i + 1, mode: Rules.taskModeName(t.mode || 'snip'), testTeachingClassId: t.testTeachingClassId || '' })),
         };
@@ -3084,7 +3187,7 @@
           const createBtn = el('button', { className: 'btn primary', type: 'button', text: '新建个人档案' });
           createBtn.addEventListener('click', () => this.openNewProfileModal(() => this.openPresetManagerModal(seedDraft)));
           this.openModal('选课预设', [
-            el('div', { className: 'banner-note warn', text: '选课预设（selection-preset v1）按个人档案分开保存。请先新建或导入个人档案。' }),
+            el('div', { className: 'banner-note warn', text: '选课预设按个人档案分开保存。请先新建或导入个人档案。' }),
             createBtn,
           ], []);
           const closeB = el('button', { className: 'btn', type: 'button', text: '关闭' });
@@ -3222,11 +3325,14 @@
       },
 
       addSelectedTasksToPreset() {
-        const courses = this.state.courses.filter(course => this.selectedIds.has(course.id));
+        const groupIds = new Set(this.state.courses.filter(c => this.selectedIds.has(c.id)).map(c => c.fallbackFor || c.id));
+        const courses = orderedCourses(this.state.courses).filter(c => groupIds.has(c.fallbackFor || c.id));
+        if (courses.length > this.selectedIds.size && !confirmFn('勾选中包含部分备选组，将连同首选及组内备选一起加入预设，继续？')) return;
         if (!courses.length) return this.toast('请先勾选活动任务', true);
         if (termMismatch(courses)) return this.toast('请勾选同一学期的任务', true);
         if (courses.some(course => !course.teachingClassId)) return this.toast('勾选的任务缺少教学班号，请先指定教学班', true);
-        const { targets } = Rules.mergePresetTargets([], courses.map(taskToPresetTarget));
+        const { targets, error } = Rules.mergePresetTargets([], taskTargets(courses));
+        if (error) return this.toast(error, true);
         const draft = this.newPresetDraftObject(targets);
         draft.term = knownTerm(targets.find(t => knownTerm(t.term))?.term);
         draft.batchCode = targets.find(t => t.batchCode)?.batchCode || '';
@@ -3259,6 +3365,7 @@
           if (!preset) { this.toast('请选择预设', true); return; }
           if (termMismatch(targets, preset.term)) { this.toast('目标与预设学期不一致，请选择同学期预设', true); return; }
           const merged = Rules.mergePresetTargets(preset.targets, targets);
+          if (merged.error) return this.toast(merged.error, true);
           this.closeModal();
           if (!merged.added.length) {
             this.toast('所选的 ' + targets.length + ' 个教学班都已在「' + (preset.name || '') + '」中，无需并入');
@@ -3325,22 +3432,16 @@
         box.appendChild(grid);
         const actionBar = el('div', { className: 'preset-action-bar', attrs: { id: 'presetActionBar' } });
         box.appendChild(actionBar);
-        box.appendChild(el('p', { className: 'muted', text: '目标顺序 order 从 1 连续递增。支持拖拽行首把手或点击“上移/下移”调整；应用到任务表后引擎先判断到达执行时间，再按 order 依次处理。' }));
+        box.appendChild(el('p', { className: 'muted', text: '拖动或上下移动首选可调整整组顺序，备选在组内排序。首选明确满员后才按顺位尝试备选。' }));
 
         const fromTasksBtn = el('button', { className: 'btn tiny', type: 'button', text: '从当前任务导入目标' });
         fromTasksBtn.addEventListener('click', () => {
-          const existingKeys = new Set(draft.targets.map(t => `${t.courseNumber}|${t.teachingClassId}|${t.testTeachingClassId || ''}`));
-          let added = 0;
-          for (const c of (this.state?.courses || [])) {
-            const key = `${c.courseNumber}|${c.teachingClassId}|${c.testTeachingClassId || ''}`;
-            if (existingKeys.has(key)) continue;
-            existingKeys.add(key);
-            draft.targets.push(taskToPresetTarget(c));
-            added += 1;
-          }
-          this.reindexPresetTargets(draft);
+          const incoming = taskTargets(orderedCourses(this.state?.courses || []));
+          const merged = Rules.mergePresetTargets(draft.targets, incoming);
+          if (merged.error) return this.toast(merged.error, true);
+          draft.targets = merged.targets;
           this.renderPresetTargetsTable();
-          this.toast(added ? `已从当前任务表补充 ${added} 个目标` : '当前任务表没有可补充的新目标');
+          this.toast(merged.added.length ? '已从当前任务表补充 ' + merged.added.length + ' 个目标' : '当前任务表没有可补充的新目标');
         });
         const addRowBtn = el('button', { className: 'btn tiny', type: 'button', text: '手动加一行' });
         addRowBtn.addEventListener('click', () => {
@@ -3390,10 +3491,9 @@
         if (!tbody || !this.activePresetDraft) return;
         const draft = this.activePresetDraft;
         this.reindexPresetTargets(draft);
-        const sortable = dragSorter(draft.targets, () => this.renderPresetTargetsTable());
+        const edit = planEditor(draft.targets, () => this.renderPresetTargetsTable());
         const rows = draft.targets.map((t, idx) => {
           const tr = el('tr', { className: 'preset-target-row', attrs: { 'data-preset-index': String(idx) } });
-          sortable(tr, idx);
 
           const orderTd = el('td', {}, [el('span', { className: 'order-badge', text: String(idx + 1) })]);
           tr.appendChild(orderTd);
@@ -3428,11 +3528,9 @@
             attrs: { 'data-preset-mode': String(idx), 'aria-pressed': initialMode === 'garb' ? 'true' : 'false' },
           });
           modeBtn.addEventListener('click', () => {
-            const next = (Rules.taskModeName(t.mode) || 'snip') === 'snip' ? 'garb' : 'snip';
+            const next = initialMode === 'snip' ? 'garb' : 'snip';
             t.mode = next;
-            modeBtn.textContent = next === 'garb' ? '抢课 garb' : '蹲课 snip';
-            modeBtn.className = 'btn tiny mode-toggle ' + next;
-            modeBtn.setAttribute('aria-pressed', next === 'garb' ? 'true' : 'false');
+            this.renderPresetTargetsTable();
             this.toast('第 ' + (idx + 1) + ' 个目标已切换为' + (next === 'garb' ? '抢课 garb（需设定开抢时间）' : '蹲课 snip'));
           });
           tr.appendChild(el('td', {}, [modeBtn]));
@@ -3449,12 +3547,13 @@
 
           const actTd = el('td');
           const wrap = el('div', { className: 'row-actions' });
-          const up = el('button', { className: 'btn tiny', type: 'button', text: '上移', disabled: idx === 0, attrs: { 'data-preset-up': String(idx) } });
-          up.addEventListener('click', () => { [draft.targets[idx - 1], draft.targets[idx]] = [draft.targets[idx], draft.targets[idx - 1]]; this.renderPresetTargetsTable(); });
-          const down = el('button', { className: 'btn tiny', type: 'button', text: '下移', disabled: idx === draft.targets.length - 1, attrs: { 'data-preset-down': String(idx) } });
-          down.addEventListener('click', () => { [draft.targets[idx + 1], draft.targets[idx]] = [draft.targets[idx], draft.targets[idx + 1]]; this.renderPresetTargetsTable(); });
+          const up = el('button', { className: 'btn tiny', type: 'button', text: '上移', attrs: { 'data-preset-up': String(idx) } });
+          const down = el('button', { className: 'btn tiny', type: 'button', text: '下移', attrs: { 'data-preset-down': String(idx) } });
           const rm = el('button', { className: 'btn tiny danger-soft', type: 'button', text: '移出预设', attrs: { 'data-preset-remove': String(idx) } });
-          rm.addEventListener('click', () => { draft.targets.splice(idx, 1); this.renderPresetTargetsTable(); });
+          const { role, grouped } = edit(tr, t, up, down, rm);
+          if (role.childNodes.length) mainTd.append(role);
+          modeBtn.disabled = grouped;
+          if (grouped) modeBtn.title = '先把备选改为独立首选，再切换模式';
           wrap.appendChild(up); wrap.appendChild(down); wrap.appendChild(rm);
           actTd.appendChild(wrap);
           tr.appendChild(actTd);
@@ -3480,12 +3579,12 @@
         const termFallback = d.term || (d.targets || []).map(t => t.term).find(Boolean) || '';
         const batchFallback = d.batchCode || (d.targets || []).map(t => t.batchCode).find(Boolean) || '';
         const clean = {
-          schemaVersion: 1, kind: 'selection-preset',
+          schemaVersion: d.targets?.some(t => t.fallbackForOrder) ? 2 : 1, kind: 'selection-preset',
           name: d.name || '未命名预设', term: termFallback, batchCode: batchFallback,
           startAt: d._startLocal !== undefined ? (d._startLocal ? beijingInputToIso(d._startLocal) : null) : (d.startAt || null),
           targets: (d.targets || []).map((t, i) => {
             const out = {
-              order: i + 1, mode: Rules.taskModeName(t.mode || 'snip'),
+              order: i + 1, mode: Rules.taskModeName(t.mode || 'snip'), fallbackForOrder: t.fallbackForOrder,
               courseNumber: String(t.courseNumber || ''), courseName: t.courseName || String(t.courseNumber || ''),
               teachingClassId: String(t.teachingClassId || ''), testTeachingClassId: t.testTeachingClassId || '',
               ...selectionContext(t),
@@ -3615,7 +3714,7 @@
         } catch (e) {
           if (e.status && e.status !== 404 && e.status !== 405) { this.toast('预设校验未通过：' + e.message, true); return; }
           if (!payload || payload.kind !== 'selection-preset' || !Array.isArray(payload.targets)) {
-            this.toast('文件不是合法的 selection-preset v1 预设', true);
+            this.toast('文件不是合法的选课预设', true);
             return;
           }
           preview = { preset: payload, summary: { name: payload.name, targetCount: payload.targets.length, term: payload.term, batchCode: payload.batchCode } };
@@ -3627,7 +3726,7 @@
         box.appendChild(el('div', { className: 'banner-note warn', text: '导入预设只写入选课预设数据，绝不会改变当前演练开关（dryRun）或覆盖待核验记录。' }));
         const list = el('div', { className: 'basket-box' });
         (p.targets || []).slice().sort((a, b) => (a.order || 0) - (b.order || 0)).forEach((t, i) => {
-          list.appendChild(el('div', { className: 'basket-item', text: `${i + 1}. ${t.courseName || ''} 课程号 ${t.courseNumber} 班号 ${t.teachingClassId}${t.testTeachingClassId ? ' 实验 ' + t.testTeachingClassId : ''} 批次 ${t.batchCode || p.batchCode || '默认'}` }));
+          list.appendChild(el('div', { className: 'basket-item', text: `${i + 1}. ${t.fallbackForOrder ? "首选 #" + t.fallbackForOrder + " 的备选 " + (i + 1 - t.fallbackForOrder) + " · " : ""}${t.courseName || ''} 课程号 ${t.courseNumber} 班号 ${t.teachingClassId}${t.testTeachingClassId ? ' 实验 ' + t.testTeachingClassId : ''} 批次 ${t.batchCode || p.batchCode || '默认'}` }));
         });
         box.appendChild(list);
         const confirmLabel = el('label', { className: 'check-label' });
@@ -3722,7 +3821,7 @@
           }
           const selection = selectionContext(merged);
           const task = {
-            ...selection, credit: t.credits || undefined,
+            ...selection, credit: t.credits || undefined, fallbackForOrder: t.fallbackForOrder,
             presetId: preset.presetId,
             courseNumber: String(t.courseNumber), courseName: t.courseName || '',
             teachingClassId: String(t.teachingClassId), testTeachingClassId: t.testTeachingClassId || '',
@@ -3793,7 +3892,17 @@
           course.batchCode === (target.batchCode || options.presetDraft.batchCode) &&
           (!target.dryRun || course.dryRun === true)
         ));
-        return matches.some(items => items.length !== 1) ? [] : matches.map(items => items[0].id);
+        if (matches.some(items => items.length !== 1)) return [];
+        const ids = matches.map(items => items[0].id);
+        const requested = new Set(ids);
+        if (courses.some(c => requested.has(c.fallbackFor) && !requested.has(c.id))) return [];
+        for (const [index, target] of targets.entries()) {
+          const parent = target.fallbackForOrder;
+          const course = matches[index][0];
+          if ((course.fallbackFor || null) !== (parent ? ids[parent - 1] : null)) return [];
+          if (parent && course.fallbackRank !== index + 1 - parent) return [];
+        }
+        return ids;
       },
 
       apptStartIso(a) { return a ? (a.startAt || a.scheduledAt || '') : ''; },

@@ -737,6 +737,123 @@ test('勾选活动任务可新建或并入预设，核对保存后才落盘', as
   }
 });
 
+test('错误备选关系在预设导入和批量建任务前被拒绝，不写入部分任务', async () => {
+  const service = await startServer(0);
+  const base = serviceUrl(service);
+  try {
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '分组校验', accountId: '009946' });
+    const profileId = profile.json.activeProfileId;
+    const catalog = makeCatalog('A', 'B-A');
+    const preset = { kind: 'selection-preset', schemaVersion: 2, term: catalog.term, batchCode: catalog.batchCode, name: '虚构分组' };
+    const primary = { ...catalog.rows[0], mode: 'rush', term: catalog.term, startAt: '2030-01-01T10:00:00+08:00' };
+    const backup = { ...primary, teachingClassId: 'A1', fallbackForOrder: 1 };
+    const other = { ...primary, teachingClassId: 'B' };
+    const last = { ...backup, teachingClassId: 'B1', fallbackForOrder: 3 };
+    for (const tasks of [
+      [backup], [primary, { ...backup, fallbackForOrder: '1' }], [primary, backup, { ...last, fallbackForOrder: 2 }],
+      [primary, backup, other, { ...last, mode: 'watch' }], [primary, backup, other, { ...last, term: 'T2' }],
+      [primary, backup, other, { ...last, teachingClassId: 'B' }],
+      [primary, ...['A1', 'A2', 'A3', 'A4'].map(teachingClassId => ({ ...backup, teachingClassId }))],
+    ]) {
+      const payload = { ...preset, targets: tasks };
+      assert.equal((await api(base, '/api/presets/import', 'POST', { profileId, payload, confirm: true }, false)).status, 400);
+      assert.equal((await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks }, false)).status, 400);
+    }
+    assert.equal(service.agent.store.state.courses.length, 0);
+    assert.equal((await api(base, '/api/presets')).json.items.length, 0);
+    const tasks = [primary, backup, other, last];
+    const result = await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks });
+    const [a, a1, b, b1] = result.json.courses;
+    assert.deepEqual([a.fallbackIds, b.fallbackIds], [[a1.id], [b1.id]]);
+  } finally {
+    await service.shutdown();
+  }
+});
+
+test('目标篮备选按勾选顺序入组，调整、导入预设和直接应用都还原整组', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  const service = await startServer(0);
+  const base = serviceUrl(service);
+  try {
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '篮内分组', accountId: '009945' });
+    const profileId = profile.json.activeProfileId;
+    const catalog = makeCatalog('A', 'B-A');
+    const [a, b] = catalog.rows;
+    catalog.rows.push({ ...a, teachingClassId: 'A1', teachingPlace: b.teachingPlace }, { ...a, teachingClassId: 'A2' });
+    catalog.total = catalog.rows.length;
+    await api(base, '/api/catalogs/import', 'POST', { profileId, payload: catalog, confirm: true });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(8000);
+    page.on('dialog', dialog => dialog.accept());
+    await page.goto(base);
+    await page.click('#openCatalogsButton');
+    const check = id => page.check('input[data-cat-row*="|' + id + '|"]');
+    await check(a.teachingClassId);
+    await check(b.teachingClassId);
+    await page.click('#addCheckedCatalogRowsButton');
+    await check('A2');
+    await check('A1');
+    await page.click('[data-add-fallback="0"]');
+    const rows = page.locator('.basket-item');
+    assert.equal(await page.inputValue('#basketModeSelect'), 'garb');
+    assert.match(await rows.nth(1).innerText(), /班号 A2/);
+    await rows.nth(1).getByText('下移', { exact: true }).click();
+    assert.match(await rows.nth(1).innerText(), /班号 A1/);
+    await rows.nth(2).locator('select').selectOption('');
+    assert.equal(await page.locator('.basket-item.plan-fallback').count(), 1);
+    await rows.nth(2).locator('select').selectOption('0');
+    assert.equal(await page.locator('.basket-item.plan-fallback').count(), 2);
+    await page.selectOption('#basketModeSelect', 'snip');
+    assert.equal(await page.inputValue('#basketModeSelect'), 'garb');
+    await page.fill('#basketStartInput', '2030-01-01T10:00');
+    await page.click('#basketToPresetButton');
+    await page.click('[data-preset-down="0"]');
+    assert.ok(await page.isDisabled('[data-preset-mode="2"]'));
+    await page.click('#presetSaveButton');
+    await page.waitForFunction(() => window.jnuWorkbench.activePresetDraft?.presetId);
+    const id = await page.evaluate(() => window.jnuWorkbench.activePresetDraft.presetId);
+    const exported = (await api(base, '/api/presets/' + id + '/export')).json.preset;
+    assert.equal(exported.schemaVersion, 2);
+    assert.deepEqual(exported.targets.map(t => t.teachingClassId), [b.teachingClassId, a.teachingClassId, 'A1', 'A2']);
+    assert.deepEqual(exported.targets.map(t => t.fallbackForOrder), [undefined, undefined, 2, 2]);
+    const imported = await api(base, '/api/presets/import', 'POST', { profileId, payload: exported, confirm: true });
+    await page.reload();
+    await page.click('#openPresetsButton');
+    await page.click('[data-preset-item="' + imported.json.presetId + '"]');
+    assert.equal(await page.locator('.preset-target-row.plan-fallback').count(), 2);
+    await page.click('#presetApplyButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 4);
+    const [, primary, first, second] = service.agent.store.state.courses;
+    assert.deepEqual(primary.fallbackIds, [first.id, second.id]);
+    assert.deepEqual([first.fallbackFor, first.fallbackRank, second.fallbackRank], [primary.id, 1, 2]);
+    const appointmentIds = targets => page.evaluate(presetDraft =>
+      window.jnuWorkbench.appointmentTaskIds({ presetDraft }), { ...exported, targets });
+    assert.deepEqual(await appointmentIds(exported.targets), service.agent.store.state.courses.map(c => c.id));
+    assert.deepEqual(await appointmentIds(exported.targets.slice(0, -1)), []);
+    assert.deepEqual(await appointmentIds([{ ...exported.targets[2], fallbackForOrder: undefined }]), []);
+    await page.reload();
+    await page.check('[data-select-id="' + first.id + '"]');
+    await page.click('#selectedToPresetButton');
+    await page.click('#basketMergeConfirmButton');
+    assert.equal(await page.locator('.preset-target-row.plan-fallback').count(), 2);
+    await page.reload();
+    await page.click('#openCatalogsButton');
+    await check(a.teachingClassId);
+    await page.click('#addCheckedCatalogRowsButton');
+    await check('A1');
+    await page.click('[data-add-fallback="0"]');
+    await page.click('#basketApplyTasksButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 6);
+    const [direct, backup] = service.agent.store.state.courses.slice(-2);
+    assert.deepEqual(direct.fallbackIds, [backup.id]);
+    assert.equal(backup.fallbackFor, direct.id);
+  } finally {
+    await browser.close();
+    await service.shutdown();
+  }
+});
+
 test('从目标篮并入已有预设保留草稿、模式和确认状态，改名后可重开', async t => {
   const browser = await launchEdge(t);
   if (!browser) return;
