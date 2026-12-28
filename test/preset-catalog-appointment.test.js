@@ -315,6 +315,8 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
       await row1.locator('.cn-id-input').fill('C90002');
       await row1.locator('.tc-id-input').fill('TC-ORDER-2');
       await row1.getByLabel('课型代码').fill('FANKC');
+      await page.click('#presetTestColumnToggle');
+      await row0.locator('.test-input').fill('LAB-F1');
 
       // 下移第 1 行 -> 顺序变为 TC-ORDER-2 在前，order 徽章仍为 1,2
       await page.locator('[data-preset-down="0"]').click();
@@ -329,6 +331,8 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
       });
 
       // 另存为 -> 2 个预设
+      assert.equal(await page.locator('#presetTargetsBody input:not([readonly])').count(), 0, '手动新增行保存后锁定');
+      assert.equal(await row1.locator('.test-input').inputValue(), 'LAB-F1');
       await page.locator('#presetEditorBox').getByRole('button', { name: '另存为', exact: true }).click();
       await page.waitForFunction(async () => {
         const r = await fetch('/api/presets').then(x => x.json());
@@ -906,10 +910,11 @@ test('从目标篮并入已有预设保留草稿、模式和确认状态，改�
     const result = await readPreset();
     assert.deepEqual(result.targets.map(t => [t.teachingClassId, t.mode]), [['TC-B-1', 'watch'], ['TC-A-1', 'rush']]);
     assert.equal(result.targets[1].catalogConfirmed, true);
-    await page.click('[data-preset-rename="' + presetId + '"]');
-    await page.fill('.preset-rename-mini', '合并后');
-    await page.press('.preset-rename-mini', 'Enter');
-    await page.locator('#toast', { hasText: '预设已改名' }).waitFor();
+    assert.equal(await page.locator('.preset-sidebar').getByRole('button', { name: '改名' }).count(), 0);
+    assert.equal(await page.locator('#presetTargetsBody input:not([readonly])').count(), 0, '并入的课程资料只读');
+    await page.fill('#presetNameInput', '合并后');
+    await page.click('#presetSaveButton');
+    await page.locator('.preset-sidebar .preset-name', { hasText: '合并后' }).waitFor();
     await page.reload();
     await page.click('#openPresetsButton');
     await page.click('[data-preset-item="' + presetId + '"]');
@@ -1418,9 +1423,9 @@ test('预设表用户四要素与实验班列按需显隐、980宽可用及保�
   await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 3);
   await page.click('#openPresetsButton');
   await page.click('#presetNewButton');
-  await page.fill('#presetTermInput', '2026-2027-2');
-  await page.fill('#presetBatchInput', 'B-UI');
   await page.getByRole('button', { name: '从当前任务导入目标', exact: true }).click();
+  assert.equal(await page.inputValue('#presetTermInput'), '2026-2027-2');
+  assert.equal(await page.inputValue('#presetBatchInput'), 'B-UI');
 
   assert.deepEqual(await page.locator('.preset-name-mini').evaluateAll(els => els.map(e => e.value)), ['国际商务虚构', '国际商务备选甲', '组织理论虚构']);
   assert.deepEqual(await page.locator('.preset-time-text').allTextContents(), [timeP, timeF, timeB], '首选与备选各自显示教学时间原文');
@@ -1437,26 +1442,13 @@ test('预设表用户四要素与实验班列按需显隐、980宽可用及保�
   assert.equal(noOverflow, true, '980 宽下弹窗与页面均无横向溢出');
   assert.equal(await page.locator('[data-preset-down="0"]').isVisible(), true, '980 宽下操作按钮可见');
 
-  // 实验班列手动展开→输入即时联动按钮且不丢焦点→清空收起；切换草稿不残留手动状态
-  await page.click('#presetTestColumnToggle');
-  assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), true);
-  const testInput0 = page.locator('.preset-target-row').nth(0).locator('.test-input');
-  await testInput0.click();
-  await testInput0.pressSequentially('LAB-1');
-  assert.equal(await testInput0.evaluate(node => document.activeElement === node), true, '连续输入不丢焦点');
-  assert.equal(await page.locator('#presetTestColumnToggle').isDisabled(), true, '输入后立即禁用收起且无需手动 render');
-  await testInput0.fill('');
-  assert.equal(await testInput0.evaluate(node => document.activeElement === node), true);
-  assert.equal(await page.locator('#presetTestColumnToggle').isDisabled(), false);
-  await page.click('#presetTestColumnToggle');
-  assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), false);
-
-  await page.click('#presetTestColumnToggle');
-  assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), true);
-  await page.locator('.preset-target-row').nth(1).locator('.test-input').fill('LAB-F1');
+  assert.equal(await page.locator('#presetTargetsBody input:not([readonly])').count(), 0, '从任务导入后课程信息只读');
+  assert.equal(await page.locator('#presetTestColumnToggle').isVisible(), false);
+  assert.equal(await page.locator('#presetTermInput').isEditable(), false);
+  assert.equal(await page.locator('#presetBatchInput').isEditable(), false);
   await page.fill('#presetNameInput', '四要素与实验班往返虚构');
 
-  // 学分契约（a14）：未知在表格留空、草稿存 null 供课表显示未知（不当 0/默认2），保存要求补齐正数
+  // 缺失学分仍按未知处理，需更换来源或移除该行。
   assert.deepEqual(await page.locator('.credit-input').evaluateAll(els => els.map(e => e.value)), ['2', '2', '']);
   assert.equal(await page.locator('.credit-input').nth(2).getAttribute('placeholder'), '学分未知');
   assert.equal(await page.evaluate(() => window.jnuWorkbench.activePresetDraft.targets[2].credits), null);
@@ -1466,15 +1458,22 @@ test('预设表用户四要素与实验班列按需显隐、980宽可用及保�
     return model.stats.unknownCreditsCount;
   });
   assert.equal(unknownInTimetable, 1, '草稿 null 学分在课表模型中计为未知而非 0');
-  await page.locator('.credit-input').nth(0).fill('');
-  assert.equal(await page.evaluate(() => window.jnuWorkbench.activePresetDraft.targets[0].credits), null, '清空学分输入存草稿 null');
-  await page.locator('.credit-input').nth(0).fill('2');
 
   await page.click('#presetSaveButton');
   assert.match(await page.locator('#presetMsgBox').innerText(), /学分必须为正数/, '学分未知时保存被正数契约拦截并提示补齐');
   assert.equal(await page.evaluate(() => window.jnuWorkbench.activePresetDraft.presetId), undefined, '未知学分未补齐时不落盘');
 
-  await page.locator('.credit-input').nth(2).fill('3');
+  await page.click('[data-preset-remove="2"]');
+  await page.getByRole('button', { name: '手动加一行' }).click();
+  const added = page.locator('.preset-target-row').nth(2);
+  await added.locator('.preset-name-mini').fill('手动虚构');
+  await added.locator('.credit-input').fill('3');
+  await added.locator('.cn-id-input').fill('C3');
+  await added.locator('.tc-id-input').fill('T3');
+  await added.getByLabel('课型代码').fill('FANKC');
+  await page.click('#presetTestColumnToggle');
+  await added.locator('.test-input').fill('LAB-F1');
+  assert.equal(await page.locator('.preset-target-row').first().locator('.test-input').isEditable(), false);
   await page.click('#presetSaveButton');
   await page.waitForFunction(() => Boolean(window.jnuWorkbench.activePresetDraft?.presetId));
   const presetId = await page.evaluate(() => window.jnuWorkbench.activePresetDraft.presetId);
@@ -1484,7 +1483,9 @@ test('预设表用户四要素与实验班列按需显隐、980宽可用及保�
   await page.locator(`[data-preset-item="${presetId}"]`).click();
   await page.waitForFunction(id => window.jnuWorkbench.activePresetDraft?.presetId === id, presetId);
   assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), true, '有实验班值的预设重开自动显示列');
-  assert.equal(await page.locator('.preset-target-row .test-input').nth(1).inputValue(), 'LAB-F1');
+  assert.equal(await page.locator('.preset-target-row .test-input').nth(2).inputValue(), 'LAB-F1');
+  assert.equal(await page.locator('#presetTargetsBody input:not([readonly])').count(), 0, '重开后课程信息只读');
+  assert.equal(await page.locator('#presetStartInput').isEditable(), true);
   assert.deepEqual(await page.locator('.preset-teacher-text').allTextContents(), ['虚构教师甲', '张<三>&"师', '教师待核对']);
   assert.deepEqual(await page.locator('.credit-input').evaluateAll(els => els.map(e => e.value)), ['2', '2', '3']);
 

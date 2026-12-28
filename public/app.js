@@ -276,6 +276,9 @@
       return rush.length && rush.every(course => course.startAt === rush[0].startAt) ? rush[0].startAt : null;
     }
 
+    // 仅本次手动新增的草稿行可填写。标记随排序、合并保留，保存和导出时自动丢弃。
+    const manualPresetRow = Symbol('manualPresetRow');
+
     function updatePresetBatch(row, value) {
       const batchCode = value.trim();
       if (batchCode === row.batchCode) return;
@@ -3375,7 +3378,6 @@
         const items = this.getPresetsList();
         const activeId = this.activePresetDraft?.presetId || null;
         const nodes = items.map(p => {
-          const row = el('div', { className: 'preset-row' });
           const b = el('button', { type: 'button', className: 'preset-item' + (p.presetId === activeId ? ' active' : ''), attrs: { 'data-preset-item': p.presetId } });
           const label = el('span', { className: 'preset-name', text: p.name || '未命名预设' });
           b.appendChild(label);
@@ -3388,30 +3390,7 @@
             this.renderPresetEditor();
             this.renderPresetSidebar();
           });
-          const renameBtn = el('button', { type: 'button', className: 'btn tiny', text: '改名', title: '直接修改预设名称', attrs: { 'data-preset-rename': p.presetId } });
-          renameBtn.addEventListener('click', (event) => {
-            event.stopPropagation();
-            const input = el('input', { type: 'text', className: 'preset-rename-mini', value: p.name || '', attrs: { 'aria-label': '预设名称' } });
-            b.replaceWith(input);
-            renameBtn.disabled = true;
-            input.focus();
-            input.select();
-            let done = false;
-            const commit = async (save) => {
-              if (done) return;
-              done = true;
-              if (!save || input.value.trim() === (p.name || '')) { this.renderPresetSidebar(); return; }
-              await this.renamePresetInline(p, input.value);
-            };
-            input.addEventListener('keydown', (e) => {
-              if (e.key === 'Enter') { e.preventDefault(); commit(true); }
-              else if (e.key === 'Escape') { e.preventDefault(); commit(false); }
-            });
-            input.addEventListener('blur', () => { commit(true); });
-          });
-          row.appendChild(b);
-          row.appendChild(renameBtn);
-          return row;
+          return b;
         });
         box.replaceChildren(...(nodes.length ? nodes : [el('p', { className: 'muted', text: '暂无已保存预设，可点上方“新建”创建。' })]));
       },
@@ -3507,27 +3486,6 @@
         this.openModal(title, [el('div', { className: 'form-field' }, [el('label', { text: '目标预设' }), select]), hint], [okBtn, cancelBtn]);
       },
 
-
-      async renamePresetInline(preset, name) {
-        const next = String(name == null ? '' : name).trim();
-        if (!preset || !preset.presetId) return;
-        if (!next || next === (preset.name || '')) { this.renderPresetSidebar(); return; }
-        const profileId = this.state?.activeProfileId;
-        if (!profileId) { this.toast('请先激活个人档案再改名', true); return; }
-        try {
-          const payload = { ...JSON.parse(JSON.stringify(preset)), name: next };
-          const res = await api(`/api/presets/${encodeURIComponent(preset.presetId)}`, 'PUT', { preset: payload, profileId });
-          if (!await this.applyBackendResult(res, profileId, 'presets')) return;
-          if (this.activePresetDraft?.presetId === preset.presetId) this.activePresetDraft.name = next;
-          this.renderPresetSidebar();
-          if (this.activePresetDraft?.presetId === preset.presetId) this.renderPresetEditor();
-          this.toast('预设已改名为「' + next + '」');
-        } catch (e) {
-          this.toast('改名失败：' + e.message, true);
-          this.renderPresetSidebar();
-        }
-      },
-
       renderPresetEditor() {
         const box = $('presetEditorBox');
         if (!box) return;
@@ -3540,19 +3498,19 @@
         const nameInput = el('input', { id: 'presetNameInput', type: 'text', value: draft.name || '' });
         nameInput.addEventListener('input', () => { draft.name = nameInput.value; });
         const termInput = el('input', { id: 'presetTermInput', type: 'text', value: draft.term || '' });
-        termInput.addEventListener('input', () => { draft.term = termInput.value; });
+        termInput.addEventListener('input', () => { if (!termInput.readOnly) draft.term = termInput.value; });
         const batchInput = el('input', { id: 'presetBatchInput', type: 'text', value: draft.batchCode || '', placeholder: '默认批次（目标可单独覆盖）' });
-        batchInput.addEventListener('input', () => updatePresetBatch(draft, batchInput.value));
+        batchInput.addEventListener('input', () => { if (!batchInput.readOnly) updatePresetBatch(draft, batchInput.value); });
         draft._startLocal = draft._startLocal !== undefined ? draft._startLocal : isoToBeijingInput(draft.startAt, true);
         const startInput = el('input', { id: 'presetStartInput', type: 'datetime-local', value: draft._startLocal, attrs: { step: '0.001' } });
         startInput.addEventListener('input', () => { draft.startAt = startInput.value ? beijingInputToIso(startInput.value) : null; draft._startLocal = startInput.value; });
 
         const grid = el('div', { className: 'form-grid' }, [
-          el('div', { className: 'form-field full' }, [el('label', { text: '预设名称 name' }), nameInput]),
-          el('div', { className: 'form-field' }, [el('label', { text: '学期 term（必填）' }), termInput]),
-          el('div', { className: 'form-field' }, [el('label', { text: '默认批次 batchCode（必填，目标可覆盖）' }), batchInput]),
+          el('div', { className: 'form-field full' }, [el('label', { text: '预设名称', attrs: { for: 'presetNameInput' } }), nameInput]),
+          el('div', { className: 'form-field' }, [el('label', { text: '学期', attrs: { for: 'presetTermInput' } }), termInput]),
+          el('div', { className: 'form-field' }, [el('label', { text: '默认批次', attrs: { for: 'presetBatchInput' } }), batchInput]),
           el('div', { className: 'form-field full' }, [
-            el('label', { text: '预设级开始时间（北京时间，留空则按各目标所属批次 beginTime 确定）' }),
+            el('label', { text: '开抢时间（北京时间，留空则按各批次开始时间执行）', attrs: { for: 'presetStartInput' } }),
             startInput,
           ]),
         ]);
@@ -3578,7 +3536,7 @@
         });
         const addRowBtn = el('button', { className: 'btn tiny', type: 'button', text: '手动加一行' });
         addRowBtn.addEventListener('click', () => {
-          draft.targets.push({ courseNumber: '', courseName: '', credits: 2, teachingClassId: '', testTeachingClassId: '', mode: 'snip', batchCode: '', teachingClassType: '' });
+          draft.targets.push({ [manualPresetRow]: true, courseNumber: '', courseName: '', credits: 2, teachingClassId: '', testTeachingClassId: '', mode: 'snip', batchCode: '', teachingClassType: '' });
           this.reindexPresetTargets(draft);
           this.renderPresetTargetsTable();
         });
@@ -3653,12 +3611,14 @@
         const draft = this.activePresetDraft;
         if (!draft) return false;
         const testToggle = $('presetTestColumnToggle');
-        const manualShow = testToggle ? testToggle.dataset.manualShow === '1' : false;
+        const canFill = draft.targets.some(t => t[manualPresetRow]);
+        const manualShow = canFill && testToggle?.dataset.manualShow === '1';
         const testColumnHasData = this.presetTestColumnHasData(draft);
         const showTestColumn = testColumnHasData || manualShow;
         const testHeader = $('presetTestColumnHeader');
         if (testHeader) testHeader.classList.toggle('hidden', !showTestColumn);
         if (testToggle) {
+          testToggle.hidden = !canFill;
           testToggle.textContent = testColumnHasData ? '实验班列（有数据）' : (showTestColumn ? '收起实验班列' : '填写实验班');
           testToggle.disabled = testColumnHasData;
           testToggle.title = testColumnHasData
@@ -3678,9 +3638,21 @@
         if (!tbody || !this.activePresetDraft) return;
         const draft = this.activePresetDraft;
         this.reindexPresetTargets(draft);
+        const fixed = draft.presetId || draft.targets.some(t => !t[manualPresetRow]);
+        for (const [field, input] of [['term', $('presetTermInput')], ['batchCode', $('presetBatchInput')]]) {
+          if (fixed && !draft[field]) {
+            draft[field] = draft.targets.find(t => !t[manualPresetRow] && t[field])?.[field] || '';
+            input.value = draft[field];
+          }
+          input.readOnly = Boolean(fixed && draft[field]);
+        }
         const edit = planEditor(draft.targets, () => this.renderPresetTargetsTable());
         const rows = draft.targets.map((t, idx) => {
           const tr = el('tr', { className: 'preset-target-row', attrs: { 'data-preset-index': String(idx) } });
+          const bindField = (input, onInput) => {
+            if (t[manualPresetRow]) input.addEventListener('input', onInput);
+            else input.readOnly = true;
+          };
 
           const orderTd = el('td', {}, [el('span', { className: 'order-badge', text: String(idx + 1) })]);
           tr.appendChild(orderTd);
@@ -3688,7 +3660,7 @@
           const userTd = el('td', { className: 'preset-main-cell preset-user-cell' });
           const nameInputCell = el('input', { type: 'text', value: t.courseName || '', placeholder: '课程名称' });
           nameInputCell.className = 'preset-name-mini';
-          nameInputCell.addEventListener('input', () => { t.courseName = nameInputCell.value; });
+          bindField(nameInputCell, () => { t.courseName = nameInputCell.value; });
           userTd.appendChild(nameInputCell);
           const timeInfo = this.presetTargetTimeInfo(t);
           const timeBox = el('div', {
@@ -3714,18 +3686,18 @@
             className: 'credit-input', type: 'number',
             value: showCredit ? String(t.credits) : '',
             attrs: { min: '0.01', step: '0.01' }, placeholder: '学分未知',
-            title: '学分（未知留空；保存预设前需补齐正数学分）',
+            title: showCredit ? '课程学分' : '学分未知，请核对课程来源',
           });
-          crInput.addEventListener('input', () => { t.credits = crInput.value.trim() === '' ? null : Number(crInput.value); });
+          bindField(crInput, () => { t.credits = crInput.value.trim() === '' ? null : Number(crInput.value); });
           const creditLabel = el('label', { className: 'preset-credit-group' }, [el('span', { text: '学分' }), crInput]);
           userTd.appendChild(el('div', { className: 'preset-user-meta' }, [teacherBox, creditLabel]));
           tr.appendChild(userTd);
 
           const idTd = el('td', { className: 'preset-id-cell' });
           const cnInput = el('input', { className: 'batch-input cn-id-input', type: 'text', value: t.courseNumber || '', placeholder: '课程号', title: '课程号（搜索/临时录入/提交用）', attrs: { 'aria-label': '课程号' } });
-          cnInput.addEventListener('input', () => { t.courseNumber = cnInput.value.trim(); });
+          bindField(cnInput, () => { t.courseNumber = cnInput.value.trim(); });
           const tcInput = el('input', { className: 'batch-input tc-id-input', type: 'text', value: t.teachingClassId || '', placeholder: '班号', title: '教学班号（精确匹配与提交用）', attrs: { 'aria-label': '教学班号' } });
-          tcInput.addEventListener('input', () => { t.teachingClassId = tcInput.value.trim(); });
+          bindField(tcInput, () => { t.teachingClassId = tcInput.value.trim(); });
           idTd.appendChild(cnInput);
           idTd.appendChild(tcInput);
           tr.appendChild(idTd);
@@ -3748,9 +3720,9 @@
           tr.appendChild(el('td', {}, [modeBtn]));
 
           const bInput = el('input', { className: 'batch-input', type: 'text', value: t.batchCode || '', placeholder: draft.batchCode || '默认' });
-          bInput.addEventListener('input', () => updatePresetBatch(t, bInput.value));
+          bindField(bInput, () => updatePresetBatch(t, bInput.value));
           const typeInput = el('input', { className: 'batch-input', type: 'text', value: t.teachingClassType || '', placeholder: '课型代码', attrs: { 'aria-label': '课型代码' } });
-          typeInput.addEventListener('input', () => {
+          bindField(typeInput, () => {
             t.teachingClassType = typeInput.value.trim().toUpperCase();
             delete t.queryType;
             delete t.submitType;
@@ -3758,7 +3730,7 @@
           tr.appendChild(el('td', { className: 'preset-batch-cell' }, [bInput, typeInput]));
 
           const testInput = el('input', { className: 'test-input', type: 'text', value: t.testTeachingClassId || '', placeholder: '空则无' });
-          testInput.addEventListener('input', () => {
+          bindField(testInput, () => {
             const currentDraft = this.activePresetDraft;
             if (!currentDraft || currentDraft !== draft || !Array.isArray(currentDraft.targets) || !currentDraft.targets.includes(t)) return;
             t.testTeachingClassId = testInput.value;
@@ -3788,8 +3760,6 @@
         const d = this.activePresetDraft;
         if (!d) return null;
         if ($('presetNameInput')) d.name = $('presetNameInput').value.trim() || '未命名预设';
-        if ($('presetTermInput')) d.term = $('presetTermInput').value.trim();
-        if ($('presetBatchInput')) d.batchCode = $('presetBatchInput').value.trim();
         if ($('presetStartInput')) {
           d._startLocal = $('presetStartInput').value;
           d.startAt = d._startLocal ? beijingInputToIso(d._startLocal) : null;
@@ -3864,8 +3834,8 @@
           const t = payload.targets[i];
           if (!t.courseNumber || !t.teachingClassId) return `第 ${i + 1} 个目标缺少课程号或教学班号`;
           if (!t.courseName) return `第 ${i + 1} 个目标缺少课程名`;
-          if (!t.teachingClassType) return `第 ${i + 1} 个目标缺少课型代码，请根据目录填写`;
-          if (!(Number(t.credits) > 0)) return `第 ${i + 1} 个目标学分必须为正数（当前目标 credit 未知或不为正，请在“学分”列填写）`;
+          if (!t.teachingClassType) return `第 ${i + 1} 个目标缺少课型代码，请核对课程目录后重新添加`;
+          if (!(Number(t.credits) > 0)) return `第 ${i + 1} 个目标学分必须为正数，请核对课程来源后重新添加或移除该行`;
           if (t.hasTest && !t.testTeachingClassId) return `第 ${i + 1} 个目标含实验班但未填写具体实验班号`;
         }
         return null;
