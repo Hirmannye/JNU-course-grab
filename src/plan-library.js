@@ -95,8 +95,9 @@ function normalizePreset(raw) {
       batchCode: readText(item.batchCode, 'batchCode', true) || batchCode,
       teachingClassType, queryType, submitType,
       typeCode: readText(item.typeCode, 'typeCode', true),
-      teacherName: readText(item.teacherName, 'teacherName', true),
-      teachingPlace: readText(item.teachingPlace, 'teachingPlace', true),
+      // 历史导出与任务形态数据用 teacher / place / classTime，与 public/app.js 的 taskToPresetTarget 保持一致，避免时间与教师被静默丢弃。
+      teacherName: readText(item.teacherName ?? item.teacher, 'teacherName', true),
+      teachingPlace: readText(item.teachingPlace ?? item.place ?? item.classTime, 'teachingPlace', true),
       campus, isMajor, beginTime, endTime, serverTime,
       ...flags,
     };

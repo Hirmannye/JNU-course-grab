@@ -682,7 +682,7 @@ class CourseAgent {
   checkCreditBudget(course) {
     const { settings, courses } = this.store.state;
     if (!settings.creditTerm || this.isDryRun(course)) return true;
-    if (course.term !== settings.creditTerm || !validCredits(course.credit) || !course.credit) {
+    if (!CourseRules.sameTerm(course.term, settings.creditTerm) || !validCredits(course.credit) || !course.credit) {
       this.requireTaskReview(course, 'term_credits', '任务学期不符或学分缺失，请核对后再抢课');
       return false;
     }
@@ -698,7 +698,7 @@ class CourseAgent {
     }
     let available = remaining;
     for (const other of courses) {
-      if (other === course || (other.term && other.term !== settings.creditTerm)) continue;
+      if (other === course || (other.term && !CourseRules.sameTerm(other.term, settings.creditTerm))) continue;
       if (!other.pendingVerification && !other.verifyBeforeRetry && !other.submissionInFlight) continue;
       available -= validCredits(other.credit) && other.credit ? Math.round(other.credit * 100) : remaining;
     }
@@ -1127,7 +1127,7 @@ class CourseAgent {
     return result;
   }
 
-  async readAcademicProgress() {
+  async readForCurrentProfile(read) {
     const context = this.context;
     const run = this.runSeq;
     const state = this.store.state;
@@ -1138,11 +1138,44 @@ class CourseAgent {
     if (!expected || await this.getSessionStudentCode(frame) !== expected || !current()) {
       return { ok: false, error: '请先使用当前档案对应的账号登录选课系统' };
     }
-    const result = await readAcademicProgress(context, expected);
+    const result = await read(frame, context, expected);
     if (!current() || await this.getSessionStudentCode(frame) !== expected || !current()) {
       return { ok: false, error: '档案或登录身份已变化，请重新查询' };
     }
     return result;
+  }
+
+  readAcademicProgress(includeDetails = false) {
+    return this.readForCurrentProfile((frame, context, expected) => readAcademicProgress(context, expected, includeDetails));
+  }
+
+  readTermCredits() {
+    return this.readForCurrentProfile(async frame => {
+      const header = await frame.evaluate(() => {
+        const text = document.body.innerText.slice(0, 20000);
+        const terms = [...text.matchAll(/\d{4}-\d{4}\s*学年\s*第?\s*[0-9一二]\s*学期/g)];
+        if (!terms.length) return null;
+        const section = text.slice(terms[0].index, Math.min(terms[0].index + 500, terms[1]?.index ?? text.length));
+        const limits = [];
+        const selected = [];
+        const labels = /本学期\s*(最高选课|已选课?)\s*学分\s*[:：]?\s*(\d+(?:\.\d{1,2})?)(?![\d.])/g;
+        for (const match of section.matchAll(labels)) {
+          const values = match[1] === '最高选课' ? limits : selected;
+          values.push(Number(match[2]));
+        }
+        return { creditTerm: terms[0][0].replace(/\s+/g, ' '), limits, selected };
+      }).catch(() => null);
+      const limits = [...new Set(header?.limits.filter(validCredits))];
+      const selected = [...new Set(header?.selected.filter(validCredits))];
+      if (!limits.length && !selected.length) return { ok: false, error: '未读到本学期学分，请确认选课页顶部已显示学期和学分' };
+      // 学校可能把两个值都标成最高选课学分，不能按位置推断已选数。
+      const positive = limits.filter(value => value > 0);
+      return {
+        ok: true, creditTerm: header.creditTerm, limits,
+        termCreditLimit: positive.length === 1 ? positive[0] : null,
+        termCredits: selected.length === 1 ? selected[0] : null,
+      };
+    });
   }
 
   async syncSelectedCourses(batchCode) {
@@ -2174,8 +2207,8 @@ class CourseAgent {
     this.traceRush(course, 'done', { kind: alreadySelected ? 'already_selected' : 'selected', matched: true });
     const { settings, completed } = this.store.state;
     const newlySelected = !alreadySelected || course.creditPending;
-    if (settings.creditTerm && course.term === settings.creditTerm && newlySelected &&
-        !completed.some(row => row.term === course.term && row.courseNumber === course.courseNumber)) {
+    if (CourseRules.sameTerm(course.term, settings.creditTerm) && newlySelected &&
+        !completed.some(row => CourseRules.sameTerm(row.term, course.term) && row.courseNumber === course.courseNumber)) {
       const credit = Number(result.credit) > 0 ? Number(result.credit) : course.credit;
       if (validCredits(credit) && credit > 0) {
         settings.termCredits = Number((settings.termCredits + credit).toFixed(2));

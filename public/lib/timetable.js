@@ -124,9 +124,9 @@
   }
 
   function creditsNumber(value) {
-    if (typeof value === 'number' && Number.isFinite(value)) return value;
-    if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Number(value);
-    return null;
+    if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
+    const number = Number(value);
+    return Number.isFinite(number) && number >= 0 && Number(number.toFixed(2)) === number ? number : null;
   }
 
   function paletteIndex(seed) {
@@ -185,7 +185,13 @@
       const classKey = (courseNumber || courseName) + '|' + (teachingClassId || key) + '|' + testTeachingClassId;
       const creditKey = courseNumber || ('nonum:' + courseName + '|' + String(credits));
 
-      if (!creditByCourse.has(creditKey)) creditByCourse.set(creditKey, { courseNumber, courseName, credits });
+      if (!raw.fallbackOnly) {
+        if (!creditByCourse.has(creditKey)) creditByCourse.set(creditKey, { values: new Set(), selected: false });
+        const entry = creditByCourse.get(creditKey);
+        if (credits !== null) entry.values.add(credits);
+        if (raw.selected) entry.selected = true;
+        if (raw.creditConflict) entry.conflict = true;
+      }
       const ccKey = courseNumber || ('nonum:' + courseName);
       if (!classesByCourse.has(ccKey)) classesByCourse.set(ccKey, { courseNumber, courseName, classIds: new Set(), classes: new Map() });
       const cg = classesByCourse.get(ccKey);
@@ -337,9 +343,17 @@
 
     let dedupCredits = 0;
     let unknownCreditsCount = 0;
+    let newCredits = 0;
+    let unknownNewCount = 0;
     for (const entry of creditByCourse.values()) {
-      if (entry.credits === null) unknownCreditsCount += 1;
-      else dedupCredits += entry.credits;
+      if (entry.conflict || entry.values.size !== 1) {
+        unknownCreditsCount++;
+        if (!entry.selected) unknownNewCount++;
+        continue;
+      }
+      const hundredths = Math.round([...entry.values][0] * 100);
+      dedupCredits += hundredths;
+      if (!entry.selected) newCredits += hundredths;
     }
 
     const multiClass = [];
@@ -365,7 +379,9 @@
       unknownEntries,
       stats: {
         dedupCourseCount: creditByCourse.size,
-        dedupCredits: Math.round(dedupCredits * 100) / 100,
+        dedupCredits: dedupCredits / 100,
+        newCredits: newCredits / 100,
+        unknownNewCount,
         unknownCreditsCount,
         periodCount,
         dayPeriods: Array.from({ length: 7 }, (_, i) => ({ day: i + 1, label: DAY_LABELS[i + 1], periods: dayPeriods[i + 1] })),
@@ -390,7 +406,27 @@
     return node;
   }
 
-  function render(container, courses, week) {
+  function creditBudget(stats, budget) {
+    if (!budget?.termCreditLimit) return ['上限未设置', 'unknown'];
+    const limit = budget.termCreditLimit;
+    const visibleTotal = Math.round(stats.dedupCredits * 100);
+    const estimated = Math.round((budget.termCredits ?? 0) * 100) + Math.round(stats.newCredits * 100);
+    const checkSelected = !Number.isFinite(budget.termCredits) || estimated < visibleTotal;
+    const incomplete = checkSelected || stats.unknownNewCount > 0;
+    const total = Math.max(visibleTotal, estimated);
+    const left = Math.round(limit * 100) - total;
+    const label = (incomplete ? '至少 ' : '预计 ') + total / 100 + ' / ' + limit + ' · ';
+    if (left < 0) return [label + '超出 ' + -left / 100, 'over'];
+    if (incomplete) return [label + (checkSelected ? '已选待核对' : '学分待核对'), 'unknown'];
+    return left === 0 ? [label + '已达上限', 'reached'] : [label + '剩余 ' + left / 100, 'available'];
+  }
+
+  // 同班的学校已选来源会在合并时清除 fallbackOnly。selected 仅按课号去重，不能据此放行同课其它班。
+  function primaryOnly(courses) {
+    return (Array.isArray(courses) ? courses : []).filter(course => course && typeof course === 'object' && !course.fallbackOnly);
+  }
+
+  function render(container, courses, week, budget) {
     if (!container || typeof container.ownerDocument === 'undefined' || !container.ownerDocument) {
       throw new TypeError('Timetable.render 需要有效的 DOM container');
     }
@@ -404,8 +440,13 @@
     const statsRow = el(doc, 'div', 'tt-stats');
     statsRow.setAttribute('data-role', 'stats');
     const s = model.stats;
+    const [summary, level] = creditBudget(s, budget);
+    const hasFallbacks = Array.isArray(courses) && courses.some(course => course?.fallbackOnly);
+    const creditsLabel = budget?.hasFallbacks || hasFallbacks ? '首选总学分' : '去重学分';
+    const unknown = s.unknownCreditsCount ? ' · ' + s.unknownCreditsCount + ' 门待核对' : '';
     const chips = [
-      ['credits', `去重学分 ${s.dedupCredits} 分`, `${s.dedupCourseCount} 门去重课程${s.unknownCreditsCount ? `（${s.unknownCreditsCount} 门学分未知未计入）` : ''}`],
+      ['credits', creditsLabel + ' ' + s.dedupCredits + ' 分' + unknown, s.dedupCourseCount + ' 门去重课程，未知学分未计入'],
+      ['budget', summary, '本学期已选学分加上当前来源的新增课程，按课程号去重，不含备选'],
       ['periods', model.week > 0 ? `本周 ${s.periodCount} 节` : `全周次 ${s.periodCount} 节次`, model.week > 0 ? `第 ${model.week} 周上课节数合计` : '全部周次所选范围节次合计（不同周次叠加口径）'],
       ['free-days', `工作日空闲 ${s.freeWeekdayCount} 天`, `工作日无课 ${s.freeWeekdayCount} 天；全周空闲：${s.freeDaysLabel}`],
       ['courses', `在表 ${model.allBlocks.length} 段`, `按课程号去重共 ${s.dedupCourseCount} 门`],
@@ -413,6 +454,7 @@
     for (const [key, mainText, tip] of chips) {
       const chip = el(doc, 'span', 'tt-stat-chip');
       chip.setAttribute('data-stat', key);
+      if (key === 'budget') chip.setAttribute('data-level', level);
       chip.setAttribute('title', tip);
       chip.textContent = mainText;
       statsRow.appendChild(chip);
@@ -477,11 +519,17 @@
         blk.setAttribute('tabindex', '0');
         blk.setAttribute('data-block-id', b.id);
         blk.setAttribute('data-course-key', course.key);
-        blk.setAttribute('aria-label', `${course.courseName}，${DAY_LABELS[b.day]}第${b.startP}到${b.endP}节${b.conflict ? '，存在时间冲突' : ''}`);
+        const creditLabel = course.credits === null ? '学分未知' : `${course.credits} 学分`;
+        blk.setAttribute('aria-label', `${course.courseName}，${DAY_LABELS[b.day]}第${b.startP}到${b.endP}节，${creditLabel}${b.conflict ? '，存在时间冲突' : ''}`);
         if (b.conflict) blk.appendChild(el(doc, 'span', 'tt-badge-conflict', '冲突'));
-        blk.appendChild(el(doc, 'div', 'tt-b-name', course.courseName));
+        const nameNode = el(doc, 'div', 'tt-b-name', course.courseName);
+        blk.appendChild(nameNode);
         blk.appendChild(el(doc, 'div', 'tt-b-sub', b.room || course.teachingPlace || '教室待定'));
         blk.appendChild(el(doc, 'div', 'tt-b-meta', `${course.teachingClassId || '—'} · ${b.shortWeeks || ''}`));
+        const creditTag = el(doc, 'div', 'tt-b-credit', creditLabel);
+        creditTag.setAttribute('data-credits', course.credits === null ? 'unknown' : String(course.credits));
+        // 学分固定在课名前、靠右上浮动：单节、窄道、冲突与打印态都不会把它挤出可视区。
+        blk.insertBefore(creditTag, nameNode);
         const showDetail = () => renderDetail(doc, detailBox, course, b);
         blk.addEventListener('click', showDetail);
         blk.addEventListener('keydown', ev => {
@@ -585,5 +633,5 @@
     box.setAttribute('data-selected-course', course.key);
   }
 
-  return { render, analyze };
+  return { render, analyze, primaryOnly };
 });

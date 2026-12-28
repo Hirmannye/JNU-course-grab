@@ -69,27 +69,84 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
       cxxsscfa: plans,
       cxscfa: [{ WCXF: '81.5', YQXF: '160', XM: '虚构姓名', CZSJ: '2026-12-20 12:00:00' }],
       cxscfakz: [
-        { KZH: '01', FKZH: -1, KZM: '基础', YQXF: 50, WCXF: 0, XKXF: 88 },
-        { KZH: '02', FKZH: '01', KZM: '子类', WCXF: 15 },
+        { KZH: '01', FKZH: -1, KZM: '基础', YQXF: 50, WCXF: 0, XKXF: 88, KCXZDM_DISPLAY: '必修', KXKCS: '3' },
+        { KZH: '02', FKZH: '01', KZM: '子类', WCXF: 15, KCXZDM_DISPLAY: '选修', KXKCS: '-1' },
+        { KZH: '03', FKZH: '01', KZM: '选修池', WCXF: 0 },
       ],
       cxfakzyxxfgj: [{ XKXF: params.KZH ? '' : '12' }],
+      // 同号保留后续通过结果，分页总数以有效值为准。
+      cxsxkqk: params.KZH === '01' ? { rows: [
+        { KCH: '0001', KCM: '虚构课程', XF: '2', SFTG_DISPLAY: '未通过' },
+        { KCH: '0001', KCM: '虚构课程', XF: '2', SFTG_DISPLAY: '已通过' },
+        { KCH: '0003', KCM: '重修课程', XF: '1', SFTG_DISPLAY: '已选' },
+        { KCH: '0003', KCM: '重修课程', XF: '1', SFTG_DISPLAY: '不及格' },
+        { KCH: '0002', KCM: '方案池课程', XF: '', SFTG_DISPLAY: '方案池' },
+      ], totalCount: null, extParams: { totalSize: 8 } } : (params.KZH === '03' ? { rows: [{ KCH: '0004', KCM: '选修池课程', XF: '1.5', SFTG_DISPLAY: '已通过' }], totalCount: 1 } : undefined),
     };
-    return route.fulfill({ json: { datas: { [action]: { rows: data[action] } } } });
+    const entry = data[action];
+    return route.fulfill({ json: { datas: { [action]: Array.isArray(entry) ? { rows: entry } : entry } } });
   });
   const school = await context.newPage();
   await school.goto('https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/index.html');
   agent.running = true;
   agent.context = context;
   agent.page = school;
+  const readCredits = () => post('/api/term-credits', { profileId });
+  assert.equal((await readCredits()).status, 409);
   assert.equal((await query()).status, 409);
   assert.equal(context.pages().length, 1);
   await school.evaluate(() => sessionStorage.setItem('studentInfo', JSON.stringify({ code: '009955' })));
+  const schoolTerm = '2026-2027学年 第2学期';
+  const header = async text => {
+    await school.locator('#cvSchoolCourse').evaluate((el, value) => { el.innerText = value; }, schoolTerm + ' 1-17周 番禺校区 切换 ' + text);
+    return (await readCredits()).json();
+  };
+  assert.deepEqual(await header('本学期最高选课学分：22 本学期最高选课学分：0.0'), {
+    ok: true, creditTerm: schoolTerm, termCreditLimit: 22, termCredits: null, limits: [22, 0],
+  });
+  assert.deepEqual(await header('本学期最高选课学分： 24.5 本学期已选学分: 0.0'), {
+    ok: true, creditTerm: schoolTerm, termCreditLimit: 24.5, termCredits: 0, limits: [24.5],
+  });
+  assert.equal((await header('本学期最高选课学分：22 本学期最高选课学分：3.5')).termCreditLimit, null);
+  assert.equal((await header('本学期最高选课学分：22.555')).ok, false);
+  assert.equal((await post('/api/term-credits', { profileId: 'other' })).status, 409);
+  assert.equal(agent.store.state.settings.termCreditLimit, null);
   const result = await (await query()).json();
   assert.deepEqual(result, { ok: true, progress: {
     requiredCredits: 160, earnedCredits: 81.5, currentCredits: 12, calculatedAt: '2026-12-20 12:00:00',
+    currentTerm: 'now', selectionTerm: 'next',
     categories: [{ name: '基础', requiredCredits: 50, earnedCredits: 0, currentCredits: null }],
   } });
   assert.deepEqual(calls.slice(2), [['cxscfakz', 'next', undefined], ['cxfakzyxxfgj', 'now', undefined], ['cxfakzyxxfgj', 'now', '01']]);
+  assert.equal('nodes' in result.progress, false, '普通查询不返回节点明细');
+
+  // 明细：只给白名单字段；重复课程按课程号去重；缺数 null；单节点明细失败不影响汇总
+  assert.equal((await post('/api/academic-progress', { profileId, includeDetails: 'false' })).status, 400);
+  calls.length = 0;
+  const details = await (await post('/api/academic-progress', { profileId, includeDetails: true })).json();
+  assert.equal(details.ok, true);
+  assert.deepEqual(details.progress.currentTerm, 'now');
+  assert.deepEqual(details.progress.selectionTerm, 'next');
+  assert.deepEqual(details.progress.nodes.map(node => [node.id, node.parentId, node.name, node.requiredCredits, node.earnedCredits, node.currentCredits]), [
+    ['01', '-1', '基础', 50, 0, null],
+    ['02', '01', '子类', null, 15, null],
+    ['03', '01', '选修池', null, 0, null],
+  ]);
+  assert.deepEqual(details.progress.nodes.map(node => [node.kind, node.availableCount]), [['必修', 3], ['选修', null], [null, null]], '性质取显示文本；可修门数只收非负整数');
+  assert.equal(details.progress.nodes[1].availableCount, null, '负数门数按 null');
+  // 同号多次：明确已通过 > 已选 > 明确不及格 > 未知；后出现的好结果不能被先出现的丢掉
+  assert.deepEqual(details.progress.nodes[0].courses, [
+    { courseNumber: '0001', courseName: '虚构课程', credits: 2, status: '已通过' },
+    { courseNumber: '0003', courseName: '重修课程', credits: 1, status: '已选' },
+    { courseNumber: '0002', courseName: '方案池课程', credits: null, status: '方案池' },
+  ]);
+  assert.deepEqual(details.progress.nodes.map(node => node.coursesComplete), [false, null, true], '分页总数大于本页为 false，无总数为 null，相等为 true');
+  assert.deepEqual(details.progress.nodes[2].courses, [{ courseNumber: '0004', courseName: '选修池课程', credits: 1.5, status: '已通过' }]);
+  assert.equal(details.progress.nodes[1].courses, null, '单个节点明细失败只影响自己');
+  assert.equal(JSON.stringify(details).includes('虚构姓名'), false, '不返回个人信息');
+  assert.ok(calls.some(call => call[0] === 'cxsxkqk' && call[1] === 'next' && call[2] === '01'), '明细按选课学期与节点号查询');
+  const creditCalls = calls.filter(call => call[0] === 'cxfakzyxxfgj').map(call => String(call[2] ?? ''));
+  assert.equal(new Set(creditCalls).size, creditCalls.length, '每个节点只查一次已选学分，不重复请求');
   await agent.keepOnlyPage(school);
   assert.equal(context.pages().length, 2);
   const academic = context.pages()[1];

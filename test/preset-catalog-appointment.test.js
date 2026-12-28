@@ -822,6 +822,16 @@ test('目标篮备选按勾选顺序入组，调整、导入预设和直接应�
     await page.click('#openPresetsButton');
     await page.click('[data-preset-item="' + imported.json.presetId + '"]');
     assert.equal(await page.locator('.preset-target-row.plan-fallback').count(), 2);
+    await page.click('#presetTimetableButton');
+    await page.waitForSelector('#timetableView .tt-block');
+    assert.equal(await page.isChecked('#timetablePrimaryOnly'), true);
+    assert.equal(await page.locator('.tt-block').count(), 2);
+    assert.equal(await page.locator('.tt-conflict-item').count(), 0);
+    assert.equal(await page.innerText('[data-stat="credits"]'), '首选总学分 4 分');
+    await page.uncheck('#timetablePrimaryOnly');
+    assert.equal(await page.locator('.tt-block').count(), 4);
+    assert.equal(await page.innerText('[data-stat="credits"]'), '首选总学分 4 分');
+    await page.click('#closeTimetableButton');
     await page.click('#presetApplyButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 4);
     const [, primary, first, second] = service.agent.store.state.courses;
@@ -926,6 +936,8 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     const profile = await api(base, '/api/profiles', 'POST', { displayName: '课表隔离测试人', accountId: '009939' });
     const profileId = profile.json.activeProfileId;
     const cat = makeCatalog('A', 'B-A');
+    let schoolCredits = { ok: true, creditTerm: '2026-2027学年 第二学期', termCredits: null, termCreditLimit: 22, limits: [22, 0] };
+    t.mock.method(service.agent, 'readTermCredits', async () => schoolCredits);
     cat.rows[0].teachingPlace = '1-16周(单) 星期一 第1节-第2节 虚构楼201';
     await api(base, '/api/catalogs/import', 'POST', { profileId, payload: cat, confirm: true });
     const title = '测试课</script><script>window.injected=true</script>';
@@ -945,12 +957,26 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base);
+    await page.click('#settingsButton');
+    await page.click('#readTermCredits');
+    await page.waitForFunction(() => document.querySelector('#termCreditLimit').value === '22');
+    assert.equal(await page.inputValue('#creditTerm'), schoolCredits.creditTerm);
+    assert.equal(await page.inputValue('#termCredits'), '');
+    assert.match(await page.innerText('#termCreditReadStatus'), /22、0/);
+    await page.fill('#termCredits', '21.25');
+    await page.getByRole('button', { name: '保存设置' }).click();
+    await page.waitForSelector('#termCreditChip');
     await page.click('#openTimetableButton');
     await page.waitForSelector('#timetableView .tt-block');
+    const budget = page.locator('[data-stat="budget"]');
+    assert.match(await budget.innerText(), /21\.25 \/ 22.*剩余 0\.75/);
     assert.match(await page.innerText('.tt-block'), /虚构楼201/);
     await page.selectOption('#timetablePreset', presetId);
     await page.locator('.tt-b-name', { hasText: '上学期预设' }).waitFor();
     assert.equal(await page.inputValue('#timetableTerm'), olderTerm);
+    await page.click('#readTimetableCredits');
+    await page.waitForFunction(() => document.querySelector('#timetableStatus').textContent.includes('请核对课表学期'));
+    assert.match(await budget.innerText(), /未设置/);
     assert.deepEqual((await page.locator('.tt-b-name').allTextContents()).sort(), ['上学期任务', '上学期预设']);
     await page.selectOption('#timetableTerm', cat.term);
     for (const [width, height] of [[1280, 860], [1366, 768], [980, 600], [980, 680]]) {
@@ -964,6 +990,7 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     }
     await page.selectOption('#timetableWeek', '2');
     assert.equal(await page.locator('.tt-block').count(), 0);
+    assert.match(await budget.innerText(), /21\.25 \/ 22/);
     await page.selectOption('#timetableWeek', '1');
     const download = page.waitForEvent('download');
     await page.click('#exportTimetableButton');
@@ -982,6 +1009,7 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     assert.deepEqual(errors, []);
     assert.equal(await offline.evaluate(() => window.injected), undefined);
     assert.equal(await offline.textContent('.tt-b-name'), title);
+    assert.match(await offline.innerText('[data-stat="budget"]'), /21\.25 \/ 22/);
     await offline.selectOption('select', '2');
     assert.equal(await offline.locator('.tt-block').count(), 0);
     for (const tab of [page, offline]) {
@@ -1000,12 +1028,19 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     await page.click('#addCheckedCatalogRowsButton');
     await page.click('#basketTimetableButton');
     assert.equal(await page.textContent('.tt-b-name'), '目录示例乙');
+    assert.match(await budget.innerText(), /23\.25 \/ 22.*超出 1\.25/);
     await page.check('#timetableDialog input[value="selected"]');
     await page.waitForFunction(() => document.querySelectorAll('.tt-block').length === 2);
+    assert.match(await budget.innerText(), /23\.25 \/ 22.*超出 1\.25/);
     await page.click('#closeTimetableButton');
     await page.click('#basketToPresetButton');
     await page.fill('#presetNameInput', '未保存的组合');
     await page.click('#presetTimetableButton');
+    assert.match(await budget.innerText(), /23\.25 \/ 22.*超出 1\.25/);
+    schoolCredits = { ok: true, creditTerm: '2026-2027学年 第2学期', termCredits: 20, termCreditLimit: 22, limits: [22] };
+    await page.click('#readTimetableCredits');
+    await page.locator('[data-stat="budget"]', { hasText: '已达上限' }).waitFor();
+    assert.equal(service.agent.store.state.settings.termCredits, 21.25);
     assert.equal(await page.textContent('.tt-b-name'), '目录示例乙');
     await page.click('#closeTimetableButton');
     assert.equal(await page.inputValue('#presetNameInput'), '未保存的组合');
@@ -1283,4 +1318,219 @@ test('预约重启恢复：未来预约重新分段定时，过期一秒也需�
     service.agent.start = originalStart;
     await service.shutdown();
   }
+});
+
+test('预设表用户四要素与实验班列按需显隐、980宽可用及保存重开（非课表）', { timeout: 60_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const restore = stubEngineLifecycle(service);
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close().catch(() => {});
+    restore();
+    await service.shutdown().catch(() => {});
+  });
+
+  const p = await api(base, '/api/profiles', 'POST', { displayName: '虚构预设界面人', accountId: '007731' });
+  const profileId = p.json.profile?.profileId || p.json.activeProfileId;
+  const futureIso = new Date(Date.now() + 3600_000).toISOString();
+  const timeP = '1-16周 星期二 第3节-第4节 番禺C303（虚构）';
+  const timeF = '3-17周 星期四 第7节-第8节 番禺D202（虚构）';
+  const timeB = '5-13周(双) 星期五 第9节-第10节 番禺E305（虚构）';
+  await api(base, '/api/courses/batch-add', 'POST', {
+    profileId,
+    tasks: [
+      { courseNumber: '02010015', courseName: '国际商务虚构', teacher: '虚构教师甲', teachingClassId: '2627206775', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeP, order: 1 },
+      { courseNumber: '02010015', courseName: '国际商务备选甲', teacher: '张<三>&"师', teachingClassId: '2627206776', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeF, fallbackForOrder: 1, order: 2 },
+      { courseNumber: '11020140', courseName: '组织理论虚构', teachingClassId: '2627206788', mode: 'snip', term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeB, order: 3 },
+    ],
+  });
+
+  browser = await launchEdge(t);
+  if (!browser) return;
+  const page = await browser.newPage({ viewport: { width: 980, height: 860 } });
+  page.setDefaultTimeout(8000);
+  page.on('dialog', d => d.accept());
+  const pageErrors = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+  await page.addInitScript(() => {
+    window.__unhandled = [];
+    window.addEventListener('unhandledrejection', e => window.__unhandled.push(String(e.reason && e.reason.message || e.reason)));
+  });
+
+  await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 3);
+  await page.click('#openPresetsButton');
+  await page.click('#presetNewButton');
+  await page.fill('#presetTermInput', '2026-2027-2');
+  await page.fill('#presetBatchInput', 'B-UI');
+  await page.getByRole('button', { name: '从当前任务导入目标', exact: true }).click();
+
+  assert.deepEqual(await page.locator('.preset-name-mini').evaluateAll(els => els.map(e => e.value)), ['国际商务虚构', '国际商务备选甲', '组织理论虚构']);
+  assert.deepEqual(await page.locator('.preset-time-text').allTextContents(), [timeP, timeF, timeB], '首选与备选各自显示教学时间原文');
+  assert.deepEqual(await page.locator('.preset-teacher-text').allTextContents(), ['虚构教师甲', '张<三>&"师', '教师待核对'], '教师纯文本展示、备选显示自身教师、缺失标待核对');
+  assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), false, '无实验班值时实验班列默认隐藏');
+
+  const headX = await page.locator('th', { hasText: '课程名称 / 时间 / 教师 / 学分' }).boundingBox();
+  const idHeadX = await page.locator('th.preset-id-header').boundingBox();
+  assert.ok(headX && idHeadX && headX.x < idHeadX.x, '课程名/时间/教师/学分在左，课程号班号在右');
+  const noOverflow = await page.evaluate(() => {
+    const mb = document.getElementById('modalBody');
+    return mb.scrollWidth <= mb.clientWidth + 2 && document.documentElement.scrollWidth <= window.innerWidth;
+  });
+  assert.equal(noOverflow, true, '980 宽下弹窗与页面均无横向溢出');
+  assert.equal(await page.locator('[data-preset-down="0"]').isVisible(), true, '980 宽下操作按钮可见');
+
+  // 实验班列手动展开→输入即时联动按钮且不丢焦点→清空收起；切换草稿不残留手动状态
+  await page.click('#presetTestColumnToggle');
+  assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), true);
+  const testInput0 = page.locator('.preset-target-row').nth(0).locator('.test-input');
+  await testInput0.click();
+  await testInput0.pressSequentially('LAB-1');
+  assert.equal(await testInput0.evaluate(node => document.activeElement === node), true, '连续输入不丢焦点');
+  assert.equal(await page.locator('#presetTestColumnToggle').isDisabled(), true, '输入后立即禁用收起且无需手动 render');
+  await testInput0.fill('');
+  assert.equal(await testInput0.evaluate(node => document.activeElement === node), true);
+  assert.equal(await page.locator('#presetTestColumnToggle').isDisabled(), false);
+  await page.click('#presetTestColumnToggle');
+  assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), false);
+
+  await page.click('#presetTestColumnToggle');
+  assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), true);
+  await page.locator('.preset-target-row').nth(1).locator('.test-input').fill('LAB-F1');
+  await page.fill('#presetNameInput', '四要素与实验班往返虚构');
+
+  // 学分契约（a14）：未知在表格留空、草稿存 null 供课表显示未知（不当 0/默认2），保存要求补齐正数
+  assert.deepEqual(await page.locator('.credit-input').evaluateAll(els => els.map(e => e.value)), ['2', '2', '']);
+  assert.equal(await page.locator('.credit-input').nth(2).getAttribute('placeholder'), '学分未知');
+  assert.equal(await page.evaluate(() => window.jnuWorkbench.activePresetDraft.targets[2].credits), null);
+  const unknownInTimetable = await page.evaluate(() => {
+    const t = window.jnuWorkbench.activePresetDraft.targets[2];
+    const model = window.Timetable.analyze([{ courseNumber: t.courseNumber, teachingClassId: t.teachingClassId, courseName: t.courseName, credits: t.credits, teachingPlace: t.teachingPlace }], 0);
+    return model.stats.unknownCreditsCount;
+  });
+  assert.equal(unknownInTimetable, 1, '草稿 null 学分在课表模型中计为未知而非 0');
+  await page.locator('.credit-input').nth(0).fill('');
+  assert.equal(await page.evaluate(() => window.jnuWorkbench.activePresetDraft.targets[0].credits), null, '清空学分输入存草稿 null');
+  await page.locator('.credit-input').nth(0).fill('2');
+
+  await page.click('#presetSaveButton');
+  assert.match(await page.locator('#presetMsgBox').innerText(), /学分必须为正数/, '学分未知时保存被正数契约拦截并提示补齐');
+  assert.equal(await page.evaluate(() => window.jnuWorkbench.activePresetDraft.presetId), undefined, '未知学分未补齐时不落盘');
+
+  await page.locator('.credit-input').nth(2).fill('3');
+  await page.click('#presetSaveButton');
+  await page.waitForFunction(() => Boolean(window.jnuWorkbench.activePresetDraft?.presetId));
+  const presetId = await page.evaluate(() => window.jnuWorkbench.activePresetDraft.presetId);
+
+  await page.click('#presetNewButton');
+  assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), false, '新草稿不继承上一份草稿的手动展开状态');
+  await page.locator(`[data-preset-item="${presetId}"]`).click();
+  await page.waitForFunction(id => window.jnuWorkbench.activePresetDraft?.presetId === id, presetId);
+  assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), true, '有实验班值的预设重开自动显示列');
+  assert.equal(await page.locator('.preset-target-row .test-input').nth(1).inputValue(), 'LAB-F1');
+  assert.deepEqual(await page.locator('.preset-teacher-text').allTextContents(), ['虚构教师甲', '张<三>&"师', '教师待核对']);
+  assert.deepEqual(await page.locator('.credit-input').evaluateAll(els => els.map(e => e.value)), ['2', '2', '3']);
+
+  assert.deepEqual(await page.evaluate(() => window.__unhandled), []);
+  assert.deepEqual(pageErrors, [], '页面无未捕获异常');
+});
+
+test('预设应用到任务：同课备选组入表、跨课冲突与隐藏异常首屏可见（非课表）', { timeout: 60_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const restore = stubEngineLifecycle(service);
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close().catch(() => {});
+    restore();
+    await service.shutdown().catch(() => {});
+  });
+
+  const p = await api(base, '/api/profiles', 'POST', { displayName: '虚构应用反馈人', accountId: '007733' });
+  const profileId = p.json.profile?.profileId || p.json.activeProfileId;
+  const futureIso = new Date(Date.now() + 3600_000).toISOString();
+  await api(base, '/api/courses/batch-add', 'POST', {
+    profileId,
+    tasks: [
+      { courseNumber: '02010015', courseName: '国际商务首选虚构', teachingClassId: '2627206901', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期一 第1节-第2节（虚构）', order: 1 },
+      { courseNumber: '02010015', courseName: '国际商务备选甲虚构', teachingClassId: '2627206902', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期一 第3节-第4节（虚构）', fallbackForOrder: 1, order: 2 },
+      { courseNumber: '02010015', courseName: '国际商务备选乙虚构', teachingClassId: '2627206903', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期二 第5节-第6节（虚构）', fallbackForOrder: 1, order: 3 },
+    ],
+  });
+
+  browser = await launchEdge(t);
+  if (!browser) return;
+  const page = await browser.newPage({ viewport: { width: 980, height: 860 } });
+  page.setDefaultTimeout(8000);
+  page.on('dialog', d => d.accept());
+  const pageErrors = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+  await page.addInitScript(() => {
+    window.__unhandled = [];
+    window.addEventListener('unhandledrejection', e => window.__unhandled.push(String(e.reason && e.reason.message || e.reason)));
+  });
+
+  const bannerInfo = () => page.evaluate(() => {
+    const b = document.querySelector('#presetMsgBox .banner-note');
+    const r = b ? b.getBoundingClientRect() : null;
+    const toast = document.getElementById('toast');
+    return {
+      text: b ? b.textContent : '',
+      bad: !!b && b.classList.contains('bad'),
+      onScreen: !!b && b.getClientRects().length > 0 && r.top >= 0 && r.bottom <= window.innerHeight,
+      toastText: toast && toast.classList.contains('show') ? toast.textContent : '',
+    };
+  });
+
+  await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 3);
+  await page.click('#openPresetsButton');
+  await page.click('#presetNewButton');
+  await page.fill('#presetTermInput', '2026-2027-2');
+  await page.fill('#presetBatchInput', 'B-GRP');
+  await page.fill('#presetStartInput', isoToBeijingInput(futureIso));
+  await page.getByRole('button', { name: '从当前任务导入目标', exact: true }).click();
+  assert.equal(await page.locator('.preset-target-row.plan-fallback').count(), 2);
+
+  // 同课不同班首选+备选组：正常应用整组入表，980 窗口成功横幅首屏可见
+  await page.click('#presetApplyButton');
+  await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 6);
+  const ok = await bannerInfo();
+  assert.equal(ok.bad, false);
+  assert.equal(ok.onScreen, true, '980 窗口成功横幅无需滚动即可见');
+  assert.match(ok.text, /已按 order 1\.\.3/);
+  assert.match(ok.toastText, /已按 order 加入 3 个任务/);
+
+  // 跨课时间冲突：不部分入表，首屏错误横幅与 toast 同时给出原因
+  await page.click('#presetNewButton');
+  await page.fill('#presetTermInput', '2026-2027-2');
+  await page.fill('#presetBatchInput', 'B-CF');
+  await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    ui.activePresetDraft.targets = [
+      { courseNumber: 'C91001', courseName: '冲突甲虚构', credits: 2, teachingClassId: 'TC-CF-1', mode: 'snip', batchCode: 'B-CF', teachingClassType: 'TJKC', term: '2026-2027-2', place: '1-16周 星期三 第1节-第2节' },
+      { courseNumber: 'C91002', courseName: '冲突乙虚构', credits: 2, teachingClassId: 'TC-CF-2', mode: 'snip', batchCode: 'B-CF', teachingClassType: 'TJKC', term: '2026-2027-2', place: '1-16周 星期三 第2节-第3节' },
+    ];
+    ui.renderPresetTargetsTable();
+  });
+  await page.click('#presetApplyButton');
+  const conflict = await bannerInfo();
+  assert.equal(conflict.bad && conflict.onScreen, true, '跨课冲突拦截原因在首屏直接可见');
+  assert.match(conflict.text, /冲突/);
+  assert.match(conflict.toastText, /冲突/);
+  assert.equal(await page.evaluate(() => window.jnuWorkbench.state.courses.length), 6, '冲突拦截时不部分入表');
+
+  // 隐藏异步异常兜底：点击处理捕获拒绝并显示，不产生未处理 Promise 拒绝
+  await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    window.__origApply = ui.applyPresetToTasks;
+    ui.applyPresetToTasks = async () => { throw new Error('模拟应用内部异常'); };
+  });
+  await page.click('#presetApplyButton');
+  const crashed = await bannerInfo();
+  assert.equal(crashed.bad && crashed.onScreen && crashed.text.includes('模拟应用内部异常'), true);
+  assert.match(crashed.toastText, /模拟应用内部异常/);
+  assert.deepEqual(await page.evaluate(() => window.__unhandled), [], '无静默 unhandledrejection');
+  assert.deepEqual(pageErrors, [], '无 pageerror');
 });
