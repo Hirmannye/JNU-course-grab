@@ -543,6 +543,28 @@ test('timetable-panel 学期中英文混合时仍按单学期分组、补时间�
     assert.ok(aBlock, '缺时间的已选课从匹配学期目录补出排课');
     assert.match(aBlock.text, /虚构A101/);
     assert.equal(aBlock.credit, '2.5 学分', '跨中文/代码学期从目录补全课程学分');
+    const afterDrop = await page.evaluate(async () => {
+      window.__panel.close();
+      const a = { term: '2026-2027-2', batchCode: 'B1', courseNumber: 'C1', courseName: '示例物流',
+        teachingClassId: 'F1', credit: 2, teachingPlace: '1-16周 星期五 第6-8节' };
+      const b = { ...a, teachingClassId: 'F2', teachingPlace: '1-16周 星期五 第10-12节' };
+      const state = { selectedCourses: [a], completed: [{ ...a, status: 'selected' }],
+        settings: { creditTerm: a.term, termCredits: 4, termCreditLimit: 5 },
+        presets: [{ presetId: 'plan', name: '周五', targets: [b] }] };
+      const panel = window.createTimetablePanel({ state, catalogBasket: [] }, {});
+      panel.open('selected');
+      const preset = document.querySelector('input[value="preset"]');
+      preset.checked = true;
+      await panel.refresh({ target: preset });
+      const warning = document.querySelector('[data-role="multi-class"]')?.textContent;
+      state.selectedCourses = [];
+      await panel.refresh();
+      return { warning, count: document.querySelectorAll('.tt-block').length,
+        budget: document.querySelector('[data-stat="budget"]').textContent };
+    });
+    assert.match(afterDrop.warning, /重复首选/);
+    assert.equal(afterDrop.count, 1);
+    assert.equal(afterDrop.budget, '预计 6 / 5 · 超出 1', '已退课程的完成历史不抵扣预设学分');
     assert.deepEqual(errors, [], '页面零未捕获异常');
   } finally {
     if (browser) await browser.close().catch(() => {});

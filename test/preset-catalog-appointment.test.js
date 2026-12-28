@@ -1156,6 +1156,62 @@ test('常用选班字段前端闭环：生成任务/预设保留字段与预检�
   assert.equal(ui.resolvePresetTargetStartIso(preset, { beginTime: '' }), null);
 });
 
+test('应用跨批次预设只继承所属批次的时间和校区，缺少开抢时间时整批提示', async () => {
+  const requests = [];
+  const ui = createWorkbench({ document: {}, window: {}, Rules, fetchImpl: async (url, options) => {
+    requests.push(JSON.parse(options.body).tasks);
+    return Response.json({ ok: true });
+  } });
+  const a = { courseNumber: 'C1', teachingClassId: 'F1', mode: 'garb', batchCode: 'A', campus: '1',
+    beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29 11:00:00' };
+  const b = { courseNumber: 'C2', teachingClassId: 'F2', mode: 'garb', batchCode: 'B' };
+  const draft = { term: '2026-2027-2', batchCode: 'A', targets: [a, b] };
+  let message;
+  ui.collectPresetDraftFromDom = () => draft;
+  ui.showPresetMsg = text => { message = text; };
+  ui.applyBackendResult = async () => true;
+  ui.toast = () => {};
+  ui.liveCatalogContext = { batches: [{ code: 'B', campus: '2', beginTime: '2026-12-29 14:00:00', endTime: '2026-12-29 15:00:00' }] };
+  await ui.applyPresetToTasks();
+  assert.deepEqual(requests[0].map(t => [t.startAt, t.beginTime, t.endTime, t.campus]), [
+    ['2026-12-29T02:00:00.000Z', a.beginTime, a.endTime, '1'],
+    ['2026-12-29T06:00:00.000Z', '2026-12-29 14:00:00', '2026-12-29 15:00:00', '2'],
+  ]);
+  ui.liveCatalogContext = null;
+  ui.localCatalogs = [{ ...a, term: '2026-2027-1', batchCode: 'B' }];
+  await ui.applyPresetToTasks();
+  assert.equal(requests.length, 1);
+  assert.match(message, /开抢时间.*[\s\S]*F2/);
+  draft.batchCode = 'B';
+  assert.equal(ui.buildPresetPayload(draft).beginTime, '');
+  draft.startAt = '2026-12-29T07:00:00.000Z';
+  await ui.applyPresetToTasks();
+  assert.equal(requests[1][1].startAt, draft.startAt);
+  assert.equal(requests[1][1].endTime, '');
+  ui.localCatalogs = [{ ...a, term: draft.term, batchCode: 'B' }];
+  b.alreadySelected = true;
+  ui.state = { syncedSelectionBatches: ['B'], selectedCourses: [b] };
+  await ui.applyPresetToTasks();
+  assert.equal(requests.length, 2, '完整同步仍有该班时拦截');
+  ui.state.selectedCourses = [];
+  await ui.applyPresetToTasks();
+  assert.equal(requests.length, 3, '同步为空后旧预设的已选标记失效');
+  assert.equal(requests[2][1].campus, '', '旧快照不能替缺少校区的目标指定校区');
+});
+
+test('完整同步后同批次的旧目录与完成历史退出已选预检，保留其它批次', () => {
+  const ui = createWorkbench({ document: {}, window: {}, Rules });
+  const course = { term: '2026-2027-2', courseNumber: 'C1', teachingClassId: 'F1', batchCode: 'B1', status: 'selected' };
+  ui.state = { completed: [course, { ...course, batchCode: 'B2', teachingClassId: 'F2' }] };
+  ui.localCatalogs = [{ term: course.term, batchCode: 'B1', rows: [{ teachingClassId: 'F3', alreadySelected: true }] }];
+  assert.equal(ui.getSelectedCoursesFor().length, 3);
+  ui.state.syncedSelectionBatches = ['B1'];
+  ui.state.selectedCourses = [];
+  assert.deepEqual(ui.getSelectedCoursesFor().map(c => c.teachingClassId), ['F2']);
+  ui.state.selectedCourses.push({ ...course, teachingClassId: 'F4' });
+  assert.deepEqual(ui.getSelectedCoursesFor().map(c => c.teachingClassId), ['F4', 'F2']);
+});
+
 test('已选课程不可加入目标篮并在应用预设时参与冲突预检', async () => {
   const ui = createWorkbench({ document: {}, window: {}, Rules });
   const messages = [];
@@ -1489,13 +1545,14 @@ test('预设应用到任务：同课备选组入表、跨课冲突与隐藏异�
   await page.click('#presetNewButton');
   await page.fill('#presetTermInput', '2026-2027-2');
   await page.fill('#presetBatchInput', 'B-GRP');
-  await page.fill('#presetStartInput', isoToBeijingInput(futureIso));
   await page.getByRole('button', { name: '从当前任务导入目标', exact: true }).click();
+  assert.equal((await page.inputValue('#presetStartInput')).slice(0, 16), isoToBeijingInput(futureIso));
   assert.equal(await page.locator('.preset-target-row.plan-fallback').count(), 2);
 
   // 同课不同班首选+备选组：正常应用整组入表，980 窗口成功横幅首屏可见
   await page.click('#presetApplyButton');
   await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 6);
+  assert.deepEqual(await page.evaluate(() => window.jnuWorkbench.state.courses.slice(3).map(c => c.startAt)), Array(3).fill(futureIso));
   const ok = await bannerInfo();
   assert.equal(ok.bad, false);
   assert.equal(ok.onScreen, true, '980 窗口成功横幅无需滚动即可见');

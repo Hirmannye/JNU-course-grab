@@ -34,19 +34,17 @@
   }
 
   // 北京时间（UTC+8）墙上时间输入与标准 ISO 互转，避免本地时区偏移 8 小时。
-  function isoToBeijingInput(value) {
+  function isoToBeijingInput(value, precise = false) {
     if (!value) return '';
     const ms = typeof value === 'number' ? value : new Date(value).getTime();
     if (!Number.isFinite(ms)) return '';
-    return new Date(ms + 8 * 60 * 60_000).toISOString().slice(0, 16);
+    return new Date(ms + 8 * 60 * 60_000).toISOString().slice(0, precise ? 23 : 16);
   }
 
   function beijingInputToIso(text) {
     if (!text || !String(text).trim()) return null;
     const s = String(text).trim();
-    const ms = /^\d{4}-\d{1,2}-\d{1,2}[ T]\d{1,2}:\d{2}/.test(s)
-      ? Date.UTC(Number(s.slice(0, 4)), Number(s.slice(5, 7)) - 1, Number(s.slice(8, 10)), Number(s.slice(11, 13)) - 8, Number(s.slice(14, 16)), s.slice(17, 19) ? Number(s.slice(17, 19)) : 0)
-      : Date.parse(s);
+    const ms = parseSchoolTimeMs(s);
     return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
   }
 
@@ -271,6 +269,18 @@
         }
       }
       return Array.from(ordered);
+    }
+
+    function commonRushStart(courses) {
+      const rush = courses.filter(course => Rules.taskModeName(course.mode) === 'garb');
+      return rush.length && rush.every(course => course.startAt === rush[0].startAt) ? rush[0].startAt : null;
+    }
+
+    function updatePresetBatch(row, value) {
+      const batchCode = value.trim();
+      if (batchCode === row.batchCode) return;
+      row.batchCode = batchCode;
+      for (const key of ['campus', 'isMajor', 'beginTime', 'endTime', 'serverTime']) delete row[key];
     }
 
     function taskTargets(courses) {
@@ -2113,20 +2123,39 @@
           const fmt = this._fmtAcademicCredit;
           const describe = c => (c.courseName || c.courseNumber) + '（' + fmt(c.credits ?? c.credit) + ' 分）';
           const redraw = () => {
-            const targets = presets.find(p => p.presetId === preset.value)?.targets || [];
+            const activePreset = presets.find(p => p.presetId === preset.value);
+            const targets = activePreset?.targets || [];
             const failedCodes = new Set((record || []).filter(c => c.courseNumber && c.status === '未通过').map(c => c.courseNumber));
-            const selected = [...this.getSelectedCoursesFor().filter(c => matches(c.term)), ...candidates.filter(c => c.selected || c.alreadySelected)];
+            const known = this.getSelectedCoursesFor();
+            // 目录和预设已按选课学期筛选。完整同步后即使结果为空，也优先采用同步清单。
+            const synced = new Set(this.state.syncedSelectionBatches || []);
+            const catalogBatch = this.state.catalogs?.find(c => c.catalogId === catalog.value)?.batchCode;
+            const isSelected = c => c.selected === true || c.alreadySelected === true;
+            const historical = targets.filter(t => isSelected(t) && !synced.has(t.batchCode || activePreset.batchCode));
+            const availableRows = candidates.map(c => isSelected(c) && synced.has(c.batchCode || catalogBatch)
+              ? { ...c, selected: false, alreadySelected: false } : c);
+            const selected = known.filter(c => matches(c.term)).concat(historical, availableRows.filter(isSelected));
             const selectedCodes = new Set(selected.map(c => c.courseNumber).filter(Boolean));
             const settings = this.state.settings;
             const maxCredits = matches(settings.creditTerm) ? settings.termCreditLimit - settings.termCredits : null;
-            // 在读与选课学期相同时，同步到的已选课已包含在学校的在读汇总中。
+            // 学校汇总已含在读课程。下学期已选只免扣选课额度，仍可作为预设首选抵扣缺口。
             const sameSemester = matches(progress.currentTerm);
-            const plan = Rules.buildAcademicPlan(this.academicNodes(progress.nodes, record), targets.map(t =>
-              sameSemester && selectedCodes.has(t.courseNumber) ? { ...t, alreadySelected: true } : t));
+            const currentCodes = sameSemester ? selectedCodes : new Set(known
+              .filter(c => Rules.sameTerm(c.term, progress.currentTerm)).map(c => c.courseNumber).filter(Boolean));
+            const nodes = this.academicNodes(progress.nodes, record);
+            const plan = Rules.buildAcademicPlan(nodes, targets, currentCodes);
+            if (sameSemester) {
+              for (const row of plan.rows) {
+                for (const c of row.enrolled) selectedCodes.add(c.courseNumber);
+              }
+            }
             const newPicks = plan.picked.filter(t => !selectedCodes.has(t.courseNumber));
             const picked = el('details', {}, [el('summary', { text: '预选首选 ' + plan.picked.length + ' 门 · ' + fmt(plan.pickedCredits) + ' 分（去重，不含备选）' }),
               el('div', { text: plan.picked.map(describe).join('、') || '未选择预设' })]);
             info.replaceChildren(el('strong', { text: '总要求 ' + fmt(progress.requiredCredits) + '　已修 ' + fmt(progress.earnedCredits) + '　本学期已选 ' + fmt(progress.currentCredits) }), picked);
+            if (!normalizeTerm(progress.currentTerm) || !normalizeTerm(progress.selectionTerm) || known.some(c => !c.term || !c.courseNumber)) {
+              info.append(el('div', { className: 'ap-warn', text: '学期或已选课号不完整，已选明细与预估学分待核对' }));
+            }
             if (maxCredits !== null && preset.value) {
               const left = Math.round((maxCredits - newPicks.reduce((sum, t) => sum + t.credits, 0)) * 100) / 100;
               const amount = left < 0 ? '超出 ' + -left : '剩余 ' + left;
@@ -2163,7 +2192,7 @@
                 activeId = row.id;
                 table.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
                 button.setAttribute('aria-pressed', 'true');
-                this.renderAcademicCategory(detail, row, { plan, byId, candidates, selected, maxCredits, newPicks, describe, failedCodes });
+                this.renderAcademicCategory(detail, row, { plan, byId, candidates: availableRows, selected, maxCredits, newPicks, describe, failedCodes });
               });
               if (row === initial) button.click();
             }
@@ -3014,10 +3043,16 @@
           st.profile && st.profile.selectedCourses,
         ];
         for (const arr of arrays) if (Array.isArray(arr)) arr.forEach(add);
+        // 完整同步可能返回空清单。旧快照和完成历史只补尚未同步的批次。
+        const synced = new Set(st.syncedSelectionBatches || []);
+        const addHistorical = (row, catalog) => {
+          const batchCode = row.batchCode || catalog?.batchCode || '';
+          if (!synced.has(batchCode)) add({ ...row, batchCode, term: row.term || catalog?.term });
+        };
         for (const c of (Array.isArray(st.completed) ? st.completed : [])) {
           if (!c || typeof c !== 'object') continue;
           if (!(c.status === 'selected' || c.status === 'alreadySelected' || c.selectedAt || c.alreadySelected === true || (c.result && c.result.alreadySelected === true))) continue;
-          add({
+          addHistorical({
             ...c, ...(c.result || {}),
             teachingClassId: c.teachingClassId || (c.result && c.result.teachingClassId) || '',
             courseNumber: c.courseNumber || '',
@@ -3030,22 +3065,22 @@
         if (Array.isArray(this.localCatalogs)) catalogs.push(...this.localCatalogs);
         for (const cat of catalogs) {
           for (const row of (cat && Array.isArray(cat.rows) ? cat.rows : [])) {
-            if (row && (row.selected || row.alreadySelected)) add({ ...row, term: row.term || cat.term || '' });
+            if (row && (row.selected || row.alreadySelected)) addHistorical(row, cat);
           }
         }
         if (this._catKnownRows && typeof this._catKnownRows.values === 'function') {
           for (const m of this._catKnownRows.values()) {
-            if (m && m.cand && m.cand.alreadySelected) add({ ...m.cand, term: m.cand.term || (m.cat && m.cat.term) || '' });
+            if (m?.cand?.alreadySelected) addHistorical(m.cand, m.cat);
           }
         }
         for (const row of (Array.isArray(this.catalogCandidates) ? this.catalogCandidates : [])) {
-          if (row && row.alreadySelected) add(row);
+          if (row?.alreadySelected) addHistorical(row);
         }
         for (const row of (Array.isArray(st.catalogCandidates) ? st.catalogCandidates : [])) {
-          if (row && row.alreadySelected) add(row);
+          if (row?.alreadySelected) addHistorical(row);
         }
         for (const t of (Array.isArray(targets) ? targets : [])) {
-          if (t && (t.alreadySelected === true || t.selected === true)) add(t);
+          if (t && (t.alreadySelected === true || t.selected === true)) addHistorical(t);
         }
         const targetTerms = new Set((Array.isArray(targets) ? targets : []).map(t => normalizeTerm(t && t.term)).filter(Boolean));
         return out.filter(row => {
@@ -3429,8 +3464,7 @@
         const draft = this.newPresetDraftObject(targets);
         draft.term = normalizeTerm(targets.find(t => normalizeTerm(t.term))?.term);
         draft.batchCode = targets.find(t => t.batchCode)?.batchCode || '';
-        const rush = courses.filter(course => Rules.taskModeName(course.mode) === 'garb');
-        if (rush.length && rush.every(course => course.startAt === rush[0].startAt)) draft.startAt = rush[0].startAt || null;
+        draft.startAt = commonRushStart(courses);
         return this.openPresetMergeModal(targets, draft);
       },
 
@@ -3508,9 +3542,9 @@
         const termInput = el('input', { id: 'presetTermInput', type: 'text', value: draft.term || '' });
         termInput.addEventListener('input', () => { draft.term = termInput.value; });
         const batchInput = el('input', { id: 'presetBatchInput', type: 'text', value: draft.batchCode || '', placeholder: '默认批次（目标可单独覆盖）' });
-        batchInput.addEventListener('input', () => { draft.batchCode = batchInput.value; });
-        draft._startLocal = draft._startLocal !== undefined ? draft._startLocal : isoToBeijingInput(draft.startAt);
-        const startInput = el('input', { id: 'presetStartInput', type: 'datetime-local', value: draft._startLocal });
+        batchInput.addEventListener('input', () => updatePresetBatch(draft, batchInput.value));
+        draft._startLocal = draft._startLocal !== undefined ? draft._startLocal : isoToBeijingInput(draft.startAt, true);
+        const startInput = el('input', { id: 'presetStartInput', type: 'datetime-local', value: draft._startLocal, attrs: { step: '0.001' } });
         startInput.addEventListener('input', () => { draft.startAt = startInput.value ? beijingInputToIso(startInput.value) : null; draft._startLocal = startInput.value; });
 
         const grid = el('div', { className: 'form-grid' }, [
@@ -3530,9 +3564,14 @@
 
         const fromTasksBtn = el('button', { className: 'btn tiny', type: 'button', text: '从当前任务导入目标' });
         fromTasksBtn.addEventListener('click', () => {
-          const incoming = taskTargets(orderedCourses(this.state?.courses || []));
-          const merged = Rules.mergePresetTargets(draft.targets, incoming);
+          const courses = orderedCourses(this.state?.courses || []);
+          const merged = Rules.mergePresetTargets(draft.targets, taskTargets(courses));
           if (merged.error) return this.toast(merged.error, true);
+          if (!draft.targets.length && !startInput.value) {
+            draft.startAt = commonRushStart(courses);
+            draft._startLocal = isoToBeijingInput(draft.startAt, true);
+            startInput.value = draft._startLocal;
+          }
           draft.targets = merged.targets;
           this.renderPresetTargetsTable();
           this.toast(merged.added.length ? '已从当前任务表补充 ' + merged.added.length + ' 个目标' : '当前任务表没有可补充的新目标');
@@ -3709,7 +3748,7 @@
           tr.appendChild(el('td', {}, [modeBtn]));
 
           const bInput = el('input', { className: 'batch-input', type: 'text', value: t.batchCode || '', placeholder: draft.batchCode || '默认' });
-          bInput.addEventListener('input', () => { t.batchCode = bInput.value; });
+          bInput.addEventListener('input', () => updatePresetBatch(t, bInput.value));
           const typeInput = el('input', { className: 'batch-input', type: 'text', value: t.teachingClassType || '', placeholder: '课型代码', attrs: { 'aria-label': '课型代码' } });
           typeInput.addEventListener('input', () => {
             t.teachingClassType = typeInput.value.trim().toUpperCase();
@@ -3800,14 +3839,15 @@
             return out;
           }),
         };
-        const firstTarget = (d.targets || [])[0] || {};
+        const defaultTargets = clean.targets.filter(t => !t.batchCode || t.batchCode === batchFallback);
+        const firstTarget = defaultTargets[0] || {};
         const firstType = firstTarget.teachingClassType || firstTarget.queryType || firstTarget.submitType || '';
         const topCampus = String(d.campus !== undefined && d.campus !== null && d.campus !== '' ? d.campus : (firstTarget.campus || '')).trim();
         clean.campus = topCampus;
         const topIsMajor = normalizeIsMajorText(d.isMajor !== undefined && d.isMajor !== null && d.isMajor !== '' ? d.isMajor : firstTarget.isMajor, firstType);
         clean.isMajor = topIsMajor;
         for (const k of ['beginTime', 'endTime', 'serverTime']) {
-          const value = d[k] || (d.targets || []).map(t => t && t[k]).find(Boolean) || '';
+          const value = d[k] || defaultTargets.find(t => t[k])?.[k] || '';
           clean[k] = normalizeSchoolTime(value);
         }
         if (d.presetId) clean.presetId = d.presetId;
@@ -3851,7 +3891,7 @@
           if (!await this.applyBackendResult(res, profileId, 'presets')) return;
           if (res.preset) {
             this.activePresetDraft = JSON.parse(JSON.stringify(res.preset));
-            this.activePresetDraft._startLocal = isoToBeijingInput(res.preset.startAt);
+            this.activePresetDraft._startLocal = isoToBeijingInput(res.preset.startAt, true);
           }
           this.renderPresetSidebar();
           this.renderPresetEditor();
@@ -3945,14 +3985,17 @@
         this.openModal('选课预设导入预览与确认', [box, confirmLabel], [okBtn]);
       },
 
-      getBatchBeginMap() {
+      presetBatchContexts(preset) {
         const map = new Map();
-        const scan = (cat) => {
-          if (!cat || !cat.batchCode) return;
-          const bt = cat.beginTime || cat.batchBeginTime;
-          if (!bt) return;
-          const ms = Rules.parseBeijingTime(bt);
-          if (Number.isFinite(ms)) map.set(String(cat.batchCode), ms);
+        const scan = (cat, campus) => {
+          if (!cat?.batchCode || termMismatch([cat], preset.term)) return;
+          const context = map.get(cat.batchCode) || {};
+          for (const key of ['beginTime', 'endTime', 'serverTime']) {
+            const time = normalizeSchoolTime(cat[key] || (key === 'beginTime' && cat.batchBeginTime));
+            if (time) context[key] = time;
+          }
+          if (campus) context.campus = campus;
+          map.set(cat.batchCode, context);
         };
         for (const c of this.loadedCatalogs.values()) scan(c);
         for (const c of this.localCatalogs) scan(c);
@@ -3960,28 +4003,18 @@
         for (const c of ((this.state && this.state.catalogs) || [])) scan(c);
         const ctx = this.liveCatalogContext || {};
         for (const b of (Array.isArray(ctx.batches) ? ctx.batches : [])) {
-          scan({ batchCode: b.code, beginTime: b.beginTime || b.batchBeginTime });
+          scan({ ...b, term: b.term || ctx.term, batchCode: b.code }, b.campus);
         }
+        for (const t of preset.targets || []) scan(t);
+        scan(preset, preset.campus);
         return map;
       },
 
-      resolvePresetTargetStartIso(presetPayload, t) {
-        const toMs = (value) => {
-          if (!value) return null;
-          const ms = Rules.parseBeijingTime(value);
-          if (Number.isFinite(ms)) return ms;
-          const fallback = new Date(value).getTime();
-          return Number.isFinite(fallback) ? fallback : null;
-        };
-        let ms = toMs(t.startAt);
-        if (ms == null) ms = toMs(presetPayload.startAt);
-        if (ms == null) ms = toMs(t.beginTime || t.batchBeginTime);
-        if (ms == null) ms = toMs(presetPayload.beginTime || presetPayload.batchBeginTime);
-        if (ms != null) return new Date(ms).toISOString();
-        const bc = String(t.batchCode || presetPayload.batchCode || '');
-        const map = this.getBatchBeginMap();
-        if (bc && map.has(bc) && Number.isFinite(map.get(bc))) return new Date(map.get(bc)).toISOString();
-        return null;
+      resolvePresetTargetStartIso(preset, t, contexts = this.presetBatchContexts(preset)) {
+        const batch = contexts.get(t.batchCode || preset.batchCode);
+        const ms = [t.startAt, preset.startAt, t.beginTime, t.batchBeginTime, batch?.beginTime]
+          .map(Rules.parseBeijingTime).find(Number.isFinite);
+        return ms == null ? null : new Date(ms).toISOString();
       },
 
       async applyPresetToTasks() {
@@ -4002,15 +4035,18 @@
         }
         const tasks = [];
         const missingTime = [];
+        const contexts = this.presetBatchContexts(preset);
         ordered.forEach((t, i) => {
-          const startIso = this.resolvePresetTargetStartIso(preset, t);
+          const startIso = this.resolvePresetTargetStartIso(preset, t, contexts);
           if (t.mode === 'garb' && !startIso) {
             missingTime.push(`${i + 1}. ${t.courseName || t.courseNumber}（班号 ${t.teachingClassId}）`);
           }
+          const batchCode = t.batchCode || preset.batchCode;
           const merged = { ...t };
-          for (const key of ['campus', 'isMajor', 'beginTime', 'endTime', 'serverTime']) {
-            if (!merged[key] && preset[key]) merged[key] = preset[key];
+          for (const [key, value] of Object.entries(contexts.get(batchCode) || {})) {
+            if (!merged[key]) merged[key] = value;
           }
+          if (!merged.isMajor && batchCode === preset.batchCode) merged.isMajor = preset.isMajor;
           const selection = selectionContext(merged);
           const task = {
             ...selection, credit: t.credits || undefined, fallbackForOrder: t.fallbackForOrder,
@@ -4019,7 +4055,7 @@
             teachingClassId: String(t.teachingClassId), testTeachingClassId: t.testTeachingClassId || '',
             teacher: t.teacherName || '', place: t.teachingPlace || '', teachingPlace: t.teachingPlace || '',
             mode: Rules.taskModeName(t.mode || 'snip'), order: i + 1, confirmed: true,
-            term: t.term || preset.term || '', batchCode: t.batchCode || preset.batchCode || '',
+            term: t.term || preset.term || '', batchCode,
           };
           task.campus = selection.campus !== undefined ? selection.campus : String(merged.campus === undefined || merged.campus === null ? '' : merged.campus).trim();
           task.isMajor = selection.isMajor !== undefined ? selection.isMajor : normalizeIsMajorText(merged.isMajor, merged.teachingClassType || merged.queryType || merged.submitType);
@@ -4029,11 +4065,13 @@
           for (const flag of ['canSelect', 'isConflict', 'catalogComplete', 'catalogConfirmed', 'alreadySelected']) {
             if (typeof t[flag] === 'boolean') task[flag] = t[flag];
           }
+          // 完整同步后按最新已选清单预检，旧预设可能仍标记退选前的班级。
+          if (this.state?.syncedSelectionBatches?.includes(batchCode)) delete task.alreadySelected;
           if (t.mode === 'garb' && startIso) task.startAt = startIso;
           tasks.push(task);
         });
         if (missingTime.length) {
-          this.showPresetMsg('以下定时抢课目标无法确定开抢时间（预设 startAt 与批次 beginTime 均为空）：请补充预设级开始时间或为单目标指定北京时间后再应用。\n' + missingTime.join('\n'), true);
+          this.showPresetMsg('以下目标缺少开抢时间，请填写预设级开始时间（北京时间）或刷新对应批次后再应用。\n' + missingTime.join('\n'), true);
           return;
         }
         const hasPlaceMap = new Map(tasks.map(t => [t.teachingClassId, String(t.place || '').trim()]));
@@ -4211,8 +4249,8 @@
           body.push(el('div', { className: 'btn-bar' }, [runNowBtn]));
         }
 
-        const dtInput = el('input', { type: 'datetime-local', id: 'apptTimeInput' });
-        dtInput.value = options.presetStartLocal || isoToBeijingInput(validAppt && a.status === 'scheduled' ? startIso : '') || new Date(Date.now() + 8 * 3600_000 + 10 * 60_000).toISOString().slice(0, 16);
+        const dtInput = el('input', { type: 'datetime-local', id: 'apptTimeInput', attrs: { step: '0.001' } });
+        dtInput.value = options.presetStartLocal || isoToBeijingInput(validAppt && a.status === 'scheduled' ? startIso : '', true) || new Date(Date.now() + 8 * 3600_000 + 10 * 60_000).toISOString().slice(0, 16);
         body.push(el('div', { className: 'form-grid' }, [
           el('div', { className: 'form-field full' }, [el('label', { text: '预约日期与北京时间' }), dtInput]),
         ]));

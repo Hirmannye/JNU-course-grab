@@ -37,9 +37,10 @@ async function startStubServer() {
   const buildState = () => {
     const active = state.profiles.find(p => p.profileId === state.activeProfileId) || null;
     return {
-      settings: { dryRun: true, portal: 'standard' },
+      settings: { dryRun: true, portal: 'standard', ...state.creditSettings },
       courses: [], completed: [],
       runtime: { running: true, login: 'ok' },
+      selectedCourses: state.selected || [], syncedSelectionBatches: state.synced || [],
       activeProfileId: state.activeProfileId || null,
       profile: active ? { ...active, maskedAccountId: '***' } : null,
       profiles: state.profiles.map(p => ({ ...p, maskedAccountId: '***' })),
@@ -274,6 +275,80 @@ test('学业完成查询 UI①：显式手动查询不自动请求、学校三�
     assert.deepEqual(cspErrors.filter(x => /Content Security Policy|Refused to/.test(x)), [], `无 CSP 违规：${cspErrors.join(' | ')}`);
   } finally {
     if (browser) await browser.close().catch(() => {});
+    await stub.close();
+  }
+});
+
+test('学业明细按学期分开核对已选与首选，切换预设不重复抵扣在读课程', async t => {
+  const stub = await startStubServer();
+  let browser;
+  try {
+    await stub.createProfile('学期核对', '009954');
+    browser = await launchEdge(t);
+    if (!browser) return;
+    const page = await browser.newPage();
+    page.setDefaultTimeout(10000);
+    const term = '2026-2027-2';
+    const primary = { courseNumber: 'A', courseName: '虚构甲', teachingClassId: 'TA', credits: 3, order: 1 };
+    const backup = { courseNumber: 'B', courseName: '虚构乙', teachingClassId: 'TB', credits: 2, fallbackForOrder: 1 };
+    const node = { id: 'N', name: '专业必修', kind: '必修', requiredCredits: 5, earnedCredits: 0, currentCredits: 3,
+      courses: [primary, backup].map(c => ({ courseNumber: c.courseNumber, courseName: c.courseName, credits: c.credits, status: '3' })) };
+    const progress = { currentTerm: term, selectionTerm: term, nodes: [node], currentCredits: 3 };
+    stub.state.responder = () => ({ body: { ok: true, progress } });
+    stub.state.creditSettings = { creditTerm: term, termCreditLimit: 5, termCredits: 3 };
+    stub.state.presets = [{ presetId: 'plan', name: '虚构预设', term, targets: [primary, backup] }];
+    stub.state.selected = [{ ...primary, term: '2026-2027学年 第二学期' }, { ...backup, term: '2024-2025-1' }];
+    const open = async () => {
+      await page.goto(stub.base, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
+      await page.click('#academicProgressButton');
+      await page.click('#academicDetailsButton');
+      await page.waitForSelector('.ap-scroll tbody');
+    };
+    await open();
+    assert.match(await page.innerText('.ap-plan-info'), /选课学期 剩余 2 分/);
+    await page.selectOption('#academicPreset', '');
+    assert.match(await page.innerText('.ap-detail'), /刚好补齐.*在读已选 · 1 门.*虚构甲.*候选（含下级） · 1 门.*虚构乙/s);
+    await page.selectOption('#academicPreset', 'plan');
+    assert.match(await page.innerText('.ap-detail'), /刚好补齐.*在读已选 · 1 门/s);
+    assert.doesNotMatch(await page.innerText('.ap-detail'), /预设首选 ·|已修 ·/);
+
+    stub.state.selected = [];
+    node.courses[0].status = '已选';
+    await open();
+    assert.match(await page.innerText('.ap-plan-info'), /选课学期 剩余 2 分/);
+    assert.match(await page.innerText('.ap-detail'), /刚好补齐.*在读已选 · 1 门/s);
+
+    progress.currentTerm = '2026-2027-1';
+    progress.currentCredits = 0;
+    node.currentCredits = 0;
+    node.courses[0].status = '3';
+    primary.alreadySelected = true;
+    stub.state.selected = [{ ...backup, term: '' }];
+    await open();
+    assert.match(await page.innerText('.ap-plan-info'), /选课学期 剩余 2 分/);
+    assert.match(await page.innerText('.ap-plan-info'), /学期.*待核对/);
+    assert.match(await page.innerText('.ap-detail'), /预计还差 2 分.*刚好补齐.*预设首选 · 1 门.*虚构甲/s);
+    assert.doesNotMatch(await page.innerText('.ap-detail'), /在读已选 ·|已修 ·/);
+
+    // 已同步且结果为空时，预设和目录旧标记都不能让 A、B 重新成为已选。
+    progress.currentTerm = term;
+    stub.state.creditSettings.termCredits = 0;
+    stub.state.selected = [];
+    stub.state.synced = ['batch'];
+    stub.state.presets[0].batchCode = 'batch';
+    stub.state.catalogs = [{ catalogId: 'demo', term, batchCode: 'batch', complete: true, rows: [
+      { courseNumber: 'B', teachingClassId: 'TB', courseName: '虚构乙', credits: 2, selected: true,
+        teachingPlace: '1-16周 星期二 第1-2节 虚设B', canSelect: true },
+    ] }];
+    await open();
+    assert.match(await page.innerText('.ap-plan-info'), /选课学期 剩余 2 分/);
+    await page.selectOption('#academicCatalog', 'demo');
+    await page.getByText('目录推荐 · 1 门').waitFor();
+    assert.match(await page.innerText('.ap-detail'), /预设首选 · 1 门.*虚构甲.*目录推荐 · 1 门.*虚构乙/s);
+    assert.doesNotMatch(await page.innerText('.ap-detail'), /在读已选 ·/);
+  } finally {
+    if (browser) await browser.close();
     await stub.close();
   }
 });

@@ -136,6 +136,67 @@ test('selected courses sync by batch, count credits once, and discard partial or
   assert.deepEqual(agent.publicState().selectedCourses, []);
 });
 
+test('课表只合并本次核验成功的班级，完整同步覆盖，其他任务与档案独立', async () => {
+  const a = rushChoice('A', '五', { courseName: '虚构物流', testTeachingClassId: 'L1' });
+  const b = rushChoice('B', '一', { teachingPlace: '' });
+  const { agent, store } = runChoices([a, b]);
+  const selected = () => agent.publicState().selectedCourses;
+  const exact = { ...bug02ExactRow(a), credit: 2.5, teachingPlace: '1-16周 星期五 第6-8节' };
+  agent.courseResultProvider = async () => [exact];
+  await agent.verifyDisplayedSelection(a, agent.modeToken('rush'));
+  assert.equal(selected().length, 1);
+  assert.equal(selected()[0].teachingPlace, exact.teachingPlace);
+  assert.equal(selected()[0].term, a.term);
+  assert.equal(selected()[0].credit, 2.5);
+  assert.equal((await agent.preflightCourseExecution(b)).ok, true, '另一个无时间任务不能被课表缓存误停');
+  agent.courseResultProvider = async () => ({ ok: true, complete: false, rows: [] });
+  assert.equal((await agent.syncSelectedCourses('B1')).ok, false);
+  assert.equal(selected().length, 1);
+  assert.deepEqual(agent.publicState().syncedSelectionBatches, []);
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [exact] });
+  assert.equal((await agent.syncSelectedCourses('B1')).ok, true);
+  const again = { ...a, id: 'again' };
+  store.state.courses.push(again);
+  await agent.verifyDisplayedSelection(again, agent.modeToken('rush'));
+  assert.equal(selected().length, 1, '与已同步同班合并');
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [] });
+  await agent.syncSelectedCourses('B2');
+  assert.equal(selected().length, 1);
+  await agent.syncSelectedCourses('B1');
+  assert.deepEqual(selected(), [], '完整同步后已退课程不从历史恢复');
+  assert.deepEqual(agent.publicState().syncedSelectionBatches.sort(), ['B1', 'B2']);
+  assert.equal(store.state.completed.length, 2);
+  agent.completeCourse(b, bug02ExactRow(b), true);
+  assert.equal(selected().length, 1);
+  store.state = makeStore().state;
+  assert.deepEqual(selected(), [], '切档丢弃旧核验');
+  assert.deepEqual(agent.publicState().syncedSelectionBatches, []);
+});
+
+test('同批次的慢同步与慢核验按查询发起顺序合并课表', async () => {
+  for (const verifyFirst of [true, false]) {
+    const a = rushChoice('A', '五');
+    const { agent } = runChoices([a]);
+    let release;
+    const started = new Promise(resolve => {
+      agent.courseResultProvider = async target => {
+        const rows = target.id ? [bug02ExactRow(a)] : [];
+        if (!!target.id === verifyFirst) await new Promise(done => { release = done; resolve(); });
+        return { ok: true, complete: true, rows };
+      };
+    });
+    const sync = () => agent.syncSelectedCourses('B1');
+    const verify = () => agent.verifyDisplayedSelection(a, agent.modeToken('rush'));
+    const slow = verifyFirst ? verify() : sync();
+    await started;
+    await (verifyFirst ? sync() : verify());
+    release();
+    const summary = await slow;
+    if (!verifyFirst) assert.equal(summary.count, 1, '同步摘要与当前已选课表一致');
+    assert.equal(agent.publicState().selectedCourses.length, verifyFirst ? 0 : 1);
+  }
+});
+
 test('missing browser and changed selection controls give actionable diagnostics', async () => {
   const { agent } = setupAgent([]);
   agent.findBrowser = () => null;
@@ -852,6 +913,7 @@ test('演练看到页面已选只提示，真实模式精确命中时保留已�
     await agent.checkCourse(course);
     assert.equal(course.status, 'dry-run-ok');
     assert.equal(store.state.completed.length, 0);
+    assert.deepEqual(agent.publicState().selectedCourses, []);
     store.state.settings.dryRun = false;
     await agent.checkCourse(course);
     assert.equal(course.attempts, 0);
