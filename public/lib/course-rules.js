@@ -181,9 +181,29 @@
     return { periods: parsePeriods(expression), room: trimRoom(rest.slice(end + 1)) };
   }
 
+  const DAY_MAP = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7, '天': 7 };
+  const DAY_MARK_RE = /(?:星期|周)\s*([一二三四五六日天])/g;
+
+  // 同一条周次前缀后面可能续多个“星期X 第N节”：
+  // 「1-16周 星期一第1-2节、星期三第3-4节」里第二段没有自己的周次，必须沿用前者，
+  // 否则会被当成第一段的教室文本，导致冲突判断漏判。
+  function splitTrailingDays(rest) {
+    const marks = [];
+    const re = new RegExp(DAY_MARK_RE.source, 'g');
+    let m;
+    while ((m = re.exec(rest)) !== null) marks.push({ index: m.index, end: m.index + m[0].length, dayChar: m[1] });
+    if (!marks.length) return { head: rest, tail: [] };
+    const tail = [];
+    for (let i = 0; i < marks.length; i++) {
+      const stop = i + 1 < marks.length ? marks[i + 1].index : rest.length;
+      tail.push({ dayChar: marks[i].dayChar, text: rest.slice(marks[i].end, stop) });
+    }
+    return { head: rest.slice(0, marks[0].index), tail };
+  }
+
   function parseTeachingPlace(text) {
     const raw = sstr(text).trim();
-    if (!raw) return { ok: false, raw, meetings: [], reason: '上课时间文本为空，需人工复核' };
+    if (!raw) return { ok: false, raw, meetings: [], reason: '上课时间文本为空，需人工复核', partial: false };
     const cleaned = raw.replace(/###/g, '周,').replace(/\*\*\*/g, '),');
     const re = new RegExp(SEG_RE.source, 'g');
     const segs = [];
@@ -193,20 +213,27 @@
       if (m[0].length === 0) re.lastIndex++;
     }
     const meetings = [];
+    let expected = 0;
     for (let i = 0; i < segs.length; i++) {
       const seg = segs[i];
       const after = seg.index + seg.length;
       const next = i + 1 < segs.length ? segs[i + 1].index : cleaned.length;
       const rest = cleaned.slice(after, next).replace(/^\s+/, '');
-      const split = splitPeriodsAndRoom(rest);
-      const periods = split.periods;
       const weeks = parseWeeks(seg.weeksText);
-      const dayChar = seg.dayText.slice(-1);
-      const day = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7, '天': 7 }[dayChar] || 0;
-      if (weeks.length && periods.length && day) meetings.push({ day, weeks, periods, room: split.room });
+      const day = DAY_MAP[seg.dayText.slice(-1)] || 0;
+      const parts = splitTrailingDays(rest);
+      expected += 1 + parts.tail.length;
+      const split = splitPeriodsAndRoom(parts.head);
+      if (weeks.length && split.periods.length && day) meetings.push({ day, weeks, periods: split.periods, room: split.room });
+      for (const extra of parts.tail) {
+        const sub = splitPeriodsAndRoom(extra.text);
+        const subDay = DAY_MAP[extra.dayChar] || 0;
+        if (weeks.length && sub.periods.length && subDay) meetings.push({ day: subDay, weeks, periods: sub.periods, room: sub.room });
+      }
     }
-    if (!meetings.length) return { ok: false, raw, meetings: [], reason: '无法解析周次、星期或节次，需人工复核' };
-    return { ok: true, raw, meetings, reason: '' };
+    if (!meetings.length) return { ok: false, raw, meetings: [], reason: '无法解析周次、星期或节次，需人工复核', partial: false };
+    // partial=true 表示文本里还有段没能解析出节次，冲突判断必须把它当 unknown，不能当作不冲突。
+    return { ok: true, raw, meetings, reason: '', partial: meetings.length < expected };
   }
 
   function hasOverlap(a, b) {
@@ -227,6 +254,33 @@
       }
     }
     return null;
+  }
+
+  // 取目标的排课：优先用已解析的 meetings，其次按 teachingPlace/place 文本解析。
+  function meetingsOfTarget(target) {
+    if (!isObj(target)) return { ok: false, meetings: [], partial: false };
+    if (Array.isArray(target.meetings) && target.meetings.length) {
+      const meetings = target.meetings.filter((m) => isObj(m)
+        && Number(m.day) >= 1 && Number(m.day) <= 7
+        && Array.isArray(m.weeks) && m.weeks.length
+        && Array.isArray(m.periods) && m.periods.length);
+      if (!meetings.length) return { ok: false, meetings: [], partial: false };
+      return { ok: true, meetings, partial: target.partial === true || meetings.length < target.meetings.length };
+    }
+    const text = sstr(target.teachingPlace || target.place || target.classTime || target.time);
+    if (!text) return { ok: false, meetings: [], partial: false };
+    const parsed = parseTeachingPlace(text);
+    if (!parsed.ok) return { ok: false, meetings: [], partial: false };
+    return { ok: true, meetings: parsed.meetings, partial: parsed.partial === true };
+  }
+
+  // 已知时段相交即可判冲突，只有全部时段可核对时才判无冲突。
+  function scheduleRelation(a, b) {
+    const left = meetingsOfTarget(a);
+    const right = meetingsOfTarget(b);
+    if (!left.ok || !right.ok) return 'unknown';
+    if (findTimeConflict(left.meetings, right.meetings)) return 'conflict';
+    return left.partial || right.partial ? 'unknown' : 'clear';
   }
 
   function parseBeijingTime(value) {
@@ -281,7 +335,7 @@
     const creditRaw = raw.credit ?? raw.credits;
     const creditNum = creditRaw === '' || creditRaw == null ? NaN : Number(creditRaw);
     const place = sstr(raw.teachingPlace || raw.place || raw.classTime);
-    const parsed = raw.meetings ? { ok: true, meetings: raw.meetings, reason: '' } : parseTeachingPlace(place);
+    const parsed = raw.meetings?.length ? meetingsOfTarget(raw) : parseTeachingPlace(place);
     let peopleVal;
     for (const v of [raw.numberOfFirstVolunteer, raw.firstVolunteer, raw.numberOfSelected, raw.people, raw.selectedNumber]) {
       if (v !== undefined && v !== null && String(v).trim() !== '') { peopleVal = v; break; }
@@ -311,6 +365,7 @@
       creditNum,
       teachingPlace: place,
       meetings: parsed.ok ? parsed.meetings : [],
+      partial: parsed.partial,
       timeOk: parsed.ok,
       timeIssue: parsed.ok ? '' : parsed.reason,
       hasTest,
@@ -463,14 +518,19 @@
       if (t.hasTest && !t.testTeachingClassId) {
         blockers.push({ code: 'missing_test_class', teachingClassId: t.teachingClassId, message: `${label} 含实验班但未由本人确认具体实验班` });
       }
-      const parsed = t.meetings ? { ok: true, meetings: t.meetings } : parseTeachingPlace(t.teachingPlace);
+      const parsed = meetingsOfTarget(t);
       const meetings = parsed.ok ? parsed.meetings : [];
+      // partial=true：已知部分照常参与冲突判断，未知部分单独提示；不能因为残缺就整段跳过，否则会漏掉已知冲突。
       if (!parsed.ok) blockers.push({ code: 'time_unparseable', teachingClassId: t.teachingClassId, message: `${label} 上课时间无法解析，需人工复核` });
+      else if (parsed.partial === true) blockers.push({ code: 'time_unparseable', teachingClassId: t.teachingClassId, message: `${label} 上课时间只解析出一部分，已知时段照常判冲突，未覆盖时段的安排需人工复核` });
       for (const s of selected) {
-        const sp = s.meetings ? { ok: true, meetings: s.meetings } : (s.teachingPlace ? parseTeachingPlace(s.teachingPlace) : { ok: false });
+        const sp = meetingsOfTarget(s);
         if (!sp.ok) continue;
+        const selectedLabel = s.courseName || s.courseNumber || s.teachingClassId;
         const c = findTimeConflict(meetings, sp.meetings);
-        if (c) blockers.push({ code: 'time_conflict', teachingClassId: t.teachingClassId, message: `${label} 与已选课程「${s.courseName || s.courseNumber || s.teachingClassId}」时间冲突（${c.desc}）` });
+        if (c) blockers.push({ code: 'time_conflict', teachingClassId: t.teachingClassId, message: `${label} 与已选课程「${selectedLabel}」时间冲突（${c.desc}）` });
+        // 已选侧残缺：已知部分已经判过，未覆盖时段提示人工复核，不再静默跳过。
+        if (sp.partial === true) blockers.push({ code: 'time_unparseable', teachingClassId: s.teachingClassId, message: `已选课程「${selectedLabel}」的上课时间只解析出一部分，已知时段${c ? '已判为冲突' : '未发现冲突'}，未覆盖时段需人工复核` });
       }
       prepared.push({ t, meetings });
     }
@@ -492,6 +552,18 @@
     return { ok: blockers.length === 0, blockers };
   }
 
+  // 只允许明确的容量回执和已知提示语，混合错误或条件句不能切换备选。
+  function isCapacityRejection(message) {
+    const text = sstr(message).replace(/\s+/g, '')
+      .replace(/^(?:处理|选课)失败[：:,，]/, '')
+      .replace(/[。！!]+$/, '')
+      .replace(/[,，；;](?:请选择其他课程|无法继续选课|请另选其他教学班)$/, '');
+    const reason = text.replace(/^(?:该|本|此|所选|您所选的?)?(?:选课|课程|教学班|班级|课堂|班)/, '');
+    if (/^(?:人数|容量|名额|余量|空位|座位)(?:已|已经|都|均)?(?:满员?|满额|用尽|用完|耗尽|达到上限|到达上限)$/.test(reason)) return true;
+    if (/^(?:没有|无)(?:剩余)?(?:余量|名额|空位|容量)$|^(?:余量|名额|空位)(?:不足|为0|为零)$/.test(reason)) return true;
+    return /^(?:已|已经)(?:满员|满额)$/.test(reason) || (reason !== text && /^(?:已|已经)?满$/.test(reason));
+  }
+
   // ---------- 提交/核验/退避分类 ----------
   function classifyFailure(code, msg, opts) {
     const c = sstr(code);
@@ -501,7 +573,7 @@
     if (c === '302' || /登录状态失效|Session 失效|重新登录|未登录|统一认证/i.test(m)) return 'auth';
     if (/学分.{0,16}(上限|限制|超过)|超过.{0,10}学分上限/i.test(m)) return 'credit_limit';
     if (c === '429' || /请求过于频繁|限流/.test(m)) return 'rate_limit';
-    if (/已满|人数已满|容量已满|没有余量|无余量/.test(m)) return 'full';
+    if (isCapacityRejection(m)) return 'full';
     if (/未开放|(?:不|未)在选课(?:开放)?时间|非选课时间|时间未到/.test(m)) return 'not_open';
     if (/不可选|冲突|不符合|无权限|受限|参数错误|非法|不能选|不允许|资格|专业受限/.test(m)) return 'permanent';
     if (/已经?选(?:择|修|中|过)?(?:了)?(?:该|此|本|这)(?:门|个)?(?:课程|课|教学班)|已选过|课程已选|重复选课|不可重复选择|^(?:您)?已经?选(?:择|修|中)?[！!。]?$/.test(m)) return 'already_selected';
@@ -763,7 +835,9 @@
     const candidate = normalizeCandidateRow({ ...planningCourse(row), canSelect: row.canSelect === 1 ? true : row.canSelect });
     if (candidate.isFull || (requireTime && !candidate.meetings.length)) return false;
     if (candidate.hasTest && !candidate.testTeachingClassId.trim()) return false;
-    return preflightPlanTargets([candidate], { selectedCourses }).ok;
+    const { blockers } = preflightPlanTargets([candidate], { selectedCourses });
+    // 学分看板能计入尚无排课的课程，选班仍需完整时间。
+    return blockers.every(blocker => !requireTime && blocker.code === 'time_unparseable');
   }
 
   function buildGapBoard(options) {
@@ -879,7 +953,49 @@
     };
   }
 
+  // 预览按勾选顺序排列。选中任一候选后，仅保留排在它之前的目标。
+  function planWatchRotation({ candidates = [], selected = [], anchor = null } = {}) {
+    const fields = ['term', 'batchCode', 'testTeachingClassId'];
+    const identify = item => ({
+      id: sstr(item.teachingClassId || item.id).trim(),
+      teachingClassId: sstr(item.teachingClassId || item.id).trim(),
+      term: sstr(item.term).trim(),
+      batchCode: sstr(item.batchCode).trim(),
+      testTeachingClassId: sstr(item.testTeachingClassId).trim(),
+    });
+    const ordered = [];
+    const seen = new Set();
+    for (const item of Array.isArray(candidates) ? candidates : []) {
+      if (!isObj(item)) continue;
+      const target = identify(item);
+      const key = JSON.stringify(target);
+      if (!target.id || seen.has(key)) continue;
+      seen.add(key);
+      ordered.push({ ...target, rank: ordered.length, courseNumber: sstr(item.courseNumber), courseName: sstr(item.courseName) });
+    }
+    const locate = raw => {
+      if (!isObj(raw)) return null;
+      const current = identify(raw);
+      if (!current.id) return null;
+      const matches = ordered.filter(item => item.id === current.id &&
+        fields.every(field => raw[field] == null || current[field] === item[field]));
+      // 缺少批次或实验班时，同班号的多个候选无法区分。
+      return matches.length === 1 ? matches[0] : { ...current, rank: -1 };
+    };
+    let current = locate(anchor);
+    for (const row of Array.isArray(selected) ? selected : []) {
+      const hit = locate(row);
+      if (hit && hit.rank >= 0 && (!current || current.rank < 0 || hit.rank < current.rank)) current = hit;
+    }
+    const queue = current && current.rank >= 0 ? ordered.slice(0, current.rank) : ordered;
+    return {
+      ok: true, anchor: current, queue, stop: !queue.length,
+      reason: queue.length ? '按优先顺序轮换蹲课' : '没有更优的候选，无需再替换',
+    };
+  }
+
   // 与服务端预设校验共用课程号、教学班号和实验班号的判重规则。
+
   function mergePresetTargets(existing, incoming, options) {
     const opts = isObj(options) ? options : {};
     const base = Array.isArray(existing) ? existing.filter(isObj) : [];
@@ -927,6 +1043,7 @@
     validateCourseList,
     previewCourseList,
     parseTeachingPlace,
+    meetingsOfTarget,
     findTimeConflict,
     parseBeijingTime,
     normalizeTimeString,
@@ -944,5 +1061,8 @@
     buildGapBoard,
     quickPickCategory,
     mergePresetTargets,
+    isCapacityRejection,
+    scheduleRelation,
+    planWatchRotation,
   };
 });

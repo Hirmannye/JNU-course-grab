@@ -476,3 +476,287 @@ test('mergePresetTargets：目标篮并入已有预设时按班号去重、保�
   assert.equal(noChange.targets.length, 2);
   assert.deepEqual(R.mergePresetTargets([], [], {}).targets, []);
 });
+
+// ---------- 0.1.3 抢课补位/蹲课替换/排课关系 ----------
+
+test('isCapacityRejection 只认课程或教学班人数容量满员，其余一律不算', () => {
+  const full = [
+    '课程人数已满',
+    '教学班人数已满',
+    '所选课程容量已满',
+    '该教学班名额已满',
+    '人数已满，请选择其他课程',
+    '课程余量不足',
+    '已满员',
+    '教学班已满额',
+    '课程人数已达到上限',
+    '该班没有余量',
+    '人数已满，无法继续选课',
+    // 与 test/enroll-api.test.js 的模拟回执一致。
+    '处理失败：课程已满',
+    '课程已满',
+    '教学班已满',
+    '人数已满',
+    '人数已达到上限',
+  ];
+  for (const message of full) assert.equal(R.isCapacityRejection(message), true, message);
+
+  const notFull = [
+    '人数未满',
+    '课程人数没满',
+    '人数不满，仍有余量',
+    '尚未满员',
+    '已选该门课程',
+    '你已选过该课程',
+    '已选中，无需重复提交',
+    '学分上限已满',
+    '超过学分上限',
+    '系统繁忙，请稍后重试',
+    '请求过于频繁',
+    '服务器人数已满',
+    '参数错误',
+    '登录状态失效',
+    '该课程还有余量',
+    '选课成功',
+    // 近似但明确不算满员的：满足要求、未满、以及与其它失败混在一起的情况。
+    '人数满足要求',
+    '课程未满',
+    '人数已满或网络异常',
+    '人数已满或参数错误',
+    '并不是课程人数已满',
+    '时间冲突或人数已满',
+    '课程人数已满，登录失败',
+    '不符合条件，课程已满',
+    '人数已满，系统异常',
+    '课程已满，提交失败',
+    '人数已满或请求过于频繁',
+    '课程人数已满，已被撤销',
+    '如果课程人数已满，请换班',
+    '无法判断是否课程已满',
+    '课程人数已满，等待处理',
+    '课程已满，请稍后重试',
+    '课程人数已满，选课成功',
+    '在线人数已满',
+    '该课程人数已满足要求',
+    '',
+  ];
+  for (const message of notFull) assert.equal(R.isCapacityRejection(message), false, message);
+  for (const bad of [null, undefined, 0, {}, []]) assert.equal(R.isCapacityRejection(bad), false, String(bad));
+  // 同一正则重复调用不能因为 lastIndex 残留而翻转结果。
+  for (let i = 0; i < 3; i += 1) assert.equal(R.isCapacityRejection('课程人数已满'), true);
+  for (let i = 0; i < 3; i += 1) assert.equal(R.isCapacityRejection('人数未满'), false);
+});
+
+test('parseTeachingPlace 支持一条周次后跟多个星期，各自都进冲突判断', () => {
+  const parsed = R.parseTeachingPlace('1-16周 星期一第1-2节、星期三第3-4节 A101');
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.partial, false);
+  assert.equal(parsed.meetings.length, 2);
+  assert.deepEqual(parsed.meetings.map((m) => m.day).sort((x, y) => x - y), [1, 3]);
+  assert.deepEqual(parsed.meetings.map((m) => m.periods), [[1, 2], [3, 4]]);
+  assert.equal(parsed.meetings[1].room, 'A101');
+
+  // 第二段自己带周次时仍然独立成段。
+  const split = R.parseTeachingPlace('1-8周 星期一 第1-2节, 9-16周 星期一 第3-4节');
+  assert.equal(split.meetings.length, 2);
+  assert.deepEqual(split.meetings[0].weeks, [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(split.meetings[1].weeks, [9, 10, 11, 12, 13, 14, 15, 16]);
+  assert.equal(split.partial, false);
+});
+
+test('parseTeachingPlace 单双周与残段标记：单双周只占一半，缺节次的段标 partial', () => {
+  const odd = R.parseTeachingPlace('1-16周(单) 星期一 第1-2节');
+  assert.equal(odd.ok, true);
+  assert.equal(odd.partial, false);
+  assert.equal(odd.meetings[0].weeks.every((w) => w % 2 === 1), true, JSON.stringify(odd.meetings[0].weeks));
+
+  const even = R.parseTeachingPlace('2-16双周 星期三 第3-4节');
+  assert.equal(even.meetings[0].weeks.every((w) => w % 2 === 0), true, JSON.stringify(even.meetings[0].weeks));
+
+  const partial = R.parseTeachingPlace('1-16周 星期一第1-2节、星期三');
+  assert.equal(partial.ok, true);
+  assert.equal(partial.meetings.length, 1);
+  assert.equal(partial.partial, true, '有段没法解析节次时必须标 partial');
+});
+
+test('scheduleRelation 区分 conflict/clear/unknown，兼容 teachingPlace 与 place', () => {
+  assert.equal(R.scheduleRelation({ teachingPlace: '1-16周 星期一 第1-2节' }, { teachingPlace: '1-16周 星期一 第2-3节' }), 'conflict');
+  assert.equal(R.scheduleRelation({ teachingPlace: '1-16周 星期一 第1-2节' }, { place: '1-16周 星期一 第1-2节' }), 'conflict');
+  assert.equal(R.scheduleRelation({ teachingPlace: '1-8周 星期一 第1-2节' }, { teachingPlace: '9-16周 星期一 第1-2节' }), 'clear');
+  assert.equal(R.scheduleRelation({ teachingPlace: '1-16周(单) 星期一 第1-2节' }, { teachingPlace: '1-16周(双) 星期一 第1-2节' }), 'clear');
+  assert.equal(R.scheduleRelation({ teachingPlace: '1-16周 星期一 第1-2节' }, { teachingPlace: '1-16周 星期二 第1-2节' }), 'clear');
+  // 一侧缺失、为空或解析不出来时绝不判 clear。
+  assert.equal(R.scheduleRelation({ teachingPlace: '1-16周 星期一 第1-2节' }, {}), 'unknown');
+  assert.equal(R.scheduleRelation({}, { teachingPlace: '1-16周 星期一 第1-2节' }), 'unknown');
+  assert.equal(R.scheduleRelation({ teachingPlace: '' }, { teachingPlace: '' }), 'unknown');
+  assert.equal(R.scheduleRelation({ teachingPlace: '待定' }, { teachingPlace: '1-16周 星期一 第1-2节' }), 'unknown');
+  assert.equal(R.scheduleRelation(null, undefined), 'unknown');
+  // 只解析出一部分时同样 unknown。
+  assert.equal(R.scheduleRelation({ teachingPlace: '1-16周 星期一第1-2节、星期三' }, { teachingPlace: '1-16周 星期三 第3-4节' }), 'unknown');
+  assert.equal(R.scheduleRelation({ teachingPlace: '1-16周 星期一第1-2节、星期三' }, { teachingPlace: '1-16周 星期一 第2节' }), 'conflict');
+  // 直接给 meetings 时按结构判定。
+  const m1 = { day: 1, weeks: [1, 2, 3], periods: [1, 2] };
+  assert.equal(R.scheduleRelation({ meetings: [m1] }, { meetings: [{ day: 1, weeks: [3], periods: [2] }] }), 'conflict');
+  assert.equal(R.scheduleRelation({ meetings: [m1] }, { meetings: [{ day: 2, weeks: [1], periods: [1] }] }), 'clear');
+  assert.equal(R.scheduleRelation({ meetings: [m1] }, { meetings: [{ day: 0, weeks: [], periods: [] }] }), 'unknown');
+});
+
+test('planWatchRotation 锚点只认明确 anchor 或候选中已选的最优项', () => {
+  const candidates = [
+    { teachingClassId: 'B', courseNumber: 'B1', testTeachingClassId: 'L1', batchCode: 'BATCH-1' },
+    { teachingClassId: 'C', courseNumber: 'C1', testTeachingClassId: '', batchCode: 'BATCH-1' },
+    { teachingClassId: 'D', courseNumber: 'D1', testTeachingClassId: '', batchCode: 'BATCH-1' },
+  ];
+  const ids = (result) => result.queue.map((item) => item.id);
+
+  // 没有已选、没有 anchor：按候选原顺序全量轮换。
+  const none = R.planWatchRotation({ candidates });
+  assert.equal(none.ok, true);
+  assert.equal(none.anchor, null);
+  assert.equal(none.stop, false);
+  assert.deepEqual(ids(none), ['B', 'C', 'D']);
+
+  // 已选 D（在候选里）：只剩 B、C。
+  const atD = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'D' }] });
+  assert.deepEqual(ids(atD), ['B', 'C']);
+  assert.equal(atD.anchor.id, 'D');
+  assert.equal(atD.anchor.rank, 2);
+  assert.equal(atD.stop, false);
+
+  // 同时已选 C、D：锚点取更优的 C，只剩 B。
+  const atCD = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'C' }, { teachingClassId: 'D' }] });
+  assert.deepEqual(ids(atCD), ['B']);
+  assert.equal(atCD.anchor.id, 'C');
+
+  // 已选 [A, D]：A 不在候选表，不能拿 selected[0] 当锚点，否则 D 会被重复蹲。
+  const atAD = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'A' }, { teachingClassId: 'D' }] });
+  assert.deepEqual(ids(atAD), ['B', 'C']);
+  assert.equal(atAD.anchor.id, 'D');
+
+  // 已选只有不参与的 A：不产生锚点，按候选顺序全量轮换。
+  const onlyA = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'A' }] });
+  assert.equal(onlyA.anchor, null);
+  assert.deepEqual(ids(onlyA), ['B', 'C', 'D']);
+
+  // 明确 anchor 优先于已选。
+  const explicitB = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'D' }], anchor: { teachingClassId: 'B' } });
+  assert.deepEqual(ids(explicitB), []);
+  assert.equal(explicitB.stop, true);
+  assert.match(explicitB.reason, /无需再替换/);
+
+  // 明确 anchor 不在候选表且没有任何已选可定位：视为外部当前目标，全部候选可尝试。
+  const explicitA = R.planWatchRotation({ candidates, anchor: { teachingClassId: 'A' } });
+  assert.deepEqual(ids(explicitA), ['B', 'C', 'D']);
+  assert.equal(explicitA.anchor.rank, -1);
+
+  // 明确 anchor=A 与已选 D 同时存在：A 定位不到，应让位给已选更优项 D，只看 B、C。
+  const aWithD = R.planWatchRotation({ candidates, anchor: { teachingClassId: 'A' }, selected: [{ teachingClassId: 'D' }] });
+  assert.deepEqual(ids(aWithD), ['B', 'C']);
+  assert.equal(aWithD.anchor.id, 'D');
+
+  // 学期不同是不同目标，不能因为班号相同就当成同一门。
+  const terms = R.planWatchRotation({
+    candidates: [{ teachingClassId: 'B', term: '2026-2027-1' }, { teachingClassId: 'B', term: '2026-2027-2' }],
+    selected: [{ teachingClassId: 'B', term: '2026-2027-2' }],
+  });
+  assert.deepEqual(terms.queue.map((c) => c.term), ['2026-2027-1']);
+  assert.equal(terms.anchor.term, '2026-2027-2');
+
+  const ambiguous = R.planWatchRotation({
+    candidates: [{ teachingClassId: 'B', testTeachingClassId: 'L1' }, { teachingClassId: 'B', testTeachingClassId: 'L2' }],
+    selected: [{ teachingClassId: 'B' }],
+  });
+  assert.equal(ambiguous.anchor, null);
+  assert.equal(ambiguous.queue.length, 2);
+  // 指定实验班后才能定位到同班号的候选。
+  const idOnly = R.planWatchRotation({
+    candidates: [{ teachingClassId: 'B', testTeachingClassId: 'L1' }, { teachingClassId: 'B', testTeachingClassId: 'L2' }],
+    selected: [{ teachingClassId: 'B', testTeachingClassId: 'L2' }],
+  });
+  assert.deepEqual(idOnly.queue.map((c) => c.testTeachingClassId), ['L1']);
+
+  // 实验班与批次身份随队列保留。
+  assert.equal(none.queue[0].testTeachingClassId, 'L1');
+  assert.equal(none.queue[0].batchCode, 'BATCH-1');
+  assert.equal(none.queue[1].testTeachingClassId, '');
+
+  // 同班号但实验班/批次不同算不同目标，完全相同的才去重。
+  const withTest = R.planWatchRotation({ candidates: [
+    { teachingClassId: 'B', testTeachingClassId: 'L1', batchCode: 'X' },
+    { teachingClassId: 'B', testTeachingClassId: 'L2', batchCode: 'X' },
+    { teachingClassId: 'B', testTeachingClassId: 'L1', batchCode: 'X' },
+    { teachingClassId: 'B', testTeachingClassId: 'L1', batchCode: 'Y' },
+  ] });
+  assert.equal(withTest.queue.length, 3);
+  assert.deepEqual(withTest.queue.map((c) => c.testTeachingClassId + '@' + c.batchCode), ['L1@X', 'L2@X', 'L1@Y']);
+
+  // 已选带实验班时按三元组匹配锚点。
+  const testAnchor = R.planWatchRotation({
+    candidates: [
+      { teachingClassId: 'B', testTeachingClassId: 'L1' },
+      { teachingClassId: 'B', testTeachingClassId: 'L2' },
+      { teachingClassId: 'C' },
+    ],
+    selected: [{ teachingClassId: 'B', testTeachingClassId: 'L2' }],
+  });
+  assert.deepEqual(testAnchor.queue.map((c) => c.id + '/' + c.testTeachingClassId), ['B/L1']);
+
+  // 空候选、非法项都不抛错。
+  assert.deepEqual(ids(R.planWatchRotation({ candidates: [] })), []);
+  assert.equal(R.planWatchRotation({ candidates: [] }).stop, true);
+  assert.equal(R.planWatchRotation({}).ok, true);
+});
+
+test('classifyFailure 在 ambiguous/auth/credit_limit/rate_limit 之后把满员一律归 full', () => {
+  // 明确满员：四种文案都要进 full。
+  for (const message of ['处理失败：课程已满', '教学班已满', '人数已满', '人数已达到上限']) {
+    assert.equal(R.classifyFailure('', message), 'full', message);
+  }
+  // 不该被当成满员的文案不能走 full。
+  for (const message of ['人数满足要求', '课程未满', '人数已满或网络异常']) {
+    assert.notEqual(R.classifyFailure('', message), 'full', message);
+  }
+  // 前置分类优先：即使同时含满员字样，也按更具体的分支返回。
+  assert.equal(R.classifyFailure('', '登录状态失效，人数已满'), 'auth');
+  assert.equal(R.classifyFailure('', '超过学分上限，人数已满'), 'credit_limit');
+  assert.equal(R.classifyFailure('429', '人数已满'), 'rate_limit');
+  assert.equal(R.classifyFailure('', '请求超时，人数已满'), 'ambiguous');
+  assert.equal(R.classifyFailure('', '连接中断，人数已满'), 'ambiguous');
+  // 满员与已选同时出现时，按现有顺序先命中已选的表述不算满员。
+  assert.equal(R.classifyFailure('', '已选该课程，人数已满'), 'already_selected');
+});
+
+test('preflightPlanTargets 把只解析出一部分的排课时间当成时间未知', () => {
+  const full = { teachingClassId: 'T1', courseNumber: '001', teachingPlace: '1-16周 星期一 第1-2节' };
+  assert.deepEqual(R.preflightPlanTargets([full], {}).blockers, []);
+
+  // 目标本身有段没解析出节次：等同时间未知，转人工，不能当成可排课放行。
+  const partial = { ...full, teachingClassId: 'T2', teachingPlace: '1-16周 星期一第1-2节、星期三' };
+  const result = R.preflightPlanTargets([partial], {});
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.blockers.map((b) => b.code), ['time_unparseable']);
+  assert.equal(result.blockers[0].teachingClassId, 'T2');
+
+  // 目标残缺但已知时段与已选相交：必须同时给出「已知冲突」和「未知部分需复核」，不能只提示不判冲突。
+  const knownConflictSelected = [{ teachingClassId: 'S1', courseNumber: '900', teachingPlace: '1-16周 星期一 第1-2节' }];
+  const partialVsKnown = R.preflightPlanTargets([partial], { selectedCourses: knownConflictSelected });
+  assert.deepEqual(partialVsKnown.blockers.map((b) => b.code).sort(), ['time_conflict', 'time_unparseable']);
+
+  // 已选侧残缺：已知时段照样判冲突，同时提示未覆盖时段，不再静默跳过。
+  const inconsistentSelected = [{ teachingClassId: 'S2', courseNumber: '901', teachingPlace: '1-16周 星期一第1-2节、星期三' }];
+  const withPartialSelected = R.preflightPlanTargets([full], { selectedCourses: inconsistentSelected });
+  assert.equal(withPartialSelected.blockers.some((b) => b.code === 'time_conflict'), true);
+  assert.equal(withPartialSelected.blockers.some((b) => b.code === 'time_unparseable'), true);
+  assert.equal(withPartialSelected.ok, false);
+
+  // 已选侧残缺但已知时段不重叠：只提示未知部分，不误报冲突。
+  const partialNotOverlap = [{ teachingClassId: 'S3', courseNumber: '902', teachingPlace: '1-16周 星期二第3-4节、星期三' }];
+  const noConflict = R.preflightPlanTargets([full], { selectedCourses: partialNotOverlap });
+  assert.equal(noConflict.blockers.some((b) => b.code === 'time_conflict'), false);
+  assert.equal(noConflict.blockers.some((b) => b.code === 'time_unparseable'), true);
+
+  // 反过来：已选信息完整时该报的冲突照报。
+  const completeSelected = [{ teachingClassId: 'S2', courseNumber: '901', teachingPlace: '1-16周 星期一 第1-2节' }];
+  const conflicted = R.preflightPlanTargets([full], { selectedCourses: completeSelected });
+  assert.equal(conflicted.blockers.some((b) => b.code === 'time_conflict'), true);
+});

@@ -1,7 +1,7 @@
 const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
-const { Store, parseRushActionGap } = require('./store');
+const { Store, parseRushActionGap, validCreditSettings } = require('./store');
 const { storedTaskMode, TERMINAL_TASK_STATUSES } = require('../public/lib/course-rules');
 const { CourseAgent } = require('./course-agent');
 const profileModel = require('./profile');
@@ -139,6 +139,9 @@ function applyPause(course) {
 
 function applyResume(course) {
   if (course.status !== 'paused' && course.status !== 'manual') return;
+  delete course.capacityRejected;
+  delete course.fallbackConflict;
+  delete course.groupCompleted;
   const startMs = course.mode === 'rush' && course.startAt ? new Date(course.startAt).getTime() : NaN;
   if (Number.isFinite(startMs) && startMs > Date.now()) {
     course.status = 'scheduled';
@@ -148,6 +151,16 @@ function applyResume(course) {
     course.nextCheckAt = 0;
   }
   delete course.pausedFromStatus;
+}
+
+function pendingResult(item) {
+  return item.pendingVerification || item.verifyBeforeRetry || item.submissionInFlight || item.needsVerification;
+}
+
+function groupBusy(course) {
+  if (!course.fallbackFor && !course.fallbackIds?.length) return false;
+  const group = course.fallbackFor || course.id;
+  return store.state.courses.some(item => item !== course && (item.fallbackFor || item.id) === group && pendingResult(item));
 }
 
 function mutateCourses(ids, action) {
@@ -165,8 +178,17 @@ function mutateCourses(ids, action) {
   }
   const previous = store.state.courses;
   const idSet = new Set(unique);
+  if (action === 'resume' && previous.some(item => idSet.has(item.id) && groupBusy(item))) {
+    return { ok: false, status: 409, error: '请先核验组内任务结果' };
+  }
   const backups = new Map(previous.map(item => [item.id, JSON.parse(JSON.stringify(item))]));
   if (action === 'delete') {
+    if (previous.some(item => idSet.has(item.id) && (item.fallbackFor || item.fallbackIds?.length))) {
+      return { ok: false, status: 409, error: '请先解除备选分组再删除任务' };
+    }
+    if (previous.some(item => idSet.has(item.id) && (item.submissionInFlight || (item.creditPending && pendingResult(item))))) {
+      return { ok: false, status: 409, error: '请先核验提交结果再删除任务' };
+    }
     store.state.courses = previous.filter(item => !idSet.has(item.id));
   } else {
     for (const course of previous) {
@@ -206,6 +228,8 @@ function parseModeInput(request) {
 function applyCourseMode(course, body) {
   const mode = storedTaskMode(body.mode);
   requireValue(mode, 'mode 必须是 snip 或 garb');
+  delete course.capacityRejected;
+  delete course.groupCompleted;
   if (mode === 'rush') {
     if (!String(course.teachingClassId || '').trim()) {
       throw Object.assign(new Error('切换为抢课必须已有具体教学班号'), { statusCode: 400 });
@@ -390,18 +414,7 @@ app.post('/api/courses/batch', (request, response) => {
 });
 
 app.delete('/api/courses/:id', (request, response) => {
-  const index = store.state.courses.findIndex(item => item.id === request.params.id);
-  if (index < 0) return response.status(404).json({ error: '任务不存在' });
-  const previous = store.state.courses;
-  store.state.courses = previous.filter(item => item.id !== request.params.id);
-  try {
-    store.save();
-  } catch (error) {
-    store.state.courses = previous;
-    throw error;
-  }
-  broadcast('state', agent.publicState());
-  sendState(response);
+  batchResponse(response, mutateCourses([request.params.id], 'delete'));
 });
 
 function restoreCourse(course, backup) {
@@ -409,10 +422,59 @@ function restoreCourse(course, backup) {
   Object.assign(course, backup);
 }
 
+function setFallbacks(primary, ids) {
+  requireValue(!agent.schedulerBusy, '请先停止任务再调整备选', 409);
+  requireValue(primary.mode === 'rush' && !primary.fallbackFor, '只能为首选抢课任务设置备选');
+  requireValue(Array.isArray(ids) && ids.length <= 3 && new Set(ids).size === ids.length && !ids.includes(primary.id), '最多选择三个不同的备选，不能选择首选自身');
+  const courses = store.state.courses;
+  if (ids.length) requireValue(primary.term?.trim() && primary.term.trim() !== '未识别学期', '请先确认任务学期');
+  for (const id of ids) {
+    const target = courses.find(item => item.id === id);
+    requireValue(target && target.mode === 'rush' && target.term === primary.term, '请选同一学期的抢课任务');
+    requireValue(!target.fallbackIds?.length && (!target.fallbackFor || target.fallbackFor === primary.id), '备选不能嵌套或跨组复用');
+  }
+  const members = courses.filter(item => item === primary || item.fallbackFor === primary.id || ids.includes(item.id));
+  requireValue(!members.some(pendingResult), '请先核验组内任务结果', 409);
+  const targets = new Set(members.filter(item => item === primary || ids.includes(item.id))
+    .map(item => JSON.stringify([item.batchCode, item.teachingClassId, item.testTeachingClassId])));
+  requireValue(targets.size === ids.length + 1, '同组不能重复指定同一教学班和实验班');
+  const backups = members.map(item => ({ ...item }));
+  for (const item of members) {
+    const rank = ids.indexOf(item.id) + 1;
+    if (item.fallbackFor && !rank) applyPause(item);
+    delete item.fallbackFor;
+    delete item.fallbackRank;
+    delete item.fallbackIds;
+    delete item.capacityRejected;
+    delete item.fallbackConflict;
+    delete item.groupCompleted;
+    if (rank) {
+      item.fallbackFor = primary.id;
+      item.fallbackRank = rank;
+    }
+  }
+  if (ids.length) primary.fallbackIds = ids;
+  try {
+    store.save();
+  } catch (error) {
+    members.forEach((item, index) => restoreCourse(item, backups[index]));
+    throw error;
+  }
+}
+
 function patchCourse(request, response) {
   const body = request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : {};
   const hasPaused = body.paused !== undefined;
   const hasMode = body.mode !== undefined;
+  if (body.fallbackIds !== undefined) {
+    requireValue(body.profileId === store.activeProfileId, '请核对当前档案', 409);
+    requireValue(!hasMode && !hasPaused, '请单独设置备选');
+    const primary = store.state.courses.find(item => item.id === request.params.id);
+    requireValue(primary, '任务不存在', 404);
+    setFallbacks(primary, body.fallbackIds);
+    broadcast('state', agent.publicState());
+    return sendState(response);
+  }
   if (!hasPaused && !hasMode) {
     return response.status(400).json({ error: 'paused 或 mode 必须提供' });
   }
@@ -422,8 +484,11 @@ function patchCourse(request, response) {
   const course = store.state.courses.find(item => item.id === request.params.id);
   if (!course) return response.status(404).json({ error: '任务不存在' });
   if (hasMode) {
+    requireValue(!course.fallbackFor && !course.fallbackIds?.length, '请先解除备选分组再切换模式', 409);
+    requireValue(!course.verifyBeforeRetry, '上次提交结果未确认，请先核验再切换模式', 409);
     requireValue(!course.submissionInFlight && !['checking', 'verifying'].includes(course.status), '检查或提交进行中，请稍后切换模式', 409);
   }
+  if (hasPaused && !body.paused) requireValue(!groupBusy(course), '请先核验组内任务结果', 409);
   const backup = JSON.parse(JSON.stringify(course));
   try {
     if (hasPaused) {
@@ -460,6 +525,8 @@ app.post('/api/courses/:id/clear-pending', async (request, response, next) => {
   try {
     const course = store.state.courses.find(item => item.id === request.params.id);
     if (!course) return response.status(404).json({ error: '任务不存在' });
+    requireValue(!course.submissionInFlight || course.pendingVerification, '正在提交，请等待结果再清标记', 409);
+    requireValue(!course.verifyBeforeRetry || !agent.schedulerBusy, '请先停止任务再处理重试中的提交', 409);
     if (typeof agent.clearPendingVerification === 'function') {
       await agent.clearPendingVerification(request.params.id);
     } else {
@@ -518,6 +585,18 @@ app.patch('/api/settings', (request, response) => {
     autoPickExperiment: body.autoPickExperiment === true,
     dryRun: requestedDryRun,
   };
+  const creditKeys = ['creditTerm', 'termCreditLimit', 'termCredits'];
+  if (creditKeys.some(key => body[key] !== undefined)) {
+    requireValue(body.profileId === store.activeProfileId, '请核对当前档案', 409);
+    requireValue(validCreditSettings(body), '请填写学期、正数学分上限和非负已选学分（最多两位小数），或同时清空');
+    if (creditKeys.some(key => previousSettings[key] !== body[key])) {
+      requireValue(!agent.schedulerBusy, '请先停止任务再调整学分设置', 409);
+      requireValue(!store.state.courses.some(pendingResult), '请先核验待确认的选课结果再校正学分', 409);
+      nextSettings.creditTerm = body.creditTerm.trim();
+      nextSettings.termCreditLimit = body.termCreditLimit;
+      nextSettings.termCredits = body.termCredits;
+    }
+  }
   if (body.rushActionGapMs !== undefined) {
     const gap = parseRushActionGap(body.rushActionGapMs);
     if (gap === null) {
@@ -874,11 +953,15 @@ function saveAppointment(value) {
 function appointmentSnapshot(taskIds) {
   // nextCheckAt is recalculated on startup, even when the task itself is unchanged.
   const tasks = store.state.courses.filter(task => taskIds.includes(task.id)).map(({ nextCheckAt, ...task }) => task);
-  return crypto.createHash('sha256').update(JSON.stringify({ tasks, dryRun: store.state.settings.dryRun, portal: store.state.settings.portal })).digest('hex');
+  const { dryRun, portal, creditTerm, termCreditLimit, termCredits } = store.state.settings;
+  const credits = creditTerm ? { creditTerm, termCreditLimit, termCredits } : undefined;
+  return crypto.createHash('sha256').update(JSON.stringify({ tasks, dryRun, portal, credits })).digest('hex');
 }
 
 function hasRunnableTarget(taskIds) {
-  return store.state.courses.some(task => taskIds.includes(task.id) && !TERMINAL_TASK_STATUSES.has(task.status));
+  return store.state.courses.some(task => taskIds.includes(task.id) && !TERMINAL_TASK_STATUSES.has(task.status) &&
+    (!task.fallbackFor || task.pendingVerification || store.state.courses.some(primary =>
+      primary.id === task.fallbackFor && primary.capacityRejected && primary.status !== 'paused')));
 }
 
 function appointmentMatches(appointment) {
@@ -992,6 +1075,8 @@ async function createAppointment(req, res, isReconfirm = false) {
     requireValue(requestedTaskIds.every(id => found.has(id)), '预约目标已变化，请重新应用预设', 409);
     taskIds = requestedTaskIds.slice();
   }
+  const selected = new Set(taskIds);
+  requireValue(store.state.courses.every(item => !item.fallbackFor || selected.has(item.id) === selected.has(item.fallbackFor)), '预约必须整组选择首选与备选', 409);
   requireValue(hasRunnableTarget(taskIds), '预约范围内没有可执行的任务，请先恢复任务或重新选择', 409);
   if (isReconfirm && req.body.runNow === true) {
     requireValue(appointmentMatches(previous), '任务或执行设置已变化，请核对后重新预约', 409);

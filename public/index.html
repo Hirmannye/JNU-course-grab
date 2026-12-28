@@ -27,6 +27,7 @@
         <span class="chip"><small>引擎</small><strong id="runtimeStatus">已停止</strong></span>
         <span class="chip"><small>登录</small><strong id="loginStatus">未知</strong></span>
         <span class="chip dry-chip" id="dryRunBadge" title="默认演练模式：只读核对与查询，0 次选课提交">演练 0 提交</span>
+        <span class="chip term-credit-chip hidden" id="termCreditChip"></span>
         <span class="chip profile-chip" id="profileLabel">未启用个人档案（默认工作区）</span>
         <button type="button" class="chip appt-chip" id="appointmentBadge" title="应用内单次预约：点击查看、取消或过期重确认">无预约</button>
       </div>
@@ -100,6 +101,7 @@
             <button type="button" class="btn small primary" id="startWatchButton">开始蹲课</button>
             <button type="button" class="btn small danger" id="stopWatchButton" disabled>结束蹲课</button>
             <button type="button" class="btn small primary-soft" id="selectedToPresetButton" title="将勾选的活动任务加入新建或已有预设" disabled>加入预设</button>
+            <button type="button" class="btn small" id="watchPreviewButton" title="按勾选顺序在本地模拟蹲课替换" disabled>替换预览</button>
           </div>
           <div class="table-scroll" id="taskTableScroll">
             <table class="data-table" aria-label="活动任务表">

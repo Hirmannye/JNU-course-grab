@@ -72,7 +72,15 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 5. **加入目标篮 → 预设或任务**。在「课程目录与选班」标题旁选择将批次清单放在左侧或上方，点击「批次清单」可折叠或展开。勾选跨快照的教学班加入右侧目标篮，可拖动排序或上下移动，设置默认模式（snip/garb）、开抢时间与学期。可直接加入任务表、生成选课预设，或点「并入已有预设」追加到同学期的预设。合并会跳过重复班级，沿用已有预设的开抢时间，点「保存」后生效。主页的「选课预设」可打开管理界面，侧栏可直接改名。
 6. **选课预设**：编辑/命名/排序/另存/删除；可导入预览确认或导出 JSON。预设记录 `term`、`batchCode`、可选 `startAt`、`campus`、`isMajor`（字符串）、`beginTime/endTime/serverTime`（带时区 ISO 或北京时间字符串，缺失为空串）与有序 `targets`（含 `order`、mode、课程号、教学班号、实验班号、课型上下文及同名字段）。预设 `startAt` 留空时按目标批次 `beginTime` 计算开抢时间（重启后仍生效）；应用预设到任务表时保留上述字段、默认演练与待核验记录，并对已选、不可选和时间冲突做预检。
 7. **预约**。正式抢课请先关闭默认演练并开启自动确认。主页预约绑定勾选的活动任务，未勾选则绑定全部，至少须有一个可执行任务。请提前登入对应账号，保持电脑唤醒、工作台运行、引擎空闲。预约到点启动一次引擎，任务按预约和自身开抢时间中较晚的时间开始尝试。更改任务或执行设置后请核对并重新预约。
-8. **运行任务**。活动任务栏从左到右为「开始抢课」「结束抢课」「开始蹲课」「结束蹲课」「加入预设」。前四项按模式启停，勾选范围只影响最后一项和批量操作。右上角「登入」只打开选课系统。登入后结束最后一个模式会回到待命，仍可读取课程目录和查询学分。「停止全部」会结束两种模式并关闭受控浏览器。默认演练只做检查，提交次数为零。
+8. **运行任务**。在活动任务栏分别开始或结束抢课、蹲课。勾选范围用于加入预设、替换预览和批量操作。右上角「登入」只打开选课系统。登入后结束最后一个模式会回到待命，仍可读取课程目录和查询学分。「停止全部」会结束两种模式并关闭受控浏览器。默认演练只做检查，提交次数为零。
+
+### 本地开发版的学分、备选与替换预览
+
+- **本学期学分**。停止任务后，在「参数设置」填写与目录一致的学期、当前已选学分和上限，最多两位小数。三项一起留空可关闭限制。已选学分由本人初始化，建议对照学业完成查询核对。只同步一个批次得到的合计可能覆盖不全。在官网另行选退课后请手动校正。
+- **达限停抢**。同学期新核验成功的课程按课程号去重，计入已选学分。待核验任务预留额度，学期不符、学分缺失或单门超出剩余额度的抢课任务转人工核对。达到本地上限后停止抢课，蹲课继续运行。学校明确返回学分上限时停止全部任务。
+- **抢课备选**。从目录把目标教学班加入活动任务，互相冲突或同课不同班的目标分批加入。停止任务后，在首选行按顺序指定同学期的 1–3 个抢课任务。每个备选保留自己的开抢时间和截止条件，预约需包含整组。分组只保存在当前档案的活动任务中。改组后请核对暂停状态，重新预约。解除分组会暂停移出的备选。
+- **何时切换**。只有明确的课程满员拒绝才会启动备选。超时、限流、网络错误、混合错误和结果待核验时均等待原目标处理。若 A 的备选 A1 与另一个首选 B 同课或上课时间冲突，先等 B。B 核验成功后跳过 A1 评估 A2，B 明确满员后才允许 A1。无法核对时间时交回本人确认。组内选中一门后其余任务暂停并解除分组。
+- **蹲课替换预览**。按偏好从高到低勾选同学期的蹲课任务，点「替换预览」，可选本学期已选原课。模拟选中 D 后只保留排在 D 前面的 B、C，模拟选中 B 后结束。预览仅供本地推演，实际蹲课按独立任务执行。自动退换仍需核实学校换课与失败恢复机制。
 
 [任务 160 的进度与验收](TODO.md)
 
@@ -187,6 +195,8 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 - 预设：`GET /api/presets`、`POST /api/presets`、`PUT /api/presets/:id`、`DELETE /api/presets/:id`、`POST /api/presets/import/preview|import`、`GET /api/presets/:id/export`。
 - 任务：`POST /api/courses/batch-add`、`POST /api/courses/batch-delete`、`POST /api/courses/batch-status`（pause/resume）、`POST /api/courses/batch`、`PATCH /api/courses/:id {paused}` 或 `{mode:'snip'|'garb', startAt?}`（`PATCH /api/courses/:id/mode` 同义）、`POST /api/courses/:id/verify`、`POST /api/courses/:id/clear-pending`。切换到 `garb` 需要具体教学班号和有效的 `startAt`。工作台按顺序取未来的任务时间、批次开始时间，两者均不可用时提议 5 分钟后开抢。弹窗显示北京时间，确认后生效。检查、提交或核验期间暂缓切换。切换保留原班号、批次、校区、课型、演练及暂停和待核验状态。
 - 历史：`GET /api/completed?q=&mode=&status=&from=&to=&limit=&offset=`、`DELETE /api/completed`。
+- 学分设置随 `PATCH /api/settings` 一起提交 `profileId`、`creditTerm`、`termCredits`、`termCreditLimit`。清空时学期传空字符串，两个学分值传 `null`。
+- 抢课分组用 `PATCH /api/courses/:id` 单独提交 `{profileId, fallbackIds}`，路径指定首选任务，数组按优先级列出备选任务 ID。空数组解除分组。组内有未决提交时先核验。
 - 预约：`GET/POST /api/appointment`、`POST /api/appointment/reconfirm`、`POST /api/appointment/cancel` 或 `DELETE /api/appointment`。
 - 所有接口只监听 `127.0.0.1`；`/api/state` 与 SSE `state` 事件包含 `activeProfileId`、`profile`（脱敏）、`profiles`、`catalogs`、`presets`、`appointment`、`pendingVerifications`、`selectedCourses`、`knownSelectedRows` 等；响应的 `logs` 保留最近日志。
 

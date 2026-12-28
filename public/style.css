@@ -111,7 +111,14 @@ img.brand-mark { display: block; object-fit: contain; background: transparent; p
 .pill.ok, .pill.selected, .pill.dry-run-ok { background: var(--teal-bg); color: var(--teal); }
 .pill.warn, .pill.pending-verification, .pill.preheated, .pill.manual, .pill.retry-wait { background: var(--amber-bg); color: var(--amber); }
 .pill.bad, .pill.full, .pill.error, .pill.permanent-failed, .pill.deadline, .pill.max-attempts { background: var(--danger-bg); color: var(--danger); }
-.row-actions { display: inline-flex; gap: 4px; flex-wrap: nowrap; }
+.row-actions { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.data-table tbody tr.fallback-row { background: #fbfcff; }
+.data-table tbody tr.fallback-row td:first-child { border-left: 3px solid #93c5fd; }
+.term-credit-chip { background: var(--blue-bg); color: var(--blue); font-weight: 700; border-color: #bfd7f8; }
+.term-credit-chip.reached { background: var(--danger-bg); color: var(--danger); border-color: #f5c6ce; }
+.fallback-config-box { display: grid; gap: 10px; }
+.fallback-slot { display: grid; grid-template-columns: 92px 1fr; align-items: center; gap: 8px; }
+.fallback-slot select { width: 100%; padding: 5px 8px; }
 
 /* 右侧可折叠诊断/日志抽屉 */
 .side-drawer { flex: 0 0 326px; width: 326px; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }

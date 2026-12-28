@@ -895,6 +895,64 @@ async function setupClockAppointmentHarness(t, label) {
   return { appointmentTestHooks, profileId, subsetIds, allIds: added.body.courses.map(c => c.id), t0, clock, startCalls };
 }
 
+test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过时预约', async t => {
+  const { profileId, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '学分与备选');
+  const scheduledAt = new Date(t0 + 60000).toISOString();
+  const tasks = ['A', 'B', 'C', 'D', 'E'].map(id => ({
+    courseNumber: id, teachingClassId: 'TC-' + id, mode: 'garb', startAt: scheduledAt,
+    term: id === 'E' ? 'T2' : 'T1', credit: 2,
+  }));
+  const added = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks } });
+  assert.equal(added.status, 200);
+  const [a, b, c, d, e] = tasks.map(task => added.body.courses.find(row => row.teachingClassId === task.teachingClassId).id);
+  const group = (id, fallbackIds) => request('/api/courses/' + id, { method: 'PATCH', body: { profileId, fallbackIds } });
+  const settings = extra => request('/api/settings', { method: 'PATCH', body: {
+    watchMinSeconds: 20, watchMaxSeconds: 30, profileId, creditTerm: 'T1', termCreditLimit: 20, termCredits: 15.25, ...extra,
+  } });
+  for (const extra of [{ creditTerm: '' }, { termCreditLimit: 0 }, { termCredits: -1 }, { termCredits: 2.123 }]) {
+    assert.equal((await settings(extra)).status, 400);
+  }
+  assert.equal((await settings({ profileId: null })).status, 409);
+  assert.equal((await settings()).status, 200);
+  for (const ids of [[a], [b, b], [b, c, d, e], [e]]) assert.equal((await group(a, ids)).status, 400);
+  assert.equal((await group(a, [c, b])).status, 200);
+  assert.equal((await group(b, [d])).status, 400);
+  assert.equal((await group(d, [b])).status, 400);
+  assert.equal((await request('/api/courses/' + b, { method: 'PATCH', body: { mode: 'snip' } })).status, 409);
+  assert.equal((await request('/api/courses/' + a, { method: 'DELETE' })).status, 409);
+  const reopened = new (require('../src/store').Store)(path.join(runtimeDir, 'state.json'));
+  assert.equal(reopened.state.settings.termCredits, 15.25);
+  assert.deepEqual(reopened.state.courses.find(row => row.id === a).fallbackIds, [c, b]);
+  assert.equal(reopened.state.courses.find(row => row.id === b).fallbackRank, 2);
+  const schedule = taskIds => request('/api/appointment', {
+    method: 'POST', body: { profileId, confirm: true, taskIds, scheduledAt },
+  });
+  assert.equal((await schedule([a, c])).status, 409);
+  assert.equal((await schedule([b])).status, 409);
+  assert.equal((await schedule([a, b, c])).status, 200);
+  assert.equal((await settings({ termCredits: 16 })).status, 200);
+  await clock.fireNextAt(t0 + 60000);
+  assert.equal(startCalls.length, 0);
+  assert.equal(service.store.state.appointment.status, 'expired-pending-confirm');
+  const pending = service.store.state.courses.find(row => row.id === b);
+  pending.submissionInFlight = true;
+  assert.equal((await request('/api/courses/' + b + '/clear-pending', { method: 'POST', body: {} })).status, 409);
+  assert.equal(pending.submissionInFlight, true);
+  delete pending.submissionInFlight;
+  pending.pendingVerification = { reason: '待核验' };
+  assert.equal((await group(a, [])).status, 409);
+  assert.equal((await request('/api/courses/' + a, { method: 'PATCH', body: { paused: false } })).status, 409);
+  assert.equal((await request('/api/courses/batch-status', { method: 'POST', body: { action: 'resume', ids: [a, c] } })).status, 409);
+  assert.equal((await settings()).status, 409);
+  delete pending.pendingVerification;
+  assert.equal((await group(a, [])).status, 200);
+  pending.verifyBeforeRetry = true;
+  assert.equal((await request('/api/courses/' + b, { method: 'PATCH', body: { mode: 'snip' } })).status, 409);
+  delete pending.verifyBeforeRetry;
+  assert.equal(service.store.state.courses.find(row => row.id === b).status, 'paused');
+  assert.equal((await settings({ creditTerm: '', termCreditLimit: null, termCredits: null })).status, 200);
+});
+
 test('预约不接受全部暂停的范围，自动确认设置变化时要求重新确认', async t => {
   const { profileId, subsetIds, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '预约执行条件');
   const scheduledAt = new Date(t0 + 60000).toISOString();

@@ -492,6 +492,161 @@ test('BUG-13 日志脱敏：token/cookie/完整学号/邮箱不进入日志；�
   assert.equal(course.submissionInFlight, false);
 });
 
+function rushChoice(id, day, extra = {}) {
+  return makeRushTask(id, {
+    courseNumber: id, teachingClassId: 'TC-' + id, batchCode: 'B1', term: 'T1', credit: 2,
+    teachingPlace: '1-16周 星期' + day + ' 第1-2节', submitType: 'TJKC', ...extra,
+  });
+}
+
+function runChoices(tasks, settings = {}) {
+  const { agent, store } = setupAgent(tasks, { dryRun: false, ...settings });
+  agent.running = true;
+  agent.runningModes.add('rush');
+  agent.beep = agent.notify = () => {};
+  const calls = [];
+  const replies = new Map();
+  agent.attemptPreheatedEnrollment = async task => {
+    calls.push(task.id);
+    return replies.get(task.id) || { kind: 'accepted-confirmed', verifiedRow: bug02ExactRow(task) };
+  };
+  return { agent, store, calls, replies };
+}
+
+const capacityReply = { kind: 'full', code: '-1', message: '教学班人数已满' };
+
+test('冲突备选等首选 B：B 精确成功转 A2，B 满员才放行 A1，普通失败继续等待', async () => {
+  for (const result of ['success', 'full', 'error']) {
+    const a = rushChoice('A', '一', { fallbackIds: ['A1', 'A2'] });
+    const b = rushChoice('B', '二');
+    const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
+    const a2 = rushChoice('A2', '三', { fallbackFor: 'A', fallbackRank: 2 });
+    const { agent, replies, calls } = runChoices([a, a1, a2, b]);
+    replies.set('A', capacityReply);
+    if (result === 'full') replies.set('B', capacityReply);
+    if (result === 'error') replies.set('B', { kind: 'temporary', code: '-1', message: '系统繁忙' });
+    await agent.processDueCourses([a1, a, a1, a2, b]);
+    assert.deepEqual(calls, ['A', 'B']);
+    await agent.processDueCourses([a2, a1, a]);
+    if (result === 'error') {
+      assert.deepEqual(calls, ['A', 'B']);
+      continue;
+    }
+    assert.deepEqual(calls, ['A', 'B', result === 'full' ? 'A1' : 'A2']);
+    assert.equal(a.status, 'paused');
+    assert.equal(a.fallbackIds, undefined);
+    assert.equal((result === 'full' ? a2 : a1).status, 'paused');
+  }
+});
+
+test('备选遇到已选时间冲突跳到下一项，缺少完整时间则等待本人核对', async () => {
+  for (const scenario of ['cached', 'selected-first', 'incomplete']) {
+    const a = rushChoice('A', '一', { fallbackIds: ['A1', 'A2'] });
+    const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
+    const a2 = rushChoice('A2', '三', { fallbackFor: 'A', fallbackRank: 2 });
+    const b = rushChoice('B', '二');
+    const tasks = [a, a1, a2];
+    if (scenario === 'selected-first') tasks.unshift(b);
+    const { agent, calls, replies } = runChoices(tasks);
+    replies.set('A', capacityReply);
+    if (scenario === 'cached') agent.knownSelectedRows = [b];
+    if (scenario === 'incomplete') a1.teachingPlace += '，星期五 时间待定';
+    await agent.processDueCourses([...tasks]);
+    if (scenario === 'incomplete') {
+      assert.deepEqual(calls, ['A']);
+      assert.equal(a1.status, 'manual');
+    } else {
+      assert.deepEqual(calls, scenario === 'cached' ? ['A', 'A2'] : ['B', 'A', 'A2']);
+    }
+  }
+});
+
+test('模拟直选和队列的满员回包均能放行下一顺位，核验未完成时锁住整组', async () => {
+  for (const queued of [false, true]) {
+    const a = rushChoice('A', '一', { fallbackIds: ['A1'] });
+    const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
+    const { agent } = setupAgent([a, a1], { dryRun: false });
+    agent.running = true;
+    agent.runningModes.add('rush');
+    agent.page.evaluate = async fn => {
+      if (fn.toString().includes('volunteer.do')) return queued ? { code: '1' } : capacityReply;
+      if (fn.toString().includes('studentstatus')) return capacityReply;
+      return 'TEST-ACCOUNT';
+    };
+    await agent.processDueCourses([a]);
+    assert.equal(a.capacityRejected, true);
+    assert.equal(agent.fallbackReady(a1), true);
+    a1.pendingVerification = { reason: '核验中' };
+    delete a.capacityRejected;
+    assert.equal(agent.fallbackReady(a), false);
+  }
+});
+
+test('只有明确容量拒绝才转备选，同课不同班按三个顺位逐项执行', async () => {
+  for (const reply of [{ kind: 'full', code: '-1', message: '系统队列已满' },
+    { kind: 'temporary', code: '500', message: '服务器异常' }, { kind: 'ambiguous', code: 'TIMEOUT', message: '超时' }]) {
+    const a = rushChoice('A', '一', { fallbackIds: ['A1'] });
+    const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
+    const { agent, calls, replies } = runChoices([a1, a]);
+    agent.verifyCourseResult = async () => ({ verified: false });
+    replies.set('A', reply);
+    await agent.processDueCourses([a, a1]);
+    assert.deepEqual(calls, ['A']);
+    assert.equal(await agent.preheatRushCourse(a1), false);
+  }
+  const a = rushChoice('Z', '一', { fallbackIds: ['A1', 'A2', 'A3'] });
+  const choices = a.fallbackIds.map((id, i) => rushChoice(id, '二', { fallbackFor: 'Z', fallbackRank: i + 1, courseNumber: 'Z' }));
+  const { agent, replies, calls } = runChoices([a, ...choices]);
+  for (const id of ['Z', 'A1', 'A2']) replies.set(id, capacityReply);
+  await agent.processDueCourses([a, ...choices]);
+  assert.deepEqual(calls, ['Z', 'A1', 'A2', 'A3']);
+});
+
+test('学分预算精确到百分位，拦截学期错误、未知和超额项，满额只停止抢课', async () => {
+  const tasks = [rushChoice('A', '一', { credit: 0.11 }), rushChoice('B', '二', { credit: undefined }),
+    rushChoice('C', '三', { term: 'T2' }), rushChoice('D', '四', { credit: 0.1 }), rushChoice('E', '五')];
+  const { agent, store, calls } = runChoices(tasks, { creditTerm: 'T1', termCredits: 2.2, termCreditLimit: 2.3 });
+  agent.runningModes.add('watch');
+  await agent.processDueCourses([...tasks]);
+  assert.deepEqual(calls, ['D']);
+  assert.equal(store.state.settings.termCredits, 2.3);
+  assert.deepEqual([...agent.runningModes], ['watch']);
+  assert.equal(agent.running, true);
+  assert.deepEqual(tasks.slice(0, 3).map(item => item.status), ['manual', 'manual', 'manual']);
+});
+
+test('待核验预留学分，迟到精确结果只计一次，已选基数不重复累加', async () => {
+  const a = rushChoice('A', '一');
+  const b = rushChoice('B', '二');
+  const c = rushChoice('C', '三');
+  const { agent, store, replies, calls } = runChoices([a, b, c], { creditTerm: 'T1', termCredits: 3, termCreditLimit: 5 });
+  replies.set('A', { kind: 'already_selected', verifiedRow: bug02ExactRow(a) });
+  replies.set('B', { kind: 'processing', accepted: true, queueFinished: true });
+  await agent.processDueCourses([a, b, c]);
+  assert.deepEqual(calls, ['A', 'B']);
+  assert.equal(store.state.settings.termCredits, 3);
+  agent.verifyCourseResult = async () => ({ verified: true, row: bug02ExactRow(b) });
+  await agent.verifyTaskNow('B');
+  assert.equal(await agent.verifyTaskNow('B'), false);
+  assert.equal(store.state.settings.termCredits, 5);
+  assert.equal(agent.running, false);
+});
+
+test('重试耗尽后仍为迟到结果预留学分，停止后手动核验只计一次', async () => {
+  const a = rushChoice('A', '一', { maxAttempts: 1 });
+  const b = rushChoice('B', '二');
+  const { agent, store, calls, replies } = runChoices([a, b], { creditTerm: 'T1', termCredits: 3, termCreditLimit: 5 });
+  replies.set('A', { code: 'TIMEOUT', kind: 'temporary', verifiedMiss: true });
+  await agent.processDueCourses([a, b]);
+  assert.equal(a.status, 'max-attempts');
+  assert.deepEqual(calls, ['A']);
+  agent.finishTasks();
+  agent.verifyCourseResult = async () => ({ verified: true, row: bug02ExactRow(a) });
+  assert.equal(await agent.verifyTaskNow('A'), true);
+  assert.equal(await agent.verifyTaskNow('A'), false);
+  assert.equal(store.state.settings.termCredits, 5);
+});
+
 function setupBug02FastSubmitAgent(course, settings = {}) {
   const { agent, store, clock } = setupAgent([course], { dryRun: false, autoConfirm: true, maxAttempts: 8, ...settings });
   const calls = { submit: 0 };
@@ -518,8 +673,8 @@ const bug02ExactRow = (course) => ({
 
 test('A1 超时后 8 秒宽限和 2 秒退避，A2 已选后等待精确结果，日志可关联两次尝试', async t => {
   const trace = require('../src/rush-trace');
-  const course = makeRushTask('trace-test', { batchCode: 'B1', submitType: 'XGXK' });
-  const { agent, clock, store } = setupBug02FastSubmitAgent(course);
+  const course = makeRushTask('trace-test', { batchCode: 'B1', submitType: 'XGXK', term: 'T1', credit: 2 });
+  const { agent, clock, store } = setupBug02FastSubmitAgent(course, { creditTerm: 'T1', termCredits: 0, termCreditLimit: 3 });
   const start = clock.now();
   trace.__setNowForTests(() => trace.TRACE_DAY_START_MS + 36_000_000 + clock.now() - start);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rush-check-'));
@@ -545,6 +700,7 @@ test('A1 超时后 8 秒宽限和 2 秒退避，A2 已选后等待精确结果�
   clock.set(course.nextCheckAt);
   await agent.checkCourse(course);
   assert.deepEqual(sends, [0, 11800]);
+  assert.equal(store.state.settings.termCredits, 2);
   assert.equal(store.state.completed.length, 1);
   assert.equal(store.state.completed[0].result.alreadySelected, true);
   const records = fs.readFileSync(path.join(dir, trace.TRACE_FILE_NAME), 'utf8').trim().split(/\r?\n/).map(JSON.parse);

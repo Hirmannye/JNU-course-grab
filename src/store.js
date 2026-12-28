@@ -15,6 +15,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   maxAttempts: 8,
   baseBackoffMs: 1000,
   batchDeadlineAt: null,
+  creditTerm: '',
+  termCreditLimit: null,
+  termCredits: null,
 });
 
 const DEFAULT_STATE = {
@@ -32,6 +35,17 @@ function parseRushActionGap(value) {
   return Number.isFinite(gap) && gap >= 0 ? gap : null;
 }
 
+function validCredits(value) {
+  return Number.isFinite(value) && value >= 0 && Number.isSafeInteger(Math.round(value * 100)) &&
+    Number(value.toFixed(2)) === value;
+}
+
+function validCreditSettings({ creditTerm, termCreditLimit, termCredits }) {
+  if (creditTerm === '' && termCreditLimit === null && termCredits === null) return true;
+  return typeof creditTerm === 'string' && creditTerm.trim().length > 0 && creditTerm.trim() !== '未识别学期' &&
+    validCredits(termCreditLimit) && termCreditLimit > 0 && validCredits(termCredits);
+}
+
 function normalizeSettings(savedSettings) {
   const source = savedSettings && typeof savedSettings === 'object' && !Array.isArray(savedSettings) ? savedSettings : {};
   const settings = { ...DEFAULT_SETTINGS, ...source };
@@ -44,6 +58,12 @@ function normalizeSettings(savedSettings) {
   settings.autoConfirm = typeof source.autoConfirm === 'boolean' ? source.autoConfirm : DEFAULT_SETTINGS.autoConfirm;
   settings.autoPickExperiment = typeof source.autoPickExperiment === 'boolean' ? source.autoPickExperiment : DEFAULT_SETTINGS.autoPickExperiment;
   settings.dryRun = typeof source.dryRun === 'boolean' ? source.dryRun : DEFAULT_SETTINGS.dryRun;
+  if (!validCreditSettings(settings)) {
+    settings.creditTerm = '';
+    settings.termCreditLimit = null;
+    settings.termCredits = null;
+    settings.dryRun = true;
+  }
   settings.keepAlive = source.keepAlive === true;
   const attempts = Number(source.maxAttempts);
   settings.maxAttempts = Number.isInteger(attempts) && attempts >= 1 && attempts <= 100 ? attempts : DEFAULT_SETTINGS.maxAttempts;
@@ -607,6 +627,8 @@ module.exports = {
   DEFAULT_SETTINGS,
   normalizeState,
   normalizeSettings,
+  validCreditSettings,
+  validCredits,
   parseRushActionGap,
   normalizeCourseForLoad,
   mergePendingVerifications,

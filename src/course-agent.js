@@ -3,6 +3,7 @@ const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 const { chromium } = require('playwright-core');
 const CourseRules = require('../public/lib/course-rules');
+const { validCredits } = require('./store');
 const { traceRush } = require('./rush-trace');
 const CatalogReader = require('./catalog-reader');
 const { readAcademicProgress, academicPages } = require('./academic-progress');
@@ -247,6 +248,8 @@ function responseSignals(payload, output = [], depth = 0) {
 }
 
 const DIAGNOSTIC_CATALOG = {
+  term_credits: ['warn', '学分设置', '本学期抢课学分限制', '请核对任务学期、学分和设置中的已选学分。'],
+  fallback_review: ['warn', '抢课备选', '备选排课信息需要核对', '请核对首选、备选与已选课程的时间及班号。'],
   browser_missing: ['error', '浏览器', '未找到可用浏览器', '请安装 Edge、Chrome 或 Playwright Chromium 后重试。'],
   clock_skew: ['warn', '预约时间', '本机与学校时间偏差较大', '请核对电脑时间并检查预约时间。'],
   batch_changed: ['warn', '选课批次', '批次信息需要确认', '请重新读取目录，核对批次、校区与选课时间后重新创建任务。'],
@@ -584,6 +587,125 @@ class CourseAgent {
     });
   }
 
+  // 同一组只放行第一个未满员且未与已选课冲突的目标。
+  fallbackReady(course) {
+    if (course.pendingVerification) return true;
+    if (course.capacityRejected || course.fallbackConflict || course.groupCompleted) return false;
+    const tasks = this.store.state.courses;
+    if (course.fallbackIds?.length) {
+      return !tasks.some(item => item.fallbackFor === course.id &&
+        (item.pendingVerification || item.submissionInFlight || item.verifyBeforeRetry));
+    }
+    if (!course.fallbackFor) return true;
+    const primary = tasks.find(item => item.id === course.fallbackFor);
+    if (!primary?.capacityRejected || primary.status === 'paused' || primary.pendingVerification || primary.term !== course.term ||
+        !primary.fallbackIds?.includes(course.id) || (this.runTaskIds && !this.runTaskIds.has(primary.id))) return false;
+    for (const id of primary.fallbackIds) {
+      if (id === course.id) break;
+      const earlier = tasks.find(item => item.id === id);
+      if (!earlier || (!earlier.capacityRejected && !earlier.fallbackConflict)) return false;
+    }
+    return !tasks.some(other => {
+      if (other.mode !== 'rush' || other.capacityRejected || other.groupCompleted || other.term !== course.term) return false;
+      if (other === course) return false;
+      const pending = other.pendingVerification || other.verifyBeforeRetry || other.submissionInFlight;
+      if (pending && other.fallbackFor === primary.id) return true;
+      if (!pending && (other.fallbackFor || (this.runTaskIds && !this.runTaskIds.has(other.id)))) return false;
+      return other.courseNumber === course.courseNumber || CourseRules.scheduleRelation(course, other) === 'conflict';
+    });
+  }
+
+  checkFallbackSchedule(course) {
+    if (!course.fallbackFor || course.verifyBeforeRetry || this.isDryRun(course)) return true;
+    const selected = this.knownSelectedRows.filter(row => row.term ? row.term === course.term : row.batchCode === course.batchCode);
+    if (this.findExactResultRow(course, selected.filter(row => row.batchCode === course.batchCode))) return true;
+    const completed = this.store.state.completed.filter(row => row.term === course.term);
+    const others = [...selected, ...completed];
+    const conflict = others.find(row => row.courseNumber === course.courseNumber || CourseRules.scheduleRelation(course, row) === 'conflict');
+    if (conflict) {
+      course.fallbackConflict = true;
+      this.requireTaskReview(course, 'fallback_review', '与已选 ' + conflict.courseNumber + ' 冲突，跳过此备选');
+      return false;
+    }
+    const primaries = this.runCourses().filter(item => item.mode === 'rush' && !item.fallbackFor && !item.capacityRejected &&
+      !item.groupCompleted && item.term === course.term);
+    const schedule = CourseRules.meetingsOfTarget(course);
+    if (!schedule.ok || schedule.partial ||
+        [...others, ...primaries].some(item => CourseRules.scheduleRelation(course, item) === 'unknown')) {
+      this.requireTaskReview(course, 'fallback_review', '备选、首选或已选时间不完整，请核对后恢复');
+      return false;
+    }
+    return true;
+  }
+
+  resolveFallbacks(selected) {
+    const group = selected.fallbackFor || selected.id;
+    for (const item of this.store.state.courses) {
+      if (item.id === group || item.fallbackFor === group) {
+        item.status = 'paused';
+        item.groupCompleted = true;
+        item.lastResult = { checkedAt: nowIso(), message: '组内已选中 ' + selected.courseNumber + '，其余目标暂停' };
+        delete item.fallbackIds;
+        delete item.fallbackFor;
+        delete item.fallbackRank;
+        delete item.capacityRejected;
+        delete item.fallbackConflict;
+        this.rushWarmups.delete(item.id);
+        this.entryWarmupAttempts.delete(item.id);
+      } else if (item.fallbackFor && item.term === selected.term && !item.pendingVerification && !item.verifyBeforeRetry &&
+                 (!this.runTaskIds || this.runTaskIds.has(item.id))) {
+        const relation = CourseRules.scheduleRelation(item, selected);
+        if (item.courseNumber === selected.courseNumber || relation === 'conflict') {
+          item.fallbackConflict = true;
+          item.status = 'manual';
+          item.lastResult = { checkedAt: nowIso(), message: '与已选 ' + selected.courseNumber + ' 冲突，跳过此备选' };
+        }
+      }
+    }
+  }
+
+  stopRushAtLimit() {
+    const { creditTerm, termCredits, termCreditLimit } = this.store.state.settings;
+    if (!creditTerm || termCredits < termCreditLimit || !this.modeRunning('rush') || this.isDryRun()) return;
+    this.modeGenerations.set('rush', this.modeGeneration('rush') + 1);
+    this.runningModes.delete('rush');
+    this.rushWarmups.clear();
+    this.entryWarmupAttempts.clear();
+    if (!this.runningModes.size) this.finishTasks();
+    const message = creditTerm + ' 已选 ' + termCredits + ' 学分，已达到上限，抢课停止';
+    this.log('info', message);
+    this.updateRuntime({ ...this.runningModesPatch(), currentCourseId: null, message, diagnostic: makeDiagnostic('term_credits', message) });
+  }
+
+  checkCreditBudget(course) {
+    const { settings, courses } = this.store.state;
+    if (!settings.creditTerm || this.isDryRun(course)) return true;
+    if (course.term !== settings.creditTerm || !validCredits(course.credit) || !course.credit) {
+      this.requireTaskReview(course, 'term_credits', '任务学期不符或学分缺失，请核对后再抢课');
+      return false;
+    }
+    const remaining = Math.round(settings.termCreditLimit * 100) - Math.round(settings.termCredits * 100);
+    const needed = Math.round(course.credit * 100);
+    if (remaining <= 0) {
+      this.stopRushAtLimit();
+      return false;
+    }
+    if (needed > remaining) {
+      this.requireTaskReview(course, 'term_credits', '此课程超过剩余学分，请核对后再抢课');
+      return false;
+    }
+    let available = remaining;
+    for (const other of courses) {
+      if (other === course || (other.term && other.term !== settings.creditTerm)) continue;
+      if (!other.pendingVerification && !other.verifyBeforeRetry && !other.submissionInFlight) continue;
+      available -= validCredits(other.credit) && other.credit ? Math.round(other.credit * 100) : remaining;
+    }
+    if (needed <= available) return true;
+    course.nextCheckAt = this.now() + 1000;
+    course.lastResult = { checkedAt: nowIso(), message: '已为待核验课程预留学分，等待核验结果' };
+    return false;
+  }
+
   get browserActive() {
     return this.keepBrowserOpen || this.running;
   }
@@ -814,6 +936,7 @@ class CourseAgent {
     return this.store.state.courses.find(other => {
       if (other.id === course.id || String(other.courseNumber || '').trim() !== cn || String(other.batchCode || '') !== bc) return false;
       if (other.submissionInFlight || other.pendingVerification || other.verifyBeforeRetry || other.status === 'pending-verification') return true;
+      if (other.fallbackFor && !this.fallbackReady(other)) return false;
       if (TERMINAL_TASK_STATUSES.has(other.status)) return false;
       const otherCreated = Date.parse(other.createdAt) || 0;
       return otherCreated < created || (otherCreated === created && String(other.id) < String(course.id));
@@ -1148,7 +1271,10 @@ class CourseAgent {
 
   async verifyTaskNow(taskId) {
     const stored = (this.store.state.courses || []).find(item => item.id === taskId);
-    if (!stored) return false;
+    if (!stored || (stored.submissionInFlight && !stored.pendingVerification)) return false;
+    if (stored.verifyBeforeRetry && !this.schedulerBusy) {
+      this.recordPendingVerification(stored, '上次提交未确认', '已转入只读核验', this.store.state);
+    }
     if (!stored.pendingVerification && stored.status !== 'pending-verification') return false;
     await this.recheckPendingCourse(stored, this.store.state);
     return true;
@@ -1161,6 +1287,7 @@ class CourseAgent {
     delete stored.verifyBeforeRetry;
     delete stored.needsVerification;
     delete stored.needsVerificationReason;
+    delete stored.creditPending;
     delete stored.pausedFromStatus;
     stored.submissionInFlight = false;
     if (stored.status === 'pending-verification' || stored.status === 'paused') {
@@ -1183,6 +1310,7 @@ class CourseAgent {
     if (check.stopped || stateRef !== this.store.state || !this.findStoredTask(stored) || (modeToken && !this.modeTokenValid(modeToken))) return;
     if (check.verified) {
       this.completeCourse(stored, {
+        credit: check.row.credit,
         courseName: check.row.courseName || stored.courseName || '',
         teachingClassId: stored.teachingClassId,
         teacher: check.row.teacher || stored.teacher || '',
@@ -1203,6 +1331,8 @@ class CourseAgent {
   }
 
   scheduleBoundedRetry(course, { status = 'retry-wait', reasonText = '暂时未受理', retryAfterMs = 0, baseOverrideMs, businessWindowRetry = false, verifiedMiss = false } = {}) {
+    // 重试耗尽或截止时，迟到的选课结果仍需核验并预留其学分。
+    if (verifiedMiss) course.verifyBeforeRetry = true;
     const s = this.store.state.settings || {};
     const maxAttempts = this.maxAttemptsFor(course);
     const deadline = this.batchDeadlineMs(course);
@@ -1229,7 +1359,6 @@ class CourseAgent {
         maxBackoffMs: s.maxBackoffMs || 15_000,
         retryAfterMs,
       });
-    if (verifiedMiss) course.verifyBeforeRetry = true;
     this.traceRush(course, 'retry-wait', { waitMs, kind: verifiedMiss ? 'verified_miss' : status });
     course.status = status;
     course.businessWindowRetry = Boolean(businessWindowRetry);
@@ -2033,10 +2162,28 @@ class CourseAgent {
     if (index < 0) return false;
     if (this.store.state.courses[index] !== course) return false;
     this.traceRush(course, 'done', { kind: alreadySelected ? 'already_selected' : 'selected', matched: true });
+    const { settings, completed } = this.store.state;
+    const newlySelected = !alreadySelected || course.creditPending;
+    if (settings.creditTerm && course.term === settings.creditTerm && newlySelected &&
+        !completed.some(row => row.term === course.term && row.courseNumber === course.courseNumber)) {
+      const credit = Number(result.credit) > 0 ? Number(result.credit) : course.credit;
+      if (validCredits(credit) && credit > 0) {
+        settings.termCredits = Number((settings.termCredits + credit).toFixed(2));
+      } else {
+        for (const target of this.store.state.courses) {
+          if (target.mode === 'rush' && !target.pendingVerification && !TERMINAL_TASK_STATUSES.has(target.status)) {
+            target.status = 'manual';
+            target.lastResult = { checkedAt: nowIso(), message: '新增已选课程学分未知，请校正学分后恢复' };
+          }
+        }
+      }
+    }
+    delete course.creditPending;
     course.submissionInFlight = false;
     delete course.pendingVerification;
     delete course.verifyBeforeRetry;
     this.store.state.courses.splice(index, 1);
+    this.resolveFallbacks(course);
     // 成功任务移出活动表后，同批次的另一班仍需互斥。
     for (const other of this.runCourses()) {
       if (!course.courseNumber || other.courseNumber !== course.courseNumber || (other.batchCode || '') !== (course.batchCode || '')) continue;
@@ -2065,6 +2212,7 @@ class CourseAgent {
       ? `${course.courseNumber} 已在学校已选记录中，已移出任务表`
       : `${course.courseNumber} 选课成功，已移出任务表`, result);
     this.updateRuntime({ diagnostic });
+    this.stopRushAtLimit();
     if (!alreadySelected) {
       this.beep(10);
       this.notify('选课成功', `${course.courseNumber} ${result.courseName} ${result.teacher}`);
@@ -2073,6 +2221,7 @@ class CourseAgent {
   }
 
   async preheatRushCourse(course, phase = 'final') {
+    if (TERMINAL_TASK_STATUSES.has(course.status) || !this.fallbackReady(course)) return false;
     return this.portalAdapter().preheatRush(course, phase);
   }
 
@@ -2487,6 +2636,9 @@ class CourseAgent {
       return;
     }
     const alreadySelected = kind === 'already_selected';
+    // 首次就提示已选的课程属于基数，完整查询未命中后重试才提示已选的需要计入。
+    if (alreadySelected && !course.verifyBeforeRetry) delete course.creditPending;
+    delete course.verifyBeforeRetry;
     if (alreadySelected || kind === 'processing' || kind === 'accepted' || kind === 'accepted-confirmed' || kind === 'ambiguous' || kind === 'dom-selected' || kind === 'toast-only') {
       const isUncertain = kind === 'ambiguous' || kind === 'toast-only';
       course.status = 'verifying';
@@ -2507,6 +2659,7 @@ class CourseAgent {
       if (check.verified) {
         this.completeCourse(course, {
           ...fallbackMatch,
+          credit: check.row.credit,
           courseName: check.row.courseName || fallbackMatch?.courseName || course.courseName || '',
           teachingClassId: course.teachingClassId,
           testTeachingClassId: course.testTeachingClassId || '',
@@ -2530,6 +2683,7 @@ class CourseAgent {
     }
 
     course.submissionInFlight = false;
+    if (!attempt.verifiedMiss) delete course.creditPending;
     if (kind === 'manual') {
       course.status = 'manual';
       course.lastError = msg;
@@ -2550,6 +2704,19 @@ class CourseAgent {
       return;
     }
     if (kind === 'full') {
+      const alternatives = this.store.state.courses.filter(item => item.fallbackFor && item.term === course.term &&
+        (!this.runTaskIds || this.runTaskIds.has(item.id)));
+      const affectsGroup = course.fallbackFor || course.fallbackIds?.length || alternatives.some(item =>
+        item.courseNumber === course.courseNumber || CourseRules.scheduleRelation(course, item) === 'conflict');
+      if (course.mode === 'rush' && affectsGroup && !attempt.accepted && !attempt.success &&
+          ['-1', '0'].includes(String(attempt.code ?? attempt.evidence?.at(-1)?.code)) && CourseRules.isCapacityRejection(msg)) {
+        course.capacityRejected = true;
+        course.status = 'manual';
+        course.lastResult.message = msg + '，停止该目标并按顺位评估备选';
+        this.rushWarmups.delete(course.id);
+        this.persistAndEmit();
+        return;
+      }
       const businessWindowRetry = this.shouldRetryBusinessInWindow(course, kind, attempt);
       this.scheduleBoundedRetry(course, { status: 'full', reasonText: msg || '教学班已满', retryAfterMs: attempt.retryAfterMs, businessWindowRetry });
       this.updateRuntime({ diagnostic: course.lastResult.diagnostic });
@@ -2697,6 +2864,8 @@ class CourseAgent {
     if (course.pendingVerification || course.status === 'pending-verification') {
       return this.recheckPendingCourse(course, this.store.state, runModeToken);
     }
+    if (!this.fallbackReady(course) || !this.checkFallbackSchedule(course)) return;
+    if (!course.verifyBeforeRetry && !this.checkCreditBudget(course)) return;
     if (course.mode === 'rush' && course.startAt && new Date(course.startAt).getTime() > this.now()) {
       this.scheduleNext(course, false);
       this.persistAndEmit();
@@ -2766,9 +2935,11 @@ class CourseAgent {
       warmup = { page: this.page, warmedAt: Date.now(), generation: this.selectionGeneration, phase: 'direct', result: { courseName: course.courseName || '', teachingClassId: course.teachingClassId, hasTest: !!course.hasTest, available: true } };
     }
 
+    if (this.isDryRun(course) || !this.fallbackReady(course) || !this.checkFallbackSchedule(course) || !this.checkCreditBudget(course)) return;
     this.updateRuntime({ currentCourseId: course.id, lastCheckAt: nowIso(), message: `正在直选 ${course.courseNumber} / ${course.teachingClassId}` });
     course.status = 'checking';
     course.submissionInFlight = true; // 持久化标记：若在提交途中崩溃/重启，下次启动先核验而不重发
+    if (this.store.state.settings.creditTerm) course.creditPending = true;
     course.attempts = (Number(course.attempts) || 0) + 1;
     this.persistAndEmit();
 
@@ -2785,7 +2956,6 @@ class CourseAgent {
       return;
     }
     if (this.findStoredTask(course) !== course) return;
-    delete course.verifyBeforeRetry;
     await this.handlePostSubmitAttempt(course, attempt, warmup.result, stateRef, token, runModeToken);
   }
 
@@ -2935,6 +3105,7 @@ class CourseAgent {
     const attemptStartedAt = this.now();
     course.attempts = (Number(course.attempts) || 0) + 1;
     course.submissionInFlight = true;
+    if (this.store.state.settings.creditTerm) course.creditPending = true;
     this.persistAndEmit();
     const token = this.runSeq;
     const stateRef = this.store.state;
@@ -3034,7 +3205,9 @@ class CourseAgent {
           continue;
         }
         if (!this.running) continue;
-        const notStoppedTask = course => !TERMINAL_TASK_STATUSES.has(course.status);
+        this.stopRushAtLimit();
+        if (!this.running) continue;
+        const notStoppedTask = course => !TERMINAL_TASK_STATUSES.has(course.status) && this.fallbackReady(course);
         let active = this.runCourses().filter(notStoppedTask);
         if (!active.length) {
           if (this.runTaskIds) {

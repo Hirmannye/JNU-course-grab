@@ -444,6 +444,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
       ['startRushButton', '开始抢课'], ['stopRushButton', '结束抢课'],
       ['startWatchButton', '开始蹲课'], ['stopWatchButton', '结束蹲课'],
       ['selectedToPresetButton', '加入预设'],
+      ['watchPreviewButton', '替换预览'],
     ]);
     await page.click('#startWatchButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.runtime.watchRunning === true && window.jnuWorkbench.state.runtime.rushRunning === false);

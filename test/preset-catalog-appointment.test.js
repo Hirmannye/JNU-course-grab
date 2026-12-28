@@ -579,6 +579,116 @@ test('Edge 保存等待检查设置，按批次同步已选课程与学分', asy
   }
 });
 
+test('学分设置、按顺序分组及整组预约可在工作台完成，退出时释放资源', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  const service = await startServer(0);
+  const base = serviceUrl(service);
+  try {
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '备选验收', accountId: '009937' });
+    const profileId = profile.json.activeProfileId;
+    const tasks = ['A', 'B', 'C', 'D'].map(id => ({
+      courseNumber: id, teachingClassId: 'TC-' + id, mode: 'garb', term: 'T1', credit: 2,
+      startAt: new Date(Date.now() + 3600000).toISOString(), place: '1-16周 星期一 第1-2节',
+    }));
+    const added = await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks });
+    const [a, b, c, d] = added.json.courses.map(task => task.id);
+    const page = await browser.newPage({ viewport: { width: 980, height: 680 } });
+    page.setDefaultTimeout(5000);
+    await page.goto(base);
+    const save = page.getByRole('button', { name: '保存设置' });
+    await page.click('#settingsButton');
+    await page.fill('#creditTerm', 'T1');
+    await page.fill('#termCredits', '15.25');
+    await page.fill('#termCreditLimit', '15.25');
+    await save.press('Enter');
+    await page.waitForSelector('#termCreditChip');
+    assert.match(await page.innerText('#termCreditChip'), /15.25 .*已达限/);
+    await page.click('#settingsButton');
+    for (const id of ['creditTerm', 'termCredits', 'termCreditLimit']) await page.fill('#' + id, '');
+    await save.click();
+    await page.waitForSelector('#termCreditChip', { state: 'hidden' });
+    const configure = page.locator('[data-action="fallback"]').first();
+    await configure.click();
+    await page.selectOption('#fallback1', d);
+    await page.selectOption('#fallback2', c);
+    await page.press('#saveFallbacks', 'Enter');
+    await page.waitForSelector('.fallback-row');
+    assert.deepEqual(await page.evaluate(() => [
+      { status: 'manual', capacityRejected: true },
+      { status: 'manual', fallbackConflict: true },
+      { status: 'manual' },
+    ].map(task => window.jnuWorkbench.nextCheckText(task))), ['已满员', '冲突跳过', '待核对']);
+    const checks = page.locator('[data-select-id]');
+    assert.deepEqual(await checks.evaluateAll(nodes => nodes.map(n => n.dataset.selectId)), [a, d, c, b]);
+    for (const width of [980, 1280, 1920]) {
+      await page.setViewportSize({ width, height: width === 980 ? 680 : 860 });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+    await checks.nth(1).check();
+    await page.click('#openAppointmentButton');
+    assert.match(await page.innerText('#apptScopeText'), /整组.*共 3 个/);
+    await page.click('#apptSaveButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.status === 'scheduled');
+    assert.deepEqual(new Set(service.store.state.appointment.taskIds), new Set([a, d, c]));
+    await page.click('#modalCloseButton');
+    await configure.click();
+    assert.equal(await page.inputValue('#fallback1'), d);
+    await page.selectOption('#fallback1', '');
+    await page.selectOption('#fallback2', '');
+    await page.click('#saveFallbacks');
+    await page.waitForSelector('.fallback-row', { state: 'detached' });
+    assert.equal(service.store.state.courses.find(task => task.id === d).status, 'paused');
+    assert.deepEqual(await page.evaluate(() => {
+      const app = window.jnuWorkbench;
+      app._catKnownRows.set('stale', {});
+      app._catKnownRows.set('experiment', { testId: 'EX' });
+      app.closeModal();
+      const keys = Array.from(app._catKnownRows.keys());
+      app.destroy();
+      return [keys, app._catKnownRows.size, app.eventSource.readyState === EventSource.CLOSED];
+    }), [['experiment'], 0, true]);
+  } finally {
+    await browser.close();
+    await service.shutdown();
+  }
+});
+
+test('蹲课替换预览按勾选顺序逐级提升，仅在本地模拟', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  const service = await startServer(0);
+  const base = serviceUrl(service);
+  try {
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '替换预览', accountId: '009935' });
+    const profileId = profile.json.activeProfileId;
+    const tasks = ['D', 'C', 'B'].map(id => ({ term: 'T1', courseNumber: id, teachingClassId: 'TC-' + id, mode: 'snip' }));
+    await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks });
+    service.agent.knownSelectedRows = [{ term: 'T1', courseNumber: 'A', teachingClassId: 'TC-A' }];
+    const page = await browser.newPage({ viewport: { width: 980, height: 680 } });
+    page.setDefaultTimeout(5000);
+    await page.goto(base);
+    const checks = page.locator('[data-select-id]');
+    for (const index of [2, 1, 0]) await checks.nth(index).check();
+    await page.click('#watchPreviewButton');
+    const buttons = page.locator('#watchPriority button');
+    assert.deepEqual(await buttons.allTextContents(), ['模拟选中 B / TC-B', '模拟选中 C / TC-C', '模拟选中 D / TC-D']);
+    await page.selectOption('#watchOriginal', '0');
+    assert.match(await page.innerText('#modalBody'), /当前课程：A/);
+    for (const id of ['D', 'C', 'B']) {
+      await buttons.last().press('Enter');
+      assert.ok((await page.innerText('#modalBody')).includes('当前课程：' + id));
+    }
+    assert.equal(await buttons.count(), 0);
+    assert.equal(service.agent.store.state.courses.length, 3);
+    assert.equal(service.agent.store.state.completed.length, 0);
+  } finally {
+    service.agent.knownSelectedRows = [];
+    await browser.close();
+    await service.shutdown();
+  }
+});
+
 test('勾选活动任务可新建或并入预设，核对保存后才落盘', async t => {
   const browser = await launchEdge(t);
   if (!browser) return;

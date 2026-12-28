@@ -198,6 +198,7 @@
     const Rules = env.Rules || win.CourseRules;
     const fetchImpl = env.fetchImpl || ((url, options) => win.fetch(url, options));
     const eventSourceFactory = env.eventSourceFactory || (url => new EventSource(url));
+    const lifecycle = new AbortController();
     const confirmFn = env.confirmFn || (msg => win.confirm(msg));
     const downloadFn = env.downloadFn || (async (filename, text, mime) => {
       const content = String(text == null ? '' : text);
@@ -239,7 +240,7 @@
         } catch (error) {
           try { if (typeof win.alert === 'function') win.alert('选择文件失败：' + (error && error.message || error)); } catch (_) {}
         }
-      }, true);
+      }, { capture: true, signal: lifecycle.signal });
     }
 
     function el(tag, opts = {}, children = []) {
@@ -328,7 +329,6 @@
       catalogCandidates: [],
       candidateChoices: new Map(),
       lastCourseListPayload: null,
-      modalCloser: null,
       localCatalogs: [],
       catalogsCache: null,
       loadedCatalogs: new Map(),
@@ -340,10 +340,23 @@
       presetsCache: null,
 
       init() {
+        win.addEventListener?.('pagehide', event => {
+          if (!event.persisted) this.destroy();
+        }, { signal: lifecycle.signal });
         this.bindEvents();
         this.bindFeatureEvents();
         this.boot();
         return this;
+      },
+
+      destroy() {
+        lifecycle.abort();
+        clearInterval(this._clockTimer);
+        clearTimeout(this._toastTimer);
+        this.eventSource?.close();
+        this._catalogModalToken = null;
+        this.loadedCatalogs.clear();
+        this._catKnownRows.clear();
       },
 
       toast(message, isError = false) {
@@ -358,10 +371,12 @@
       async boot() {
         try {
           const initial = await api('/api/state');
+          if (lifecycle.signal.aborted) return;
           this.logs = Array.isArray(initial.logs) ? initial.logs.slice(0, 100).reverse() : [];
           this.renderState(initial);
           this.renderLogs();
         } catch (error) {
+          if (lifecycle.signal.aborted) return;
           this.toast(`无法连接本地服务：${error.message}`, true);
         }
         try {
@@ -538,7 +553,7 @@
           position.querySelector('input[value="' + value + '"]').checked = true;
         };
         updatePosition();
-        wideCatalog.addEventListener('change', updatePosition);
+        wideCatalog.addEventListener('change', updatePosition, { signal: lifecycle.signal });
         position.addEventListener('change', () => wideCatalog.removeEventListener('change', updatePosition), { once: true });
         $('catalogMaximize').addEventListener('click', ev => {
           const workspace = $('modalBody').querySelector('.catalog-workspace');
@@ -574,6 +589,8 @@
             } else if (action === 'clear-pending') {
               if (!confirmFn('请确认你已到官网核对过该目标未选上。清除待核验标记后任务将恢复排队执行。是否继续？')) return;
               this.renderState(await api(`/api/courses/${encodeURIComponent(id)}/clear-pending`, 'POST', {}));
+            } else if (action === 'fallback') {
+              this.openFallbackModal(id);
             } else if (action === 'toggle-mode') {
               await this.toggleTaskMode(id);
             }
@@ -673,6 +690,12 @@
         setModeButtonDisabled('startRushButton', garbRunning);
         setModeButtonDisabled('stopRushButton', !garbRunning);
 
+        const chip = $('termCreditChip');
+        const reached = settings.creditTerm && settings.termCredits >= settings.termCreditLimit;
+        chip.classList.toggle('hidden', !settings.creditTerm);
+        chip.classList.toggle('reached', !!reached);
+        chip.title = settings.creditTerm || '';
+        chip.textContent = settings.creditTerm ? '学分 ' + settings.termCredits + ' / ' + settings.termCreditLimit + (reached ? ' · 已达限' : '') : '';
         const dry = settings.dryRun !== false;
         $('dryRunCheckbox').checked = dry;
         const dryBadge = $('dryRunBadge');
@@ -710,12 +733,26 @@
         $('exportProfileButton').disabled = !profile && activeId === 'default';
       },
 
+      taskNeedsVerification(c) {
+        return !!(c.pendingVerification || c.status === 'pending-verification' || c.needsVerification ||
+          (c.verifyBeforeRetry && !this.state.runtime?.running));
+      },
+
       visibleCourses() {
         const courses = (this.state && Array.isArray(this.state.courses)) ? this.state.courses : [];
         const q = String(($('taskSearchInput') || {}).value || '').trim().toLowerCase();
         const filter = ($('taskStatusFilter') || {}).value || 'all';
-        return courses.filter(c => {
-          const pending = !!(c.pendingVerification || c.status === 'pending-verification' || c.needsVerification);
+        const byId = new Map(courses.map(task => [task.id, task]));
+        const ordered = new Set();
+        for (const task of courses) {
+          if (byId.get(task.fallbackFor)?.fallbackIds?.includes(task.id)) continue;
+          ordered.add(task);
+          for (const id of task.fallbackIds || []) {
+            if (byId.has(id)) ordered.add(byId.get(id));
+          }
+        }
+        return Array.from(ordered).filter(c => {
+          const pending = this.taskNeedsVerification(c);
           if (filter === 'pending' && !pending) return false;
           if (filter === 'running' && (pending || ['manual', 'paused', 'permanent-failed', 'max-attempts', 'deadline'].includes(c.status))) return false;
           if (filter === 'full' && !['full', 'not-found'].includes(c.status)) return false;
@@ -737,17 +774,20 @@
         const visible = this.visibleCourses();
         const tbody = $('courseRows');
         const rows = visible.map(c => {
-          const pending = !!(c.pendingVerification || c.status === 'pending-verification' || c.needsVerification);
+          const pending = this.taskNeedsVerification(c);
+          const grouped = !!(c.fallbackFor || c.fallbackIds?.length);
           const status = pending && (c.status === 'paused' || c.status === 'queued') ? 'pending-verification' : c.status;
           const label = pending && status !== 'pending-verification' ? '待核验' : (STATUS_LABELS[status] || status);
           const pillClass = pending ? 'pending-verification' : (['dry-run-ok', 'available'].includes(status) ? 'ok' : (['full', 'error', 'permanent-failed', 'max-attempts', 'deadline'].includes(status) ? 'bad' : (['retry-wait', 'preheated', 'manual', 'checking'].includes(status) ? 'warn' : '')));
           const tr = el('tr', { className: this.selectedIds.has(c.id) ? 'row-selected' : '' });
+          if (c.fallbackFor) tr.classList.add('fallback-row');
 
           const checkTd = el('td');
           checkTd.appendChild(el('input', { type: 'checkbox', checked: this.selectedIds.has(c.id), attrs: { 'data-select-id': c.id, 'aria-label': `选择 ${c.courseNumber}` } }));
           tr.appendChild(checkTd);
 
           const courseTd = el('td');
+          if (grouped) courseTd.appendChild(el('span', { className: 'cell-sub', text: c.fallbackFor ? '备选 ' + c.fallbackRank : '首选' }));
           courseTd.appendChild(el('span', { className: 'cell-main', text: c.courseNumber || '—' }));
           if (c.courseName) courseTd.appendChild(el('span', { className: 'cell-sub', text: c.courseName }));
           tr.appendChild(courseTd);
@@ -764,7 +804,7 @@
           modeTd.appendChild(el('span', { className: 'cell-sub', text: details.filter(Boolean).join(' · ') || '当前批次' }));
           modeTd.appendChild(el('button', {
             className: 'btn tiny', type: 'button', text: c.mode === 'rush' ? '改为蹲课' : '改为抢课',
-            disabled: c.submissionInFlight || ['checking', 'verifying'].includes(c.status),
+            disabled: grouped || c.verifyBeforeRetry || c.submissionInFlight || ['checking', 'verifying'].includes(c.status),
             title: '切换到定时抢课前确认开抢时间',
             attrs: { 'data-action': 'toggle-mode', 'data-id': c.id },
           }));
@@ -799,7 +839,10 @@
             const isPaused = c.status === 'paused' || c.status === 'manual';
             actions.appendChild(el('button', { className: 'btn tiny', type: 'button', text: isPaused ? '恢复' : '停用', attrs: { 'data-action': isPaused ? 'resume' : 'pause', 'data-id': c.id } }));
           }
-          actions.appendChild(el('button', { className: 'btn tiny danger-soft', type: 'button', text: '删除', title: '仅从本地任务表删除', attrs: { 'data-action': 'delete', 'data-id': c.id } }));
+          if (c.mode === 'rush' && !c.fallbackFor) {
+            actions.appendChild(el('button', { className: 'btn tiny', type: 'button', text: '备选', disabled: this.state.runtime?.running || pending, attrs: { 'data-action': 'fallback', 'data-id': c.id } }));
+          }
+          actions.appendChild(el('button', { className: 'btn tiny danger-soft', type: 'button', text: '删除', disabled: grouped, title: grouped ? '请先解除备选分组' : '仅从本地任务表删除', attrs: { 'data-action': 'delete', 'data-id': c.id } }));
           actTd.appendChild(actions);
           tr.appendChild(actTd);
           return tr;
@@ -817,6 +860,7 @@
         $('batchPauseButton').disabled = n === 0;
         $('batchResumeButton').disabled = n === 0;
         $('selectedToPresetButton').disabled = n === 0;
+        $('watchPreviewButton').disabled = n === 0;
         const vis = this.visibleCourses();
         const checkedCount = vis.filter(c => this.selectedIds.has(c.id)).length;
         const allBox = $('selectAllCheckbox');
@@ -826,6 +870,9 @@
 
       nextCheckText(c) {
         if (c.status === 'paused') return '已暂停';
+        if (c.capacityRejected) return '已满员';
+        if (c.fallbackConflict) return '冲突跳过';
+        if (c.status === 'manual') return '待核对';
         if (!c.nextCheckAt) return '即将';
         const ms = Number(c.nextCheckAt) - Date.now();
         if (ms <= 0) return c.status === 'pending-verification' ? '待查结果' : '即将';
@@ -931,7 +978,10 @@
       },
 
       closeModal() {
-        this.modalCloser = null;
+        this._catalogModalToken = null;
+        for (const [key, meta] of this._catKnownRows) {
+          if (!meta.testId && !this.catalogCheckedKeys.has(key)) this._catKnownRows.delete(key);
+        }
         $('modalBackdrop').classList.add('hidden');
         $('modalBody').replaceChildren();
         $('modalFoot').replaceChildren();
@@ -1335,6 +1385,40 @@
         area.replaceChildren(...nodes, listBox);
       },
 
+      openFallbackModal(id) {
+        const { courses, activeProfileId: profileId } = this.state;
+        const primary = courses.find(c => c.id === id);
+        if (!primary) return;
+        const available = courses.filter(c => c.id !== id && c.term === primary.term && c.mode === 'rush' &&
+          !c.fallbackIds?.length && (!c.fallbackFor || c.fallbackFor === id));
+        const grid = el('div', { className: 'fallback-config-box' });
+        const slots = [1, 2, 3].map(rank => {
+          const select = el('select', { id: 'fallback' + rank });
+          select.appendChild(option('', '无'));
+          for (const c of available) {
+            const name = [c.courseNumber, c.courseName, c.teachingClassId, c.testTeachingClassId, c.batchCode, formatDateTime(c.startAt)].filter(Boolean).join(' / ');
+            select.appendChild(option(c.id, name, primary.fallbackIds?.[rank - 1] === c.id));
+          }
+          grid.appendChild(el('label', { className: 'fallback-slot' }, [el('span', { text: '备选 ' + rank }), select]));
+          return select;
+        });
+        const note = el('p', { className: 'muted', text: '从同学期抢课任务中按优先顺序选择。学校明确回复满员才启用备选，冲突时首选优先。全部选“无”可解除分组，移出的备选将暂停。' });
+        const save = el('button', { id: 'saveFallbacks', type: 'button', className: 'btn primary', text: '保存备选' });
+        save.addEventListener('click', async () => {
+          const fallbackIds = slots.map(slot => slot.value).filter(Boolean);
+          if (new Set(fallbackIds).size !== fallbackIds.length) return this.toast('请勿重复选择同一任务', true);
+          save.disabled = true;
+          try {
+            const next = await api('/api/courses/' + encodeURIComponent(id), 'PATCH', { profileId, fallbackIds });
+            if (!await this.applyBackendResult(next, profileId)) return;
+            this.closeModal();
+            this.toast(fallbackIds.length ? '已保存备选顺序' : '已解除备选分组');
+          } catch (e) { this.toast(e.message, true); }
+          finally { save.disabled = false; }
+        });
+        this.openModal('首选 ' + primary.courseNumber + ' / ' + primary.teachingClassId, [note, grid], [save]);
+      },
+
       // ---------- 手动选班与参数设置 ----------
       openQuickAddModal() {
         const fields = {
@@ -1342,6 +1426,7 @@
           teachingClassId: el('input', { placeholder: '具体教学班号/班号（必填）' }),
           testTeachingClassId: el('input', { placeholder: '实验班号（无则留空）' }),
           place: el('input', { placeholder: '可选：上课时间地点，如 1-8周 周一 第1-2节' }),
+          credit: el('input', { type: 'number', attrs: { min: '0.01', step: '0.01', 'aria-label': '课程学分' } }),
           mode: el('select'),
           startAt: el('input', { type: 'datetime-local' }),
           term: el('input', { placeholder: '学期 term（可选）' }),
@@ -1350,7 +1435,7 @@
         fields.mode.appendChild(option('snip', '蹲课 snip', true));
         fields.mode.appendChild(option('garb', '定时抢课 garb', false));
         fields.startAt.value = defaultStartTime();
-        const labelText = { courseNumber: '课程号', teachingClassId: '教学班号（非课程号）', testTeachingClassId: '所需实验班号（本人指定）', place: '上课时间地点（可选）', mode: '模式', startAt: '开抢时间（北京时间）', term: '学期 term', batchCode: '批次 batchCode' };
+        const labelText = { courseNumber: '课程号', teachingClassId: '教学班号（非课程号）', testTeachingClassId: '所需实验班号（本人指定）', place: '上课时间地点（可选）', credit: '课程学分（启用学分上限时必填）', mode: '模式', startAt: '开抢时间（北京时间）', term: '学期 term', batchCode: '批次 batchCode' };
         const grid = el('div', { className: 'form-grid' });
         for (const [k, input] of Object.entries(fields)) grid.appendChild(el('div', { className: 'form-field' }, [el('label', { text: labelText[k] }), input]));
         const banner = el('div', { className: 'banner-note', text: '手动输入也必须指定具体教学班号（不自动选首个班）；若含实验班须指定 testTeachingClassId。默认演练模式下不会提交选课。' });
@@ -1368,6 +1453,8 @@
             mode: fields.mode.value,
             confirmed: true,
           };
+          if (!fields.credit.reportValidity()) return;
+          if (fields.credit.value) body.credit = fields.credit.valueAsNumber;
           for (const k of ['term', 'batchCode']) if (fields[k].value.trim()) body[k] = fields[k].value.trim();
           if (body.mode === 'garb') {
             const dt = new Date(Rules.parseBeijingTime(fields.startAt.value));
@@ -1386,6 +1473,11 @@
 
       openSettingsModal() {
         const s = (this.state && this.state.settings) || {};
+        const profileId = this.state.activeProfileId;
+        const disabled = this.state.runtime?.running;
+        const term = el('input', { id: 'creditTerm', value: s.creditTerm || '', disabled });
+        const credits = el('input', { type: 'number', id: 'termCredits', value: s.termCredits ?? '', disabled, attrs: { min: '0', step: '0.01' } });
+        const limit = el('input', { type: 'number', id: 'termCreditLimit', value: s.termCreditLimit ?? '', disabled, attrs: { min: '0.01', step: '0.01' } });
         const minS = el('input', { type: 'number', value: s.watchMinSeconds || 20 });
         const maxS = el('input', { type: 'number', value: s.watchMaxSeconds || 30 });
         const gap = el('input', {
@@ -1404,13 +1496,27 @@
           ]),
           el('div', { className: 'form-field' }, [el('label', { className: 'check-label' }, [dryRun, el('span', { text: ' 默认演练（0 提交）' })]), el('label', { className: 'check-label' }, [autoConfirm, el('span', { text: ' 自动点击确认弹窗' })])]),
           el('label', { className: 'check-label' }, [keepAlive, el('span', { text: ' 等待任务时每分钟只读检查登录状态' })]),
+          el('p', { className: 'form-field full muted', text: '按官网填写本学期已选学分。核验成功后自动累计，达到上限停止抢课。三项同时清空可关闭，运行中请先停止任务。' }),
+          ...[[term, '学期（与任务一致）'], [credits, '本学期已选学分'], [limit, '本学期学分上限']].map(([field, text]) =>
+            el('div', { className: 'form-field' }, [el('label', { text, attrs: { for: field.id } }), field])),
         ]);
         const saveBtn = el('button', { className: 'btn primary', type: 'button', text: '保存设置' });
         saveBtn.addEventListener('click', async () => {
-          if (!gap.reportValidity()) return;
+          if (!gap.reportValidity() || !credits.reportValidity() || !limit.reportValidity()) return;
+          if (profileId !== this.state.activeProfileId) return this.toast('档案已切换，请重新打开设置', true);
+          const values = {
+            creditTerm: term.value.trim(),
+            termCredits: credits.value ? credits.valueAsNumber : null,
+            termCreditLimit: limit.value ? limit.valueAsNumber : null,
+          };
+          const filled = Object.values(values).filter(value => value !== null && value !== '').length;
+          if (filled && filled !== 3) return this.toast('请同时填写学期、已选学分和上限，或同时清空', true);
+          const creditChanged = Object.keys(values).some(key => values[key] !== s[key]);
+          if (creditChanged && this.state.settings.termCredits !== s.termCredits) return this.toast('学分已更新，请重新打开设置', true);
           const wantDry = dryRun.checked;
           if (!wantDry && !confirmFn('关闭演练将允许真实提交，请确认已核对账号与目标。继续？')) return;
           const next = await this.patchSettings({
+            ...(creditChanged ? { profileId, ...values } : {}),
             watchMinSeconds: Number(minS.value),
             watchMaxSeconds: Number(maxS.value),
             rushActionGapMs: Number(gap.value),
@@ -1431,6 +1537,7 @@
         $('openCatalogsButton').addEventListener('click', () => this.openCatalogBrowserModal());
         $('academicProgressButton').addEventListener('click', () => this.queryAcademicProgress());
         $('selectedToPresetButton').addEventListener('click', () => this.addSelectedTasksToPreset());
+        $('watchPreviewButton').addEventListener('click', () => this.previewWatchRotation());
         $('openPresetsButton').addEventListener('click', () => this.openPresetManagerModal());
         $('openAppointmentButton').addEventListener('click', () => this.openAppointmentModal());
         $('appointmentBadge').addEventListener('click', () => this.openAppointmentModal());
@@ -2854,6 +2961,42 @@
         box.replaceChildren(...(nodes.length ? nodes : [el('p', { className: 'muted', text: '暂无已保存预设，可点上方“新建”创建。' })]));
       },
 
+      previewWatchRotation() {
+        const tasks = new Map(this.state.courses.map(task => [task.id, task]));
+        const candidates = Array.from(this.selectedIds, id => tasks.get(id));
+        if (!candidates.length || termMismatch(candidates) || candidates.some(item =>
+          !knownTerm(item.term) || !item.teachingClassId || Rules.taskModeName(item.mode) !== 'snip')) {
+          return this.toast('请按优先顺序勾选同一学期、已指定教学班的蹲课任务', true);
+        }
+        const term = knownTerm(candidates[0].term);
+        const selected = this.getSelectedCoursesFor(candidates).filter(item => knownTerm(item.term) === term);
+        const label = item => [item.courseName || item.courseNumber, item.teachingClassId, item.testTeachingClassId, item.batchCode].filter(Boolean).join(' / ');
+        const original = el('select', { id: 'watchOriginal', attrs: { 'aria-label': '本学期已选的原课' } });
+        original.append(option('', '无原课'), ...selected.map((item, index) => option(String(index), label(item))));
+        const status = el('p', { attrs: { role: 'status' } });
+        const list = el('ol', { id: 'watchPriority' });
+        const render = anchor => {
+          const plan = Rules.planWatchRotation({ candidates, selected, anchor });
+          status.textContent = '当前课程：' + (plan.anchor ? label(plan.anchor.rank < 0 ? anchor : plan.anchor) : '无') +
+            (plan.stop ? '。已达到第一志愿。' : '。按勾选顺序继续蹲课：');
+          list.replaceChildren(...plan.queue.map(item => {
+            const button = el('button', { type: 'button', className: 'btn small', text: '模拟选中 ' + label(item) });
+            button.addEventListener('click', () => { render(item); (list.querySelector('button') || original).focus(); });
+            return el('li', {}, [button]);
+          }));
+        };
+        const reset = () => render(selected[original.value]);
+        original.addEventListener('change', reset);
+        const restart = el('button', { className: 'btn', type: 'button', text: '重新模拟' });
+        restart.addEventListener('click', reset);
+        reset();
+        this.openModal('蹲课替换预览', [
+          el('p', { className: 'banner-note', text: '仅在本地模拟顺序。实际蹲课仍独立运行，预览不会退课、选课或更改任务。' }),
+          el('label', { text: term + ' 已选原课（可选）', attrs: { for: 'watchOriginal' } }), original, status, list,
+        ], [restart]);
+        original.focus();
+      },
+
       addSelectedTasksToPreset() {
         const courses = this.state.courses.filter(course => this.selectedIds.has(course.id));
         if (!courses.length) return this.toast('请先勾选活动任务', true);
@@ -3513,7 +3656,17 @@
         card.appendChild(el('p', { className: 'muted', text: `预约只触发一次，重启后恢复预约信息；过期或条件变化均交回本人确认。执行遵守当前演练开关（当前：${cur.settings?.dryRun !== false ? '默认演练 0 提交' : '非演练模式'}）与待核验保护。` }));
         body.push(card);
 
-        const taskIds = pending ? (a.taskIds || []) : this.appointmentTaskIds(options);
+        const requested = pending ? (a.taskIds || []) : this.appointmentTaskIds(options);
+        const groupIds = new Set(requested);
+        if (!pending) {
+          for (const task of cur.courses || []) {
+            if (task.fallbackFor && groupIds.has(task.id)) groupIds.add(task.fallbackFor);
+          }
+          for (const task of cur.courses || []) {
+            if (groupIds.has(task.fallbackFor)) groupIds.add(task.id);
+          }
+        }
+        const taskIds = Array.from(groupIds);
         const currentCount = taskIds.length;
         const running = !!cur.runtime?.running;
         if (pending) {
@@ -3545,6 +3698,7 @@
         } else {
           scopeText = `未勾选任何任务：本次预约将绑定全部 ${currentCount} 个活动任务，含抢课与蹲课。`;
         }
+        if (currentCount > requested.length) scopeText = '已选 ' + requested.length + ' 个任务，整组预约首选和备选共 ' + currentCount + ' 个任务。';
         if (!pending && a?.status === 'scheduled') scopeText += '保存后将替换当前预约。';
         body.push(el('p', { className: this.selectedIds.size || pending || options.presetDraft ? 'muted' : 'red', text: scopeText, attrs: { id: 'apptScopeText' } }));
         if (cur.settings?.dryRun !== false) {
