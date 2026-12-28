@@ -1,5 +1,7 @@
 "use strict";
 
+const { sameTerm } = require("../public/lib/course-rules");
+
 // course-catalog v1: one snapshot = one term + one batch + one teaching-class type + one campus.
 // All identifiers are strings (leading zeros preserved); 0 people/capacity is kept distinct from unknown.
 
@@ -176,12 +178,13 @@ function validateCatalog(raw) {
     const testTeachingClassId = rowId("testTeachingClassId", false);
     const batch = optionalString(row, "batchCode", errors, where, batchCode);
     const rowType = optionalString(row, "teachingClassType", errors, where, teachingClassType);
+    const rowTerm = optionalString(row, "term", errors, where, term);
     const rowCampus = optionalString(row, "campus", errors, where, campus);
     let rowIsMajor;
     if (row.isMajor === undefined || row.isMajor === null || row.isMajor === "") rowIsMajor = isMajor;
     else if (typeof row.isMajor !== "string") { errors.push(where + ".isMajor 必须是字符串"); rowIsMajor = isMajor; }
     else rowIsMajor = normalizeCourseIsMajor(row.isMajor, rowType);
-    if (batch !== batchCode || rowType !== teachingClassType || (row.term && row.term !== term) || (row.campus && row.campus !== campus)) {
+    if (batch !== batchCode || rowType !== teachingClassType || (rowTerm && rowTerm !== term && !sameTerm(rowTerm, term)) || (row.campus && row.campus !== campus)) {
       errors.push(where + " 与目录的批次、类别、学期或校区不一致");
     }
     if (!TYPE_RE.test(rowType)) errors.push(where + ".teachingClassType 必须是 1–32 位字母、数字或下划线");

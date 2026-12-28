@@ -2,7 +2,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
 const { Store, parseRushActionGap, validCreditSettings } = require('./store');
-const { storedTaskMode, TERMINAL_TASK_STATUSES, fallbackPlanError, targetGroups } = require('../public/lib/course-rules');
+const { storedTaskMode, TERMINAL_TASK_STATUSES, fallbackPlanError, targetGroups, sameTerm } = require('../public/lib/course-rules');
 const { CourseAgent } = require('./course-agent');
 const profileModel = require('./profile');
 const { createLibrary, instant, requireValue } = require('./plan-library');
@@ -448,7 +448,7 @@ function assignFallbacks(primary, ids, courses) {
   if (ids.length) requireValue(primary.term?.trim() && primary.term.trim() !== '未识别学期', '请先确认任务学期');
   for (const id of ids) {
     const target = courses.find(item => item.id === id);
-    requireValue(target && target.mode === 'rush' && target.term === primary.term, '请选同一学期的抢课任务');
+    requireValue(target && target.mode === 'rush' && (target.term === primary.term || sameTerm(target.term, primary.term)), '请选同一学期的抢课任务');
     requireValue(!target.fallbackIds?.length && (!target.fallbackFor || target.fallbackFor === primary.id), '备选不能嵌套或跨组复用');
   }
   const members = courses.filter(item => item === primary || item.fallbackFor === primary.id || ids.includes(item.id));
@@ -1183,14 +1183,28 @@ app.use((error, _request, response, _next) => {
 
 let server = null;
 
+// 本机动态端口范围可能与浏览器和 fetch 禁用的端口重叠。
+const blockedDynamicPorts = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+  6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+
 function startServer(port = PORT) {
   if (server) return Promise.resolve({ server, port: server.address().port, agent, store, shutdown });
   return new Promise((resolve, reject) => {
     const candidate = app.listen(port, '127.0.0.1');
     candidate.once('error', reject);
-    candidate.once('listening', () => {
+    let retries = 0;
+    candidate.on('listening', () => {
+      const actualPort = candidate.address().port;
+      if (port === 0 && blockedDynamicPorts.has(actualPort)) {
+        candidate.close(() => {
+          if (++retries > 5) return reject(new Error('未能分配浏览器可用的本机端口'));
+          candidate.listen(0, '127.0.0.1');
+        });
+        return;
+      }
       server = candidate;
-      const actualPort = server.address().port;
       restoreAppointment();
       console.log(`暨大选课工作台: http://127.0.0.1:${actualPort}`);
       console.log('仅监听本机。点击“登入”进入选课系统，在活动任务栏开始抢课或蹲课。');

@@ -492,6 +492,42 @@ test('BUG-13 日志脱敏：token/cookie/完整学号/邮箱不进入日志；�
   assert.equal(course.submissionInFlight, false);
 });
 
+test('中文与代码学期待遇一致：备选放行、跨组备选互斥、已选互斥都不漏判', async () => {
+  const code = '2026-2027-1';
+  const cn = '2026-2027学年 第1学期';
+  // 首选写代码学期，备选写中文学期，实际是同一学期；每组用全新对象，避免复用被上一段改过的任务
+  const makeGroup = () => {
+    const a = rushChoice('A', '一', { fallbackIds: ['A1'], term: code });
+    const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1, term: cn });
+    const b = rushChoice('B', '四', { fallbackIds: ['B1'], term: cn });
+    const b1 = rushChoice('B1', '三', { fallbackFor: 'B', fallbackRank: 1, term: code, courseNumber: 'A1', teachingClassId: 'TC-A1' });
+    return { a, a1, b, b1 };
+  };
+
+  // 1) 首选代码学期、备选中文学期：备选应放行
+  const first = makeGroup();
+  const { agent } = setupAgent([first.a, first.a1, first.b, first.b1], { dryRun: false });
+  agent.running = true;
+  agent.runningModes.add('rush');
+  agent.runTaskIds = new Set(['A', 'A1', 'B', 'B1']);
+  first.a.capacityRejected = true;
+  assert.equal(agent.fallbackReady(first.a1), true, '首选是代码学期、备选是中文学期时仍应放行');
+
+  // 2) A1 被选中后，另一组里同一门课（代码学期）的备选必须被标冲突
+  agent.resolveFallbacks(first.a1);
+  assert.equal(first.b1.fallbackConflict, true, '跨组同学期同课程号的备选不能被漏判');
+  assert.equal(first.b1.status, 'manual');
+
+  // 3) 学校已选行用代码学期时，同学期备选也要被拦下
+  const second = makeGroup();
+  const selection = setupAgent([second.a, second.a1, second.b, second.b1], { dryRun: false });
+  selection.agent.running = true;
+  selection.agent.runningModes.add('rush');
+  selection.agent.runTaskIds = new Set(['A', 'A1', 'B', 'B1']);
+  selection.agent.knownSelectedRows = [{ term: code, batchCode: 'B1', courseNumber: 'A1' }];
+  assert.equal(selection.agent.checkFallbackSchedule(second.a1), false, '已选行写代码学期时仍要拦下同学期备选');
+  assert.equal(second.a1.fallbackConflict, true);
+});
 function rushChoice(id, day, extra = {}) {
   return makeRushTask(id, {
     courseNumber: id, teachingClassId: 'TC-' + id, batchCode: 'B1', term: 'T1', credit: 2,
@@ -775,6 +811,79 @@ test('已选和处理中遇到其他实验班，保留待核验且不再提交',
     assert.equal(course.attempts, 1);
     assert.equal(store.state.completed.length, 0);
   }
+});
+
+test('抢课预热和蹲课看到页面已选时，错实验班或缺页只读复查，精确命中才完成', async () => {
+  for (const mode of ['rush', 'watch']) {
+    const course = makeRushTask('dom-' + mode, { mode, batchCode: 'B1', hasTest: true, testTeachingClassId: 'LAB1' });
+    const { agent, store } = setupAgent([course], { dryRun: false });
+    agent.rushWarmups.clear();
+    agent.refreshWatchCourseData = async () => {};
+    agent.searchCourse = async () => ({ matches: [{ teachingClassId: course.teachingClassId, alreadySelected: true, hasTest: true }] });
+    agent.attemptEnrollment = agent.attemptPreheatedEnrollment = async () => assert.fail('页面已选时不应提交');
+    const exact = bug02ExactRow(course);
+    let result = { ok: true, complete: true, rows: [{ ...exact, testTeachingClassId: 'LAB2' }] };
+    let queries = 0;
+    agent.courseResultProvider = async () => { queries++; return result; };
+    await agent.checkCourse(course);
+    assert.equal(queries, 1);
+    assert.equal(course.status, 'pending-verification');
+    assert.equal(store.state.completed.length, 0);
+    result = { ok: true, complete: false, rows: [] };
+    await agent.checkCourse(course);
+    assert.equal(course.status, 'pending-verification');
+    assert.equal(store.state.completed.length, 0);
+    result = { ok: true, complete: true, rows: [exact] };
+    await agent.checkCourse(course);
+    assert.equal(course.attempts, 0);
+    assert.equal(store.state.completed.length, 1);
+    assert.equal(store.state.completed[0].result.alreadySelected, true);
+  }
+});
+
+test('演练看到页面已选只提示，真实模式精确命中时保留已选学分基数', async () => {
+  for (const mode of ['rush', 'watch']) {
+    const course = makeRushTask('selected-' + mode, { mode, batchCode: 'B1', term: 'T1', credit: 2 });
+    const { agent, store } = setupAgent([course], { creditTerm: 'T1', termCredits: 3, termCreditLimit: 20 });
+    agent.rushWarmups.clear();
+    agent.refreshWatchCourseData = async () => {};
+    agent.searchCourse = async () => ({ matches: [{ teachingClassId: course.teachingClassId, alreadySelected: true }] });
+    agent.courseResultProvider = async () => [bug02ExactRow(course)];
+    await agent.checkCourse(course);
+    assert.equal(course.status, 'dry-run-ok');
+    assert.equal(store.state.completed.length, 0);
+    store.state.settings.dryRun = false;
+    await agent.checkCourse(course);
+    assert.equal(course.attempts, 0);
+    assert.equal(store.state.completed.length, 1);
+    assert.equal(store.state.settings.termCredits, 3);
+  }
+});
+
+test('蹲课点击后页面显示已选，其他批次不算成功，迟到结果只计一次学分', async () => {
+  const course = makeRushTask('watch-after-click', { mode: 'watch', batchCode: 'B1', term: 'T1', credit: 2 });
+  const { agent, store } = setupAgent([course], { dryRun: false, creditTerm: 'T1', termCredits: 3, termCreditLimit: 20 });
+  agent.notify = agent.beep = () => {};
+  agent.refreshWatchCourseData = async () => {};
+  agent.searchCourse = async () => ({ matches: [{
+    teachingClassId: course.teachingClassId, courseName: '合成课程', capacityText: '1/50', choiceVisible: true,
+  }] });
+  let clicks = 0;
+  agent.attemptEnrollment = async () => {
+    clicks++;
+    return { kind: 'dom-selected', exactSelected: true, success: true };
+  };
+  const exact = bug02ExactRow(course);
+  agent.courseResultProvider = async () => [{ ...exact, batchCode: 'B2' }];
+  await agent.checkCourse(course);
+  assert.equal(course.status, 'pending-verification');
+  assert.equal(store.state.completed.length, 0);
+  assert.equal(store.state.settings.termCredits, 3);
+  agent.courseResultProvider = async () => [exact];
+  await agent.checkCourse(course);
+  assert.equal(clicks, 1);
+  assert.equal(store.state.completed.length, 1);
+  assert.equal(store.state.settings.termCredits, 5);
 });
 
 test('同一账号多门课按序等待处理，快速回包也遵守最小间隔，0 仍串行', async () => {

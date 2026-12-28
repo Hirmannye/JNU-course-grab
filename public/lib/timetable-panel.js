@@ -1,6 +1,6 @@
 'use strict';
 
-function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
+function createTimetablePanel(workbench, { api, downloadFn }) {
   const dialog = document.getElementById('timetableDialog');
   const view = document.getElementById('timetableView');
   const status = document.getElementById('timetableStatus');
@@ -121,13 +121,13 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
     const groups = sources();
     const showPreset = event?.target === preset || (event?.target?.value === 'preset' && event.target.checked);
     const selected = [...groups.selected, ...(workbench.state?.completed || []).filter(row => row.status === 'selected')]
-      .map(row => ({ term: knownTerm(row.term), batchCode: row.batchCode, courseNumber: row.courseNumber, teachingClassId: row.teachingClassId }));
+      .map(row => ({ term: window.CourseRules.normalizeTerm(row.term), batchCode: row.batchCode, courseNumber: row.courseNumber, teachingClassId: row.teachingClassId }));
     const rows = [];
     for (const input of filters) {
       if (!input.checked) continue;
       for (const row of groups[input.value]) {
         rows.push({
-          source: input.parentElement.textContent.trim(), term: knownTerm(row.term), batchCode: row.batchCode,
+          source: input.parentElement.textContent.trim(), term: window.CourseRules.normalizeTerm(row.term), batchCode: row.batchCode,
           courseNumber: row.courseNumber, teachingClassId: row.teachingClassId, testTeachingClassId: row.testTeachingClassId,
           courseName: row.courseName, credits: row.credits ?? row.credit, teacherName: row.teacherName || row.teacher,
           teachingPlace: row.teachingPlace || row.place,
@@ -137,7 +137,7 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
     }
     const missing = rows.filter(row => row.teachingClassId && (!row.teachingPlace || !row.term || row.credits == null || row.credits === ''));
     const summaries = (workbench.state?.catalogs || []).filter(cat => missing.some(row =>
-      (!row.batchCode || row.batchCode === cat.batchCode) && (!row.term || row.term === cat.term)));
+      (!row.batchCode || row.batchCode === cat.batchCode) && (!row.term || window.CourseRules.sameTerm(row.term, cat.term))));
     const { creditTerm, termCredits, termCreditLimit } = workbench.state?.settings || {};
     const settings = JSON.stringify([creditTerm, termCredits, termCreditLimit]);
     if (settings !== savedCredits) schoolCredits = null;
@@ -167,16 +167,16 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
     // 学校结果可能只给批次。只在批次唯一对应一个学期时补全。
     const termsByBatch = new Map();
     for (const item of [...rows, ...selected, ...(workbench.state?.catalogs || [])]) {
-      if (!item.batchCode || !knownTerm(item.term)) continue;
+      if (!item.batchCode || !window.CourseRules.normalizeTerm(item.term)) continue;
       if (!termsByBatch.has(item.batchCode)) termsByBatch.set(item.batchCode, new Set());
-      termsByBatch.get(item.batchCode).add(knownTerm(item.term));
+      termsByBatch.get(item.batchCode).add(window.CourseRules.normalizeTerm(item.term));
     }
     for (const row of [...missing, ...selected]) {
       const matches = termsByBatch.get(row.batchCode);
       if (!row.term && matches?.size === 1) row.term = [...matches][0];
     }
     const terms = [...new Set(rows.map(row => row.term))].sort().reverse();
-    const preferredTerm = showPreset ? knownTerm(groups.preset[0]?.term) : term.value;
+    const preferredTerm = showPreset ? window.CourseRules.normalizeTerm(groups.preset[0]?.term) : term.value;
     const keepTerm = showPreset || term.options.length > 0;
     term.replaceChildren(...terms.map(value => new Option(value || '未识别学期', value)));
     if (!terms.length) term.add(new Option('暂无学期', ''));
@@ -185,7 +185,7 @@ function createTimetablePanel(workbench, { api, downloadFn, knownTerm }) {
     week.disabled = false;
     courses = terms.flatMap(value => window.CourseRules.buildTimetableCourses(rows.filter(row => row.term === value), catalogs));
     for (const course of courses) {
-      course.selected = selected.some(row => row.term === course.term && (row.courseNumber && course.courseNumber
+      course.selected = selected.some(row => (row.term === course.term || window.CourseRules.sameTerm(row.term, course.term)) && (row.courseNumber && course.courseNumber
         ? row.courseNumber === course.courseNumber
         : row.batchCode === course.batchCode && row.teachingClassId === course.teachingClassId));
     }

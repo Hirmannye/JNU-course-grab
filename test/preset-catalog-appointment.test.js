@@ -1534,3 +1534,50 @@ test('预设应用到任务：同课备选组入表、跨课冲突与隐藏异�
   assert.deepEqual(await page.evaluate(() => window.__unhandled), [], '无静默 unhandledrejection');
   assert.deepEqual(pageErrors, [], '无 pageerror');
 });
+
+test('a24 工作台已选/预设/预约链路中文与代码同一学期不误判（纯离线虚构）', () => {
+  const ui = createWorkbench({ document: {}, window: {}, Rules });
+  ui.selectedIds = new Set();
+  ui.state = {
+    ...ui.state,
+    activeProfileId: 'p-term-sim',
+    selectedCourses: [{
+      courseNumber: 'C5001', courseName: '已选中文期课', teachingClassId: 'TC-SEL-CN', term: '2026-2027学年 第2学期',
+      batchCode: 'B1', teachingPlace: '1-16周 星期二 第3节-第4节', testTeachingClassId: '',
+    }],
+    courses: [{
+      id: 'task-cn-term', courseNumber: 'C5001', courseName: '任务课', teachingClassId: 'TC1', testTeachingClassId: '',
+      term: '2026-2027学年 第2学期', batchCode: 'B1', mode: 'snip',
+    }],
+  };
+
+  const targetsCode = [{ courseNumber: 'C5002', teachingClassId: 'TC-NEW', term: '2026-2027-2' }];
+  const sel = ui.getSelectedCoursesFor(targetsCode);
+  assert.equal(sel.length, 1, '代码学期目标能取到中文同一学期的已选课程');
+
+  const conflictTargets = [{
+    courseNumber: 'C5002', courseName: '拟选冲突课', teachingClassId: 'TC-NEW', term: '2026-2027-2',
+    batchCode: 'B1', mode: 'snip', teachingPlace: '1-16周 星期二 第3节-第4节',
+  }];
+  const pf = Rules.preflightPlanTargets(conflictTargets, { selectedCourses: ui.getSelectedCoursesFor(conflictTargets) });
+  assert.equal(pf.ok, false, '跨格式已选过滤不漏后应检出时间冲突');
+
+  const payload = ui.buildPresetPayload({
+    name: '中英学期混合草稿', term: '2026-2027学年 第2学期', batchCode: 'B1',
+    targets: [{
+      courseNumber: 'C5001', courseName: '预设课甲', credits: 2, teachingClassId: 'TC1',
+      mode: 'snip', batchCode: 'B1', teachingClassType: 'TJKC', term: '2026-2027-2',
+    }],
+  });
+  assert.equal(payload.term, '2026-2027-2', '预设学期保存载荷统一归一为代码格式');
+  assert.equal(payload.targets[0].term, '2026-2027-2');
+  assert.equal(ui.validatePresetForBackend(payload), null, '同一学期的中文预设学期与代码目标学期不判不一致');
+
+  const apptIds = ui.appointmentTaskIds({
+    presetDraft: {
+      term: '2026-2027-2', batchCode: 'B1',
+      targets: [{ courseNumber: 'C5001', teachingClassId: 'TC1', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B1' }],
+    },
+  });
+  assert.deepEqual(apptIds, ['task-cn-term'], '预约匹配对中文任务学期与代码预设学期命中同一任务');
+});

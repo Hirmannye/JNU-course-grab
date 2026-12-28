@@ -165,6 +165,7 @@
     const prepared = [];
     const creditByCourse = new Map();
     const classesByCourse = new Map();
+    const classesByName = new Map();
     const unknownEntries = [];
     let maxActivePeriod = MIN_DISPLAY_PERIODS;
 
@@ -192,12 +193,6 @@
         if (raw.selected) entry.selected = true;
         if (raw.creditConflict) entry.conflict = true;
       }
-      const ccKey = courseNumber || ('nonum:' + courseName);
-      if (!classesByCourse.has(ccKey)) classesByCourse.set(ccKey, { courseNumber, courseName, classIds: new Set(), classes: new Map() });
-      const cg = classesByCourse.get(ccKey);
-      if (teachingClassId) cg.classIds.add(teachingClassId);
-      const classLabel = teachingClassId + (testTeachingClassId ? `(实:${testTeachingClassId})` : '');
-      if (teachingClassId && !cg.classes.has(teachingClassId)) cg.classes.set(teachingClassId, { courseName, classId: teachingClassId });
 
       const byDayGroup = new Map();
       let invalidParts = 0;
@@ -246,10 +241,22 @@
       }
       blocks.sort((a, b) => a.day - b.day || a.startP - b.startP);
 
-      prepared.push({
+      const course = {
         key, classKey, courseNumber, teachingClassId, testTeachingClassId, courseName, teacherName,
         credits, teachingPlace, term, batchCode, sources, blocks, rawIndex: index,
-      });
+      };
+      prepared.push(course);
+      if (!raw.fallbackOnly && teachingClassId) {
+        if (courseNumber) {
+          if (!classesByCourse.has(courseNumber)) classesByCourse.set(courseNumber, []);
+          classesByCourse.get(courseNumber).push(course);
+        }
+        if (toText(raw.courseName) && credits > 0) {
+          const nameKey = courseName.normalize('NFKC').toLowerCase().replace(/\s+/g, '') + '#' + credits;
+          if (!classesByName.has(nameKey)) classesByName.set(nameKey, []);
+          classesByName.get(nameKey).push(course);
+        }
+      }
 
       if (!blocks.length) {
         const reason = rawMeetings.length
@@ -357,13 +364,23 @@
     }
 
     const multiClass = [];
-    for (const group of classesByCourse.values()) {
-      if (group.classIds.size > 1) {
-        multiClass.push({
-          courseNumber: group.courseNumber, courseName: group.courseName,
-          count: group.classIds.size, classIds: Array.from(group.classIds),
-        });
+    function markDuplicates(group, courseNumber) {
+      const classIds = [...new Set(group.map(course => course.teachingClassId))];
+      if (classIds.length < 2) return;
+      const label = courseNumber ? '重复首选' : '疑似重复';
+      const advice = courseNumber ? '请只保留一个首选，其余设为备选或移除' : '同名同学分，请核对课程号与学分合计';
+      const message = label + ' · 《' + group[0].courseName + '》班号 ' + classIds.join('、') + '。' + advice + '。';
+      multiClass.push({ courseNumber, courseName: group[0].courseName, count: classIds.length, classIds, label, message });
+      for (const course of group) {
+        if (course.duplicate) continue;
+        course.duplicate = label;
+        course.duplicateMessage = message;
       }
+    }
+    for (const [number, group] of classesByCourse) markDuplicates(group, number);
+    // 同名同学分也可能是不同课程，仅提示核对，保留各课号的学分。
+    for (const group of classesByName.values()) {
+      if (group.some(course => !course.courseNumber || course.courseNumber !== group[0].courseNumber)) markDuplicates(group, '');
     }
 
     const freeDays = [];
@@ -465,12 +482,10 @@
     const banners = el(doc, 'div', 'tt-banners');
     banners.setAttribute('data-role', 'banners');
     if (model.multiClass.length) {
-      const box = el(doc, 'div', 'tt-banner tt-banner-info');
+      const box = el(doc, 'div', 'tt-banner tt-banner-conflict');
       box.setAttribute('data-role', 'multi-class');
-      box.appendChild(el(doc, 'strong', '', `同课多班提示（${model.multiClass.length} 门）：`));
       for (const m of model.multiClass) {
-        const line = el(doc, 'div', 'tt-banner-item', `《${m.courseName}》${m.courseNumber ? '（' + m.courseNumber + '）' : ''}有 ${m.count} 个不同教学班：${m.classIds.join('、')}。若为互斥备选班请只保留一个目标班。`);
-        box.appendChild(line);
+        box.appendChild(el(doc, 'div', 'tt-banner-item', m.message));
       }
       banners.appendChild(box);
     }
@@ -513,15 +528,16 @@
       for (const entry of items) {
         const course = entry.course;
         const b = entry.block;
-        const cls = `tt-block tt-c-${b.palette} tt-top-${b.startP} tt-h-${b.span} tt-lane-${b.lane}-${b.lanes}` + (b.conflict ? ' is-conflict' : '');
+        const cls = `tt-block tt-c-${b.palette} tt-top-${b.startP} tt-h-${b.span} tt-lane-${b.lane}-${b.lanes}` + (b.conflict || course.duplicate ? ' is-conflict' : '');
         const blk = el(doc, 'div', cls);
         blk.setAttribute('role', 'button');
         blk.setAttribute('tabindex', '0');
         blk.setAttribute('data-block-id', b.id);
         blk.setAttribute('data-course-key', course.key);
         const creditLabel = course.credits === null ? '学分未知' : `${course.credits} 学分`;
-        blk.setAttribute('aria-label', `${course.courseName}，${DAY_LABELS[b.day]}第${b.startP}到${b.endP}节，${creditLabel}${b.conflict ? '，存在时间冲突' : ''}`);
-        if (b.conflict) blk.appendChild(el(doc, 'span', 'tt-badge-conflict', '冲突'));
+        const issues = [b.conflict && '存在时间冲突', course.duplicate].filter(Boolean);
+        blk.setAttribute('aria-label', [course.courseName, `${DAY_LABELS[b.day]}第${b.startP}到${b.endP}节`, creditLabel, ...issues].join('，'));
+        if (issues.length) blk.appendChild(el(doc, 'span', 'tt-badge-conflict', course.duplicate || '冲突'));
         const nameNode = el(doc, 'div', 'tt-b-name', course.courseName);
         blk.appendChild(nameNode);
         blk.appendChild(el(doc, 'div', 'tt-b-sub', b.room || course.teachingPlace || '教室待定'));
@@ -529,7 +545,7 @@
         const creditTag = el(doc, 'div', 'tt-b-credit', creditLabel);
         creditTag.setAttribute('data-credits', course.credits === null ? 'unknown' : String(course.credits));
         // 学分固定在课名前、靠右上浮动：单节、窄道、冲突与打印态都不会把它挤出可视区。
-        blk.insertBefore(creditTag, nameNode);
+        blk.prepend(creditTag);
         const showDetail = () => renderDetail(doc, detailBox, course, b);
         blk.addEventListener('click', showDetail);
         blk.addEventListener('keydown', ev => {
@@ -567,11 +583,13 @@
 
     const confBox = el(doc, 'section', 'tt-conflicts');
     confBox.setAttribute('data-role', 'conflicts');
-    confBox.appendChild(el(doc, 'h4', 'tt-sec-title', model.conflictPairs.length ? `冲突明细（${model.conflictPairs.length}）` : '冲突检查'));
-    if (!model.conflictPairs.length) {
+    const issueCount = model.conflictPairs.length + model.multiClass.length;
+    confBox.appendChild(el(doc, 'h4', 'tt-sec-title', issueCount ? `冲突明细（${issueCount}）` : '冲突检查'));
+    if (!issueCount) {
       confBox.appendChild(el(doc, 'p', 'tt-empty-note', '所选周次范围内未发现不同教学班共用节次的冲突。'));
     } else {
       const ul = el(doc, 'ul', 'tt-list');
+      for (const group of model.multiClass) ul.appendChild(el(doc, 'li', 'tt-conflict-item', group.message));
       for (const c of model.conflictPairs) {
         const tag = c.sameCourse ? '（同课多班冲突）' : '（课程冲突）';
         const text = `${c.dayLabel} 第 ${c.startP}-${c.endP} 节 · ${c.weeksLabel}：${c.a.courseName}（班 ${c.a.teachingClassId || '—'}） ↔ ${c.b.courseName}（班 ${c.b.teachingClassId || '—'}）${tag}`;
@@ -608,10 +626,12 @@
   }
 
   function renderDetail(doc, box, course, b) {
+    const issues = [course.duplicateMessage];
+    if (b.conflict) issues.push('时间冲突（与 ' + b.conflictPeers.map(c => c.courseName + '[' + c.teachingClassId + ']').join('、') + '）');
     const rows = [
       ['课程名称', course.courseName],
       ['课程号 / 教学班号', `${course.courseNumber || '—'} / ${course.teachingClassId || '—'}`],
-      ['实验班号', course.testTeachingClassId || '无'],
+      ...(course.testTeachingClassId ? [['实验班号', course.testTeachingClassId]] : []),
       ['任课教师', course.teacherName || '未知'],
       ['学分', course.credits === null ? '未知' : String(course.credits)],
       ['学期 / 批次', `${course.term || '—'} / ${course.batchCode || '—'}`],
@@ -619,7 +639,7 @@
       ['上课地点', b.room || course.teachingPlace || '未提供'],
       ['时间来源说明', course.teachingPlace || '—'],
       ['来源标记', course.sources.length ? course.sources.join('、') : '未标注'],
-      ['冲突状态', b.conflict ? `存在冲突（与 ${b.conflictPeers.map(c => `${c.courseName}[${c.teachingClassId}]`).join('、')}）` : '无冲突'],
+      ['冲突状态', issues.filter(Boolean).join(' ') || '无冲突'],
     ];
     const frag = doc.createDocumentFragment();
     frag.appendChild(el(doc, 'h4', 'tt-sec-title', `课程详情 · ${course.courseName}`));

@@ -128,21 +128,6 @@
     return code.length > 16 ? `批次 ${code.slice(0, 4)}…${code.slice(-4)}` : code;
   }
 
-  function knownTerm(term) {
-    const value = String(term || '').trim();
-    return value === '未识别学期' ? '' : value;
-  }
-
-  function termMismatch(targets, term) {
-    let expected = knownTerm(term);
-    for (const target of targets) {
-      const actual = knownTerm(target.term);
-      if (actual && expected && actual !== expected) return true;
-      if (actual) expected = actual;
-    }
-    return false;
-  }
-
   function buildDemoCatalogSnapshots() {
     return [
       {
@@ -196,6 +181,16 @@
     const doc = env.document || document;
     const win = env.window || window;
     const Rules = env.Rules || win.CourseRules;
+    const normalizeTerm = term => Rules.normalizeTerm(term);
+    function termMismatch(targets, term) {
+      let expected = normalizeTerm(term);
+      for (const target of (Array.isArray(targets) ? targets : [])) {
+        const actual = normalizeTerm(target && target.term);
+        if (actual && expected && !Rules.sameTerm(actual, expected)) return true;
+        if (actual) expected = actual;
+      }
+      return false;
+    }
     const fetchImpl = env.fetchImpl || ((url, options) => win.fetch(url, options));
     const eventSourceFactory = env.eventSourceFactory || (url => new EventSource(url));
     const lifecycle = new AbortController();
@@ -1480,7 +1475,7 @@
             timeOk: cand.timeOk,
             mode,
             startAt: mode === 'garb' ? startAtVal.toISOString() : null,
-            term: knownTerm(cand.term) || term,
+            term: normalizeTerm(cand.term) || term,
             batchCode: batchCode || cand.batchCode,
             confirmed: true,
           }));
@@ -1522,7 +1517,7 @@
         const { courses, activeProfileId: profileId } = this.state;
         const primary = courses.find(c => c.id === id);
         if (!primary) return;
-        const available = courses.filter(c => c.id !== id && c.term === primary.term && c.mode === 'rush' &&
+        const available = courses.filter(c => c.id !== id && normalizeTerm(c.term) === normalizeTerm(primary.term) && c.mode === 'rush' &&
           !c.fallbackIds?.length && (!c.fallbackFor || c.fallbackFor === id));
         const grid = el('div', { className: 'fallback-config-box' });
         const slots = [1, 2, 3].map(rank => {
@@ -1702,7 +1697,7 @@
 
       // ================= 目录 / 预设 / 预约（t9i1ji） =================
       bindFeatureEvents() {
-        this.timetable = win.createTimetablePanel(this, { api, downloadFn, knownTerm });
+        this.timetable = win.createTimetablePanel(this, { api, downloadFn });
         $('openTimetableButton').addEventListener('click', () => this.timetable.open());
         $('openCatalogsButton').addEventListener('click', () => this.openCatalogBrowserModal());
         $('academicProgressButton').addEventListener('click', () => this.queryAcademicProgress());
@@ -2950,7 +2945,7 @@
             teachingPlace: cand.teachingPlace,
             batchName: cat.batchName,
             batchCode,
-            term: knownTerm(cat.term) || knownTerm(cand.term),
+            term: normalizeTerm(cat.term) || normalizeTerm(cand.term),
             campus,
             isMajor,
             beginTime,
@@ -2963,7 +2958,7 @@
             isConflict: !!cand.isConflict,
             timeOk: cand.timeOk !== false,
           };
-          const existIdx = this.catalogBasket.findIndex(x => x.term === item.term && x.batchCode === item.batchCode && x.teachingClassId === item.teachingClassId && (x.testTeachingClassId || '') === item.testTeachingClassId);
+          const existIdx = this.catalogBasket.findIndex(x => normalizeTerm(x.term) === normalizeTerm(item.term) && x.batchCode === item.batchCode && x.teachingClassId === item.teachingClassId && (x.testTeachingClassId || '') === item.testTeachingClassId);
           if (primary) {
             if (existIdx >= 0 || backups.some(b => b.batchCode === item.batchCode && b.teachingClassId === item.teachingClassId && b.testTeachingClassId === item.testTeachingClassId)) {
               skipped.push('班号 ' + item.teachingClassId + ' 重复，篮内已有的班可直接调整归属');
@@ -3006,7 +3001,7 @@
           if (!raw || typeof raw !== 'object') return;
           const teachingClassId = String(raw.teachingClassId || raw.id || '').trim();
           if (!teachingClassId) return;
-          const term = String(raw.term || '').trim();
+          const term = normalizeTerm(raw.term);
           const key = [term, teachingClassId, String(raw.testTeachingClassId || '')].join('|');
           if (seen.has(key)) return;
           seen.add(key);
@@ -3052,9 +3047,9 @@
         for (const t of (Array.isArray(targets) ? targets : [])) {
           if (t && (t.alreadySelected === true || t.selected === true)) add(t);
         }
-        const targetTerms = new Set((Array.isArray(targets) ? targets : []).map(t => String((t && t.term) || '').trim()).filter(Boolean));
+        const targetTerms = new Set((Array.isArray(targets) ? targets : []).map(t => normalizeTerm(t && t.term)).filter(Boolean));
         return out.filter(row => {
-          const term = String(row.term || '').trim();
+          const term = normalizeTerm(row.term);
           return !targetTerms.size || !term || targetTerms.has(term);
         });
       },
@@ -3220,7 +3215,7 @@
         mode = Rules.taskModeName(mode);
         if (!mode) { this.toast('请选择任务模式', true); return null; }
         if (!this.catalogBasket.length) { this.toast('目标篮为空，请先跨目录勾选目标', true); return null; }
-        termValue = knownTerm(termValue);
+        termValue = normalizeTerm(termValue);
         if (termMismatch(this.catalogBasket, termValue)) {
           this.toast('目标篮学期不一致，请核对学期后分开添加', true);
           return null;
@@ -3390,11 +3385,11 @@
         const tasks = new Map(this.state.courses.map(task => [task.id, task]));
         const candidates = Array.from(this.selectedIds, id => tasks.get(id));
         if (!candidates.length || termMismatch(candidates) || candidates.some(item =>
-          !knownTerm(item.term) || !item.teachingClassId || Rules.taskModeName(item.mode) !== 'snip')) {
+          !normalizeTerm(item.term) || !item.teachingClassId || Rules.taskModeName(item.mode) !== 'snip')) {
           return this.toast('请按优先顺序勾选同一学期、已指定教学班的蹲课任务', true);
         }
-        const term = knownTerm(candidates[0].term);
-        const selected = this.getSelectedCoursesFor(candidates).filter(item => knownTerm(item.term) === term);
+        const term = normalizeTerm(candidates[0].term);
+        const selected = this.getSelectedCoursesFor(candidates).filter(item => normalizeTerm(item.term) === term);
         const label = item => [item.courseName || item.courseNumber, item.teachingClassId, item.testTeachingClassId, item.batchCode].filter(Boolean).join(' / ');
         const original = el('select', { id: 'watchOriginal', attrs: { 'aria-label': '本学期已选的原课' } });
         original.append(option('', '无原课'), ...selected.map((item, index) => option(String(index), label(item))));
@@ -3432,7 +3427,7 @@
         const { targets, error } = Rules.mergePresetTargets([], taskTargets(courses));
         if (error) return this.toast(error, true);
         const draft = this.newPresetDraftObject(targets);
-        draft.term = knownTerm(targets.find(t => knownTerm(t.term))?.term);
+        draft.term = normalizeTerm(targets.find(t => normalizeTerm(t.term))?.term);
         draft.batchCode = targets.find(t => t.batchCode)?.batchCode || '';
         const rush = courses.filter(course => Rules.taskModeName(course.mode) === 'garb');
         if (rush.length && rush.every(course => course.startAt === rush[0].startAt)) draft.startAt = rush[0].startAt || null;
@@ -3764,7 +3759,7 @@
       },
 
       buildPresetPayload(d) {
-        const termFallback = d.term || (d.targets || []).map(t => t.term).find(Boolean) || '';
+        const termFallback = normalizeTerm(d.term) || (d.targets || []).map(t => normalizeTerm(t && t.term)).find(Boolean) || '';
         const batchFallback = d.batchCode || (d.targets || []).map(t => t.batchCode).find(Boolean) || '';
         const clean = {
           schemaVersion: d.targets?.some(t => t.fallbackForOrder) ? 2 : 1, kind: 'selection-preset',
@@ -3788,7 +3783,8 @@
               const fallbackTeacher = String(t.teacher || '').trim();
               if (fallbackTeacher) out.teacherName = fallbackTeacher;
             }
-            if (t.term) out.term = String(t.term);
+            const tTerm = normalizeTerm(t.term);
+            if (tTerm) out.term = tTerm;
             const cr = Number(t.credits);
             out.credits = Number.isFinite(cr) && cr > 0 ? cr : null;
             const campus = t.campus === undefined || t.campus === null ? '' : String(t.campus).trim();
@@ -4087,7 +4083,7 @@
           course.courseNumber === target.courseNumber &&
           course.teachingClassId === target.teachingClassId &&
           (course.testTeachingClassId || '') === (target.testTeachingClassId || '') &&
-          course.term === options.presetDraft.term &&
+          normalizeTerm(course.term) === (normalizeTerm(target.term) || normalizeTerm(options.presetDraft.term)) &&
           course.batchCode === (target.batchCode || options.presetDraft.batchCode) &&
           (!target.dryRun || course.dryRun === true)
         ));
