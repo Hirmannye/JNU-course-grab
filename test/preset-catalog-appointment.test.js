@@ -147,7 +147,7 @@ test('课程目录：导入防覆盖、跨目录勾选、不完整提示、实�
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state);
 
-      for (const sel of ['#openCatalogsButton', '#openPresetsButton', '#openAppointmentButton', '#appointmentBadge', '#startButton', '#stopButton']) {
+      for (const sel of ['#openCatalogsButton', '#openPresetsButton', '#openAppointmentButton', '#openWatchAppointmentButton', '#appointmentBadge', '#startButton', '#stopButton']) {
         const box = await page.locator(sel).boundingBox();
         assert.ok(box && box.y >= 0 && box.y + box.height <= 860, `${sel} 应在首屏可见`);
       }
@@ -168,6 +168,7 @@ test('课程目录：导入防覆盖、跨目录勾选、不完整提示、实�
       // 0 人数显示为 0 而非人数待核实
       const catTableText = await page.textContent('#catalogRowsBody');
       assert.match(catTableText, /0\/50/);
+      assert.equal(await page.locator('[data-cat-row]').count(), 6, '同一目录的两份快照仅展示一次，保留不同实验班');
 
       const source = page.locator('.catalog-source-item').filter({
         has: page.locator(`[data-catalog-source="${impA1.catalogId}"]`),
@@ -180,12 +181,15 @@ test('课程目录：导入防覆盖、跨目录勾选、不完整提示、实�
       const exported = JSON.parse(fs.readFileSync(await download.path(), 'utf8'));
       assert.equal(exported.catalogId, impA1.catalogId);
       assert.equal(exported.rows.length, catA.rows.length);
+      await page.locator(`[data-catalog-source="${impA2.catalogId}"]`).uncheck();
       await page.locator(`input[data-cat-row*="|${impA1.catalogId}|"]`).first().check();
       await source.getByRole('button', { name: '删除', exact: true }).click();
       await source.waitFor({ state: 'detached' });
       assert.ok(await page.isDisabled('#addCheckedCatalogRowsButton'), '删除快照后清除该快照的勾选');
       const remaining = (await api(base, '/api/catalogs')).json.items.map(item => item.catalogId);
       assert.ok(!remaining.includes(impA1.catalogId) && remaining.includes(impA2.catalogId));
+      await page.getByRole('checkbox', { name: '全选快照' }).check();
+      assert.equal(await page.locator('[data-catalog-source]:checked').count(), 3);
 
       const labs = page.locator('input[data-cat-row*="|TC-B-2|"]');
       assert.equal(await labs.count(), 2);
@@ -258,6 +262,50 @@ test('课程目录：导入防覆盖、跨目录勾选、不完整提示、实�
       assert.equal(applied.teachingClassId, 'SIM-B-401');
       assert.equal(applied.presetId, saved.presetId);
 
+      await page.click('#modalCloseButton');
+      await page.click('#openCatalogsButton');
+      const allSources = page.getByRole('checkbox', { name: '全选快照' });
+      await allSources.uncheck();
+      assert.equal(await page.locator('[data-cat-row]').count(), 0);
+      await page.evaluate(() => {
+        const ui = window.jnuWorkbench;
+        const original = ui.localCatalogs.find(c => c.catalogId === 'local-demo-catalog-a');
+        const row = { ...original.rows[0], courseNumber: 'OTHER', teachingClassId: 'OTHER-101', batchCode: 'BATCH-OTHER' };
+        ui.localCatalogs.push({ ...original, catalogId: 'other', batchCode: row.batchCode, rows: [row], total: 1 });
+        ui.renderCatalogSourceList();
+      });
+      await allSources.check();
+      const keyword = page.locator('#catKeywordInput');
+      await keyword.fill('SIM-A-101');
+      await page.check('[data-cat-row*="|SIM-A-101|"]');
+      await keyword.fill('OTHER-101');
+      await page.check('[data-cat-row*="|OTHER-101|"]');
+      await keyword.fill('示例课程');
+      assert.equal(await page.locator('[data-cat-row]:checked').count(), 1, '跨快照切换时仅保留最后勾选的班');
+      assert.ok(await page.isChecked('[data-cat-row*="|OTHER-101|"]'));
+      assert.equal(await page.locator('[data-cat-row*="|SIM-A-102|"]').count(), 1, '其他教师和时间的班级仍可选');
+      const origin = page.getByLabel('选择目录来源 示例课程');
+      const original = await origin.locator('option').filter({ hasText: 'SIM-A-101' }).getAttribute('value');
+      await origin.selectOption(original);
+      await page.click('#addCheckedCatalogRowsButton');
+      const chosen = await page.evaluate(() => window.jnuWorkbench.catalogBasket.filter(t => t.courseName === '示例课程'));
+      assert.deepEqual(chosen.map(t => [t.courseNumber, t.teachingClassId, t.batchCode]), [['SIM1001', 'SIM-A-101', 'BATCH-A-SIM']]);
+      await page.uncheck('[data-catalog-source="other"]');
+      await page.locator('[data-cat-row]').first().check();
+      const removeAll = page.getByRole('button', { name: '全部删除', exact: true });
+      page.removeAllListeners('dialog');
+      page.once('dialog', d => d.dismiss());
+      await removeAll.click();
+      assert.equal(await page.locator('[data-catalog-source]').count(), 6);
+      page.once('dialog', d => d.accept());
+      await removeAll.click();
+      await page.waitForSelector('[data-catalog-source]', { state: 'detached' });
+      assert.equal(await page.locator('[data-cat-row]').count(), 0);
+      assert.ok(await page.isDisabled('#addCheckedCatalogRowsButton'));
+      assert.equal((await api(base, '/api/catalogs')).json.items.length, 0);
+      assert.equal(service.agent.store.state.courses.length, 4);
+      assert.ok((await api(base, '/api/presets')).json.items.some(p => p.presetId === saved.presetId));
+
       await context.close();
       assert.deepEqual(jsErrors, []);
     } finally {
@@ -325,14 +373,13 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
       assert.equal(await page.locator('.preset-target-row').nth(0).locator('.tc-id-input').inputValue(), 'TC-ORDER-2');
 
       await page.click('#presetSaveButton');
-      await page.waitForFunction(async () => {
-        const r = await fetch('/api/presets').then(x => x.json());
-        return Array.isArray(r.items) && r.items.length === 1 && window.jnuWorkbench.activePresetDraft?.presetId;
-      });
-
-      // 另存为 -> 2 个预设
+      await page.locator('#toast', { hasText: '预设已新建并保存' }).waitFor();
+      assert.equal((await api(base, '/api/presets')).json.items.length, 1);
+      assert.ok(await page.evaluate(() => window.jnuWorkbench.activePresetDraft?.presetId));
       assert.equal(await page.locator('#presetTargetsBody input:not([readonly])').count(), 0, '手动新增行保存后锁定');
       assert.equal(await row1.locator('.test-input').inputValue(), 'LAB-F1');
+
+      // 另存为 -> 2 个预设
       await page.locator('#presetEditorBox').getByRole('button', { name: '另存为', exact: true }).click();
       await page.waitForFunction(async () => {
         const r = await fetch('/api/presets').then(x => x.json());
@@ -415,17 +462,15 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
   const browser = await launchEdge(t);
   try {
     let base = serviceUrl(service);
-    const st = (await api(base, '/api/state')).json;
-    const profileId = st.activeProfileId;
-    assert.ok(profileId, '沿用前面测试的激活档案');
-    if (!service.agent.store.state.courses.length) {
-      await api(base, '/api/courses/batch-add', 'POST', {
-        profileId, tasks: [
-          { courseNumber: 'APPT01', teachingClassId: 'TC-APPT-1', mode: 'watch', courseName: '预约课' },
-          { courseNumber: 'APPT02', teachingClassId: 'TC-APPT-2', mode: 'watch', courseName: '预约课乙' },
-        ],
-      });
-    }
+    const p = await api(base, '/api/profiles', 'POST', { displayName: '预约测试人', accountId: '008803' });
+    const profileId = p.json.profile?.profileId || service.agent.store.activeProfileId;
+    await api(base, '/api/courses/batch-add', 'POST', {
+      profileId, tasks: [
+        { courseNumber: 'APPT01', teachingClassId: 'TC-APPT-1', mode: 'watch', courseName: '预约课' },
+        { courseNumber: 'APPT02', teachingClassId: 'TC-APPT-2', mode: 'watch', courseName: '预约课乙' },
+        { courseNumber: 'APPT03', teachingClassId: 'TC-APPT-3', mode: 'garb', courseName: '预约课丙', startAt: new Date(Date.now() + 3600_000).toISOString() },
+      ],
+    });
     service.agent.store.state.courses = service.agent.store.state.courses.map(c => ({ ...c, nextCheckAt: Date.now() + 3600_000 }));
     service.agent.store.save();
 
@@ -444,20 +489,23 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state);
 
-    // 主页 0 勾选时明确提示绑定全部任务，并提示演练 0 提交、自动确认关闭与到点触发前提。
+    // 未勾选时只绑定当前模式的全部任务。
+    const sentModes = [];
+    page.on('request', request => {
+      if (request.method() === 'POST' && request.url().endsWith('/api/appointment')) sentModes.push(request.postDataJSON().mode);
+    });
     await page.click('#openAppointmentButton');
     await page.waitForSelector('#apptScopeText');
-    const totalTasks = await page.evaluate(() => window.jnuWorkbench.state.courses.length);
-    assert.match(await page.textContent('#apptScopeText'), new RegExp(`未勾选任何任务：本次预约将绑定全部 ${totalTasks} 个活动任务`));
+    assert.match(await page.textContent('#apptScopeText'), /未勾选.*全部 1 个抢课任务/);
     assert.match(await page.textContent('#apptDryRunNotice'), /默认演练.*0 次选课提交/);
     assert.equal(await page.locator('#apptAutoConfirmNotice').count(), 0, '自动确认默认开启时不显示关闭提示');
     const preconditions = await page.textContent('#apptPreconditionsNotice');
     for (const keyword of ['工作台保持运行', '引擎空闲', '登入', '各自任务开抢时间执行']) assert.ok(preconditions.includes(keyword), keyword);
 
     await api(base, '/api/settings', 'PATCH', { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, autoConfirm: false, dryRun: true });
-    await page.evaluate(() => window.jnuWorkbench.openAppointmentModal());
+    await page.evaluate(() => window.jnuWorkbench.openAppointmentModal({ mode: 'garb' }));
     await page.waitForSelector('#apptAutoConfirmNotice');
-    assert.match(await page.textContent('#apptAutoConfirmNotice'), /自动确认/);
+    assert.match(await page.textContent('#apptAutoConfirmNotice'), /自动确认.*时间间隔设置/);
     await api(base, '/api/settings', 'PATCH', { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, autoConfirm: true, dryRun: true });
 
     // 预设入口保持预设真实范围，不受主页 0 勾选影响。
@@ -471,15 +519,17 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     assert.match(await page.textContent('#apptScopeText'), /按预设范围绑定 1 个匹配任务，不受主页勾选影响/);
     await page.evaluate(() => window.jnuWorkbench.closeModal());
 
-    // 勾选一个任务，预约只绑定这个子集。
-    await page.locator('[data-select-id]').first().check();
+    // 空交集不能悄悄扩大成全部，混合勾选按模式取交集。
+    const [selectedTaskId, rushId] = ['APPT01', 'APPT03'].map(code => service.agent.store.state.courses.find(c => c.courseNumber === code).id);
+    await page.locator(`[data-select-id="${selectedTaskId}"]`).check();
     await page.click('#openAppointmentButton');
     await page.waitForSelector('#apptScopeText');
-    assert.match(await page.textContent('#apptScopeText'), /本次预约将绑定主页勾选的 1 个任务/);
+    assert.match(await page.textContent('#apptScopeText'), /已勾选.*没有抢课任务/);
+    assert.ok(await page.isDisabled('#apptSaveButton'));
     await page.evaluate(() => window.jnuWorkbench.closeModal());
-    const selectedTaskId = await page.locator('[data-select-id]').first().getAttribute('data-select-id');
-    // 通过 UI 设定预约
-    await page.click('#openAppointmentButton');
+    await page.locator(`[data-select-id="${rushId}"]`).check();
+    await page.click('#openWatchAppointmentButton');
+    assert.match(await page.textContent('#apptScopeText'), /勾选.*1 个蹲课任务/);
     await page.fill('#apptTimeInput', isoToBeijingInput(futureIso));
     await page.click('#apptSaveButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.appointment && window.jnuWorkbench.state.appointment.status === 'scheduled');
@@ -490,12 +540,26 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     assert.deepEqual(appt.taskIds, [selectedTaskId], 'appointment binds only the selected task subset');
     assert.ok(service.agent.store.state.courses.some(course => !appt.taskIds.includes(course.id)), 'an unselected task remains outside the appointment scope');
     assert.equal(appt.scheduledAt, appt.startAt);
-    assert.match(await page.textContent('#appointmentBadge'), /预约 .*·/);
+    assert.equal(appt.mode, 'watch');
+    assert.match(await page.textContent('#appointmentBadge'), /预约蹲课.*·/);
+    await page.waitForSelector('#apptCancelButton:enabled');
+    await page.click('#modalCloseButton');
+    await page.click('#openAppointmentButton');
+    assert.match(await page.textContent('#apptScopeText'), /1 个抢课任务.*替换当前预约/);
+    await page.click('#apptSaveButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.mode === 'rush');
+    assert.deepEqual(service.agent.store.state.appointment.taskIds, [rushId]);
+    assert.deepEqual(sentModes, ['snip', 'garb']);
+    await page.waitForFunction(() => document.getElementById('apptScopeText')?.textContent.includes('保留原预约范围'));
+    await page.click('#modalCloseButton');
+    await page.click('#appointmentBadge');
+    assert.match(await page.textContent('#apptScopeText'), /保留原预约范围.*1 个抢课任务/);
 
     // 通过 UI 取消
     await page.click('#apptCancelButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.appointment === null);
     assert.equal((await page.textContent('#appointmentBadge')).trim(), '无预约');
+    await page.waitForSelector('#apptSaveButton:disabled');
 
     // 构造过期 scheduled 预约落盘 -> 重启服务 -> 转 pending-confirm 不自动补跑
     service.agent.store.state.appointment = {
@@ -530,6 +594,8 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.status === 'scheduled');
     assert.equal(Date.parse(await page.evaluate(() => window.jnuWorkbench.state.appointment.scheduledAt)), Date.parse(beijingInputToIso(isoToBeijingInput(newFutureIso))));
     assert.equal(await page.evaluate(() => window.jnuWorkbench.state.appointment.status), 'scheduled');
+    assert.equal(service.agent.store.state.appointment.mode, undefined);
+    assert.equal(service.agent.store.state.appointment.taskIds.length, 3);
 
     await page.click('#apptCancelButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.appointment === null);
@@ -587,6 +653,7 @@ test('学分设置、按顺序分组及整组预约可在工作台完成，退�
   const browser = await launchEdge(t);
   if (!browser) return;
   const service = await startServer(0);
+  t.mock.method(service.agent, 'readTermCredits', async () => ({ ok: true, creditTerm: 'T1', termCredits: 15.25, termCreditLimit: 15.25, limits: [15.25] }));
   const base = serviceUrl(service);
   try {
     const profile = await api(base, '/api/profiles', 'POST', { displayName: '备选验收', accountId: '009937' });
@@ -600,17 +667,17 @@ test('学分设置、按顺序分组及整组预约可在工作台完成，退�
     const page = await browser.newPage({ viewport: { width: 980, height: 680 } });
     page.setDefaultTimeout(5000);
     await page.goto(base);
-    const save = page.getByRole('button', { name: '保存设置' });
-    await page.click('#settingsButton');
-    await page.fill('#creditTerm', 'T1');
-    await page.fill('#termCredits', '15.25');
-    await page.fill('#termCreditLimit', '15.25');
-    await save.press('Enter');
+    await page.click('#openCreditsButton');
+    await page.waitForFunction(() => document.querySelector('#termCreditLimit')?.value === '15.25' && !document.getElementById('termCreditReadStatus').textContent.includes('正在读取'));
+    await page.click('#saveCreditsButton');
+    await page.waitForSelector('#saveCreditsButton', { state: 'detached' });
     await page.waitForSelector('#termCreditChip');
     assert.match(await page.innerText('#termCreditChip'), /15.25 .*已达限/);
-    await page.click('#settingsButton');
+    await page.click('#openCreditsButton');
+    await page.waitForFunction(() => document.getElementById('termCreditReadStatus') && !document.getElementById('termCreditReadStatus').textContent.includes('正在读取'));
     for (const id of ['creditTerm', 'termCredits', 'termCreditLimit']) await page.fill('#' + id, '');
-    await save.click();
+    await page.click('#saveCreditsButton');
+    await page.waitForSelector('#saveCreditsButton', { state: 'detached' });
     await page.waitForSelector('#termCreditChip', { state: 'hidden' });
     const configure = page.locator('[data-action="fallback"]').first();
     await configure.click();
@@ -962,14 +1029,14 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base);
-    await page.click('#settingsButton');
-    await page.click('#readTermCredits');
-    await page.waitForFunction(() => document.querySelector('#termCreditLimit').value === '22');
+    await page.click('#openCreditsButton');
+    await page.waitForFunction(() => document.querySelector('#termCreditLimit')?.value === '22');
     assert.equal(await page.inputValue('#creditTerm'), schoolCredits.creditTerm);
     assert.equal(await page.inputValue('#termCredits'), '');
     assert.match(await page.innerText('#termCreditReadStatus'), /22、0/);
     await page.fill('#termCredits', '21.25');
-    await page.getByRole('button', { name: '保存设置' }).click();
+    await page.click('#saveCreditsButton');
+    await page.waitForSelector('#saveCreditsButton', { state: 'detached' });
     await page.waitForSelector('#termCreditChip');
     await page.click('#openTimetableButton');
     await page.waitForSelector('#timetableView .tt-block');
@@ -1638,4 +1705,176 @@ test('a24 工作台已选/预设/预约链路中文与代码同一学期不误�
     },
   });
   assert.deepEqual(apptIds, ['task-cn-term'], '预约匹配对中文任务学期与代码预设学期命中同一任务');
+});
+
+test('首页学分读取独立弹窗：自动读取、手填清空、参数设置不覆盖与异步保护（#711，980及宽屏）', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const restore = stubEngineLifecycle(service);
+  const origReadCredits = service.agent.readTermCredits;
+  let readCalls = 0;
+  const defaultRead = () => ({ ok: true, creditTerm: '2026-2027-2', termCredits: 18.5, termCreditLimit: 22, limits: [22, 0] });
+  let readHandler = defaultRead;
+  service.agent.readTermCredits = async () => { readCalls += 1; return readHandler(); };
+  let browser = null;
+  t.after(async () => {
+    service.agent.readTermCredits = origReadCredits;
+    if (browser) await browser.close().catch(() => {});
+    restore();
+    await service.shutdown().catch(() => {});
+  });
+
+  const p = await api(base, '/api/profiles', 'POST', { displayName: '虚构首页学分时', accountId: '007744' });
+  const profileId = p.json.profile?.profileId || p.json.activeProfileId;
+  assert.ok(profileId);
+
+  browser = await launchEdge(t);
+  if (!browser) return;
+  const page = await browser.newPage({ viewport: { width: 980, height: 860 } });
+  page.setDefaultTimeout(6000);
+  page.on('dialog', d => d.accept());
+  const pageErrors = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+  const modalClosed = () => page.waitForSelector('#modalBackdrop.hidden', { state: 'attached', timeout: 6000 });
+  const backendSettings = async () => (await api(base, '/api/state')).json.settings;
+  const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
+
+  // 1. 主页首屏明显入口存在；参数设置内不再有学分组
+  assert.equal(await page.locator('#openCreditsButton').count(), 1, '主页顶部应有明显的“读取学分”按钮');
+  assert.equal(await page.locator('#openCreditsButton').isVisible(), true);
+  await page.click('#settingsButton');
+  assert.equal(await page.locator('#modalBody #creditTerm').count(), 0, '参数设置内不再出现学期/学分输入');
+  assert.equal(await page.locator('#modalBody #termCredits').count(), 0);
+  assert.equal(await page.locator('#modalBody #termCreditLimit').count(), 0);
+  assert.equal(await page.locator('#modalBody #readTermCredits').count(), 0, '参数设置内不再出现读取学分按钮');
+  await page.click('#modalCloseButton');
+  await modalClosed();
+
+  // 2. 点击主页按钮直接触发读取并打开弹窗，核对后保存
+  await page.click('#openCreditsButton');
+  await page.waitForFunction(() => document.getElementById('termCreditLimit')?.value === '22');
+  assert.ok(readCalls >= 1, '点击主页按钮已直接触发读取');
+  assert.match(await page.textContent('#modalTitle'), /学分/);
+  assert.match(await page.textContent('#termCreditReadStatus'), /22、0/);
+  assert.deepEqual(await page.evaluate(() => ['creditTerm', 'termCredits', 'termCreditLimit'].map(id => document.getElementById(id).value)), ['2026-2027-2', '18.5', '22']);
+  await page.fill('#termCredits', '17.25');
+  assert.equal(await page.locator('#saveCreditsButton').count(), 1);
+  await page.click('#saveCreditsButton');
+  await modalClosed();
+  let s = await backendSettings();
+  assert.equal(s.termCredits, 17.25);
+  assert.equal(s.termCreditLimit, 22);
+  assert.equal(s.creditTerm, '2026-2027-2');
+  assert.match(await page.innerText('#termCreditChip'), /17\.25/);
+
+  // 3. 普通参数设置独立保存不覆盖学分
+  await page.click('#settingsButton');
+  const keepAlive = page.getByLabel('等待任务时每分钟只读检查登录状态');
+  await keepAlive.check();
+  await page.getByRole('button', { name: '保存设置', exact: true }).click();
+  await modalClosed();
+  s = await backendSettings();
+  assert.equal(s.keepAlive, true);
+  assert.equal(s.termCredits, 17.25, '普通参数保存后已选学分未被覆盖');
+  assert.equal(s.termCreditLimit, 22);
+  assert.equal(s.creditTerm, '2026-2027-2');
+
+  // 4. 学分弹窗内手动清空三栏关闭上限限制
+  await page.click('#openCreditsButton');
+  await page.waitForFunction(() => document.getElementById('termCreditLimit')?.value === '22' && !document.getElementById('termCreditReadStatus')?.textContent.includes('正在读取'));
+  for (const id of ['creditTerm', 'termCredits', 'termCreditLimit']) await page.fill('#' + id, '');
+  await page.click('#saveCreditsButton');
+  await modalClosed();
+  s = await backendSettings();
+  assert.deepEqual([s.creditTerm, s.termCredits, s.termCreditLimit], ['', null, null], '三栏清空保存关闭学分上限');
+  assert.equal(await page.locator('#termCreditChip').isVisible(), false);
+
+  // 5. 自动读取迟到不覆盖手动编辑；保存前核对三项齐全与外部更新
+  const d1 = deferred();
+  readHandler = () => d1.promise;
+  await page.click('#openCreditsButton');
+  await page.waitForFunction(() => document.getElementById('termCreditReadStatus')?.textContent === '正在读取…');
+  await page.fill('#termCredits', '12.5');
+  d1.resolve({ ok: true, creditTerm: '2026-2027-2', termCredits: 20, termCreditLimit: 22, limits: [22] });
+  await page.waitForFunction(() => document.getElementById('termCreditReadStatus')?.textContent.includes('已保留刚编辑'));
+  assert.equal(await page.inputValue('#termCredits'), '12.5', '用户手动输入未被迟到读取结果覆盖');
+  await page.fill('#creditTerm', '2026-2027-2');
+  await page.fill('#termCreditLimit', '22');
+  await page.fill('#creditTerm', '');
+  await page.click('#saveCreditsButton');
+  assert.equal(await page.locator('#saveCreditsButton').count(), 1, '三项未同时填写时保存被拦截且弹窗不关闭');
+  assert.match(await page.textContent('#toast'), /同时填写/);
+  await page.fill('#creditTerm', '2026-2027-2');
+  await page.evaluate(() => { window.jnuWorkbench.state.settings.termCredits = 99; });
+  await page.click('#saveCreditsButton');
+  assert.match(await page.textContent('#toast'), /重新打开核对/);
+  assert.notEqual((await backendSettings()).termCredits, 12.5, '外部已更新时不用旧快照覆盖后端');
+  await page.click('#modalCloseButton');
+  await modalClosed();
+  readHandler = defaultRead;
+
+  // 6. 读取失败提示仍可手动填写保存
+  readHandler = async () => { throw new Error('模拟选课系统读取失败请手动核对'); };
+  await page.click('#openCreditsButton');
+  await page.waitForFunction(() => document.getElementById('termCreditReadStatus')?.textContent.includes('模拟选课系统读取失败'));
+  assert.equal(await page.locator('#termCredits').isEnabled(), true);
+  await page.fill('#creditTerm', '2026-2027-2');
+  await page.fill('#termCredits', '16.5');
+  await page.fill('#termCreditLimit', '22');
+  await page.click('#saveCreditsButton');
+  await modalClosed();
+  assert.equal((await backendSettings()).termCredits, 16.5, '读取失败后手动填写仍可保存');
+  readHandler = defaultRead;
+
+  // 7. 运行限制：运行中打开只读提示，读取/输入/保存禁用且不自动读取
+  const beforeRunCalls = readCalls;
+  service.agent.updateRuntime({ running: true });
+  await page.waitForFunction(() => window.jnuWorkbench?.state?.runtime?.running === true);
+  await page.click('#openCreditsButton');
+  await page.waitForSelector('#saveCreditsButton');
+  assert.equal(await page.locator('#creditTerm').isDisabled(), true);
+  assert.equal(await page.locator('#saveCreditsButton').isDisabled(), true);
+  assert.equal(readCalls, beforeRunCalls, '运行中不自动触发读取');
+  await page.click('#modalCloseButton');
+  await modalClosed();
+  service.agent.updateRuntime({ running: false });
+  await page.waitForFunction(() => window.jnuWorkbench?.state?.runtime?.running === false);
+
+  // 8. 切档保护：弹窗随切档关闭，迟到的读取结果不写入
+  const d2 = deferred();
+  readHandler = () => d2.promise;
+  await page.click('#openCreditsButton');
+  await page.waitForFunction(() => document.getElementById('termCreditReadStatus')?.textContent === '正在读取…');
+  const p2 = await api(base, '/api/profiles', 'POST', { displayName: '虚构切档目标人', accountId: '007745' });
+  assert.notEqual(p2.json.profile?.profileId, profileId);
+  await page.waitForSelector('#saveCreditsButton', { state: 'detached' });
+  const lateRead = page.waitForResponse('**/api/term-credits');
+  d2.resolve(defaultRead());
+  await lateRead;
+  assert.equal(await page.locator('#saveCreditsButton').count(), 0, '切档后迟到读取不重新弹出或写入');
+  readHandler = defaultRead;
+
+  // 9. 宽屏 1920×1080 与 1440×900 下弹窗与入口均正常可用、无横向溢出
+  await api(base, '/api/profiles/activate', 'POST', { profileId });
+  await page.waitForFunction(id => window.jnuWorkbench?.state?.activeProfileId === id, profileId);
+  for (const [width, height] of [[1920, 1080], [1440, 900], [980, 860]]) {
+    await page.setViewportSize({ width, height });
+    await page.click('#openCreditsButton');
+    await page.waitForSelector('#saveCreditsButton');
+    await page.waitForFunction(() => !document.getElementById('termCreditReadStatus')?.textContent.includes('正在读取'));
+    const fits = await page.evaluate(() => {
+      const btn = document.getElementById('openCreditsButton').getBoundingClientRect();
+      const save = document.getElementById('saveCreditsButton').getBoundingClientRect();
+      return document.documentElement.scrollWidth <= window.innerWidth &&
+        btn.top >= 0 && btn.bottom <= window.innerHeight && save.right <= window.innerWidth && save.bottom <= window.innerHeight;
+    });
+    assert.equal(fits, true, width + ' 宽下学分入口与弹窗完整可见且无横向溢出');
+    await page.click('#modalCloseButton');
+    await modalClosed();
+  }
+
+  assert.deepEqual(pageErrors, [], '页面无未捕获异常');
 });

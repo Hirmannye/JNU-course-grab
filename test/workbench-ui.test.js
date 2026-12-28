@@ -98,7 +98,9 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     await page.goto(`${base}/`, { waitUntil: 'domcontentloaded', timeout: 20000 });
     await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state && window.jnuWorkbench.state.courses.length === 28);
 
+    assert.equal(await page.textContent('#settingsButton'), '时间间隔设置');
     await page.click('#settingsButton');
+    assert.equal(await page.textContent('#modalTitle'), '时间间隔设置');
     const gap = page.locator('#rushActionGapMs');
     assert.equal(await gap.inputValue(), '300');
     assert.equal(await gap.getAttribute('min'), '0');
@@ -448,15 +450,11 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.equal(batches.context.batches.length, 1);
 
     // 分模式独立运行/停止按钮与任务行快速切换
-    const controls = await page.locator('.mode-run-bar button').evaluateAll(buttons =>
-      buttons.map(button => [button.id, button.textContent.trim()]));
+    const controls = await page.locator('.mode-run-bar button').allTextContents();
     assert.deepEqual(controls, [
-      ['startRushButton', '开始抢课'], ['stopRushButton', '结束抢课'],
-      ['startWatchButton', '开始蹲课'], ['stopWatchButton', '结束蹲课'],
-      ['selectedToPresetButton', '加入预设'],
-      ['watchPreviewButton', '替换预览'],
-      ['collapseAllFallbacksButton', '全部折叠备选'],
-      ['expandAllFallbacksButton', '全部展开备选'],
+      '预约抢课', '开始抢课', '结束抢课',
+      '预约蹲课', '开始蹲课', '结束蹲课',
+      '加入预设', '模拟蹲课顺序', '全部折叠备选', '全部展开备选',
     ]);
     await page.click('#startWatchButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.runtime.watchRunning === true && window.jnuWorkbench.state.runtime.rushRunning === false);

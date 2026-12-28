@@ -81,7 +81,14 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
         { KCH: '0003', KCM: '重修课程', XF: '1', SFTG_DISPLAY: '已选' },
         { KCH: '0003', KCM: '重修课程', XF: '1', SFTG_DISPLAY: '不及格' },
         { KCH: '0002', KCM: '方案池课程', XF: '', SFTG_DISPLAY: '方案池' },
-      ], totalCount: null, extParams: { totalSize: 8 } } : (params.KZH === '03' ? { rows: [{ KCH: '0004', KCM: '选修池课程', XF: '1.5', SFTG_DISPLAY: '已通过' }], totalCount: 1 } : undefined),
+      ], totalCount: null, extParams: { totalSize: 8 } } : (params.KZH === '03' ? { rows: [
+        { KCH: '0004', KCM: '选修甲', XF: '1.5', SFTG_DISPLAY: '通过' },
+        { KCH: '0005', KCM: '选修乙', XF: '2', SFTG: '是' },
+        { KCH: '0006', KCM: '方案候选', XF: '1', SFTG: 3 },
+        { KCH: '0007', KCM: '补考课', XF: '1', SFTG_DISPLAY: '未通过', SFTG: '是' },
+        { KCH: '0008', KCM: '异常状态', XF: '1', SFTG_DISPLAY: ['已通过'] },
+        { KCH: ['0006'], KCM: '异常课号', XF: '1', SFTG_DISPLAY: '已通过' },
+      ], totalCount: 6 } : undefined),
     };
     const entry = data[action];
     return route.fulfill({ json: { datas: { [action]: Array.isArray(entry) ? { rows: entry } : entry } } });
@@ -154,7 +161,11 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
     { courseNumber: '0002', courseName: '方案池课程', credits: null, status: '方案池' },
   ]);
   assert.deepEqual(details.progress.nodes.map(node => node.coursesComplete), [false, null, true], '分页总数大于本页为 false，无总数为 null，相等为 true');
-  assert.deepEqual(details.progress.nodes[2].courses, [{ courseNumber: '0004', courseName: '选修池课程', credits: 1.5, status: '已通过' }]);
+  const elective = details.progress.nodes[2];
+  assert.deepEqual(elective.courses.map(c => c.status), ['已通过', '已通过', '3', '未通过', null]);
+  const [row] = require('../public/lib/course-rules').buildAcademicPlan([elective], []).rows;
+  assert.deepEqual(row.passed.map(c => c.courseName), ['选修甲', '选修乙']);
+  assert.deepEqual(row.pool.map(c => c.courseName), ['方案候选', '补考课', '异常状态']);
   assert.equal(details.progress.nodes[1].courses, null, '单个节点明细失败只影响自己');
   assert.equal(JSON.stringify(details).includes('虚构姓名'), false, '不返回个人信息');
   assert.ok(calls.some(call => call[0] === 'cxsxkqk' && call[1] === 'next' && call[2] === '01'), '明细按选课学期与节点号查询');
@@ -223,4 +234,99 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
   assert.equal(context.pages().length, 2);
   assert.equal(school.isClosed(), false);
   assert.equal((await post('/api/academic-progress', { profileId: 'other' })).status, 409);
+});
+
+test('学业进度存档：只写本人档案、原子替换，损坏与保存失败都保留旧数据', async () => {
+  const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-progress-save-'));
+  process.env.JNU_RUNTIME_DIR = runtime;
+  for (const rel of ['../src/server', '../src/plan-library', '../src/store', '../src/profile', '../src/catalog-schema']) {
+    try { delete require.cache[require.resolve(rel)]; } catch (_) {}
+  }
+  let { startServer } = require('../src/server');
+  let service = await startServer(0);
+  let base = 'http://127.0.0.1:' + service.port;
+  const json = async response => ({ status: response.status, body: await response.json() });
+  const post = (route, body) => fetch(base + route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(json);
+  const get = route => fetch(base + route).then(json);
+  const progress = { maskedStudentCode: '20******', terms: [{ term: '2026-2027学年 第1学期', categories: [] }], nodes: [] };
+  try {
+    // 还没有个人档案时也能查（返回空记录，不报错、不落盘）
+    assert.deepEqual((await get('/api/academic-progress')).body, { progress: null });
+    const created = await post('/api/profiles', { displayName: '存档甲', accountId: '009901' });
+    const profileId = created.body.activeProfileId;
+    const file = path.join(runtime, 'profiles', profileId, 'academic-progress.json');
+    assert.equal(fs.existsSync(file), false);
+    service.agent.readAcademicProgress = async () => ({ ok: true, progress });
+
+    // includeDetails 不是布尔、档案不符都要挡住
+    assert.equal((await post('/api/academic-progress', { profileId, includeDetails: 'yes' })).status, 400);
+    assert.equal((await post('/api/academic-progress', { profileId: 'other', includeDetails: true })).status, 409);
+
+    // 只查概要不存档
+    assert.equal((await post('/api/academic-progress', { profileId })).status, 200);
+    assert.equal(fs.existsSync(file), false);
+    assert.deepEqual((await get('/api/academic-progress?profileId=' + profileId)).body, { progress: null });
+
+    // 学校查询 + 明细：存档并回 savedAt，磁盘内容绑定本档案
+    const saved = await post('/api/academic-progress', { profileId, includeDetails: true });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.body.ok, true);
+    assert.ok(Number.isFinite(Date.parse(saved.body.savedAt)));
+    assert.deepEqual(saved.body.progress, progress);
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(stored.profileId, profileId);
+    assert.deepEqual(stored.progress, progress);
+    const got = await get('/api/academic-progress?profileId=' + profileId);
+    assert.deepEqual(got.body.progress, progress);
+    assert.equal(got.body.savedAt, saved.body.savedAt);
+
+    // 学校读取失败：整体 409，旧存档原样保留
+    service.agent.readAcademicProgress = async () => ({ ok: false, error: '读取失败' });
+    assert.equal((await post('/api/academic-progress', { profileId, includeDetails: true })).status, 409);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).progress, progress);
+
+    // 保存失败：返回 progress 与中文 saveError，旧存档不被破坏
+    service.agent.readAcademicProgress = async () => ({ ok: true, progress });
+    const realWrite = service.store._writeAtomic;
+    service.store._writeAtomic = () => { throw new Error('EPERM: operation not permitted'); };
+    let broken;
+    try {
+      broken = await post('/api/academic-progress', { profileId, includeDetails: true });
+    } finally {
+      service.store._writeAtomic = realWrite;
+    }
+    assert.equal(broken.status, 200);
+    assert.deepEqual(broken.body.progress, progress);
+    assert.match(broken.body.saveError, /保存到本地失败/);
+    assert.equal((broken.body.saveError || '').includes(profileId), false, '错误提示不得包含档案标识');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).progress, progress);
+
+    // 存档损坏：当作没有记录，且不删除文件
+    fs.writeFileSync(file, '{broken', 'utf8');
+    assert.deepEqual((await get('/api/academic-progress?profileId=' + profileId)).body, { progress: null });
+    assert.ok(fs.existsSync(file));
+
+    // 切档后：读不到他人、也不能写他人档案
+    const otherProfile = await post('/api/profiles', { displayName: '存档乙', accountId: '009902' });
+    const otherId = otherProfile.body.activeProfileId;
+    assert.equal((await get('/api/academic-progress?profileId=' + profileId)).status, 409);
+    assert.deepEqual((await get('/api/academic-progress?profileId=' + otherId)).body, { progress: null });
+    assert.equal((await post('/api/academic-progress', { profileId, includeDetails: true })).status, 409);
+    assert.equal((await post('/api/academic-progress', { profileId: otherId, includeDetails: true })).status, 200);
+    assert.deepEqual((await get('/api/academic-progress?profileId=' + otherId)).body.progress, progress);
+
+    // 重启后仍能读回本人存档
+    await service.shutdown();
+    for (const rel of ['../src/server', '../src/plan-library', '../src/store', '../src/profile', '../src/catalog-schema']) {
+      try { delete require.cache[require.resolve(rel)]; } catch (_) {}
+    }
+    ({ startServer } = require('../src/server'));
+    service = await startServer(0);
+    base = 'http://127.0.0.1:' + service.port;
+    const afterRestart = await get('/api/academic-progress?profileId=' + otherId);
+    assert.deepEqual(afterRestart.body.progress, progress);
+  } finally {
+    await service.shutdown();
+    fs.rmSync(runtime, { recursive: true, force: true });
+  }
 });

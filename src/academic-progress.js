@@ -78,6 +78,7 @@ async function queryProgress({ studentCode, entry, includeDetails }) {
   };
   // 与 buildAcademicPlan 的明确状态对齐，学校的数字代码原样保留。
   const ranks = new Map([['已通过', 3], ['已选', 2], ['不及格', 1], ['需重修', 1], ['待重修', 1]]);
+  const fieldText = value => typeof value === 'string' || Number.isFinite(value) ? String(value).trim() : '';
   const count = value => {
     const number = credit(value);
     return Number.isSafeInteger(number) ? number : null;
@@ -153,11 +154,12 @@ async function queryProgress({ studentCode, entry, includeDetails }) {
           // 同一课程号可能出现多次（先不及格后重修通过等），按状态优先级合并，不丢后出现的好结果。
           const byCourse = new Map();
           for (const row of page.rows) {
-            const courseNumber = String(row?.KCH ?? '').trim();
+            const courseNumber = fieldText(row.KCH);
             if (!courseNumber) continue;
-            const courseName = String(row?.KCM ?? '').trim();
-            const status = String(row?.SFTG_DISPLAY ?? '').trim();
-            const candidate = { courseNumber, courseName: courseName || null, credits: credit(row?.XF), status: status || null };
+            const courseName = fieldText(row.KCM);
+            const result = fieldText(row.SFTG_DISPLAY) || fieldText(row.SFTG);
+            const status = result === '通过' || result === '是' ? '已通过' : result;
+            const candidate = { courseNumber, courseName: courseName || null, credits: credit(row.XF), status: status || null };
             const previous = byCourse.get(courseNumber);
             if (!previous) {
               byCourse.set(courseNumber, candidate);

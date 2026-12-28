@@ -636,6 +636,80 @@ test('冲突备选等首选 B：B 精确成功转 A2，B 满员才放行 A1，�
   }
 });
 
+test('备选排队不抢占：本地等待、学校受理和退避期间，冲突组按结果继续', async () => {
+  for (const outcome of ['pending', 'full', 'selected']) {
+    const a = rushChoice('A', '一', { fallbackIds: ['A1'] });
+    const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
+    const b = rushChoice('B', '三', { fallbackIds: ['B1', 'B2'] });
+    const b1 = rushChoice('B1', '二', { fallbackFor: 'B', fallbackRank: 1, order: 1 });
+    const b2 = rushChoice('B2', '四', { fallbackFor: 'B', fallbackRank: 2 });
+    const { agent, replies, calls } = runChoices([a, b, b1, b2, a1]);
+    replies.set('A', capacityReply);
+    replies.set('B', capacityReply);
+    // 同一轮先解锁 A1，后来的 B1 即使 order 更靠前也不能抢占或越级到 B2。
+    await agent.processDueCourses([a, b, b1, b2]);
+    assert.deepEqual(calls, ['A', 'B']);
+    assert.equal(agent.fallbackReady(a1), true);
+    assert.equal(agent.fallbackReady(b1), false);
+    assert.ok(!b1.fallbackConflict);
+
+    replies.set('A1', outcome === 'pending'
+      ? { kind: 'accepted', accepted: true, code: '1', message: '学校已受理' }
+      : { kind: 'temporary', code: '-1', message: '系统繁忙' });
+    await agent.processDueCourses([a1, b1, b2]);
+    assert.deepEqual(calls, ['A', 'B', 'A1']);
+    assert.equal(b1.attempts, 0);
+    assert.equal(b1.status, 'queued');
+    if (outcome === 'pending') {
+      assert.ok(a1.pendingVerification);
+      continue;
+    }
+    assert.equal(a1.status, 'retry-wait');
+    a1.nextCheckAt = 0;
+    if (outcome === 'full') replies.set('A1', capacityReply);
+    else replies.delete('A1');
+    await agent.processDueCourses([b1, a1]);
+    if (outcome === 'selected') assert.equal(b1.fallbackConflict, true);
+    await agent.processDueCourses([b1, b2]);
+    assert.deepEqual(calls, ['A', 'B', 'A1', 'A1', outcome === 'full' ? 'B1' : 'B2']);
+  }
+});
+
+test('同课不同班的跨组备选同时到期按 order 入队，尚未开抢的任务不占位', () => {
+  const a = rushChoice('A', '一', { status: 'manual', capacityRejected: true, fallbackIds: ['A1'] });
+  const b = rushChoice('B', '二', { status: 'manual', capacityRejected: true, fallbackIds: ['B1'] });
+  const a1 = rushChoice('A1', '三', { fallbackFor: 'A', courseNumber: 'X', order: 2 });
+  const b1 = rushChoice('B1', '四', { fallbackFor: 'B', courseNumber: 'X', order: 1 });
+  const { agent } = runChoices([a, b, a1, b1]);
+  assert.deepEqual(agent.activeCourses(), [b1]);
+  assert.equal(agent.hasSameCourseConflict(b1), undefined);
+  agent.recoverInterruptedChecks();
+  b1.startAt = new Date(agent.now() + 60000).toISOString();
+  assert.equal(agent.fallbackReady(a1), true);
+  b1.startAt = a1.startAt;
+  assert.equal(agent.fallbackReady(b1), false);
+});
+
+test('恢复备选队列时退避任务优先，等待者不占时段，暂停后释放', () => {
+  const tasks = ['A', 'B', 'C'].flatMap(id => [
+    rushChoice(id, '一', { status: 'manual', capacityRejected: true, fallbackIds: [id + '1'] }),
+    rushChoice(id + '1', '二', { fallbackFor: id, fallbackRank: 1 }),
+  ]);
+  const [, a1, , b1, , c1] = tasks;
+  const { agent } = runChoices(tasks);
+  a1.status = 'retry-wait';
+  a1.attempts = 1;
+  a1.nextCheckAt = agent.now() + 5000;
+  a1.teachingPlace = '1-8周 星期二 第1-2节';
+  c1.teachingPlace = '9-16周 星期二 第1-2节';
+  b1.order = 1;
+  assert.deepEqual(agent.activeCourses(), [a1, c1]);
+  a1.status = 'paused';
+  assert.deepEqual(agent.activeCourses(), [c1]);
+  agent.runTaskIds = new Set(['B', 'B1']);
+  assert.deepEqual(agent.activeCourses(), [b1]);
+});
+
 test('备选遇到已选时间冲突跳到下一项，缺少完整时间则等待本人核对', async () => {
   for (const scenario of ['cached', 'selected-first', 'incomplete']) {
     const a = rushChoice('A', '一', { fallbackIds: ['A1', 'A2'] });

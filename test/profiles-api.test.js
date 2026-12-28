@@ -1152,3 +1152,180 @@ test('appointment cancel, mismatched cancel ID and changed snapshot block stale 
   assert.equal(service.agent.store.state.appointment.status, 'expired-pending-confirm');
   assert.deepEqual(service.agent.store.state.appointment.taskIds, subsetIds);
 });
+
+test('批量删除目录只删本档案明确传入的快照，校验失败整体不生效且不动预设', async () => {
+  const created = await request('/api/profiles', { method: 'POST', body: { displayName: '批删目录', accountId: '931' } });
+  assert.equal(created.status, 200);
+  const profileId = created.body.activeProfileId;
+  const dir = path.join(runtimeDir, 'profiles', profileId, 'catalogs');
+  const ids = [];
+  const files = [];
+  assert.equal((await request('/api/start', { method: 'POST', body: {} })).status, 200);
+  try {
+    for (let i = 0; i < 3; i += 1) {
+      const read = await request('/api/catalogs/read', { method: 'POST', body: { profileId, batchCode: 'B1' } });
+      assert.equal(read.status, 200, JSON.stringify(read.body));
+      ids.push(read.body.catalogId);
+      files.push(read.body.fileName);
+    }
+  } finally {
+    await request('/api/stop', { method: 'POST', body: {} });
+  }
+  assert.equal(new Set(ids).size, 3);
+  assert.equal(new Set(files).size, 3);
+  for (const name of files) assert.ok(fs.existsSync(path.join(dir, name)), '导入的三份目录都应落盘');
+  const preset = { schemaVersion: 1, kind: 'selection-preset', name: '批删预设', term: 'T', batchCode: 'B', targets: [
+    { courseNumber: '001', courseName: '虚拟课程', teachingClassId: '002', teachingClassType: 'FANKC', mode: 'watch', credits: 2, dryRun: true, hasTest: false, term: 'T' },
+  ] };
+  assert.equal((await request('/api/presets/import', { method: 'POST', body: { profileId, payload: preset, confirm: true } })).status, 200);
+
+  const del = body => request('/api/catalogs/batch-delete', { method: 'POST', body });
+  // 参数校验：非数组、空、重复、非字符串、缺确认、跨档案都应被挡下
+  assert.equal((await del({ profileId, catalogIds: 'x', confirm: true })).status, 400);
+  assert.equal((await del({ profileId, catalogIds: [], confirm: true })).status, 400);
+  assert.equal((await del({ profileId, catalogIds: [ids[0], ids[0]], confirm: true })).status, 400);
+  assert.equal((await del({ profileId, catalogIds: [ids[0], 12], confirm: true })).status, 400);
+  assert.equal((await del({ profileId, catalogIds: [ids[0], '  '], confirm: true })).status, 400);
+  assert.equal((await del({ profileId, catalogIds: ids, confirm: false })).status, 400);
+  assert.equal((await del({ profileId: 'other', catalogIds: ids, confirm: true })).status, 409);
+  // 原子：有一个 ID 不存在时整体不删
+  assert.equal((await del({ profileId, catalogIds: [ids[0], 'not-a-catalog'], confirm: true })).status, 404);
+  assert.equal((await request('/api/catalogs')).body.items.length, 3);
+  for (const name of files) assert.ok(fs.existsSync(path.join(dir, name)), '校验失败不得删除任何文件');
+
+  // 文件归属：同名文件内容已换成别的快照 ID 时不能删（防误删新文件）
+  const target = path.join(dir, files[0]);
+  const original = fs.readFileSync(target, 'utf8');
+  const hijacked = JSON.parse(original);
+  hijacked.catalogId = 'other-catalog-id';
+  fs.writeFileSync(target, JSON.stringify(hijacked), 'utf8');
+  assert.equal((await del({ profileId, catalogIds: [ids[0]], confirm: true })).status, 409);
+  assert.ok(fs.existsSync(target), '归属不符的文件不得删除');
+  fs.writeFileSync(target, original, 'utf8');
+
+  // 正常删除两份，只删传入的
+  const removed = await del({ profileId, catalogIds: [ids[0], ids[2]], confirm: true });
+  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+  assert.deepEqual(removed.body.items.map(item => item.catalogId), [ids[1]]);
+  assert.equal(fs.existsSync(path.join(dir, files[0])), false);
+  assert.equal(fs.existsSync(path.join(dir, files[2])), false);
+  assert.equal(fs.existsSync(path.join(dir, files[1])), true);
+  assert.equal((await request('/api/presets')).body.items.length, 1, '批量删目录不得影响预设');
+
+  // 重启后列表与磁盘仍然一致
+  await service.shutdown();
+  for (const rel of ['../src/server', '../src/plan-library', '../src/store', '../src/profile', '../src/catalog-schema']) {
+    try { delete require.cache[require.resolve(rel)]; } catch (_) {}
+  }
+  const freshServer = require('../src/server');
+  service = await freshServer.startServer(0);
+  baseUrl = 'http://127.0.0.1:' + service.port;
+  const afterRestart = await request('/api/catalogs');
+  assert.deepEqual(afterRestart.body.items.map(item => item.catalogId), [ids[1]]);
+  assert.equal((await request('/api/presets')).body.items.length, 1);
+
+  // 部分失败：模拟系统拒绝删除（文件被占用等）——必须报出已删/失败数量、按磁盘刷新列表，且不回显文件名或路径
+  assert.equal((await request('/api/start', { method: 'POST', body: {} })).status, 200);
+  const extra = await request('/api/catalogs/read', { method: 'POST', body: { profileId, batchCode: 'B1' } });
+  await request('/api/stop', { method: 'POST', body: {} });
+  assert.equal(extra.status, 200, JSON.stringify(extra.body));
+  const extraId = extra.body.catalogId;
+  const extraFile = extra.body.fileName;
+  const realUnlink = fs.unlinkSync;
+  let unlinkCalls = 0;
+  fs.unlinkSync = target => {
+    unlinkCalls += 1;
+    if (unlinkCalls === 2) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+    return realUnlink(target);
+  };
+  let partial;
+  try {
+    partial = await del({ profileId, catalogIds: [ids[1], extraId], confirm: true });
+  } finally {
+    fs.unlinkSync = realUnlink;
+  }
+  assert.equal(partial.status, 500, JSON.stringify(partial.body));
+  assert.match(partial.body.error || '', /已删除 1 份，失败 1 份/);
+  assert.equal((partial.body.error || '').includes(extraFile), false, '错误信息不得回显文件名');
+  assert.equal((partial.body.error || '').includes(dir), false, '错误信息不得回显路径');
+  assert.deepEqual((await request('/api/catalogs')).body.items.map(item => item.catalogId), [extraId], '失败后列表要按磁盘刷新，只剩未删掉的那份');
+  assert.equal(fs.existsSync(path.join(dir, extraFile)), true);
+
+  // 全删最后一份：目录清空、预设保留
+  const cleared = await del({ profileId, catalogIds: [extraId], confirm: true });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
+  assert.deepEqual(cleared.body.items, []);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.equal((await request('/api/presets')).body.items.length, 1, '全删目录也不得动预设');
+});
+
+test('预约区分抢课与蹲课：模式必须有效、只限该模式任务，旧版混合预约保持兼容', async t => {
+  const { profileId, allIds, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '预约模式');
+  const at = new Date(t0 + 60_000).toISOString();
+  const rush = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks: [
+    { courseNumber: 'MODER1', teachingClassId: 'TC-MODER1', mode: 'rush', startAt: at },
+    { courseNumber: 'MODER2', teachingClassId: 'TC-MODER2', mode: 'rush', startAt: at },
+  ] } });
+  assert.equal(rush.status, 200, JSON.stringify(rush.body));
+  // batch-add 返回的是整个任务列表，按教学班号取新增的抢课任务
+  const rushIds = ['TC-MODER1', 'TC-MODER2'].map(classId => rush.body.courses.find(item => item.teachingClassId === classId).id);
+  const watchIds = allIds;
+  assert.equal(rushIds.length, 2);
+  assert.equal(watchIds.length, 2);
+  const post = body => request('/api/appointment', { method: 'POST', body: { profileId, confirm: true, scheduledAt: at, ...body } });
+  const current = async () => (await request('/api/appointment')).body.appointment;
+
+  // 1) 非法模式直接拒绝（含显式 null / 空串 / 非字符串），且不落库
+  for (const bad of ['both', null, '', 0]) {
+    assert.equal((await post({ mode: bad })).status, 400, '非法模式应被拒绝：' + JSON.stringify(bad));
+  }
+  assert.equal(await current(), null, '非法模式不得静默退化成混合预约');
+
+  // 2) 跨模式 taskIds 拒绝，且一份都不建
+  assert.equal((await post({ mode: 'rush', taskIds: [rushIds[0], watchIds[0]] })).status, 409);
+  assert.equal(await current(), null);
+  assert.equal((await post({ mode: 'watch', taskIds: [rushIds[0]] })).status, 409);
+  assert.equal(await current(), null);
+  assert.equal((await post({ mode: 'rush', taskIds: ['not-a-task'] })).status, 409);
+
+  // 3) 不传 ids 时只限定该模式；一次仅保留一份预约（后建覆盖）
+  const rushOnly = await post({ mode: 'rush' });
+  assert.equal(rushOnly.status, 200, JSON.stringify(rushOnly.body));
+  assert.deepEqual(rushOnly.body.appointment.taskIds, rushIds);
+  assert.equal(rushOnly.body.appointment.mode, 'rush');
+  const watchOnly = await post({ mode: 'snip' });
+  assert.equal(watchOnly.status, 200, JSON.stringify(watchOnly.body));
+  assert.deepEqual(watchOnly.body.appointment.taskIds, watchIds);
+  assert.equal(watchOnly.body.appointment.mode, 'watch', 'snip 存为 watch');
+  const alias = await post({ mode: 'garb' });
+  assert.equal(alias.status, 200);
+  assert.deepEqual(alias.body.appointment.taskIds, rushIds);
+  assert.equal(alias.body.appointment.mode, 'rush', 'garb 存为 rush');
+
+  // 4) 不传 mode：保持旧行为（可混合、可只选子集）
+  const legacy = await post({});
+  assert.equal(legacy.status, 200, JSON.stringify(legacy.body));
+  assert.deepEqual(legacy.body.appointment.taskIds.slice().sort(), [...rushIds, ...watchIds].sort());
+  assert.equal('mode' in legacy.body.appointment, false, '旧语义不写入 mode');
+  const legacySubset = await post({ taskIds: [watchIds[0]] });
+  assert.equal(legacySubset.status, 200);
+  assert.deepEqual(legacySubset.body.appointment.taskIds, [watchIds[0]]);
+
+  // 5) 触发时把模式一并交给引擎
+  assert.equal((await post({ mode: 'rush' })).status, 200);
+  assert.equal(await clock.fireNextAt(t0 + 60_000), true);
+  assert.deepEqual(startCalls.at(-1), { taskIds: rushIds, mode: 'rush' });
+
+  // 6) 过期重确认沿用原范围与模式，改模式被拒
+  const at2 = new Date(t0 + 180_000).toISOString();
+  const watchLater = await request('/api/appointment', { method: 'POST', body: { profileId, confirm: true, scheduledAt: at2, mode: 'watch' } });
+  assert.equal(watchLater.status, 200, JSON.stringify(watchLater.body));
+  assert.equal(await clock.fireNextAt(t0 + 180_000 + 2 * 3_600_000), true);
+  const overdue = await current();
+  assert.equal(overdue.status, 'expired-pending-confirm');
+  const reconfirm = extra => request('/api/appointment/reconfirm', { method: 'POST', body: { profileId, confirm: true, appointmentId: overdue.id, runNow: true, ...extra } });
+  assert.equal((await reconfirm({ mode: 'rush' })).status, 409);
+  const reconfirmed = await reconfirm({});
+  assert.equal(reconfirmed.status, 200, JSON.stringify(reconfirmed.body));
+  assert.deepEqual(startCalls.at(-1), { taskIds: watchIds, mode: 'watch' });
+});
