@@ -455,7 +455,7 @@ function buildCatalogFromPages(raw) {
     total: complete ? rows.length : (raw.hasTotal ? raw.total : rows.length),
     rows,
   };
-  return { ok: true, catalog };
+  return { ok: true, catalog, batches: raw.context?.batches };
 }
 
 module.exports = { PAGE_SIZE, MAX_PAGES, MAX_ROWS, CONCURRENCY, KNOWN_TYPES, TYPE_LABELS, readContextInPage, readCatalogInPage, buildCatalogFromPages };

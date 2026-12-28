@@ -69,7 +69,7 @@ function installMockReaders(service, state) {
     state.readCalls.push({ ...options });
     if (state.readDelayMs) await new Promise(r => setTimeout(r, state.readDelayMs));
     if (state.failRead) return { ok: false, error: state.failRead };
-    return { ok: true, catalog: makeMockCatalog(options.batchCode, options.teachingClassType || 'XGXK', state.tag || 'M') };
+    return { ok: true, catalog: makeMockCatalog(options.batchCode, options.teachingClassType || 'XGXK', state.tag || 'M'), batches: state.readBatches || BATCHES_FULL };
   };
 }
 
@@ -113,26 +113,33 @@ test('目录批次修复①：同一窗口两批连续读取保存，保存/刷�
 
     await page.selectOption('#liveCatalogBatchSelect', 'B-MAIN');
     await page.selectOption('#liveCatalogTypeSelect', 'FANKC');
+    const initialCalls = st.ctxCalls;
+    const select = page.locator('#liveCatalogBatchSelect');
+    const firstOption = await select.locator('option').first().elementHandle();
     await page.click('#readLiveCatalogButton');
-    await page.waitForFunction(() => window.jnuWorkbench._catalogReadInFlight === false);
     await page.waitForFunction(() => {
       const n = document.getElementById('liveCatalogNotice');
       return n && n.dataset.source === 'read' && n.classList.contains('is-ok') && n.textContent.includes('B-MAIN');
     });
+    assert.equal(await page.isEnabled('#readLiveCatalogButton'), true);
+    assert.equal(st.ctxCalls, initialCalls, '保存后直接复用读取目录时取得的批次，避免等待第二次查询');
+    assert.equal(await firstOption.evaluate(node => node.isConnected), true, '列表未变时保留原选项');
     assert.equal(await page.locator('#liveCatalogBatchSelect').inputValue(), 'B-MAIN', '保存后刷新批次保留下拉有效批次 B-MAIN');
     assert.equal(await page.locator('#liveCatalogTypeSelect').inputValue(), 'FANKC', '保存后刷新批次保留课型 FANKC');
-    assert.ok(st.ctxCalls >= 2, '保存后触发了只读批次刷新');
     const afterFirst = await httpJson(base, '/api/catalogs');
     assert.equal(afterFirst.body.items.length, 1, '第一次读取只保存一份快照（保存后的批次刷新未再隐式保存）');
     assert.equal(afterFirst.body.items[0].batchCode, 'B-MAIN');
 
-    await page.click('#refreshCatalogBatchButton');
-    await page.waitForFunction(() => !document.getElementById('refreshCatalogBatchButton').disabled);
-    assert.equal(await page.locator('#liveCatalogBatchSelect').inputValue(), 'B-MAIN');
-    assert.equal(await page.locator('#liveCatalogTypeSelect').inputValue(), 'FANKC');
-
     st.tag = 'B';
-    await page.selectOption('#liveCatalogBatchSelect', 'B-PRE');
+    st.readBatches = [...BATCHES_FULL, { code: 'B-NEW', name: '虚拟第三批' }];
+    await select.click();
+    if (await select.evaluate(s => getComputedStyle(s).appearance === 'base-select')) {
+      await select.locator('option[value="B-PRE"]').click();
+    } else {
+      await page.keyboard.press('ArrowUp');
+      await page.keyboard.press('Enter');
+    }
+    assert.equal(await select.inputValue(), 'B-PRE');
     await page.click('#readLiveCatalogButton');
     await page.waitForFunction(() => window.jnuWorkbench._catalogReadInFlight === false);
     await page.waitForFunction(() => {
@@ -140,6 +147,8 @@ test('目录批次修复①：同一窗口两批连续读取保存，保存/刷�
       return n && n.dataset.source === 'read' && n.classList.contains('is-ok') && n.textContent.includes('B-PRE');
     });
     const afterSecond = await httpJson(base, '/api/catalogs');
+    assert.equal(await select.locator('option').count(), 3);
+    assert.equal(st.ctxCalls, initialCalls);
     assert.equal(afterSecond.body.items.length, 2, '两批快照都已落盘保存');
     assert.deepEqual(st.readCalls.map(c => c.batchCode), ['B-MAIN', 'B-PRE'], '两次目录读取均使用明确非空批次号');
     assert.deepEqual(st.readCalls.map(c => c.batchName), ['虚拟正选第二批', '虚拟预选第一批']);
@@ -147,6 +156,18 @@ test('目录批次修复①：同一窗口两批连续读取保存，保存/刷�
 
     await page.selectOption('#liveCatalogBatchSelect', 'B-MAIN');
     assert.match(await page.locator('#liveCatalogNotice').textContent(), /B-PRE/, '手动切换下拉不会清空上一次读取结果行内提示');
+    await page.click('#refreshCatalogBatchButton');
+    await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').options.length === 2);
+    assert.equal(await select.inputValue(), 'B-MAIN');
+    assert.equal(await page.locator('#liveCatalogTypeSelect').inputValue(), 'FANKC');
+
+    st.readBatches = [BATCHES_FULL[1]];
+    st.readDelayMs = 250;
+    await page.click('#readLiveCatalogButton');
+    await select.selectOption('B-PRE');
+    await page.waitForFunction(() => !window.jnuWorkbench._catalogReadInFlight);
+    assert.equal(await select.inputValue(), 'B-PRE', '慢速保存返回时保留用户刚切换的批次');
+    assert.equal(st.readCalls.at(-1).batchCode, 'B-MAIN', '保存仍使用点击时的批次');
   } finally {
     if (browser) await browser.close().catch(() => {});
     service.agent.runtime.running = false;
