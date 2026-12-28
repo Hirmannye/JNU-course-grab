@@ -41,7 +41,7 @@ async function launchBrowser(t) {
   });
 }
 
-test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/批量/已完成历史/档案导入均首屏可见，表内滚动，诊断日志可收起，0 控制台错误', { timeout: 90_000 }, async t => {
+test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/批量/已完成历史/档案切换均首屏可见，表内滚动，诊断日志可收起，0 控制台错误', { timeout: 90_000 }, async t => {
   const service = await startServer(0);
   const base = `http://127.0.0.1:${service.port}`;
   // 桩掉真实浏览器启动/停止，仅模拟引擎运行标志，确保测试完全离线且不打开学校页面
@@ -337,6 +337,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 2);
 
     // 2) 新建个人档案（保留前导零、界面脱敏）
+    await page.click('[aria-controls="profilesPage"]');
     await page.click('#newProfileButton');
     await page.fill('#npName', '界面测试档案');
     await page.fill('#npAccount', '0099001');
@@ -344,6 +345,9 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await page.waitForFunction(() => window.jnuWorkbench.state.activeProfileId && window.jnuWorkbench.state.profile?.accountId === '0099001');
     assert.match(await page.textContent('#profileLabel'), /界面测试档案/);
     assert.doesNotMatch(await page.textContent('#profileLabel'), /0099001/, '档案条展示脱敏账号');
+    assert.match(await page.textContent('#profileOverview'), /界面测试档案/);
+    assert.doesNotMatch(await page.textContent('#profileOverview'), /0099001/);
+    await page.click('[aria-controls="tasksPage"]');
 
     // 3) 导入清单预览 + 身份确认勾选 + 候选选定具体班与实验班
     const listPayload = {
@@ -409,6 +413,12 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
 
     await page.reload();
     await page.waitForFunction(() => window.jnuWorkbench.state?.profile?.courses.length === 3);
+    await page.click('[aria-controls="planningPage"]');
+    assert.equal(await page.locator('#planningCourses tbody tr').count(), 3);
+    await page.click('#planningMatchButton');
+    assert.ok(await page.isChecked('#catPlannedOnly'));
+    await page.click('#modalCloseButton');
+    await page.click('[aria-controls="tasksPage"]');
     await page.click('#openCatalogsButton');
     await page.getByRole('button', { name: /载入虚构目录示例/ }).click();
     const planned = page.getByRole('checkbox', { name: '只看清单课程' });
@@ -504,6 +514,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.equal(firstDir, path.join(runtimeDir, 'profiles', st.activeProfileId, 'browser-profile'));
     service.agent.log('info', '虚构档案甲的日志');
     await page.fill('#taskSearchInput', 'SIM');
+    await page.click('[aria-controls="profilesPage"]');
     await page.click('#newProfileButton');
     await page.fill('#npName', '虚构档案乙');
     await page.fill('#npAccount', '002002');
@@ -511,6 +522,10 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await page.waitForFunction(() => window.jnuWorkbench.state.profile?.displayName === '虚构档案乙');
     assert.notEqual(service.agent.activeProfileDir(), firstDir);
     assert.equal((await api(base, '/api/state')).logs.length, 0);
+    await page.click('[aria-controls="planningPage"]');
+    assert.equal(await page.locator('#planningCourses tbody tr').count(), 0);
+    assert.ok(await page.isDisabled('#planningMatchButton'));
+    await page.click('[aria-controls="tasksPage"]');
     assert.equal(await page.locator('#taskSearchInput').inputValue(), '');
     assert.equal(await page.locator('#courseRows tr').count(), 0);
     await page.click('#openCatalogsButton');

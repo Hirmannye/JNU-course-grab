@@ -51,6 +51,7 @@ function registerDesktopHandlers() {
     });
     if (result.canceled || !result.filePaths || !result.filePaths[0]) return { canceled: true };
     const filePath = result.filePaths[0];
+    if (options.plannerPreview && fs.statSync(filePath).size > 2 * 1024 * 1024) return { tooLarge: true };
     return { canceled: false, name: path.basename(filePath), path: filePath, text: fs.readFileSync(filePath, 'utf8') };
   });
   ipcMain.handle('jnu:save-text-file', async (event, options = {}) => {

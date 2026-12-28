@@ -18,7 +18,7 @@
     "start:web": "node src/server.js",
     "desktop": "electron .",
     "build:win": "electron-builder --win nsis portable",
-    "check": "node --check electron-main.js && node --check preload.js && node --check scripts/start-web.js && node --check src/server.js && node --check src/course-agent.js && node --check src/store.js && node --check src/profile.js && node --check src/plan-library.js && node --check src/catalog-schema.js && node --check src/catalog-reader.js && node --check src/academic-progress.js && node --check src/enroll-api.js && node --check public/lib/course-rules.js && node --check public/lib/timetable.js && node --check public/lib/timetable-panel.js && node --check public/app.js",
+    "check": "node --check electron-main.js && node --check preload.js && node --check scripts/start-web.js && node --check src/server.js && node --check src/course-agent.js && node --check src/store.js && node --check src/profile.js && node --check src/plan-library.js && node --check src/catalog-schema.js && node --check src/catalog-reader.js && node --check src/academic-progress.js && node --check src/enroll-api.js && node --check public/lib/course-rules.js && node --check public/lib/planner-preview.js && node --check public/lib/timetable.js && node --check public/lib/timetable-panel.js && node --check public/app.js",
     "capture-ui": "node scripts/capture-ui.js",
     "test": "node --test"
   },

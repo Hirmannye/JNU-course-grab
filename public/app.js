@@ -199,6 +199,7 @@
     const fetchImpl = env.fetchImpl || ((url, options) => win.fetch(url, options));
     const eventSourceFactory = env.eventSourceFactory || (url => new EventSource(url));
     const lifecycle = new AbortController();
+    let profileGeneration = 0;
     const confirmFn = env.confirmFn || (msg => win.confirm(msg));
     const downloadFn = env.downloadFn || (async (filename, text, mime) => {
       const content = String(text == null ? '' : text);
@@ -230,8 +231,13 @@
         ev.preventDefault();
         ev.stopPropagation();
         try {
-          const res = await win.jnuDesktop.openTextFile({ title: target.getAttribute('aria-label') || '选择文件' });
-          if (!res || res.canceled) return;
+          const generation = profileGeneration;
+          const res = await win.jnuDesktop.openTextFile({
+            title: target.getAttribute('aria-label') || '选择文件',
+            plannerPreview: target.id === 'auditFile' || target.id === 'planFile',
+          });
+          if (!res || res.canceled || generation !== profileGeneration || !target.isConnected || lifecycle.signal.aborted) return;
+          if (res.tooLarge) throw new Error('预览文件不能超过 2 MiB');
           const file = new File([res.text], res.name || 'import.json', { type: 'application/json' });
           const dt = new DataTransfer();
           dt.items.add(file);
@@ -263,6 +269,56 @@
       const o = el('option', { value, text: label });
       if (selected) o.selected = true;
       return o;
+    }
+
+    function overviewTable(title, columns, rows) {
+      const header = el('tr', {}, columns.map(text => el('th', { text, attrs: { scope: 'col' } })));
+      const body = rows.map(values => el('tr', {}, values.map(value => el('td', { text: value ?? '—' }))));
+      return el('table', { className: 'data-table', attrs: { 'aria-label': title } }, [
+        el('thead', {}, [header]), el('tbody', {}, body),
+      ]);
+    }
+
+    function renderPlannerPreview(host, data) {
+      const audit = data.kind === 'credit-audit';
+      const totals = audit ? data.totals : data.summary;
+      const metrics = [
+        ['培养方案学分', totals.planCredits],
+        audit ? ['已选学分', totals.selectedCredits] : ['计划学分', totals.plannedCredits],
+        ['已修学分', totals.earnedCredits], ['尚需学分', totals.remainingCredits],
+      ];
+      const content = doc.createDocumentFragment();
+      const meta = [data.programId, data.generatedAt, data.algorithmVersion, data.status].filter(Boolean);
+      content.append(el('p', { className: 'preview-note', text: meta.join(' · ') + ' · 本地文件，未核对档案身份' }));
+      content.append(el('div', { className: 'stat-row' }, metrics.map(([label, value]) =>
+        el('div', { className: 'stat-box' }, [el('b', { text: value ?? '—' }), el('small', { text: label })]))));
+      for (const warning of [data.note, ...data.warnings]) {
+        if (warning) content.append(el('p', { className: 'preview-warning', text: warning }));
+      }
+      if (audit) {
+        const requirements = [];
+        for (const req of data.requirements) {
+          requirements.push([req.name, req.required, req.selected, req.earned, req.remaining]);
+          for (const sub of req.subRequirements || []) {
+            const label = '↳ ' + sub.name + (sub.mandatory === false ? '（可选）' : '');
+            requirements.push([label, sub.required, sub.selected, sub.earned, sub.remaining]);
+          }
+        }
+        if (requirements.length) content.append(overviewTable('分类与知识群', ['分类与知识群', '要求', '已选', '已修', '尚需'], requirements));
+        if (data.unclassified.length) content.append(el('p', { className: 'preview-warning', text: '未归类的已修课程 · ' + data.unclassified.join('、') }));
+        if (data.termTotals.length) content.append(overviewTable('学期汇总', ['学期', '已选学分', '已修学分', '已选门数', '已修门数'],
+          data.termTotals.map(t => [t.term, t.selectedCredits, t.earnedCredits, t.selectedCourses, t.earnedCourses])));
+      } else {
+        for (const term of data.terms) {
+          content.append(el('h3', { text: term.term + ' · 目标 ' + term.targetCredits + ' 学分' }));
+          if (term.notes) content.append(el('p', { className: 'preview-note', text: term.notes }));
+          if (term.courses.length) content.append(overviewTable(term.term, ['课程', '学分', '类别', '课程组', '对应要求'],
+            term.courses.map(c => [(c.placeholder ? '【占位】' : '') + c.courseName, c.credits, c.category, c.group, c.fulfills?.join('、')])));
+        }
+        if (data.unmetRequirements.length) content.append(overviewTable('未满足的要求', ['未满足的要求', '尚需学分'],
+          data.unmetRequirements.map(item => [item.requirementId, item.remainingCredits])));
+      }
+      host.replaceChildren(content);
     }
 
     function taskToPresetTarget(course) {
@@ -351,6 +407,7 @@
 
       destroy() {
         lifecycle.abort();
+        this.clearPlannerPreviews();
         clearInterval(this._clockTimer);
         clearTimeout(this._toastTimer);
         this.eventSource?.close();
@@ -404,7 +461,101 @@
         catch (_) { this.renderState(next); }
       },
 
+      bindWorkspace() {
+        const buttons = $('workspaceNav').querySelectorAll('button[aria-controls]');
+        for (const button of buttons) {
+          button.addEventListener('click', () => {
+            for (const item of buttons) {
+              const active = item === button;
+              $(item.getAttribute('aria-controls')).hidden = !active;
+              if (active) item.setAttribute('aria-current', 'page');
+              else item.removeAttribute('aria-current');
+            }
+            $('taskToolbar').hidden = $('tasksPage').hidden;
+            if ($('planningPage').hidden) {
+              $('planningCourses').replaceChildren();
+              $('candidateCount').textContent = '';
+            }
+            if ($('profilesPage').hidden) $('profileOverview').replaceChildren();
+            if ($('creditsPage').hidden) $('creditBudget').textContent = '';
+            this.renderWorkspace();
+            this.refreshCountdowns();
+          });
+        }
+        $('editBudgetButton').addEventListener('click', () => {
+          if (!this.state) return;
+          this.openSettingsModal();
+          $('creditTerm').focus();
+        });
+        $('planningImportButton').addEventListener('click', () => this.openCourseListModal());
+        $('planningMatchButton').addEventListener('click', () => this.openCatalogBrowserModal(true));
+        for (const [key, kind] of [['audit', 'credit-audit'], ['plan', 'ideal-study-plan']]) {
+          const input = $(key + 'File');
+          const clear = $(key + 'Clear');
+          const host = $(key + 'Preview');
+          let currentRead;
+          $(key + 'Open').addEventListener('click', () => input.click());
+          clear.addEventListener('click', () => {
+            currentRead = null;
+            input.value = '';
+            host.replaceChildren();
+            clear.hidden = true;
+          });
+          input.addEventListener('change', async () => {
+            const file = input.files[0];
+            if (!file) return;
+            input.value = '';
+            currentRead = file;
+            try {
+              if (file.size > 2 * 1024 * 1024) throw new Error('预览文件不能超过 2 MiB');
+              const raw = await file.text();
+              if (currentRead !== file) return;
+              const data = win.PlannerPreview.parsePreview(JSON.parse(raw));
+              if (data.kind !== kind) throw new Error('此处需要 ' + kind + ' 文件');
+              renderPlannerPreview(host, data);
+              clear.hidden = false;
+            } catch (error) {
+              if (currentRead === file) this.toast(error instanceof SyntaxError ? '预览文件的 JSON 格式无效' : error.message, true);
+            } finally {
+              if (currentRead === file) currentRead = null;
+            }
+          });
+        }
+      },
+
+      clearPlannerPreviews() {
+        $('auditClear').click();
+        $('planClear').click();
+      },
+
+      renderWorkspace() {
+        if (!this.state) return;
+        const { settings, profile, profiles, activeProfileId } = this.state;
+        if (!$('creditsPage').hidden) {
+          $('creditBudget').textContent = settings?.creditTerm
+            ? settings.creditTerm + ' · 已选 ' + settings.termCredits + ' 学分 · 上限 ' + settings.termCreditLimit + ' 学分'
+            : '尚未设置学分上限';
+        }
+        if (!$('planningPage').hidden) {
+          const courses = profile?.courses || [];
+          $('candidateCount').textContent = profile ? courses.length + ' 门' : '请先选择个人档案';
+          $('planningMatchButton').disabled = !courses.length;
+          const host = $('planningCourses');
+          host.replaceChildren();
+          if (courses.length) host.append(overviewTable('候选清单', ['课程', '学分', '类别', '课程组', '状态'],
+            courses.map(c => [c.name, c.credits, c.category, c.group, c.status])));
+        }
+        if (!$('profilesPage').hidden) {
+          const rows = (profiles || []).map(p => [p.displayName, p.maskedAccountId, p.school, p.courseCount, p.planCount,
+            p.profileId === activeProfileId ? '当前使用' : '—']);
+          $('profileOverview').replaceChildren(rows.length
+            ? overviewTable('个人档案', ['名称', '账号', '学校', '候选课程', '计划', '状态'], rows)
+            : el('p', { className: 'preview-note', text: '暂无个人档案，可新建或导入已有档案。' }));
+        }
+      },
+
       bindEvents() {
+        this.bindWorkspace();
         $('startButton').addEventListener('click', async () => {
           try {
             const sseSeqBefore = this._sseStateSeq || 0;
@@ -640,9 +791,11 @@
       renderState(next) {
         if (!next) return;
         if (this.state && this.state.activeProfileId !== next.activeProfileId) {
+          profileGeneration++;
           this.timetable?.close();
           this.closeModal();
           this.hideAcademicProgress();
+          this.clearPlannerPreviews();
           this.selectedIds.clear();
           this.lastCourseListPayload = null;
           this.catalogCandidates = [];
@@ -703,6 +856,7 @@
         dryBadge.className = dry ? 'chip dry-chip' : 'chip dry-chip live-mode';
 
         this.renderProfileControls();
+        this.renderWorkspace();
         this.renderDiagnostic(runtime, next.courses || []);
         this.renderTaskTable();
         this.renderCompletedTable();
@@ -885,6 +1039,7 @@
         this.renderAppointmentBadge();
         const apptCd = $('apptCountdownText');
         if (apptCd) apptCd.textContent = this.appointmentCountdownText();
+        if ($('tasksPage').hidden) return;
         const cells = $('courseRows').querySelectorAll('tr');
         if (doc.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(doc.activeElement.tagName) && doc.activeElement.closest('.toolbar, .panel-head, .modal-backdrop')) return;
         const visible = this.visibleCourses();

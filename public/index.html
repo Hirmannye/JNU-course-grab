@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/timetable.css">
   <script src="/lib/course-rules.js" defer></script>
+  <script src="/lib/planner-preview.js" defer></script>
   <script src="/lib/timetable.js" defer></script>
   <script src="/lib/timetable-panel.js" defer></script>
   <script src="/app.js" defer></script>
@@ -28,7 +29,6 @@
         <span class="chip"><small>登录</small><strong id="loginStatus">未知</strong></span>
         <span class="chip dry-chip" id="dryRunBadge" title="默认演练模式：只读核对与查询，0 次选课提交">演练 0 提交</span>
         <span class="chip term-credit-chip hidden" id="termCreditChip"></span>
-        <span class="chip profile-chip" id="profileLabel">未启用个人档案（默认工作区）</span>
         <button type="button" class="chip appt-chip" id="appointmentBadge" title="应用内单次预约：点击查看、取消或过期重确认">无预约</button>
       </div>
       <div class="top-actions">
@@ -39,22 +39,22 @@
       </div>
     </header>
 
-    <section class="toolbar" aria-label="档案、清单与批量操作工具栏">
+    <nav class="workspace-nav" aria-label="工作台页面" id="workspaceNav">
+      <button type="button" aria-controls="tasksPage" aria-current="page">抢课与蹲课</button>
+      <button type="button" aria-controls="creditsPage">学分与学业完成</button>
+      <button type="button" aria-controls="planningPage">未来学分与课程规划</button>
+      <button type="button" aria-controls="profilesPage">档案管理</button>
+      <label class="inline-field profile-group" for="profileSelect"><span>当前档案</span>
+        <select id="profileSelect"></select>
+      </label>
+    </nav>
+
+    <section class="toolbar" id="taskToolbar" aria-label="选课与批量操作工具栏">
       <div class="toolbar-row">
-        <div class="group profile-group">
-          <label class="inline-field" for="profileSelect"><span>档案</span>
-            <select id="profileSelect"></select>
-          </label>
-          <button type="button" class="btn small" id="newProfileButton">新建</button>
-          <button type="button" class="btn small" id="importProfileButton">导入档案</button>
-          <input type="file" id="profileFileInput" accept=".json,application/json" class="hidden">
-          <button type="button" class="btn small" id="exportProfileButton" title="导出当前档案 JSON（本人显式导出）">导出档案</button>
-        </div>
         <div class="group list-group">
           <button type="button" class="btn primary-soft" id="importCourseListButton">导入清单 / 清单预览</button>
           <input type="file" id="courseListFileInput" accept=".json,application/json" class="hidden">
           <button type="button" class="btn primary" id="openCatalogsButton">课程目录与选班</button>
-          <button type="button" class="btn primary-soft" id="academicProgressButton" aria-controls="academicProgressBox" title="登入本科选课系统后，点击打开学业详情并读取学分">学业完成查询</button>
           <button type="button" class="btn primary-soft" id="openPresetsButton">选课预设</button>
           <button type="button" class="btn primary-soft" id="openTimetableButton">我的课表</button>
           <button type="button" class="btn primary-soft" id="openAppointmentButton">预约</button>
@@ -84,8 +84,7 @@
     </section>
 
     <main class="workbench">
-      <div class="task-column">
-        <section class="academic-progress-box" id="academicProgressBox" aria-label="学业完成查询结果" hidden></section>
+      <div class="task-column" id="tasksPage">
         <section class="panel task-panel" aria-labelledby="taskPanelTitle">
           <div class="panel-head">
             <div class="panel-title">
@@ -120,7 +119,7 @@
               </thead>
               <tbody id="courseRows"></tbody>
             </table>
-            <div class="empty-state" id="emptyState">暂无活动任务。可在上方「新建 / 导入档案」「导入清单 / 清单预览」或「手动添加教学班」添加已确认目标。</div>
+            <div class="empty-state" id="emptyState">暂无活动任务。请从「课程目录与选班」选择目标，或点击「手动添加教学班」。</div>
           </div>
         </section>
 
@@ -146,6 +145,70 @@
           </div>
         </section>
       </div>
+
+      <section class="workspace-page" id="creditsPage" aria-label="学分与学业完成" hidden>
+        <div class="workspace-block">
+          <div class="workspace-actions">
+            <h2>本学期抢课额度</h2>
+            <span id="creditBudget"></span>
+            <button type="button" class="btn" id="editBudgetButton">设置学分上限</button>
+          </div>
+        </div>
+        <div class="workspace-block">
+          <div class="workspace-actions">
+            <h2>学校学业记录</h2>
+            <span>登入本科选课系统后手动查询</span>
+            <button type="button" class="btn primary" id="academicProgressButton" aria-controls="academicProgressBox">学业完成查询</button>
+          </div>
+          <section class="academic-progress-box" id="academicProgressBox" aria-label="学业完成查询结果" hidden></section>
+        </div>
+        <div class="workspace-block">
+          <div class="workspace-actions">
+            <h2>学分核算</h2>
+            <span>只读预览 credit-audit 文件，切换档案后清除</span>
+            <button type="button" class="btn primary-soft" id="auditOpen">打开核算文件</button>
+            <input type="file" id="auditFile" accept=".json,application/json" aria-label="学分核算 JSON 文件" class="hidden">
+            <button type="button" class="btn" id="auditClear" hidden>清除预览</button>
+          </div>
+          <div id="auditPreview"></div>
+        </div>
+      </section>
+
+      <section class="workspace-page" id="planningPage" aria-label="未来学分与课程规划" hidden>
+        <div class="workspace-block">
+          <div class="workspace-actions">
+            <h2>理想学习计划</h2>
+            <span>只读预览 ideal-study-plan 文件，切换档案后清除</span>
+            <button type="button" class="btn primary-soft" id="planOpen">打开计划文件</button>
+            <input type="file" id="planFile" accept=".json,application/json" aria-label="理想学习计划 JSON 文件" class="hidden">
+            <button type="button" class="btn" id="planClear" hidden>清除预览</button>
+          </div>
+          <div id="planPreview"></div>
+        </div>
+        <div class="workspace-block">
+          <div class="workspace-actions">
+            <h2>当前档案的候选清单</h2>
+            <span id="candidateCount"></span>
+            <button type="button" class="btn" id="planningImportButton">导入候选清单</button>
+            <button type="button" class="btn primary" id="planningMatchButton" disabled>匹配课程目录</button>
+          </div>
+          <div id="planningCourses"></div>
+        </div>
+      </section>
+
+      <section class="workspace-page" id="profilesPage" aria-label="档案管理" hidden>
+        <div class="workspace-block">
+          <div class="workspace-actions">
+            <h2>本机档案</h2>
+            <span id="profileLabel">未启用个人档案（默认工作区）</span>
+            <button type="button" class="btn primary" id="newProfileButton">新建档案</button>
+            <button type="button" class="btn" id="importProfileButton">导入档案</button>
+            <input type="file" id="profileFileInput" accept=".json,application/json" class="hidden">
+            <button type="button" class="btn" id="exportProfileButton">导出当前档案</button>
+          </div>
+          <div id="profileOverview"></div>
+        </div>
+      </section>
 
       <aside class="side-drawer collapsed" id="sideDrawer" aria-label="日志与诊断面板">
         <div class="drawer-head">
