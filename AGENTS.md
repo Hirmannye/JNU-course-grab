@@ -1,6 +1,6 @@
 # 暨大选课工作台 · JNU-course-grab
 
-Windows 本地应用。网页和 Electron 共用一套 JavaScript 工作台与 Express 服务，Playwright 控制独立浏览器。学分计算与清单生成由独立工具负责。
+Windows 本地应用。网页和 Electron 共用一套 JavaScript 工作台与 Express 服务，Playwright 控制独立浏览器。工作台可用 114 的培养方案和历次成绩 JSON 临时核算学分，Excel 导入与清单生成由 114 工具负责。
 
 [使用与数据格式](README.md) · [运行、依赖与打包](package.json) · [发布版本与附件](https://github.com/Hirmannye/JNU-course-grab/releases) · [诊断样本规则](test/fixtures/README.md)
 

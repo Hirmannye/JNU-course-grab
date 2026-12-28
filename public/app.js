@@ -234,7 +234,7 @@
           const generation = profileGeneration;
           const res = await win.jnuDesktop.openTextFile({
             title: target.getAttribute('aria-label') || '选择文件',
-            plannerPreview: target.id === 'auditFile' || target.id === 'planFile',
+            plannerPreview: ['auditFile', 'planFile', 'programFile', 'recordFile', 'academicRecord'].includes(target.id),
           });
           if (!res || res.canceled || generation !== profileGeneration || !target.isConnected || lifecycle.signal.aborted) return;
           if (res.tooLarge) throw new Error('预览文件不能超过 2 MiB');
@@ -564,18 +564,25 @@
         $('planningImportButton').addEventListener('click', () => this.openCourseListModal());
         $('planningMatchButton').addEventListener('click', () => this.openCatalogBrowserModal(true));
         for (const [key, kind] of [['audit', 'credit-audit'], ['plan', 'ideal-study-plan']]) {
-          const input = $(key + 'File');
           const clear = $(key + 'Clear');
           const host = $(key + 'Preview');
+          const hint = $('auditHint');
+          const initialHint = hint.textContent;
+          let program;
           let currentRead;
-          $(key + 'Open').addEventListener('click', () => input.click());
+          const resetProgram = () => {
+            if (key !== 'audit') return;
+            program = null;
+            $('recordOpen').hidden = true;
+            hint.textContent = initialHint;
+          };
           clear.addEventListener('click', () => {
             currentRead = null;
-            input.value = '';
+            resetProgram();
             host.replaceChildren();
             clear.hidden = true;
           });
-          input.addEventListener('change', async () => {
+          const readPreview = async ({ target: input }) => {
             const file = input.files[0];
             if (!file) return;
             input.value = '';
@@ -584,16 +591,37 @@
               if (file.size > 2 * 1024 * 1024) throw new Error('预览文件不能超过 2 MiB');
               const raw = await file.text();
               if (currentRead !== file) return;
-              const data = win.PlannerPreview.parsePreview(JSON.parse(raw));
+              const source = JSON.parse(raw);
+              if (input.id === 'programFile') {
+                if (source?.kind !== 'curriculum-plan' || source.schemaVersion !== 1 ||
+                    typeof source.programId !== 'string' || !source.programId.trim() || source.programId.length > 100) {
+                  throw new Error('请选择含方案编号的 curriculum-plan v1 文件');
+                }
+                program = source;
+                host.replaceChildren();
+                hint.textContent = '已选方案 ' + program.programId + '，请选择同一方案的历次成绩';
+                $('recordOpen').hidden = false;
+                clear.hidden = false;
+                return;
+              }
+              const calculate = input.id === 'recordFile';
+              const data = win.PlannerPreview.parsePreview(calculate ? win.CreditEngine.evaluateCreditAudit(program, source) : source);
               if (data.kind !== kind) throw new Error('此处需要 ' + kind + ' 文件');
               renderPlannerPreview(host, data);
+              resetProgram();
+              if (calculate) hint.textContent = '按历次成绩核算，切换档案后清除';
               clear.hidden = false;
             } catch (error) {
               if (currentRead === file) this.toast(error instanceof SyntaxError ? '预览文件的 JSON 格式无效' : error.message, true);
             } finally {
               if (currentRead === file) currentRead = null;
             }
-          });
+          };
+          for (const source of key === 'audit' ? ['audit', 'program', 'record'] : ['plan']) {
+            const input = $(source + 'File');
+            $(source + 'Open').addEventListener('click', () => input.click());
+            input.addEventListener('change', readPreview);
+          }
         }
       },
 

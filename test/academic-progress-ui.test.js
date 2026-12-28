@@ -179,6 +179,23 @@ test('工作台四页键盘切换、114 文件只读预览与切档清理', asyn
     await page.setInputFiles('#auditFile', file(plan));
     await page.waitForSelector('#toast.error');
     assert.match(await page.textContent('#auditPreview'), /未归类甲/);
+    const program = {
+      kind: 'curriculum-plan', schemaVersion: 1, programId: 'mock', totalCredits: 100,
+      requirements: [{ id: 'core', name: '基础必修', dimension: 'category', minCredits: 6, match: { category: ['必修'] } }],
+    };
+    const record = {
+      kind: 'student-academic-record', schemaVersion: 1, programId: 'mock', recordId: 'private-id',
+      attempts: [{ attemptId: 'a-1', term: '2025-2026学年 第1学期', courseCode: '01', courseName: '高数', category: '必修', credits: 3, passed: true }],
+    };
+    await page.setInputFiles('#programFile', file(program));
+    await page.waitForSelector('#recordOpen');
+    assert.equal(await page.textContent('#auditPreview'), '');
+    await page.setInputFiles('#recordFile', file(record));
+    await page.waitForSelector('#auditPreview table');
+    assert.deepEqual(await page.locator('#auditPreview .stat-box b').allTextContents(), ['100', '3', '3', '97']);
+    assert.match(await page.textContent('#auditPreview'), /基础必修/);
+    assert.doesNotMatch(await page.textContent('#auditPreview'), /private-id/);
+    assert.equal(await page.isHidden('#recordOpen'), true);
     await nav.nth(2).press('Space');
     await page.setInputFiles('#planFile', file(plan));
     await page.waitForSelector('#planPreview table');

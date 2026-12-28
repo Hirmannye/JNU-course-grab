@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/timetable.css">
   <script src="/lib/course-rules.js" defer></script>
   <script src="/lib/planner-preview.js" defer></script>
+  <script src="/lib/credit-engine.js" defer></script>
   <script src="/lib/timetable.js" defer></script>
   <script src="/lib/timetable-panel.js" defer></script>
   <script src="/app.js" defer></script>
@@ -167,7 +168,11 @@
         <div class="workspace-block">
           <div class="workspace-actions">
             <h2>学分核算</h2>
-            <span>只读预览 credit-audit 文件，切换档案后清除</span>
+            <span id="auditHint" role="status">选择培养方案和历次成绩，或打开已有核算结果</span>
+            <button type="button" class="btn primary" id="programOpen">选择培养方案</button>
+            <input type="file" id="programFile" accept=".json,application/json" aria-label="培养方案 JSON 文件" class="hidden">
+            <button type="button" class="btn primary" id="recordOpen" hidden>选择历次成绩并核算</button>
+            <input type="file" id="recordFile" accept=".json,application/json" aria-label="历次成绩 JSON 文件" class="hidden">
             <button type="button" class="btn primary-soft" id="auditOpen">打开核算文件</button>
             <input type="file" id="auditFile" accept=".json,application/json" aria-label="学分核算 JSON 文件" class="hidden">
             <button type="button" class="btn" id="auditClear" hidden>清除预览</button>
