@@ -98,16 +98,29 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
   await school.evaluate(() => sessionStorage.setItem('studentInfo', JSON.stringify({ code: '009955' })));
   const schoolTerm = '2026-2027学年 第2学期';
   const header = async text => {
-    await school.locator('#cvSchoolCourse').evaluate((el, value) => { el.innerText = value; }, schoolTerm + ' 1-17周 番禺校区 切换 ' + text);
+    await school.locator('#cvSchoolCourse').evaluate((el, value) => { el.innerText = value; }, schoolTerm + ' 1-17周 ' + text);
     return (await readCredits()).json();
   };
   assert.deepEqual(await header('本学期最高选课学分：22 本学期最高选课学分：0.0'), {
     ok: true, creditTerm: schoolTerm, termCreditLimit: 22, termCredits: null, limits: [22, 0],
   });
-  assert.deepEqual(await header('本学期最高选课学分： 24.5 本学期已选学分: 0.0'), {
+  assert.deepEqual(await header('番禺校区 切换 本学期最高选课学分： 24.5 本学期已选学分: 0.0'), {
     ok: true, creditTerm: schoolTerm, termCreditLimit: 24.5, termCredits: 0, limits: [24.5],
   });
   assert.equal((await header('本学期最高选课学分：22 本学期最高选课学分：3.5')).termCreditLimit, null);
+  assert.deepEqual(await header('本学期主修最高选课学分：22 本学期主修已选学分：0.0'), {
+    ok: true, creditTerm: schoolTerm, termCreditLimit: 22, termCredits: 0, limits: [22],
+  });
+  assert.deepEqual(await header('本学期 主修 最高选课学分 ： 24.5 本学期 主修 已选学分 ： 3.5'), {
+    ok: true, creditTerm: schoolTerm, termCreditLimit: 24.5, termCredits: 3.5, limits: [24.5],
+  });
+  assert.deepEqual(await header('本学期主修最高选课学分：22 本学期主修已选学分：0.0 本学期辅修最高选课学分：40 本学期辅修已选学分：12.5'), {
+    ok: true, creditTerm: schoolTerm, termCreditLimit: 22, termCredits: 0, limits: [22],
+  });
+  assert.equal((await header('本学期辅修最高选课学分：40 本学期辅修已选学分：12.5')).ok, false);
+  assert.deepEqual(await header('本学期主修最高选课学分：22 本学期已选学分：1.5'), {
+    ok: true, creditTerm: schoolTerm, termCreditLimit: 22, termCredits: null, limits: [22],
+  });
   assert.equal((await header('本学期最高选课学分：22.555')).ok, false);
   assert.equal((await post('/api/term-credits', { profileId: 'other' })).status, 409);
   assert.equal(agent.store.state.settings.termCreditLimit, null);
