@@ -817,15 +817,23 @@ test('整组删除：全选含首选与 3 个备选可批量删除，部分组�
     assert.equal(await count(), 8, '仅选首选时不得删除任何任务');
     await page.uncheck(`[data-select-id="${p1.id}"]`);
 
-    // 2) 折叠后全选：只勾可见行，隐藏的 3 个备选既不被勾选也不被暗删
+    // 2) 折叠后全选：只勾可见行；删除折叠隐藏的备选需明确确认，取消确认则一个也不删
     await toggle(p1.id).click();
     await page.check('#selectAllCheckbox');
     const visibleSelection = await page.evaluate(() => Array.from(window.jnuWorkbench.selectedIds).sort());
     assert.deepEqual(visibleSelection, [p1.id, p2.id, f4.id, plain.id, plain2.id].sort(), '全选只覆盖可见行');
-    assert.match(await deleteAndWaitError(), /请展开并勾选/);
-    assert.equal(await count(), 8, '折叠时全选删除同样被拦截');
+    await page.evaluate(() => {
+      window.__origConfirm = window.confirm;
+      window.__lastConfirm = '';
+      window.confirm = msg => { window.__lastConfirm = String(msg); return false; };
+    });
+    await page.click('#batchDeleteButton');
+    await page.waitForFunction(() => window.__lastConfirm !== '');
+    assert.match(await page.evaluate(() => window.__lastConfirm), /3\s*个[^。]*备选/, '确认框明确写出将带上的 3 个备选');
+    assert.equal(await count(), 8, '取消确认时折叠隐藏的备选不得被删');
+    await page.evaluate(() => { window.confirm = window.__origConfirm; });
     await toggle(p1.id).click();
-    assert.equal(await page.locator(`#courseRows tr[data-fallback-for="${p1.id}"]`).count(), 3, '隐藏的备选没有被一并删除');
+    assert.equal(await page.locator(`#courseRows tr[data-fallback-for="${p1.id}"]`).count(), 3, '取消确认后隐藏备选仍保留');
     // 表头全选框此时可能处于半选，逐个取消勾选更可靠
     for (const id of [p1.id, p2.id, f4.id, plain.id, plain2.id]) await page.uncheck(`[data-select-id="${id}"]`);
     assert.equal(await page.textContent('#selectedCountLabel'), '0');
@@ -847,5 +855,98 @@ test('整组删除：全选含首选与 3 个备选可批量删除，部分组�
     await page.close();
   } finally {
     await browser.close().catch(() => {});
+  }
+});
+
+test('P7 折叠组删除确认：确认连带隐藏备选、取消不删、待核验与筛选部分分组仍拦截', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const profile = await api(base, '/api/profiles', 'POST', { displayName: 'P7虚构档案', accountId: '009930', activate: true });
+  const profileId = profile.profile?.profileId || profile.activeProfileId;
+  service.agent.store.state.courses = [];
+  service.agent.store.save();
+  const term = '2026-2027-1';
+  const startAt = new Date(Date.now() + 3600_000).toISOString();
+  const mk = (courseNumber, teachingClassId, name, mode = 'rush') => api(base, '/api/courses', 'POST', {
+    courseNumber, courseName: name, teachingClassId, mode, term, startAt, dryRun: true,
+  }).then(s => s.courses.find(c => c.teachingClassId === teachingClassId));
+  const pA = await mk('PA001', 'PA101', '甲组首选虚构');
+  const fa1 = await mk('PA002', 'PA102', '甲组备选一虚构');
+  const fa2 = await mk('PA003', 'PA103', '甲组备选二虚构');
+  const pB = await mk('PB001', 'PB101', '乙组首选虚构');
+  const fb1 = await mk('PB002', 'PB102', '乙组备选唯一虚构');
+  const ind = await mk('IND01', 'IN101', '独立蹲课虚构', 'watch');
+  await api(base, `/api/courses/${pA.id}`, 'PATCH', { profileId, fallbackIds: [fa1.id, fa2.id] });
+  await api(base, `/api/courses/${pB.id}`, 'PATCH', { profileId, fallbackIds: [fb1.id] });
+
+  const browser = await launchBrowser(t);
+  if (!browser) { await service.shutdown(); return; }
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(12000);
+    page.on('dialog', d => d.accept());
+    const count = () => page.evaluate(() => window.jnuWorkbench.state.courses.length);
+    const clickDeleteAndRead = async (answer, expectFn) => {
+      await page.evaluate(([ok]) => {
+        window.confirm = () => ok;
+        document.getElementById('toast').textContent = '';
+      }, [answer]);
+      await page.click('#batchDeleteButton');
+      await page.waitForFunction(expectFn, null, { timeout: 8000 });
+      return page.textContent('#toast');
+    };
+
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 6);
+
+    // 1) 只勾折叠后的甲首选：确认框列出 2 个隐藏备选；取消后 6 条全留
+    await page.click(`[data-action="toggle-fallbacks"][data-id="${pA.id}"]`);
+    await page.check(`[data-select-id="${pA.id}"]`);
+    await page.evaluate(() => {
+      window.__msg = '';
+      window.confirm = msg => { window.__msg = String(msg); return false; };
+      document.getElementById('toast').textContent = '';
+    });
+    await page.click('#batchDeleteButton');
+    await page.waitForFunction(() => (document.getElementById('toast').textContent || '').includes('未删除'));
+    assert.match(await page.evaluate(() => window.__msg), /2\s*个[^。]*备选/);
+    assert.match(await page.evaluate(() => window.__msg), /共删除\s*3\s*个|共\s*3\s*个/);
+    assert.equal(await count(), 6, '取消确认零删除');
+
+    // 2) 确认后只把甲组首选+2 隐藏备选整组删除，其余组与独立任务不动
+    assert.equal(await clickDeleteAndRead(true, () => window.jnuWorkbench.state.courses.length === 3), '已批量删除 3 个本地任务');
+    assert.deepEqual(await page.evaluate(() => window.jnuWorkbench.state.courses.map(c => c.id).sort()), [pB.id, fb1.id, ind.id].sort());
+
+    // 3) 乙组折叠但备选待核验：确认也不能删待核验备选，整组保留
+    service.agent.store.state.courses.find(c => c.id === fb1.id).pendingVerification = true;
+    service.agent.store.save();
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.some(c => c.pendingVerification));
+    await page.click(`[data-action="toggle-fallbacks"][data-id="${pB.id}"]`);
+    await page.check(`[data-select-id="${pB.id}"]`);
+    const pendingToast = await clickDeleteAndRead(true, () => (document.getElementById('toast').textContent || '').includes('核验'));
+    assert.match(pendingToast, /核验/);
+    assert.equal(await count(), 3, '含待核验备选的折叠组不得删除');
+
+    // 4) 筛选隐藏备选（非折叠）只勾首选：严禁静默扩大删除，仍按部分分组拦截
+    service.agent.store.state.courses.find(c => c.id === fb1.id).pendingVerification = false;
+    service.agent.store.save();
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 3 && !window.jnuWorkbench.state.courses.some(c => c.pendingVerification));
+    await page.fill('#taskSearchInput', '乙组首选虚构');
+    await page.evaluate(() => window.jnuWorkbench.renderTaskTable());
+    await page.check(`[data-select-id="${pB.id}"]`);
+    await page.evaluate(() => { window.confirm = () => true; document.getElementById('toast').textContent = ''; });
+    await page.click('#batchDeleteButton');
+    await page.waitForFunction(() => (document.getElementById('toast').textContent || '').includes('请展开并勾选'));
+    assert.equal(await count(), 3, '筛选导致的部分组选择不得自动带上隐藏备选');
+    assert.equal(await page.evaluate(fid => window.jnuWorkbench.state.courses.some(c => c.id === fid), fb1.id), true);
+
+    await page.close();
+  } finally {
+    await browser.close().catch(() => {});
+    service.agent.store.state.courses = [];
+    service.agent.store.save();
+    await service.shutdown().catch(() => {});
   }
 });

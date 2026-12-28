@@ -65,8 +65,8 @@ function makeTask(id, extra = {}) {
   };
 }
 
-test('BUG-03 明确业务已满在批次截止时间窗口内持续重试超过默认8次，固定正常间隔且到截止自动停止', async () => {
-  const endIso = new Date(Date.UTC(2026, 11, 25, 2, 2, 0)).toISOString(); // 2 分钟后截止
+test('BUG-03 已满按目标退避，开抢前三分钟短间隔，之后延长，到截止自动停止', async () => {
+  const endIso = new Date(Date.UTC(2026, 11, 25, 2, 5, 0)).toISOString();
   const course = makeTask('full-window', { endTime: endIso });
   const { agent, store, clock } = makeEnv({ courses: [course] });
   agent.notify = agent.beep = () => {};
@@ -80,18 +80,42 @@ test('BUG-03 明确业务已满在批次截止时间窗口内持续重试超过�
     await agent.checkCourse(course);
     assert.equal(course.status, 'full', `第 ${round} 次后仍应在窗口内保持 full，而非 max-attempts`);
     intervals.push(course.nextCheckAt - before);
-    assert.match(course.lastResult.message, /正常间隔/);
+    assert.match(course.lastResult.message, /退避/);
     clock.set(course.nextCheckAt);
   }
   assert.equal(submits, 25, '超过默认 8 次仍可继续到窗口结束');
-  assert.ok(intervals.every(ms => ms === 1000), `窗口内应按固定正常间隔而非指数退避，实际 ${intervals.slice(0, 8).join(',')}`);
+  assert.deepEqual(intervals.slice(0, 3), [1000, 2000, 3000]);
+  assert.ok(intervals.slice(3).every(ms => ms === 3000));
+  clock.set(Date.parse(course.startAt) + 180_000);
+  await agent.checkCourse(course);
+  assert.equal(course.nextCheckAt - clock.now(), 10_000);
   assert.ok(store.state.courses.length === 1 && !course.pendingVerification);
 
   // 截止点之后不再提交
   clock.set(Date.parse(endIso) + 1_000);
   await agent.checkCourse(course);
   assert.equal(course.status, 'deadline');
-  assert.equal(submits, 25);
+  assert.equal(submits, 26);
+});
+
+test('批次开放前等待，学校指定等待只约束被暂拒的目标，其他首发按配置间隔执行', async () => {
+  const first = makeTask('first', { beginTime: '2026-12-25 10:01:00', endTime: '2026-12-25 11:00:00' });
+  const second = makeTask('second', { courseNumber: 'C60002', teachingClassId: 'TC-6002', batchCode: 'B-2' });
+  const { agent, clock } = makeEnv({ courses: [first, second], settings: { rushActionGapMs: 300 } });
+  const calls = [];
+  agent.attemptPreheatedEnrollment = async task => {
+    calls.push([task.id, clock.now()]);
+    return { success: false, kind: 'not_open', retryAfterMs: 12_000, message: '尚未开放' };
+  };
+  const opening = clock.now() + 60_000;
+  await agent.checkCourse(first);
+  assert.equal(first.nextCheckAt, opening);
+  assert.equal(first.attempts, 0);
+  clock.set(opening);
+  await agent.checkCourse(first);
+  assert.equal(first.nextCheckAt, opening + 12_000);
+  await agent.checkCourse(second);
+  assert.deepEqual(calls, [['first', opening], ['second', opening + 300]]);
 });
 
 test('BUG-03 无截止日期保持默认上限，用户显式上限（任务级/设置级）始终优先', async () => {

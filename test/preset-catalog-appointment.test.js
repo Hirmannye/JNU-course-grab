@@ -1624,15 +1624,29 @@ test('预设应用到任务：同课备选组入表、跨课冲突与隐藏异�
   assert.equal((await page.inputValue('#presetStartInput')).slice(0, 16), isoToBeijingInput(futureIso));
   assert.equal(await page.locator('.preset-target-row.plan-fallback').count(), 2);
 
-  // 同课不同班首选+备选组：正常应用整组入表，980 窗口成功横幅首屏可见
+  // 同课首选+备选组再加 1 个独立首选：应用横幅与 toast 区分首选(含独立)、备选与总数
+  await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    ui.activePresetDraft.targets.push({
+      courseNumber: 'C77099', courseName: '独立首选虚构', credits: 1, teachingClassId: 'TC-IND-9', mode: 'snip',
+      batchCode: 'B-GRP', teachingClassType: 'TJKC', term: '2026-2027-2', place: '1-16周 星期四 第7节-第8节',
+    });
+    ui.renderPresetTargetsTable();
+  });
   await page.click('#presetApplyButton');
-  await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 6);
-  assert.deepEqual(await page.evaluate(() => window.jnuWorkbench.state.courses.slice(3).map(c => c.startAt)), Array(3).fill(futureIso));
+  await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 7);
+  assert.deepEqual(await page.evaluate(() => window.jnuWorkbench.state.courses.slice(3).map(c => c.startAt).slice(0, 3)), Array(3).fill(futureIso));
   const ok = await bannerInfo();
   assert.equal(ok.bad, false);
   assert.equal(ok.onScreen, true, '980 窗口成功横幅无需滚动即可见');
-  assert.match(ok.text, /已按 order 1\.\.3/);
-  assert.match(ok.toastText, /已按 order 加入 3 个任务/);
+  assert.match(ok.text, /已按 order 1\.\.4/);
+  assert.match(ok.text, /2\s*门首选/);
+  assert.match(ok.text, /2\s*个备选/);
+  assert.match(ok.text, /共\s*4\s*个任务/);
+  assert.match(ok.toastText, /已按 order 加入/);
+  assert.match(ok.toastText, /2\s*门首选/);
+  assert.match(ok.toastText, /2\s*个备选/);
+  assert.match(ok.toastText, /共\s*4\s*个任务/);
 
   // 跨课时间冲突：不部分入表，首屏错误横幅与 toast 同时给出原因
   await page.click('#presetNewButton');
@@ -1651,7 +1665,7 @@ test('预设应用到任务：同课备选组入表、跨课冲突与隐藏异�
   assert.equal(conflict.bad && conflict.onScreen, true, '跨课冲突拦截原因在首屏直接可见');
   assert.match(conflict.text, /冲突/);
   assert.match(conflict.toastText, /冲突/);
-  assert.equal(await page.evaluate(() => window.jnuWorkbench.state.courses.length), 6, '冲突拦截时不部分入表');
+  assert.equal(await page.evaluate(() => window.jnuWorkbench.state.courses.length), 7, '冲突拦截时不部分入表');
 
   // 隐藏异步异常兜底：点击处理捕获拒绝并显示，不产生未处理 Promise 拒绝
   await page.evaluate(() => {

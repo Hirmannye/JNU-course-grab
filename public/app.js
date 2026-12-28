@@ -4298,8 +4298,11 @@
           const incompleteNote = tasks.some(t => t.catalogComplete === false)
             ? '提示：该预设含不完整目录来源（截断/缺页/重复页），请核对后再执行。\n'
             : '';
-          this.showPresetMsg(incompleteNote + `已按 order 1..${tasks.length} 一次校验并加入 ${tasks.length} 个任务到任务表（引擎按到达执行时间与 order 调度）。`, false);
-          this.toast(`已按 order 加入 ${tasks.length} 个任务`);
+          const fallbackCount = tasks.filter(t => t.fallbackForOrder).length;
+          const primaryCount = tasks.length - fallbackCount;
+          const summary = `${primaryCount} 门首选（含独立）、${fallbackCount} 个备选，共 ${tasks.length} 个任务`;
+          this.showPresetMsg(incompleteNote + `已按 order 1..${tasks.length} 一次校验并加入任务表：${summary}（引擎按到达执行时间与 order 调度）。`, false);
+          this.toast(`已按 order 加入：${summary}`);
         } catch (e) {
           this.showPresetMsg('应用预设失败：' + e.message, true);
         }
@@ -4541,10 +4544,35 @@
         return this._batchActionImpl(action);
       },
       async _batchActionImpl(action) {
-        const ids = Array.from(this.selectedIds);
+        let ids = Array.from(this.selectedIds);
         if (!ids.length) { this.toast('请先勾选至少一个任务', true); return; }
-        const labels = { delete: `批量删除 ${ids.length} 个本地任务（不代表退选学校课程）`, pause: `停用 ${ids.length} 个任务`, resume: `恢复 ${ids.length} 个任务` };
-        if (action === 'delete' && !confirmFn(labels[action] + '？')) return;
+        if (action === 'delete') {
+          const all = this.state?.courses || [];
+          const byId = new Map(all.map(c => [c.id, c]));
+          const selectedSet = new Set(ids);
+          const extraFallbackIds = [];
+          for (const id of ids) {
+            const task = byId.get(id);
+            if (!task || task.fallbackFor || !this.collapsedFallbackIds.has(task.id)) continue;
+            for (const fid of task.fallbackIds || []) {
+              if (!selectedSet.has(fid) && byId.has(fid)) extraFallbackIds.push(fid);
+            }
+          }
+          if (extraFallbackIds.length) {
+            const extraTasks = extraFallbackIds.map(fid => byId.get(fid));
+            if (extraTasks.some(item => item.submissionInFlight || this.taskNeedsVerification(item))) {
+              this.toast('折叠组内还有待核验或提交中的备选任务，请展开核验后再删除', true);
+              return;
+            }
+            const names = extraTasks.map(item => item.courseName || item.courseNumber || item.teachingClassId).slice(0, 5).join('、');
+            const msg = `勾选的折叠分组还有 ${extraFallbackIds.length} 个被折叠隐藏的备选任务将一并删除（${names}${extraFallbackIds.length > 5 ? ' 等' : ''}）。\n` +
+              `本次共删除 ${ids.length + extraFallbackIds.length} 个本地任务（不代表退选学校课程），是否连同这些备选一起删除？`;
+            if (!confirmFn(msg)) { this.toast('已取消批量删除，未删除任何任务'); return; }
+            ids = ids.concat(extraFallbackIds);
+          } else if (!confirmFn(`批量删除 ${ids.length} 个本地任务（不代表退选学校课程）？`)) {
+            return;
+          }
+        }
         try {
           const path = action === 'delete' ? '/api/courses/batch-delete' : '/api/courses/batch-status';
           const body = action === 'delete' ? { ids } : { ids, action };

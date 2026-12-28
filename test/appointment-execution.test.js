@@ -41,6 +41,8 @@ test('真实时钟预约唤醒已登入的抢课循环，按绑定范围和任�
   const page = await browser.newPage();
   const submits = [];
   const endpoints = [];
+  const submitted = '  受理成功\r\n班号  00123456\t' + '回执说明'.repeat(130) + '【末尾】 ';
+  const finished = '处理完成\n流水号  9912345678';
   await page.route('**/*', route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -54,7 +56,8 @@ test('真实时钟预约唤醒已登入的抢课循环，按绑定范围和任�
       submits.push({ id: JSON.parse(form.get('addParam')).data.teachingClassId, at: Date.now() });
     }
     const dataList = submits.map(({ id }) => ({ teachingClassID: id, batchCode: 'B1' }));
-    return route.fulfill({ json: { code: '1', msg: name === 'volunteer.do' ? '受理成功' : '处理完成', dataList, totalCount: dataList.length } });
+    const reply = name === 'volunteer.do' ? { msg: submitted } : { message: finished };
+    return route.fulfill({ json: { code: '1', ...reply, dataList, totalCount: dataList.length } });
   });
   await page.goto(origin);
   await page.evaluate(() => {
@@ -91,7 +94,8 @@ test('真实时钟预约唤醒已登入的抢课循环，按绑定范围和任�
   assert.ok(submits[0].at >= target && submits[1].at >= target + 1000);
   assert.deepEqual(endpoints, Array(2).fill(['volunteer.do', 'studentstatus.do', 'courseResult.do']).flat());
   const records = fs.readFileSync(path.join(dir, trace.RECEIPT_FILE_NAME), 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(records.map(r => r.msg), ['受理成功', '处理完成', '受理成功', '处理完成']);
+  assert.deepEqual(records.map(r => r.msg), [submitted, finished, submitted, finished]);
+  assert.doesNotMatch(JSON.stringify(store.state), /【末尾】/);
   assert.equal(new Set(records.map(r => r.task)).size, 2);
   assert.deepEqual(store.state.completed.map(c => c.id), taskIds.reverse());
   assert.equal(agent.running, false);

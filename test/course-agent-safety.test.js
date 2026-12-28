@@ -784,14 +784,15 @@ test('页面抢课分开记录首次受理和最终回执，演练及蹲课不�
     arg, setTimeout() {},
     window: {
       buildAddVolunteerParam: id => id,
-      addVolunteer: () => ({ done(cb) { cb({ code: '1', msg: '已受理' }); return this; }, fail() {} }),
-      initProcessInterval: cb => cb({ code: '-1', msg: '课容量不足，请重新选择' }),
+      addVolunteer: () => ({ done(cb) { cb({ code: '1', msg: '  已受理\t' }); return this; }, fail() {} }),
+      initProcessInterval: cb => cb({ code: '-1', message: '课容量不足，\n  请重新选择' }),
     },
   });
-  await agent.attemptStandardFastEnrollment(task);
+  const result = await agent.attemptStandardFastEnrollment(task);
+  assert.equal(result.evidence[0].message, '课容量不足， 请重新选择');
   const receipts = fs.readFileSync(path.join(dir, trace.RECEIPT_FILE_NAME), 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(receipts.map(row => [row.stage, row.code, row.msg]), [
-    ['submit', '1', '已受理'], ['confirm', '-1', '课容量不足，请重新选择'],
+    ['submit', '1', '  已受理\t'], ['confirm', '-1', '课容量不足，\n  请重新选择'],
   ]);
 });
 

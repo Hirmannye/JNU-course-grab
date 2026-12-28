@@ -1284,8 +1284,10 @@ class CourseAgent {
     const round = await frame.evaluate(selectCatalogRound, { batchCode, batchName }).catch(() => null);
     if (!round || stale()) return changed;
     if (!round.ok) return { ...round, stage: 'round' };
-    const options = { pathPrefix: CATALOG_PATH, batchCode, teachingClassType, campus, term };
-    const raw = await frame.evaluate(CatalogReader.readCatalogInPage, options).catch(() => null);
+    // 分页参数统一取自 catalog-reader 的模块常量，页内不再有第二份硬编码。
+    const options = { pathPrefix: CATALOG_PATH, batchCode, teachingClassType, campus, term,
+      pageSize: CatalogReader.PAGE_SIZE, maxPages: CatalogReader.MAX_PAGES, concurrency: CatalogReader.CONCURRENCY };
+    const raw = await frame.evaluate(CatalogReader.fetchCatalogPagesInPage, options).catch(() => null);
     if (!raw || stale()) return changed;
     if (!raw.ok) return { ...raw, stage: raw.stage || 'query', error: raw.error || '读取选课系统课程列表失败' };
     return CatalogReader.buildCatalogFromPages(raw);
@@ -1457,13 +1459,17 @@ class CourseAgent {
       this.persistAndEmit();
       return 'max-attempts';
     }
-    const waitMs = businessWindowRetry
-      ? Math.max(Math.max(500, Number(baseOverrideMs) || Number(s.baseBackoffMs) || 1_000), Number(retryAfterMs) || 0)
-      : CourseRules.computeBackoffMs(Number(course.attempts) || 1, {
-        baseBackoffMs: baseOverrideMs || s.baseBackoffMs || 1000,
-        maxBackoffMs: s.maxBackoffMs || 15_000,
-        retryAfterMs,
-      });
+    let baseBackoffMs = baseOverrideMs || s.baseBackoffMs || 1000;
+    let maxBackoffMs = s.maxBackoffMs || 15_000;
+    if (businessWindowRetry) {
+      const opening = CourseRules.parseBeijingTime(course.beginTime) || Date.parse(course.startAt);
+      const earlyRush = course.mode === 'rush' && this.now() < opening + 3 * 60_000;
+      baseBackoffMs = Math.max(500, baseBackoffMs);
+      maxBackoffMs = Math.min(maxBackoffMs, earlyRush ? 3_000 : 10_000);
+    }
+    const waitMs = CourseRules.computeBackoffMs(Number(course.attempts) || 1, {
+      baseBackoffMs, maxBackoffMs, retryAfterMs,
+    });
     this.traceRush(course, 'retry-wait', { waitMs, kind: verifiedMiss ? 'verified_miss' : status });
     course.status = status;
     course.businessWindowRetry = Boolean(businessWindowRetry);
@@ -1472,7 +1478,7 @@ class CourseAgent {
     course.lastResult = {
       ...(course.lastResult || {}),
       checkedAt: nowIso(),
-      message: `${reasonText}（${Math.round(waitMs)}ms ${businessWindowRetry ? '正常间隔' : '退避'}后第 ${(Number(course.attempts) || 0) + 1} 次尝试）`,
+      message: `${reasonText}（${Math.round(waitMs)}ms 退避后第 ${(Number(course.attempts) || 0) + 1} 次尝试）`,
       diagnostic: makeDiagnostic(status === 'retry-wait' && /频繁|限流/.test(reasonText) ? 'rate_limited' : code, reasonText),
     };
     this.persistAndEmit();
@@ -2531,28 +2537,32 @@ class CourseAgent {
     }
     const submitType = String(course.submitType || course.queryType || course.teachingClassType || '').trim();
     const attemptNumber = course.attempts;
+    const accountId = this.activeProfileInfo()?.accountId;
     const dispatchedAt = this.now();
     this.lastActionAt = dispatchedAt;
     this.traceRush(course, 'submit', { kind: submitType ? 'direct' : 'page' });
     const recordResponse = (event, reply) => {
-      const code = String(reply?.code ?? '');
-      let kind = CourseRules.classifyFailure(code, reply?.message);
-      if (reply?.stage === 'prepare') kind = 'prepare';
-      else if (code === '1' && kind === 'temporary') kind = event === 'status' || reply?.stage === 'confirm' ? 'finished' : 'accepted';
+      if (!reply) return reply;
+      // 原文仅送本机回执，调度判断和任务存档继续使用原来的短消息。
+      const { receiptMessage, ...summary } = reply;
+      const message = String(reply.message ?? '').replace(/\s+/g, ' ').trim().slice(0, 500);
+      const code = String(reply.code ?? '');
+      let kind = CourseRules.classifyFailure(code, message);
+      if (reply.stage === 'prepare') kind = 'prepare';
+      else if (code === '1' && kind === 'temporary') kind = event === 'status' || reply.stage === 'confirm' ? 'finished' : 'accepted';
       this.traceRush(course, event, {
-        attempt: attemptNumber, code, kind, elapsedMs: reply?.elapsedMs ?? this.now() - dispatchedAt,
-        stage: event === 'status' ? 'status' : reply?.stage || 'submit', msg: reply?.message,
+        attempt: attemptNumber, code, kind, elapsedMs: reply.elapsedMs ?? this.now() - dispatchedAt,
+        stage: event === 'status' ? 'status' : reply.stage || 'submit', accountId,
+        msg: receiptMessage === undefined ? reply.message : receiptMessage,
+        schoolMessage: typeof receiptMessage === 'string',
       });
+      return { ...summary, message };
     };
     const recordReplies = (event, reply) => {
-      if (!reply?.initialReply) {
-        recordResponse(event, reply);
-        return reply;
-      }
+      if (!reply?.initialReply) return recordResponse(event, reply);
       const { initialReply, ...confirmation } = reply;
       recordResponse(event, initialReply);
-      recordResponse(event, confirmation);
-      return confirmation;
+      return recordResponse(event, confirmation);
     };
     const waitForResponse = async (evaluator, timeoutMs, message) => {
       const reply = await waitForSubmit(evaluator, timeoutMs, message);
@@ -2578,14 +2588,14 @@ class CourseAgent {
     } else {
       const evaluator = this.page.evaluate(async teachingClassId => {
         const pageStart = Date.now();
-        const clean = value => ({ code: value?.code == null ? '' : String(value.code), message: String(value?.msg ?? value?.message ?? '').replace(/\s+/g, ' ').trim().slice(0, 500) });
+        const readReply = value => ({ code: String(value?.code ?? ''), message: String(value?.msg ?? value?.message ?? '') });
         if (typeof window.buildAddVolunteerParam !== 'function' || typeof window.addVolunteer !== 'function') {
           return { stage: 'prepare', code: 'FUNCTION_MISSING', message: '学校页面直选函数不可用，且任务缺少课程类别上下文' };
         }
         const first = await new Promise(resolve => {
           try {
             window.addVolunteer(window.buildAddVolunteerParam(teachingClassId))
-              .done(value => resolve({ stage: 'submit', ...clean(value) }))
+              .done(value => resolve({ stage: 'submit', ...readReply(value) }))
               .fail((_xhr, status, error) => resolve({ stage: 'submit', code: 'NETWORK', message: error || status || '提交请求失败' }));
           } catch (error) {
             resolve({ stage: 'submit', code: 'SCRIPT_ERROR', message: error.message });
@@ -2601,7 +2611,7 @@ class CourseAgent {
           const finish = value => {
             if (settled) return;
             settled = true;
-            resolve({ stage: 'confirm', ...clean(value), initialReply });
+            resolve({ stage: 'confirm', ...readReply(value), initialReply });
           };
           window.initProcessInterval(finish);
           setTimeout(() => finish({ code: 'TIMEOUT', msg: '学校未在 15 秒内返回最终结果' }), 15_000);
@@ -2649,7 +2659,7 @@ class CourseAgent {
         try {
           status = await this.page.evaluate(EnrollApi.readStudentStatusInPage, { pathPrefix, timeoutMs: 2000 });
         } catch (_) { status = null; }
-        if (status) recordResponse('status', status);
+        status = recordResponse('status', status);
         if (!this.modeTokenValid(modeToken)) return;
         const statusCode = status && status.code !== undefined && status.code !== null ? String(status.code) : '';
         if (status) evidence[1] = status;
@@ -3027,6 +3037,18 @@ class CourseAgent {
       this.scheduleNext(course, false);
       this.persistAndEmit();
       return;
+    }
+    const opening = CourseRules.parseBeijingTime(course.beginTime);
+    if (opening > this.now() && !this.isDryRun(course) && !course.verifyBeforeRetry) {
+      const deadline = this.batchDeadlineMs(course);
+      const wakeAt = deadline < opening ? deadline : opening;
+      if (wakeAt > this.now()) {
+        course.nextCheckAt = wakeAt;
+        course.status = 'queued';
+        course.lastResult = { checkedAt: nowIso(), message: '等待学校批次开放' };
+        this.persistAndEmit();
+        return;
+      }
     }
 
     if (this.needsLabChoice(course)) return;
