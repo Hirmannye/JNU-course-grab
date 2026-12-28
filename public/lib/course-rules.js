@@ -1332,7 +1332,8 @@
       const retakeMap = new Map();
       const passedMap = new Map();
       const enrolledMap = new Map();
-      let missingPool = courses === null || rec.coursesComplete === false;
+      // 查询返回 null 表示分页总数未知，旧版直接提供的课程池没有此字段。
+      let missingPool = courses === null || rec.coursesComplete === false || rec.coursesComplete === null;
       for (const c of (courses || [])) {
         const code = codeOf(c);
         if (!code) continue;

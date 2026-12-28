@@ -425,6 +425,14 @@ test('学业明细按学期分开核对已选与首选，切换预设不重复�
     assert.match(await page.innerText('.ap-detail'), /刚好补齐.*在读已选 · 1 门/s);
     assert.doesNotMatch(await page.innerText('.ap-detail'), /预设首选 ·|已修 ·/);
 
+    node.coursesComplete = null;
+    await open();
+    const uncertain = await page.innerText('.ap-detail');
+    assert.doesNotMatch(uncertain, /刚好补齐/);
+    assert.match(uncertain, /可选总分待核对/);
+    assert.match(uncertain, /虚构乙/);
+    node.coursesComplete = true;
+
     stub.state.selected = [];
     node.courses[0].status = '已选';
     await open();

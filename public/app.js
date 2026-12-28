@@ -2258,7 +2258,7 @@
           if (!added.length) note('此目录未匹配到可推荐的班次');
           else note('按目录快照、首选和已知时间筛选。' + (limited ? '已核对本地上限。' : '选课学期上限尚未设置。'));
         }
-        if (row.poolCredits == null) note('课程明细或学分不全，可选总分待核对', 'ap-warn');
+        if (row.poolCredits == null) note('课程明细完整性或学分尚未确认，可选总分待核对', 'ap-warn');
         list('培养方案候选（含下级）', row.pool, c => describe(c) + ' · ' + c.courseNumber + (c.status ? ' · 学校状态 ' + c.status : ''));
         if (!row.courses?.length && !row.pool.length && !row.passed.length && !row.enrolled.length) note('此分类未返回课程清单');
         note('已修与已选只列明确标注的课程。学校状态码保留原值，开班和余量以实时目录为准。');

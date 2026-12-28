@@ -69,9 +69,9 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
       cxxsscfa: plans,
       cxscfa: [{ WCXF: '81.5', YQXF: '160', XM: '虚构姓名', CZSJ: '2026-12-20 12:00:00' }],
       cxscfakz: [
-        { KZH: '01', FKZH: -1, KZM: '基础', YQXF: 50, WCXF: 0, XKXF: 88, KCXZDM_DISPLAY: '必修', KXKCS: '3' },
-        { KZH: '02', FKZH: '01', KZM: '子类', WCXF: 15, KCXZDM_DISPLAY: '选修', KXKCS: '-1' },
-        { KZH: '03', FKZH: '01', KZM: '选修池', WCXF: 0 },
+        { KZH: '01', FKZH: -1, KZM: '基础', YQXF: 50, WCXF: 0, XKXF: 88, KCXZDM_DISPLAY: ' ', KCXZ: ' 必修 ', KXKCS: '3' },
+        { KZH: '02', FKZH: '01', KZM: '子类', WCXF: 15, KCXZDM_DISPLAY: '选修', KCXZ: '必修', KXKCS: '-1' },
+        { KZH: '03', FKZH: '01', KZM: '选修池', WCXF: 0, KCXZDM_DISPLAY: ['必修'], KCXZ: '1' },
       ],
       cxfakzyxxfgj: [{ XKXF: params.KZH ? '' : '12' }],
       // 同号保留后续通过结果，分页总数以有效值为准。
