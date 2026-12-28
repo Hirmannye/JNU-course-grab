@@ -120,7 +120,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     if (!dialog.open) return;
     const groups = sources();
     const showPreset = event?.target === preset || (event?.target?.value === 'preset' && event.target.checked);
-    const selected = [...groups.selected, ...(workbench.state?.completed || []).filter(row => row.status === 'selected')]
+    const selected = groups.selected
       .map(row => ({ term: window.CourseRules.normalizeTerm(row.term), batchCode: row.batchCode, courseNumber: row.courseNumber, teachingClassId: row.teachingClassId }));
     const rows = [];
     for (const input of filters) {

@@ -12,6 +12,7 @@ const EnrollApi = require('./enroll-api');
 const { TERMINAL_TASK_STATUSES } = CourseRules;
 // 备选和已选互斥检查兼容学期代码与中文名称。
 const termMatches = (left, right) => left === right || CourseRules.sameTerm(left, right);
+const selectionKey = row => [row.batchCode, row.teachingClassId, row.testTeachingClassId].join('|');
 const DEFAULT_MAX_ATTEMPTS = 8;
 const SUBMIT_TYPE_ROTATION = ['QXKC', 'XGXK', 'FANKC', 'TJKC'];
 
@@ -362,6 +363,8 @@ class CourseAgent {
     this.runSeq = 0;
     this.lateResults = [];
     this.knownSelectedRows = [];
+    this.selectionSessions = new WeakMap();
+    this.selectionReadSeq = 0;
     this.nextSessionCheckAt = 0;
     this.verifyTimeoutMs = 8_000;
     this.verifyPollMs = 300;
@@ -403,6 +406,15 @@ class CourseAgent {
     };
   }
 
+  // 单班核验补充课表，不能让执行前检查把它当成已完整同步的批次。
+  selectionSession() {
+    const state = this.store.state;
+    if (!this.selectionSessions.has(state)) {
+      this.selectionSessions.set(state, { synced: new Map(), verified: new Map() });
+    }
+    return this.selectionSessions.get(state);
+  }
+
   publicState() {
     const snapshot = this.store.snapshot();
     const courses = Array.isArray(snapshot.courses) ? snapshot.courses : [];
@@ -424,6 +436,9 @@ class CourseAgent {
       }));
     const lateResults = this.lateResults.filter(item => item.profileId === (this.store.activeProfileId || null));
     const knownSelectedRows = Array.isArray(this.knownSelectedRows) ? [...this.knownSelectedRows] : [];
+    const { synced, verified } = this.selectionSession();
+    const selectedCourses = knownSelectedRows.filter(row => !verified.has(selectionKey(row)));
+    for (const { row } of verified.values()) selectedCourses.push({ ...row });
     const activeModes = this.runningModesList();
     const running = activeModes.length > 0 || this.running || this.runtime.running;
     const modes = this.runningModesPatch(activeModes.length || !running ? activeModes : ['watch', 'rush']);
@@ -435,7 +450,7 @@ class CourseAgent {
       rushRunning: modes.rushRunning,
       snipRunning: modes.snipRunning,
       garbRunning: modes.garbRunning,
-      selectedCourses: [...knownSelectedRows], knownSelectedRows, pendingVerifications, lateResults: lateResults.slice(-20),
+      selectedCourses, knownSelectedRows, syncedSelectionBatches: [...synced.keys()], pendingVerifications, lateResults: lateResults.slice(-20),
     };
   }
 
@@ -1187,21 +1202,30 @@ class CourseAgent {
     if (!isCurrent() || !await this.sessionIdentityMatchesProfile() || !isCurrent()) {
       return { ok: false, error: '请点击“登入”并使用当前档案对应的账号' };
     }
+    const order = ++this.selectionReadSeq;
     const result = await this.queryCourseResults({ batchCode });
     if (!result?.ok || !result.complete || !Array.isArray(result.rows)) return { ok: false, error: '已选结果读取不完整，请稍后重试' };
     if (!isCurrent() || !await this.sessionIdentityMatchesProfile() || !isCurrent()) {
       return { ok: false, error: '档案或登录身份已变化，请重新同步' };
     }
+    const { synced, verified } = this.selectionSession();
+    if (synced.get(batchCode) > order) return { ok: false, error: '该批次已有更新的同步结果' };
     const rows = result.rows.filter(row => row.batchCode === batchCode);
+    synced.set(batchCode, order);
+    for (const [key, entry] of verified) {
+      if (entry.row.batchCode === batchCode && entry.order < order) verified.delete(key);
+    }
+    this.knownSelectedRows = this.knownSelectedRows.filter(row => row.batchCode !== batchCode).concat(rows);
+    const current = this.publicState();
+    this.emit('state', current);
     const credits = new Map();
-    for (const row of rows) {
+    for (const row of current.selectedCourses) {
+      if (row.batchCode !== batchCode) continue;
       const key = row.courseNumber || row.teachingClassId;
       const value = Number(row.credit);
       if (!credits.has(key)) credits.set(key, null);
       if (String(row.credit ?? '').trim() && Number.isFinite(value) && value >= 0) credits.set(key, value);
     }
-    this.knownSelectedRows = this.knownSelectedRows.filter(row => row.batchCode !== batchCode).concat(rows);
-    this.emit('state', this.publicState());
     const values = [...credits.values()];
     const total = values.reduce((sum, credit) => sum + (credit ?? 0), 0);
     return { ok: true, count: credits.size, credits: Number(total.toFixed(2)), unknown: values.filter(value => value === null).length };
@@ -1251,6 +1275,16 @@ class CourseAgent {
     }
   }
 
+  async queryExactSelection(course) {
+    // 以查询发起顺序比较，避免慢查询覆盖后发的完整同步（包括退课后的空结果）。
+    const selectionOrder = ++this.selectionReadSeq;
+    const res = await this.queryCourseResults(course);
+    const rows = Array.isArray(res) ? res : res?.rows;
+    const match = this.findExactResultRow(course, Array.isArray(rows) ? rows : []);
+    const complete = Array.isArray(res) || (res?.ok === true && res.complete !== false && Array.isArray(rows));
+    return { res, complete, row: match ? { ...match, selectionOrder } : null };
+  }
+
   async verifyCourseResult(course, { timeoutMs = this.verifyTimeoutMs, pollMs = this.verifyPollMs, runToken, stateRef, modeToken, requireFinalRead = false } = {}) {
     const deadline = this.now() + Math.max(0, timeoutMs);
     const stopped = () => (runToken !== undefined && runToken !== this.runSeq)
@@ -1261,11 +1295,8 @@ class CourseAgent {
       if (stopped()) return { verified: false, stopped: true };
       if (this.rushPausedUntil > this.now()) return { verified: false, lastQueryComplete: false };
       const queryStart = this.now();
-      const res = await this.queryCourseResults(course);
+      const { res, row, complete: lastQueryComplete } = await this.queryExactSelection(course);
       if (stopped()) return { verified: false, stopped: true };
-      const rows = Array.isArray(res) ? res : res?.rows;
-      const row = this.findExactResultRow(course, Array.isArray(rows) ? rows : []);
-      const lastQueryComplete = Array.isArray(res) || (res?.ok === true && res.complete !== false && Array.isArray(rows));
       this.traceRush(course, 'verify', { complete: lastQueryComplete, matched: !!row, elapsedMs: this.now() - queryStart });
       if (row) return { verified: true, row };
       if (res?.auth) return { verified: false, auth: true };
@@ -1360,7 +1391,7 @@ class CourseAgent {
         teachingClassId: stored.teachingClassId,
         teacher: check.row.teacher || stored.teacher || '',
         testTeachingClassId: stored.testTeachingClassId || '',
-      }, true);
+      }, true, check.row);
       return;
     }
     const target = this.findStoredTask(stored);
@@ -2200,12 +2231,32 @@ class CourseAgent {
     course.nextCheckAt = this.now() + Math.round(seconds * 1_000);
   }
 
-  completeCourse(course, result, alreadySelected = false) {
+  rememberSelection(course, result) {
+    const { synced, verified } = this.selectionSession();
+    const batchCode = result.batchCode || course.batchCode || '';
+    const order = result.selectionOrder ?? ++this.selectionReadSeq;
+    const key = selectionKey({ ...course, batchCode });
+    if (synced.get(batchCode) > order || verified.get(key)?.order > order) return;
+    const previous = verified.get(key)?.row || this.knownSelectedRows.find(row => selectionKey(row) === key);
+    const row = {
+      batchCode, teachingClassId: course.teachingClassId, testTeachingClassId: course.testTeachingClassId || '',
+      term: result.term || previous?.term || course.term,
+      courseNumber: result.courseNumber || previous?.courseNumber || course.courseNumber,
+      courseName: result.courseName || previous?.courseName || course.courseName,
+      teacher: result.teacher || previous?.teacher || course.teacher,
+      credit: result.credit ?? previous?.credit ?? course.credit,
+      teachingPlace: result.teachingPlace || previous?.teachingPlace || course.teachingPlace || course.place,
+    };
+    verified.set(key, { order, row });
+  }
+
+  completeCourse(course, result, alreadySelected = false, verifiedRow = result) {
     this.rushWarmups.delete(course.id);
     this.entryWarmupAttempts.delete(course.id);
     const index = this.store.state.courses.findIndex(item => item.id === course.id);
     if (index < 0) return false;
     if (this.store.state.courses[index] !== course) return false;
+    if (!this.isDryRun(course)) this.rememberSelection(course, verifiedRow);
     this.traceRush(course, 'done', { kind: alreadySelected ? 'already_selected' : 'selected', matched: true });
     const { settings, completed } = this.store.state;
     const newlySelected = !alreadySelected || course.creditPending;
@@ -2592,10 +2643,8 @@ class CourseAgent {
             message: (status.message || '选课队列处理失败') + (nextType ? '；已换课型 ' + nextType + ' 重试' : ''),
             evidence, durationMs: Date.now() - startedAt };
         }
-        const res = await this.queryCourseResults(course);
-        const rows = Array.isArray(res) ? res : (res && Array.isArray(res.rows) ? res.rows : []);
-        const verifiedRow = this.findExactResultRow(course, rows);
-        this.traceRush(course, 'verify', { matched: !!verifiedRow, complete: Array.isArray(res) || (res?.ok === true && res.complete !== false && Array.isArray(res.rows)) });
+        const { res, row: verifiedRow, complete } = await this.queryExactSelection(course);
+        this.traceRush(course, 'verify', { matched: !!verifiedRow, complete });
         if (verifiedRow) {
           return { success: true, accepted: true, exactSelected: true, verifiedRow, code: '1', stage: 'confirm', kind: 'accepted-confirmed', message: '选课结果精确匹配成功', evidence, durationMs: Date.now() - startedAt };
         }
@@ -2740,7 +2789,7 @@ class CourseAgent {
           teachingClassId: course.teachingClassId,
           testTeachingClassId: course.testTeachingClassId || '',
           teacher: fallbackMatch?.teacher || course.teacher || '',
-        }, alreadySelected);
+        }, alreadySelected, check.row);
         return;
       }
       if (alreadySelected || kind === 'processing' || kind === 'dom-selected') {

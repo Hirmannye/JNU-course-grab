@@ -1151,7 +1151,7 @@
 
   // 培养方案/知识群首选学分归类：只计非备选首选，按课程号匹配已知课程池，父级对后代按课程号去重并集。
   // courses===null 视为明细失败（池不可核实）；status 仅 '已通过'/'已选' 视为已在已修/本学期已选不重复抵扣，'未通过' 不当在读。
-  function buildAcademicPlan(nodes, targets) {
+  function buildAcademicPlan(nodes, targets, currentCodes) {
     const DONE_STATUS = new Set(['已通过', '已选']);
     const RETAKE_STATUS = new Set(['不及格', '需重修', '待重修']);
     const statusText = (s) => (typeof s === 'string' ? s.trim() : '');
@@ -1189,7 +1189,7 @@
 
     const poolByCode = new Map();
     const codeToNodes = new Map();
-    const doneCodes = new Set();
+    const doneCodes = new Set(currentCodes);
     const passedCodes = new Set();
     for (const id of nodeOrder) {
       const courses = byId.get(id).courses;
@@ -1279,7 +1279,8 @@
 
     for (const t of picked) {
       const code = codeOf(t);
-      const targetDone = t.alreadySelected === true || t.selected === true || isDoneStatus(t.status);
+      // 指定在读学期已选集合时，预设自带的标记可能属于另一选课学期。
+      const targetDone = isDoneStatus(t.status) || (!currentCodes && (t.alreadySelected === true || t.selected === true));
       if (code && (targetDone || doneCodes.has(code))) continue;
       if (!code) { unmatched.push(t); continue; }
       const matched = codeToNodes.get(code) || [];
@@ -1339,7 +1340,8 @@
         if (!doneCodes.has(code) && !pickedCodes.has(code) && !poolMap.has(code)) poolMap.set(code, c);
         if (isRetakeStatus(c.status) && !passedCodes.has(code) && !retakeMap.has(code)) retakeMap.set(code, c);
         if (statusText(c.status) === '已通过' && !passedMap.has(code)) passedMap.set(code, c);
-        if (statusText(c.status) === '已选' && !passedCodes.has(code) && !enrolledMap.has(code)) enrolledMap.set(code, c);
+        const enrolledHere = statusText(c.status) === '已选' || currentCodes?.has(code);
+        if (enrolledHere && !passedCodes.has(code) && !enrolledMap.has(code)) enrolledMap.set(code, c);
       }
       for (const kid of kids) {
         for (const c of (rowCodes.get(kid) || [])) codes.add(c);
