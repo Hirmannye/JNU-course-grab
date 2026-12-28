@@ -1173,14 +1173,17 @@ class CourseAgent {
         const terms = [...text.matchAll(/\d{4}-\d{4}\s*学年\s*第?\s*[0-9一二]\s*学期/g)];
         if (!terms.length) return null;
         const section = text.slice(terms[0].index, Math.min(terms[0].index + 500, terms[1]?.index ?? text.length));
-        const limits = [];
-        const selected = [];
-        const labels = /本学期\s*(最高选课|已选课?)\s*学分\s*[:：]?\s*(\d+(?:\.\d{1,2})?)(?![\d.])/g;
+        // 全校课程的主修额度与方案内课程的无前缀额度分别读取，避免跨组补值。
+        const major = { limits: [], selected: [] };
+        const plain = { limits: [], selected: [] };
+        const labels = /本学期\s*(主修\s*)?(最高选课|已选课?)\s*学分\s*[:：]?\s*(\d+(?:\.\d{1,2})?)(?![\d.])/g;
         for (const match of section.matchAll(labels)) {
-          const values = match[1] === '最高选课' ? limits : selected;
-          values.push(Number(match[2]));
+          const bucket = match[1] ? major : plain;
+          const values = match[2] === '最高选课' ? bucket.limits : bucket.selected;
+          values.push(Number(match[3]));
         }
-        return { creditTerm: terms[0][0].replace(/\s+/g, ' '), limits, selected };
+        const credits = major.limits.length || major.selected.length ? major : plain;
+        return { creditTerm: terms[0][0].replace(/\s+/g, ' '), ...credits };
       }).catch(() => null);
       const limits = [...new Set(header?.limits.filter(validCredits))];
       const selected = [...new Set(header?.selected.filter(validCredits))];
