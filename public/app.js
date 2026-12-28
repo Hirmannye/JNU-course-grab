@@ -2151,18 +2151,32 @@
         const selectAll = el('input', { id: 'catalogCheckAll', type: 'checkbox', disabled: true, title: '全选当前筛选结果（含其他页）', attrs: { 'aria-label': '全选当前筛选结果' } });
         const thead = el('thead', {}, [el('tr', {}, [
           el('th', { className: 'col-check' }, [selectAll]),
-          el('th', { text: '课程号 / 班号' }), el('th', { text: '课程 / 教师' }), el('th', { text: '学分' }),
+          el('th', { text: '课程 / 教师' }), el('th', { text: '课号 / 班号' }), el('th', { text: '学分' }),
           el('th', { text: '时间地点' }), el('th', { text: '人数/容量' }), el('th', { text: '批次/类别' }), el('th', { text: '状态' }),
         ])]);
         table.appendChild(thead);
         table.appendChild(el('tbody', { id: 'catalogRowsBody' }));
         tableWrap.appendChild(table);
+        const gapGrid = el('div', { className: 'gap-grid' });
+        const budget = el('span');
+        const gaps = el('details', { id: 'catalogGaps', attrs: { hidden: '' } }, [
+          el('summary', {}, [el('strong', { text: '按培养方案缺口选课' }), budget]), gapGrid,
+        ]);
+        gaps.open = window.innerHeight > 740;
+        const clearGroup = el('button', { type: 'button', className: 'btn small', text: '取消分类筛选' });
+        const scope = el('div', { id: 'catalogScope', attrs: { hidden: '' } }, [el('strong'), clearGroup]);
+        clearGroup.onclick = () => {
+          group.value = '';
+          group.focus();
+          this.renderCatalogRows();
+        };
         const results = el('div', { className: 'catalog-results' }, [
+          gaps,
           el('div', { className: 'catalog-info' }, [
             el('div', { id: 'catalogIncompleteBanner' }),
             el('div', { id: 'catalogPager', className: 'catalog-pager' }),
           ]),
-          filterBar, tableWrap,
+          filterBar, scope, tableWrap,
         ]);
         const liveNotice = el('div', { className: 'catalog-inline-notice', id: 'liveCatalogNotice', attrs: { role: 'status', 'aria-live': 'polite' } });
         liveBar.appendChild(liveNotice);
@@ -2177,21 +2191,38 @@
             group.title = '先查询学业完成情况，取得选课学期和课程群';
             return;
           }
-          const currentCodes = new Set(this.getSelectedCoursesFor().filter(c => Rules.sameTerm(c.term, progress.currentTerm)).map(c => c.courseNumber));
-          const { rows } = Rules.buildAcademicPlan(progress.nodes, academic?.picked || [], currentCodes);
+          group.progress = progress;
           group.dataset.term = progress.selectionTerm;
           group.picked = academic?.picked || [];
-          group.done = new Set(rows.flatMap(r => [...r.passed, ...r.enrolled].map(c => c.courseNumber)));
+          group.historical = academic?.historical || [];
+          const current = this.getSelectedCoursesFor().filter(c => Rules.sameTerm(c.term, progress.currentTerm));
+          const { rows } = Rules.buildAcademicPlan(progress.nodes, group.picked, new Set(current.map(c => c.courseNumber)));
           const all = option('*', '全部方案课程');
           all.codes = new Set(rows.flatMap(r => r.pool.map(c => c.courseNumber)));
           group.append(all);
+          let column;
           for (const row of rows) {
-            const item = option(row.id, '　'.repeat(row.depth) + row.name + ' · ' + row.pool.length + ' 门', row.id === academic?.groupId);
+            const item = option(row.id, '　'.repeat(row.depth) + row.name, row.id === academic?.groupId);
             item.codes = new Set(row.pool.map(c => c.courseNumber));
             group.append(item);
+            if (!row.depth) {
+              column = el('section');
+              gapGrid.append(column);
+            }
+            const button = el('button', { type: 'button', className: row.depth > 1 ? 'gap-sub' : '', title: '只看这一类的可选教学班' }, [
+              el('strong', { text: row.name }), el('b'), el('span'), el('small'),
+            ]);
+            button.onclick = () => {
+              group.value = item.value;
+              available.checked = true;
+              this.renderCatalogRows();
+            };
+            column.append(button);
+            item.button = button;
           }
           group.disabled = false;
-          if (!academic && available.checked) this.renderCatalogRows();
+          gaps.hidden = !rows.length;
+          if (!academic) this.renderCatalogRows();
         };
         if (academic) {
           setGroups(academic.progress);
@@ -2203,7 +2234,6 @@
         $('catalogMaximize').textContent = '最大化';
         this.renderCatalogSourceList();
         this.renderCatalogBasket();
-        if (!available.checked) this.renderCatalogRows();
         this.fetchCatalogSummaries().then(() => {
           if ($('catalogSourceList') && $('modalTitle').textContent.includes('课程目录')) {
             this.renderCatalogSourceList();
@@ -2433,7 +2463,8 @@
             browse.disabled = !initial || !normalizeTerm(progress.selectionTerm);
             browse.title = browse.disabled ? '请核对选课学期和分类' : '在目录筛选当前分类和下级课程';
             browse.onclick = () => this.openCatalogBrowserModal(false, {
-              progress: { ...progress, nodes }, groupId: activeId, catalogId: catalog.value, picked: newPicks,
+              progress: { ...progress, nodes }, groupId: activeId, catalogId: catalog.value, picked: plan.picked,
+              historical: historical.map(t => ({ ...t, term: progress.selectionTerm, batchCode: t.batchCode || activePreset.batchCode })),
             });
             if (!initial) {
               detail.textContent = '此筛选下没有分类';
@@ -2653,7 +2684,8 @@
 
           status.classList.remove('red');
           status.textContent = '已加载 ' + batches.length + ' 个批次';
-          this._setCatalogNotice({ source: 'context', label: '批次：', text: status.textContent, kind: 'ok', title: 'POST /api/catalogs/context：只读加载批次列表，未保存目录快照' });
+          const notice = $('liveCatalogNotice');
+          if (notice.dataset.source === 'context') notice.replaceChildren();
           return { ok: true, batches, context: ctx };
         } catch (e) {
           if (isStale()) return { ok: false, skipped: true };
@@ -2964,7 +2996,45 @@
         $('addCheckedCatalogRowsButton').disabled = !hasAddableChecked;
       },
 
-      async renderCatalogRows() {
+      renderCatalogGaps(group, plan, classes, left) {
+        const fmt = this._fmtAcademicCredit;
+        const limit = this.state.settings.termCreditLimit;
+        const budget = $('catalogGaps').querySelector('summary span');
+        budget.textContent = '预选 ' + fmt(plan.pickedCredits) + ' 分';
+        if (Number.isFinite(left)) {
+          const allowance = left < 0 ? '超出 ' + fmt(-left) : '还可选 ' + fmt(left);
+          budget.textContent += ' · ' + allowance + ' 分 / 上限 ' + limit;
+        } else if (left !== null) budget.textContent += ' · 剩余额度待核对';
+        const scope = $('catalogScope');
+        scope.hidden = !group.value;
+        scope.firstChild.textContent = '全部方案课程';
+        for (const [index, row] of plan.rows.entries()) {
+          const item = group.options[index + 2];
+          const button = item.button;
+          const active = item.selected;
+          const changed = button.getAttribute('aria-pressed') !== String(active);
+          button.setAttribute('aria-pressed', active);
+          const gap = row.remaining === null ? '缺口待核对' : row.remaining === 0 ? '预计达标' : '还差 ' + row.remaining + ' 分';
+          const [name, remaining, progress, count] = button.children;
+          remaining.textContent = gap;
+          remaining.classList.toggle('met', row.remaining === 0);
+          progress.textContent = '要求 ' + fmt(row.requiredCredits) + ' · 已修 ' + fmt(row.earnedCredits) + ' · 已选 ' + fmt(row.currentCredits) + ' · 预选 ' + fmt(row.pickedCredits);
+          const sections = new Set();
+          let courses = 0;
+          for (const code of item.codes) {
+            if (!classes.has(code)) continue;
+            courses++;
+            for (const key of classes.get(code)) sections.add(key);
+          }
+          count.textContent = '可选 ' + courses + ' 门 / ' + sections.size + ' 班';
+          if (active) {
+            scope.firstChild.textContent = name.textContent + ' · ' + gap + ' · ' + count.textContent;
+            if (changed && $('catalogGaps').open) button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          }
+        }
+      },
+
+      async renderCatalogRows(keepPosition = false) {
         const tbody = $('catalogRowsBody');
         if (!tbody) return;
         const seq = (this._catRenderSeq = (this._catRenderSeq || 0) + 1);
@@ -3017,20 +3087,50 @@
         const academic = $('catAcademicGroup');
         const codes = academic.selectedOptions[0]?.codes;
         const availableOnly = $('catAvailableOnly').checked;
-        const selected = availableOnly ? this.getSelectedCoursesFor() : [];
+        const progress = academic.progress;
+        const synced = new Set(this.state.syncedSelectionBatches || []);
+        const selected = this.getSelectedCoursesFor();
+        if (progress) selected.push(...academic.historical.filter(t => !synced.has(t.batchCode)));
         const picks = this.catalogBasket.filter(c => !c.fallbackForOrder);
+        const targets = [...(academic.picked || []), ...picks];
+        const currentCodes = new Set(selected.filter(c => Rules.sameTerm(c.term, progress?.currentTerm)).map(c => c.courseNumber));
+        const plan = progress && Rules.buildAcademicPlan(progress.nodes,
+          targets.filter(c => Rules.sameTerm(c.term || progress.selectionTerm, progress.selectionTerm)), currentCodes);
+        const done = new Set(plan?.rows.flatMap(r => [...r.passed, ...r.enrolled].map(c => c.courseNumber)));
+        const classes = new Map();
         const settings = this.state.settings;
         const plannedCredits = new Map();
-        if (availableOnly && settings.creditTerm) {
-          for (const c of [...(academic.picked || []), ...picks]) {
+        if (settings.creditTerm) {
+          for (const c of targets) {
             if (!Rules.sameTerm(c.term || academic.dataset.term, settings.creditTerm)) continue;
             if (selected.some(s => s.courseNumber === c.courseNumber && Rules.sameTerm(s.term, settings.creditTerm))) continue;
             const credits = Number(c.credits ?? c.credit);
-            if (credits > 0) plannedCredits.set(c.courseNumber || c.teachingClassId, credits);
+            plannedCredits.set(c.courseNumber || c.teachingClassId, credits > 0 ? credits : NaN);
           }
         }
-        const left = settings.termCreditLimit - settings.termCredits - [...plannedCredits.values()].reduce((sum, value) => sum + value, 0);
-        selected.push(...picks);
+        const left = settings.termCreditLimit > 0 && Number.isFinite(settings.termCredits)
+          ? settings.termCreditLimit - settings.termCredits - [...plannedCredits.values()].reduce((sum, value) => sum + value, 0) : NaN;
+        // 同一轮筛选只解析一次已选与首选时间，目标篮中的课仍可调整班次。
+        const occupied = [...selected, ...targets].map(c => ({
+          term: normalizeTerm(c.term || (academic.picked?.includes(c) ? academic.dataset.term : '')),
+          courseNumber: c.courseNumber, meetings: Rules.meetingsOfTarget(c).meetings,
+        }));
+        const unavailable = (cand, term, inTerm) => {
+          if (cand.alreadySelected) return '已选';
+          if (inTerm && done.has(cand.courseNumber)) return '已修或已选';
+          if (cand.isFull) return '已满';
+          if (cand.isConflict) return '冲突';
+          if (cand.hasTest && !cand.testClasses.length) return '缺实验班';
+          if (!cand.canSelect || cand.disabled) return '不可选';
+          if (Rules.sameTerm(term, settings.creditTerm) && (left <= 0 || cand.creditNum > left + 0.001)) return '超学分';
+          const semester = normalizeTerm(term);
+          for (const c of occupied) {
+            if (!semester || c.term !== semester) continue;
+            if (c.courseNumber && c.courseNumber === cand.courseNumber) return '同课';
+            if (Rules.findTimeConflict(cand.meetings, c.meetings)) return '时间冲突';
+          }
+          return '';
+        };
 
         const plannedKeys = $('catPlannedOnly')?.checked
           ? new Set(this.state.profile.courses.map(c => Rules.courseKey(c.name, c.credits)))
@@ -3055,6 +3155,11 @@
             });
             if (!cand.batchCode) cand.batchCode = r.batchCode || cat.batchCode || '';
             const ctxTerm = r.term || cat.term || source.term || '';
+            if (cand.capacityKnown && cand.peopleKnown && Number(cand.people) >= Number(cand.capacity)) cand.isFull = true;
+            if (synced.has(cand.batchCode)) {
+              cand.alreadySelected = selected.some(c => c.batchCode === cand.batchCode && c.teachingClassId === cand.id &&
+                (!normalizeTerm(c.term) || Rules.sameTerm(c.term, ctxTerm)));
+            }
             const key = `${ctxTerm}|${cand.batchCode}|${cand.id}|${source.id}|${cand.testTeachingClassId}`;
             const testId = this._catKnownRows.get(key)?.testId || '';
             const signature = catalogCourseKey(cand, ctxTerm, source._local);
@@ -3068,25 +3173,24 @@
             this._catKnownRows.set(key, meta);
             if (cand.alreadySelected) this.catalogCheckedKeys.delete(key);
             const inTerm = Rules.sameTerm(ctxTerm, academic.dataset.term);
-            if (codes && (!inTerm || !codes.has(cand.courseNumber))) continue;
-            if (availableOnly) {
-              if (!cand.canSelect || cand.disabled || cand.alreadySelected || cand.isConflict || cand.isFull) continue;
-              if (cand.capacityKnown && cand.peopleKnown && Number(cand.people) >= Number(cand.capacity)) continue;
-              if (inTerm && academic.done?.has(cand.courseNumber)) continue;
-              if (Rules.sameTerm(ctxTerm, settings.creditTerm) && (left <= 0 || cand.creditNum > left + 0.001)) continue;
-              const clashes = c => (c.courseNumber && c.courseNumber === cand.courseNumber) || Rules.scheduleRelation(cand, c) === 'conflict';
-              if (selected.some(c => Rules.sameTerm(c.term, ctxTerm) && clashes(c)) || (inTerm && academic.picked?.some(clashes))) continue;
+            const reason = unavailable(cand, ctxTerm, inTerm);
+            if (plan && inTerm && !reason) {
+              if (!classes.has(cand.courseNumber)) classes.set(cand.courseNumber, new Set());
+              classes.get(cand.courseNumber).add(group);
             }
+            if (codes && (!inTerm || !codes.has(cand.courseNumber))) continue;
+            if (availableOnly && reason) continue;
             eligibleKeys?.add(key);
             if (plannedKeys && !plannedKeys.has(Rules.courseKey(cand.courseName, cand.creditNum))) continue;
             if (hideSel && cand.alreadySelected) continue;
-            if (hideCon && cand.isConflict) continue;
+            if (hideCon && (cand.isConflict || reason === '时间冲突')) continue;
             if (hideFull && cand.isFull) continue;
             if (kw && !(`${cand.courseNumber} ${cand.id} ${cand.courseName} ${cand.teacherName}`.toLowerCase().includes(kw))) continue;
             if (!groups.has(group)) groups.set(group, []);
-            groups.get(group).push({ key, cand, cat, group });
+            groups.get(group).push({ key, cand, cat, group, reason });
           }
         }
+        if (plan) this.renderCatalogGaps(academic, plan, classes, Rules.sameTerm(progress.selectionTerm, settings.creditTerm) ? left : null);
 
         // 搜索或切换快照后，同一课程仍只能勾选一个来源。
         const checkedByGroup = new Map();
@@ -3122,10 +3226,7 @@
           this.updateCatalogSelection(rowsToRender);
         };
         selectAll.onchange = () => setChecked(selectAll.checked);
-        $('addCheckedCatalogRowsButton').onclick = () => {
-          this.addCheckedCatalogRowsToBasket();
-          if (!availableOnly) setChecked(false);
-        };
+        $('addCheckedCatalogRowsButton').onclick = () => this.addCheckedCatalogRowsToBasket();
         this.updateCatalogSelection(rowsToRender);
         const renderRow = row => {
           const { key, cand, cat, choices } = row;
@@ -3144,10 +3245,10 @@
           });
           cbTd.appendChild(cb);
           tr.appendChild(cbTd);
+          tr.appendChild(el('td', {}, [el('strong', { text: cand.courseName }), el('div', { className: 'muted', text: cand.teacherName })]));
           tr.appendChild(el('td', { className: 'mono' }, [
             el('div', { text: cand.courseNumber }), el('div', { className: 'muted', text: cand.id }),
           ]));
-          tr.appendChild(el('td', { text: `${cand.courseName}${cand.teacherName ? ' · ' + cand.teacherName : ''}` }));
           tr.appendChild(el('td', { text: cand.credit === '' ? '—' : String(cand.credit) }));
           const timeTd = el('td');
           timeTd.appendChild(el('div', { text: cand.teachingPlace || '—' }));
@@ -3182,10 +3283,8 @@
           }
           tr.appendChild(batchCell);
           const stTd = el('td');
-          if (cand.alreadySelected) stTd.appendChild(el('span', { className: 'pill bad', text: '已选' }));
-          else if (cand.isConflict) stTd.appendChild(el('span', { className: 'pill bad', text: '冲突' }));
-          else if (cand.isFull) stTd.appendChild(el('span', { className: 'pill warn', text: '已满' }));
-          else stTd.appendChild(el('span', { className: cand.canSelect ? 'pill ok' : 'pill bad', text: cand.canSelect ? '可选' : '不可选' }));
+          const status = row.reason === '已满' ? 'warn' : row.reason ? 'bad' : 'ok';
+          stTd.appendChild(el('span', { className: 'pill ' + status, text: row.reason || '可选' }));
           if (cand.hasTest) {
             const sel = el('select', { className: 'test-select', title: '选择具体实验班后再勾选' });
             sel.appendChild(option('', '选实验班'));
@@ -3227,14 +3326,17 @@
         const prev = el('button', { className: 'btn small', type: 'button', text: '上一页' });
         const next = el('button', { className: 'btn small', type: 'button', text: '下一页' });
         const range = el('span', { className: 'muted' });
-        let page = 0;
+        let page = keepPosition ? Number(pager.dataset.page || 0) : 0;
+        const wrap = tbody.closest('.catalog-table-wrap');
+        const scrollTop = keepPosition ? wrap.scrollTop : 0;
         const showPage = index => {
-          page = index;
-          const limit = size.value === 'all' ? rowsToRender.length : Number(size.value);
+          const limit = size.value === 'all' ? Math.max(1, rowsToRender.length) : Number(size.value);
+          page = Math.min(index, Math.max(0, Math.ceil(rowsToRender.length / limit) - 1));
+          pager.dataset.page = page;
           const start = page * limit;
           const rows = rowsToRender.slice(start, start + limit);
           tbody.replaceChildren(...rows.map(renderRow));
-          tbody.closest('.catalog-table-wrap').scrollTop = 0;
+          wrap.scrollTop = 0;
           range.textContent = `${start + 1}–${start + rows.length} / ${rowsToRender.length}`;
           prev.disabled = page === 0;
           next.disabled = start + limit >= rowsToRender.length;
@@ -3244,9 +3346,13 @@
         next.onclick = () => showPage(page + 1);
         pager.hidden = rowsToRender.length <= 50;
         pager.replaceChildren(size, prev, range, next);
-        showPage(0);
+        showPage(page);
+        wrap.scrollTop = scrollTop;
         if (!rowsToRender.length) {
-          const tr = el('tr', {}, [el('td', { className: 'muted', text: '没有匹配的目录行（可调整上方来源勾选或筛选条件）。' })]);
+          const text = availableOnly && !kw && codes
+            ? '当前筛选下没有可选班。取消「只看可选」可查看各班状态，也可以切换目录快照。'
+            : '没有匹配的目录行（可调整上方来源勾选或筛选条件）。';
+          const tr = el('tr', {}, [el('td', { className: 'muted', text })]);
           tr.firstChild.setAttribute('colspan', '8');
           tbody.appendChild(tr);
         }
@@ -3331,7 +3437,6 @@
         this._basketNotes = skipped;
         this.renderCatalogBasket();
         if (primary) {
-          if (!$('catAvailableOnly')?.checked) this.renderCatalogRows();
           return this.toast('已为 ' + primary.teachingClassId + ' 按勾选顺序添加 ' + added + ' 个备选');
         }
         if (added) this.toast(`已将 ${added} 个教学班加入跨目录目标篮（共 ${this.catalogBasket.length} 个）`);
@@ -3436,7 +3541,8 @@
           row.appendChild(el('span', { className: 'drag-handle', text: '⋮⋮', title: '按住拖拽调整顺序' }));
           row.appendChild(el('span', { className: 'order-badge', text: idx + 1 }));
           row.appendChild(el('strong', { className: 'basket-main', text: t.courseName || t.courseNumber }));
-          if (t.teacherName) row.appendChild(el('span', { className: 'muted', text: t.teacherName }));
+          row.appendChild(el('strong', { text: t.credits > 0 ? t.credits + ' 分' : '学分未知' }));
+          row.appendChild(el('div', { className: 'basket-time', text: [t.teacherName, t.teachingPlace || '时间待核对'].filter(Boolean).join(' · ') }));
           const ids = '课号 ' + t.courseNumber + ' · 班号 ' + t.teachingClassId;
           row.appendChild(el('div', { className: 'basket-ids', text: ids + (t.testTeachingClassId ? ' · 实验 ' + t.testTeachingClassId : '') }));
           const batch = batchLabel(t.batchName, t.batchCode) + ' · ' + t.teachingClassType;
@@ -3559,7 +3665,7 @@
           el('div', { className: 'btn-bar' }, [toPresetBtn, mergeBtn, toTaskBtn]),
         );
         list.scrollTop = scrollTop;
-        if ($('catAvailableOnly')?.checked) this.renderCatalogRows();
+        this.renderCatalogRows(true);
       },
 
       buildBasketTasks(mode, startInputValue, termValue, options = {}) {
@@ -4372,8 +4478,11 @@
           const incompleteNote = tasks.some(t => t.catalogComplete === false)
             ? '提示：该预设含不完整目录来源（截断/缺页/重复页），请核对后再执行。\n'
             : '';
-          this.showPresetMsg(incompleteNote + `已按 order 1..${tasks.length} 一次校验并加入 ${tasks.length} 个任务到任务表（引擎按到达执行时间与 order 调度）。`, false);
-          this.toast(`已按 order 加入 ${tasks.length} 个任务`);
+          const fallbackCount = tasks.filter(t => t.fallbackForOrder).length;
+          const primaryCount = tasks.length - fallbackCount;
+          const summary = `${primaryCount} 门首选（含独立）、${fallbackCount} 个备选，共 ${tasks.length} 个任务`;
+          this.showPresetMsg(incompleteNote + `已按 order 1..${tasks.length} 一次校验并加入任务表：${summary}（引擎按到达执行时间与 order 调度）。`, false);
+          this.toast(`已按 order 加入：${summary}`);
         } catch (e) {
           this.showPresetMsg('应用预设失败：' + e.message, true);
         }
@@ -4397,7 +4506,8 @@
         const courses = this.state?.courses || [];
         const targets = options.presetDraft?.targets;
         if (!options.presetDraft) {
-          return courses.filter(course => Rules.taskModeName(course.mode || 'snip') === options.mode &&
+          const wantMode = Rules.storedTaskMode(options.mode);
+          return courses.filter(course => wantMode && Rules.storedTaskMode(course.mode || 'snip') === wantMode &&
             (!this.selectedIds.size || this.selectedIds.has(course.id))).map(course => course.id);
         }
         if (!Array.isArray(targets) || !targets.length || termMismatch(targets, options.presetDraft.term)) return [];
@@ -4424,7 +4534,7 @@
 
       apptStartIso(a) { return a ? (a.startAt || a.scheduledAt || '') : ''; },
       appointmentModeLabel(mode) {
-        return { garb: '抢课', snip: '蹲课' }[Rules.taskModeName(mode)] || '';
+        return { rush: '抢课', watch: '蹲课' }[Rules.storedTaskMode(mode)] || '';
       },
       isApptPending(a) { return !!a && ['expired-pending-confirm', 'pending-confirm'].includes(a.status); },
 
@@ -4511,8 +4621,9 @@
         body.push(card);
 
         // 徽标只管理原绑定。过期时从任一入口打开都必须保留原范围。
-        const manage = pending || (!options.mode && !options.presetDraft);
-        const mode = manage ? Rules.taskModeName(a?.mode) || undefined : options.mode;
+        const entryMode = Rules.storedTaskMode(options.mode);
+        const manage = pending || (!entryMode && !options.presetDraft);
+        const mode = manage ? Rules.storedTaskMode(a?.mode) : entryMode;
         const modeLabel = this.appointmentModeLabel(mode);
         const boundIds = pending || a?.status === 'scheduled' ? a.taskIds || [] : [];
         const requested = manage ? boundIds : this.appointmentTaskIds(options);
@@ -4549,18 +4660,17 @@
         ]));
         let scopeText;
         if (manage) {
-          scopeText = currentCount ? `改约保留原预约范围：仍绑定原预约的 ${currentCount} 个${modeLabel}任务。`
+          scopeText = currentCount ? `改约保留原预约范围：仍绑定原预约的 ${currentCount} 个任务（模式：${modeLabel || '原任务绑定'}，不随勾选变化）。`
             : '请从活动任务栏选择「预约抢课」或「预约蹲课」。';
         } else if (options.presetDraft) {
-          scopeText = `按预设范围绑定 ${currentCount} 个匹配任务，不受主页勾选影响。`;
+          scopeText = `【按预设预约】按预设范围绑定 ${currentCount} 个匹配任务，不受主页勾选影响。`;
         } else if (!currentCount) {
-          scopeText = this.selectedIds.size ? `已勾选的任务中没有${modeLabel}任务，请重新勾选。` : `请先添加${modeLabel}任务。`;
-        } else if (currentCount > requested.length) {
-          scopeText = `已选 ${requested.length} 个${modeLabel}任务，整组预约首选和备选共 ${currentCount} 个任务。`;
-        } else if (this.selectedIds.size) {
-          scopeText = `本次预约只绑定勾选的 ${currentCount} 个${modeLabel}任务。`;
+          scopeText = this.selectedIds.size ? `【预约${modeLabel}】已勾选的任务中没有${modeLabel}任务，请重新勾选。` : `【预约${modeLabel}】请先添加${modeLabel}任务。`;
         } else {
-          scopeText = `未勾选任何任务：本次预约将绑定全部 ${currentCount} 个${modeLabel}任务。`;
+          const prefix = `【预约${modeLabel}】`;
+          if (currentCount > requested.length) scopeText = `${prefix}已选 ${requested.length} 个${modeLabel}任务，整组预约首选和备选共 ${currentCount} 个任务。`;
+          else if (this.selectedIds.size) scopeText = `${prefix}本次预约只绑定勾选的 ${currentCount} 个${modeLabel}任务。`;
+          else scopeText = `${prefix}未勾选任何任务：本次预约将绑定全部 ${currentCount} 个${modeLabel}任务。`;
         }
         if (currentCount && a?.status === 'scheduled') scopeText += '每个档案只保留一份预约，保存后将替换当前预约。';
         body.push(el('p', { className: currentCount ? 'muted' : 'red', text: scopeText, attrs: { id: 'apptScopeText' } }));
@@ -4583,7 +4693,9 @@
           try {
             if (!taskIds.length) { this.toast('预约目标已变化，请先将预设目标应用到任务表或重新选择任务', true); return; }
             const route = pending ? '/api/appointment/reconfirm' : '/api/appointment';
-            const res = await api(route, 'POST', { profileId, appointmentId: a?.id, scheduledAt: iso, confirm: true, taskIds, mode });
+            const body = { profileId, appointmentId: a?.id, scheduledAt: iso, confirm: true, taskIds };
+            if (!pending && mode) body.mode = mode;
+            const res = await api(route, 'POST', body);
             if (!await this.applyBackendResult(res, profileId)) return;
             this.toast(`预约已保存（绑定 ${taskIds.length} 个目标；重启恢复，过期不补跑）`);
             this.openAppointmentModal();
@@ -4605,17 +4717,42 @@
         const closeB = el('button', { className: 'btn', type: 'button', text: '关闭' });
         closeB.addEventListener('click', () => this.closeModal());
         foot.push(closeB);
-        this.openModal(manage ? '管理预约' : '预约' + (modeLabel || '预设任务'), body, foot);
+        this.openModal(manage ? '管理预约' : (options.presetDraft ? '按预设预约' : '预约' + modeLabel), body, foot);
       },
 
       batchAction(action) {
         return this._batchActionImpl(action);
       },
       async _batchActionImpl(action) {
-        const ids = Array.from(this.selectedIds);
+        let ids = Array.from(this.selectedIds);
         if (!ids.length) { this.toast('请先勾选至少一个任务', true); return; }
-        const labels = { delete: `批量删除 ${ids.length} 个本地任务（不代表退选学校课程）`, pause: `停用 ${ids.length} 个任务`, resume: `恢复 ${ids.length} 个任务` };
-        if (action === 'delete' && !confirmFn(labels[action] + '？')) return;
+        if (action === 'delete') {
+          const all = this.state?.courses || [];
+          const byId = new Map(all.map(c => [c.id, c]));
+          const selectedSet = new Set(ids);
+          const extraFallbackIds = [];
+          for (const id of ids) {
+            const task = byId.get(id);
+            if (!task || task.fallbackFor || !this.collapsedFallbackIds.has(task.id)) continue;
+            for (const fid of task.fallbackIds || []) {
+              if (!selectedSet.has(fid) && byId.has(fid)) extraFallbackIds.push(fid);
+            }
+          }
+          if (extraFallbackIds.length) {
+            const extraTasks = extraFallbackIds.map(fid => byId.get(fid));
+            if (extraTasks.some(item => item.submissionInFlight || this.taskNeedsVerification(item))) {
+              this.toast('折叠组内还有待核验或提交中的备选任务，请展开核验后再删除', true);
+              return;
+            }
+            const names = extraTasks.map(item => item.courseName || item.courseNumber || item.teachingClassId).slice(0, 5).join('、');
+            const msg = `勾选的折叠分组还有 ${extraFallbackIds.length} 个被折叠隐藏的备选任务将一并删除（${names}${extraFallbackIds.length > 5 ? ' 等' : ''}）。\n` +
+              `本次共删除 ${ids.length + extraFallbackIds.length} 个本地任务（不代表退选学校课程），是否连同这些备选一起删除？`;
+            if (!confirmFn(msg)) { this.toast('已取消批量删除，未删除任何任务'); return; }
+            ids = ids.concat(extraFallbackIds);
+          } else if (!confirmFn(`批量删除 ${ids.length} 个本地任务（不代表退选学校课程）？`)) {
+            return;
+          }
+        }
         try {
           const path = action === 'delete' ? '/api/courses/batch-delete' : '/api/courses/batch-status';
           const body = action === 'delete' ? { ids } : { ids, action };

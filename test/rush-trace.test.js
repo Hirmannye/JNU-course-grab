@@ -51,7 +51,7 @@ test('实战回执独立保存未知措辞、顺位与迟到尝试，主时间�
   const dir = tempDir();
   const course = { id: 'backup', fallbackFor: 'primary', fallbackRank: 2, attempts: 3 };
   T.traceRush(dir, { id: 'primary' }, 'submit');
-  const msg = '该教学班选课人数达到课容量限制，' + '请查看详情。'.repeat(70);
+  const msg = 'Session 失效，请重新登录。\r\n教学班  00123456<br>错误码 12345，' + '请查看详情。'.repeat(120);
   const details = { code: '-1', stage: 'submit', kind: 'temporary', msg, attempt: 2 };
   T.traceRush(dir, course, 'late', details);
   const [primary, late] = readRecords(dir);
@@ -66,6 +66,27 @@ test('实战回执独立保存未知措辞、顺位与迟到尝试，主时间�
   assert.equal(rows[1].msg, '人数已满，但选课时间未到');
   assert.equal(rows[1].attempts, 3);
   assert.equal(readRecords(dir).length, 2);
+});
+
+test('回执局部遮盖敏感字段，保留原文、业务编号与换行', () => {
+  reset();
+  const dir = tempDir();
+  const msg = 'Session 失效，学号：00990123，课程号 12345678。\n详情 https://example.test/login?ticket=sample，请重试。';
+  T.traceRush(dir, {}, 'response', { code: '302', msg });
+  T.traceRush(dir, {}, 'late', { code: '2', msg: '00990123，回执编号 12345678', accountId: '00990123' });
+  for (const sensitive of ['Authorization: Bearer sample', 'Cookie: sid=sample; other=sample',
+    'access_token=sample', '{"sessionId":"sample"}', '密码：sample', '验证码 123456', '邮箱 demo@example.test']) {
+    T.traceRush(dir, {}, 'status', { code: '0', msg: '选课失败，' + sensitive + '，请重新登录' });
+  }
+  const raw = fs.readFileSync(path.join(dir, T.RECEIPT_FILE_NAME), 'utf8');
+  const rows = raw.trim().split('\n').map(JSON.parse);
+  assert.equal(rows[0].msg, 'Session 失效，学号：[redacted]，课程号 12345678。\n详情 [redacted]，请重试。');
+  assert.equal(rows[1].msg, '[redacted]，回执编号 12345678');
+  for (const row of rows.slice(2)) {
+    assert.match(row.msg, /^选课失败，.*\[redacted\].*，请重新登录$/);
+    assert.doesNotMatch(row.msg, /sample|123456|example\.test/);
+  }
+  assert.doesNotMatch(readRaw(dir), /选课失败|Session/);
 });
 
 test('回执限定实战日和响应事件，拒绝写入凭据、页面内容和本机异常', () => {

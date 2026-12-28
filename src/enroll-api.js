@@ -4,12 +4,8 @@
 // These functions run inside the logged-in school page via Playwright page.evaluate().
 // They only send the school's own official add form; token stays in sessionStorage.
 
-function sstr(v) { return v === null || v === undefined ? '' : String(v); }
-function cleanMessage(value) { return sstr(value).replace(/\s+/g, ' ').trim().slice(0, 500); }
-
 async function submitVolunteerInPage(args) {
   const sstr = v => v === null || v === undefined ? '' : String(v);
-  const cleanMessage = value => sstr(value).replace(/\s+/g, ' ').trim().slice(0, 500);
   const a = args || {};
   const base = sstr(a.pathPrefix) || '/xsxkapp/sys/xsxkapp';
   let info = null;
@@ -45,21 +41,24 @@ async function submitVolunteerInPage(args) {
       body: new URLSearchParams({ addParam }).toString(),
       credentials: 'include', cache: 'no-store', redirect: 'manual', signal: ctrl.signal,
     });
-    if (res.status === 401) return { stage: 'submit', code: '302', auth: true, message: '登录状态失效' };
     if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302) {
       return { stage: 'submit', code: 'REDIRECT', message: '提交被重定向，等待只读核验' };
     }
+    let obj;
+    try { obj = JSON.parse(await res.text()); } catch (error) {
+      if (error.name !== 'SyntaxError' && res.ok !== false) throw error;
+    }
+    const receiptMessage = obj?.msg ?? obj?.message ?? null;
+    if (res.status === 401) return { stage: 'submit', code: '302', auth: true, message: '登录状态失效', receiptMessage };
     if (res.status === 429) {
       const delay = res.headers?.get('Retry-After');
       const seconds = Number(delay) || Math.ceil((Date.parse(delay) - Date.now()) / 1000);
-      return { stage: 'submit', code: '429', message: '请求过于频繁' + (seconds > 0 ? '，请等待 ' + seconds + ' 秒' : '') };
+      return { stage: 'submit', code: '429', receiptMessage, message: '请求过于频繁' + (seconds > 0 ? '，请等待 ' + seconds + ' 秒' : '') };
     }
-    if (res.ok === false) return { stage: 'submit', code: 'NETWORK', message: '提交返回 HTTP ' + res.status };
-    const text = await res.text();
-    let obj;
-    try { obj = JSON.parse(text); } catch (e) { return { stage: 'submit', code: 'BAD_JSON', message: '接口返回非 JSON（HTTP ' + res.status + '）' }; }
-    if (obj?.loginURL) return { stage: 'submit', code: '302', auth: true, message: '请重新登录' };
-    return { stage: 'submit', code: sstr(obj && obj.code), message: cleanMessage(obj && (obj.msg !== undefined ? obj.msg : obj.message)) };
+    if (res.ok === false) return { stage: 'submit', code: 'NETWORK', message: '提交返回 HTTP ' + res.status, receiptMessage };
+    if (obj === undefined) return { stage: 'submit', code: 'BAD_JSON', message: '接口返回非 JSON（HTTP ' + res.status + '）' };
+    if (obj?.loginURL) return { stage: 'submit', code: '302', auth: true, message: '请重新登录', receiptMessage };
+    return { stage: 'submit', code: sstr(obj?.code), message: sstr(receiptMessage) };
   } catch (e) {
     if (e && e.name === 'AbortError') return { stage: 'submit', code: 'TIMEOUT', message: '请求超时：选课服务器无响应' };
     return { stage: 'submit', code: 'NETWORK', message: '网络错误：' + ((e && e.message) || sstr(e)) };
@@ -68,13 +67,12 @@ async function submitVolunteerInPage(args) {
 
 async function readStudentStatusInPage(args) {
   const sstr = v => v === null || v === undefined ? '' : String(v);
-  const cleanMessage = value => sstr(value).replace(/\s+/g, ' ').trim().slice(0, 500);
   const a = args || {};
   const base = sstr(a.pathPrefix) || '/xsxkapp/sys/xsxkapp';
   let info = null;
   try { info = JSON.parse(sessionStorage.getItem('studentInfo') || 'null'); } catch (e) { info = null; }
   const token = sstr(sessionStorage.getItem('token'));
-  if (!info || !info.code || !token) return { ok: false, auth: true, code: '302', message: '登录会话不可用' };
+  if (!info || !info.code || !token) return { ok: false, auth: true, code: '302', message: '登录会话不可用', receiptMessage: null };
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), Math.max(300, Number(a.timeoutMs) || 2000));
   try {
@@ -84,17 +82,21 @@ async function readStudentStatusInPage(args) {
       body: new URLSearchParams({ studentCode: sstr(info.code) }).toString(),
       credentials: 'include', cache: 'no-store', redirect: 'manual', signal: ctrl.signal,
     });
-    if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302 || res.status === 401) return { ok: false, auth: true, code: '302', message: '登录状态失效' };
+    if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302) return { ok: false, auth: true, code: '302', message: '登录状态失效', receiptMessage: null };
+    let obj;
+    try { obj = JSON.parse(await res.text()); } catch (error) {
+      if (error.name !== 'SyntaxError' && res.ok !== false) throw error;
+    }
+    const receiptMessage = obj?.msg ?? obj?.message ?? null;
+    if (res.status === 401) return { ok: false, auth: true, code: '302', message: '登录状态失效', receiptMessage };
     if (res.status === 429) {
       const delay = res.headers?.get('Retry-After');
       const retryAfterMs = Number(delay) * 1000 || Date.parse(delay) - Date.now();
-      return { ok: false, code: '429', retryAfterMs: retryAfterMs > 0 ? retryAfterMs : 0, message: '队列查询限流' };
+      return { ok: false, code: '429', retryAfterMs: retryAfterMs > 0 ? retryAfterMs : 0, message: '队列查询限流', receiptMessage };
     }
-    if (res.ok === false) return { ok: false, code: 'NETWORK', message: '队列查询返回 HTTP ' + res.status };
-    const text = await res.text();
-    let obj;
-    try { obj = JSON.parse(text); } catch (e) { return { ok: false, code: 'BAD_JSON', message: '接口返回非 JSON' }; }
-    return { ok: true, code: sstr(obj && obj.code), message: cleanMessage(obj && (obj.msg !== undefined ? obj.msg : obj.message)) };
+    if (res.ok === false) return { ok: false, code: 'NETWORK', message: '队列查询返回 HTTP ' + res.status, receiptMessage };
+    if (obj === undefined) return { ok: false, code: 'BAD_JSON', message: '接口返回非 JSON' };
+    return { ok: true, code: sstr(obj?.code), message: sstr(receiptMessage) };
   } catch (e) {
     return { ok: false, code: e && e.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK', message: (e && e.message) || '状态查询失败' };
   } finally { clearTimeout(timer); }

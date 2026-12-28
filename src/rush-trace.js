@@ -127,11 +127,19 @@ function serialize(record) {
   return Buffer.byteLength(slim, 'utf8') <= MAX_LINE_BYTES ? slim : null;
 }
 
-function receiptMessage(record, msg) {
-  if (typeof msg !== 'string' || !msg || record.stage === 'prepare') return undefined;
-  if (['NETWORK', 'SCRIPT_ERROR', 'TIMEOUT', 'BAD_JSON', 'AUTH', 'REDIRECT', 'FUNCTION_MISSING'].includes(record.code)) return undefined;
-  if (/cookie|token|bearer|ticket|authorization|password|passwd|session|secret|api[-_]?key|凭据|密码|令牌|验证码|https?:\/\/|<[a-z!]|eyJ[\w-]+\./i.test(msg)) return undefined;
-  return msg.replace(/[\w.+-]+@[\w.-]+|\d{5,}/g, '[redacted]').slice(0, 500);
+function receiptMessage(record, { msg, accountId, schoolMessage } = {}) {
+  if (typeof msg !== 'string' || record.stage === 'prepare') return undefined;
+  if (!schoolMessage && ['NETWORK', 'SCRIPT_ERROR', 'TIMEOUT', 'BAD_JSON', 'AUTH', 'REDIRECT', 'FUNCTION_MISSING'].includes(record.code)) return undefined;
+  if (/<!doctype\b|<\/?(?:html|head|body|script|form|input|iframe)\b/i.test(msg)) return undefined;
+  // 单独出现的 Session、课号和错误码都是定位问题所需的原文。
+  const text = accountId ? msg.replaceAll(String(accountId), '[redacted]') : msg;
+  return text
+    .replace(/https?:\/\/[^\s<>"'，。；！？）】]+/gi, '[redacted]')
+    .replace(/\b(?:set-cookie|cookie|authorization)\b["']?\s*[:=：][^\r\n，。；]+/gi, '[redacted]')
+    .replace(/\b(?:bearer|basic)\s+[\w.+~\/=-]+|eyJ[\w-]+\.[\w.-]+/gi, '[redacted]')
+    .replace(/((?:\b[\w-]{0,40}(?:token|ticket|secret|password|passwd|session(?:[_-]?id)?|api[-_]?key)|凭据|密码|令牌|验证码)["']?\s*[:=：]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,，。；;]+)/gi, '$1[redacted]')
+    .replace(/((?:学号|学生编号|student(?:Code|Id|Number)|accountId|验证码)["']?\s*[:=：为]?\s*["']?)\d+/gi, '$1[redacted]')
+    .replace(/(?<![\w.+-])[\w.+-]+@[\w.-]+/g, '[redacted]');
 }
 
 function appendRecord(file, line, limit) {
@@ -165,7 +173,7 @@ function traceRush(runtimeDir, course, event, details = {}) {
     const result = appendRecord(path.join(dir, TRACE_FILE_NAME), serialize(record), maxBytes);
     // 时间线写满或单条回执超过 512 字节时，仍能保留回执和关联信息。
     if (['response', 'status', 'late'].includes(event)) {
-      const msg = receiptMessage(record, details?.msg);
+      const msg = receiptMessage(record, details || {});
       result.receipt = appendRecord(path.join(dir, RECEIPT_FILE_NAME), JSON.stringify({ ...record, msg }), RECEIPT_MAX_BYTES);
     }
     return result;

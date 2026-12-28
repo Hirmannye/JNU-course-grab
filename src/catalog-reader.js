@@ -6,7 +6,8 @@ const { normalizeTimeString, normalizeCourseIsMajor } = require('./catalog-schem
 // page functions are self-contained so they can be passed to Playwright page.evaluate().
 
 const PAGE_SIZE = 50;
-const MAX_PAGES = 20;
+// 120 × 50 = 6000 条：覆盖实测「专业课选课轮次 / 通识选修课」total=5941，留 59 条余量。
+const MAX_PAGES = 120;
 const MAX_ROWS = PAGE_SIZE * MAX_PAGES;
 const CONCURRENCY = 6;
 const KNOWN_TYPES = ['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'CXKC', 'TYKC', 'FXKC', 'QXKC'];
@@ -113,7 +114,15 @@ async function readContextInPage({ pathPrefix }) {
   };
 }
 
-async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, campus, term }) {
+// 供 page.evaluate 序列化执行的页内实现：所有分页参数必须由调用方显式传入。
+// 这里不保存任何默认值，避免出现模块常量之外的第二份业务取值。
+async function fetchCatalogPagesInPage({ pathPrefix, batchCode, teachingClassType, campus, term, pageSize, maxPages, concurrency } = {}) {
+  const PAGE = Math.floor(Number(pageSize));
+  const MAXP = Math.floor(Number(maxPages));
+  const WORKERS = Math.floor(Number(concurrency));
+  if (![PAGE, MAXP, WORKERS].every((value) => Number.isFinite(value) && value >= 1)) {
+    return { ok: false, error: '分页参数缺失或非法：页内函数要求显式传入 pageSize、maxPages、concurrency' };
+  }
   const sstr = (v) => (v === null || v === undefined ? '' : String(v));
   const normTime = (v) => {
     const text = sstr(v).trim();
@@ -140,7 +149,7 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
   };
   const base = String(pathPrefix || '/xsxkapp/sys/xsxkapp');
   const KNOWN = ['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'CXKC', 'TYKC', 'FXKC', 'QXKC'];
-  const PAGE = 50;
+
   let info = null;
   try { info = JSON.parse(sessionStorage.getItem('studentInfo') || 'null'); } catch (e) { info = null; }
   const token = sstr(sessionStorage.getItem('token'));
@@ -250,7 +259,6 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
     const totalRaw = first.totalCount;
     const hasTotal = totalRaw !== undefined && totalRaw !== null && totalRaw !== '' && Number.isFinite(Number(totalRaw)) && Number(totalRaw) >= 0;
     const total = hasTotal ? Number(totalRaw) : 0;
-    const MAXP = 20;
     const pageCount = hasTotal ? Math.max(1, Math.min(MAXP, Math.ceil(total / PAGE) || 1)) : 1;
     const truncated = hasTotal && total > PAGE * MAXP;
     const pages = new Array(pageCount);
@@ -271,7 +279,7 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
       }
     }
     const workers = [];
-    for (let i = 0; i < Math.min(6, Math.max(0, pageCount - 1)); i++) workers.push(worker());
+    for (let i = 0; i < Math.min(WORKERS, Math.max(0, pageCount - 1)); i++) workers.push(worker());
     await Promise.all(workers);
     let termHint = '';
     try {
@@ -292,7 +300,7 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
       beginTime: selectedBatch?.beginTime || '', endTime: selectedBatch?.endTime || '', serverTime,
       term: sstr(term), termHint,
       context: { batches: contextBatches, serverTime, canSelectALLKC: sstr(sys.canSelectALLKC), needBook: sstr(sys.needBook) },
-      hasTotal, total, truncated, pageCount, pages, pageErrors,
+      hasTotal, total, truncated, pageCount, pages, pageErrors, pageSize: PAGE, maxPages: MAXP, maxRows: PAGE * MAXP,
     };
   } catch (e) {
     return { ok: false, auth: !!(e && e.code === 'AUTH'), error: (e && e.message) || sstr(e) || '读取选课系统课程列表失败' };
@@ -346,6 +354,18 @@ function normalizeTestClasses(rawRow) {
   return out;
 }
 
+// 普通 Node 调用入口：用模块常量补齐分页参数，再交给可序列化的页内实现。
+// 这样默认值只有模块常量这一份，页内函数里不再出现任何兜底数字。
+function readCatalogInPage(options = {}) {
+  const input = options && typeof options === 'object' ? options : {};
+  return fetchCatalogPagesInPage({
+    ...input,
+    pageSize: input.pageSize || PAGE_SIZE,
+    maxPages: input.maxPages || MAX_PAGES,
+    concurrency: input.concurrency || CONCURRENCY,
+  });
+}
+
 function buildCatalogFromPages(raw) {
   if (!raw || raw.ok !== true) return { ok: false, error: (raw && raw.error) || '读取选课系统课程列表失败' };
   const type = idText(raw.type).toUpperCase();
@@ -358,12 +378,14 @@ function buildCatalogFromPages(raw) {
   const endTime = normalizeTimeString(rawEndTime) ? rawEndTime : '';
   const serverTime = normalizeTimeString(rawServerTime) ? rawServerTime : '';
   const incomplete = [];
+  // 上限以本次读取实际生效的参数为准，避免提示与实际页数口径不一致。
+  const maxRows = Number(raw.maxRows) > 0 ? Number(raw.maxRows) : MAX_ROWS;
   (Array.isArray(raw.pageErrors) ? raw.pageErrors : []).forEach((e) => {
     if (e && e.page) incomplete.push('第 ' + e.page + ' 页查询失败：' + (e.message || '未知错误'));
     else if (e && e.message) incomplete.push('分页查询失败：' + e.message);
   });
   if (!raw.hasTotal) incomplete.push('服务端未返回 totalCount，无法确认分页完整性');
-  if (raw.truncated) incomplete.push('结果超过单次上限 ' + MAX_ROWS + ' 条，已截断');
+  if (raw.truncated) incomplete.push('结果超过单次上限 ' + maxRows + ' 条，已截断');
   const pages = Array.isArray(raw.pages) ? raw.pages : [];
   const batchCode = idText(raw.batchCode);
   const wrongBatch = row => [row?.batchCode, row?.electiveBatchCode].map(idText).some(code => code && code !== batchCode);
@@ -458,4 +480,4 @@ function buildCatalogFromPages(raw) {
   return { ok: true, catalog, batches: raw.context?.batches };
 }
 
-module.exports = { PAGE_SIZE, MAX_PAGES, MAX_ROWS, CONCURRENCY, KNOWN_TYPES, TYPE_LABELS, readContextInPage, readCatalogInPage, buildCatalogFromPages };
+module.exports = { PAGE_SIZE, MAX_PAGES, MAX_ROWS, CONCURRENCY, KNOWN_TYPES, TYPE_LABELS, readContextInPage, readCatalogInPage, fetchCatalogPagesInPage, buildCatalogFromPages };

@@ -37,6 +37,22 @@ test('队列查询 HTTP 429 保留 Retry-After，网关错误不能解析为业�
   assert.equal((await EnrollApi.readStudentStatusInPage({})).code, 'NETWORK');
 });
 
+test('HTTP 限流的学校原文只送回执，提交和队列仍按 Retry-After 处理', async () => {
+  const msg = '  操作太频繁\n请等待  30 秒。';
+  installPage(async () => new Response(JSON.stringify({ code: '0', msg }), { status: 429, headers: { 'Retry-After': '45' } }));
+  const { agent } = makeAgent(fakePage({ submit: () => EnrollApi.submitVolunteerInPage({}) }).page);
+  const receipts = [];
+  agent.traceRush = (_, event, details) => { if (event === 'response') receipts.push(details.msg); };
+  const result = await agent.attemptStandardFastEnrollment(rushCourse());
+  assert.equal(result.kind, 'rate_limit');
+  assert.equal(result.retryAfterMs, 45000);
+  assert.deepEqual(receipts, [msg]);
+  assert.equal(JSON.stringify(result).includes('操作太频繁'), false);
+  const status = await EnrollApi.readStudentStatusInPage({});
+  assert.equal(status.receiptMessage, msg);
+  assert.equal(status.retryAfterMs, 45000);
+});
+
 test('submitVolunteerInPage posts official addParam including type, test class and optional needBook', async () => {
   const calls = [];
   installPage(async (url, init) => { calls.push({ url, init }); return jsonResponse({ code: '1', msg: '选课成功' }); });

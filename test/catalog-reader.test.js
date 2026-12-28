@@ -271,7 +271,8 @@ test('buildCatalogFromPages accepts a short last page when totalCount is smaller
   assert.equal(validateCatalog(built.catalog).ok, true);
 });
 
-test('readCatalogInPage fetches pages 0..N with pageSize 50 and handles 120 rows', async () => {
+test('全校课程按每页 50 条读取 1811 条记录，跨过原来的 20 页上限', async () => {
+  const total = 1811;
   const requested = [];
   installPage(async (url, init) => {
     if (url.includes('/student/')) return jsonResponse(studentPayload());
@@ -279,19 +280,20 @@ test('readCatalogInPage fetches pages 0..N with pageSize 50 and handles 120 rows
     const page = Number(qs.pageNumber);
     requested.push(page);
     const start = page * 50;
-    const count = Math.max(0, Math.min(50, 120 - start));
+    const count = Math.max(0, Math.min(50, total - start));
     const dataList = Array.from({ length: count }, (_, i) => sampleRow('TC_' + String(start + i).padStart(4, '0'), { courseNumber: 'C' + String(start + i).padStart(4, '0'), courseName: '示例课程 ' + (start + i) }));
-    return jsonResponse({ code: '1', totalCount: '120', dataList });
+    return jsonResponse({ code: '1', totalCount: String(total), dataList });
   });
-  const raw = await Reader.readCatalogInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassType: 'TJKC', campus: '2' });
+  const raw = await Reader.readCatalogInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassType: 'QXKC', campus: '2' });
   assert.equal(raw.ok, true, raw.error);
-  assert.equal(raw.pages.length, 3);
-  assert.equal(raw.total, 120);
+  assert.equal(raw.pages.length, 37);
+  assert.equal(raw.total, total);
   assert.equal(raw.hasTotal, true);
-  assert.deepEqual([...new Set(requested)].sort(), [0, 1, 2]);
+  assert.deepEqual(requested.sort((a, b) => a - b), Array.from({ length: 37 }, (_, i) => i));
   const built = Reader.buildCatalogFromPages(raw);
   assert.equal(built.catalog.complete, true);
-  assert.equal(built.catalog.rows.length, 120);
+  assert.equal(built.catalog.rows.length, total);
+  assert.equal(validateCatalog(built.catalog).ok, true);
   assert.equal(built.catalog.truncated, false);
 });
 
@@ -341,16 +343,81 @@ test('duplicate rows and truncation are reported as incomplete reasons', async (
     if (url.includes('/student/')) return jsonResponse(studentPayload());
     const qs = JSON.parse(new URLSearchParams(String(init.body)).get('querySetting'));
     pagesSeen.push(Number(qs.pageNumber));
-    return jsonResponse({ code: '1', totalCount: '1200', dataList: [] });
+    return jsonResponse({ code: '1', totalCount: String(Reader.MAX_ROWS + 1), dataList: [] });
   });
   raw = await Reader.readCatalogInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassType: 'TJKC' });
   assert.equal(raw.truncated, true);
-  assert.equal(raw.pages.length, 20);
-  assert.deepEqual(pagesSeen.sort((x, y) => x - y), Array.from({ length: 20 }, (_, i) => i));
+  assert.equal(raw.pages.length, Reader.MAX_PAGES);
+  assert.deepEqual(pagesSeen.sort((x, y) => x - y), Array.from({ length: Reader.MAX_PAGES }, (_, i) => i));
   built = Reader.buildCatalogFromPages(raw);
   assert.equal(built.catalog.complete, false);
   assert.ok(built.catalog.incompleteReasons.some(r => r.includes('截断')));
   assert.equal(validateCatalog(built.catalog).ok, true);
+});
+
+test('6000 条上限与分页参数单一来源：5941 读全、超限明确截断、页内无第二份硬编码', async () => {
+  assert.equal(Reader.PAGE_SIZE, 50);
+  assert.equal(Reader.MAX_PAGES, 120);
+  assert.equal(Reader.MAX_ROWS, 6000);
+  assert.equal(Reader.CONCURRENCY, 6);
+  // page.evaluate 会序列化函数体执行：页内实现既不能引用模块常量，也不能自带兜底数字
+  const fnSource = Reader.fetchCatalogPagesInPage.toString();
+  for (const name of ['MAX_ROWS', 'MAX_PAGES', 'CONCURRENCY', 'PAGE_SIZE']) {
+    assert.equal(fnSource.includes(name), false, '页内函数不得引用模块常量：' + name);
+  }
+  for (const fallback of ['|| 50', '|| 120', '|| 6', '? 50', '? 120', '? 6']) {
+    assert.equal(fnSource.includes(fallback), false, '页内函数不得自带兜底值：' + fallback);
+  }
+  // 页内实现缺参数直接报错，绝不悄悄退回某个默认值
+  const missing = await Reader.fetchCatalogPagesInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassType: 'XGXK' });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error || '', /分页参数缺失或非法/);
+  // 旧 Node 调用（不传分页参数）由外层入口用模块常量补齐
+  assert.equal(typeof Reader.readCatalogInPage, 'function');
+  assert.notEqual(Reader.readCatalogInPage, Reader.fetchCatalogPagesInPage, '外层入口与页内实现必须是两个函数');
+
+  // 实测专业课选课轮次 XGXK total=5941：必须 119 页读全
+  const total = 5941;
+  const requested = [];
+  installPage(async (url, init) => {
+    if (url.includes('/student/')) return jsonResponse(studentPayload());
+    const qs = JSON.parse(new URLSearchParams(String(init.body)).get('querySetting'));
+    const page = Number(qs.pageNumber);
+    requested.push(page);
+    const start = page * 50;
+    const count = Math.max(0, Math.min(50, total - start));
+    const dataList = Array.from({ length: count }, (_, i) => sampleRow('R' + String(start + i).padStart(5, '0'), { courseNumber: 'G' + String(start + i).padStart(5, '0') }));
+    return jsonResponse({ code: '1', totalCount: String(total), dataList });
+  });
+  const raw = await Reader.readCatalogInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassType: 'XGXK', campus: '2' });
+  assert.equal(raw.ok, true, raw.error);
+  assert.equal(raw.pageCount, 119);
+  assert.equal(raw.pages.length, 119);
+  assert.equal(Math.max.apply(null, requested), 118);
+  assert.equal(raw.truncated, false);
+  assert.equal(raw.maxRows, 6000);
+  const built = Reader.buildCatalogFromPages(raw);
+  assert.equal(built.catalog.rows.length, 5941);
+  assert.equal(built.catalog.complete, true);
+  assert.equal(built.catalog.truncated, false);
+  assert.deepEqual(built.catalog.incompleteReasons, []);
+  assert.equal(validateCatalog(built.catalog).ok, true);
+
+  // 显式传入更小分页参数时，页数与截断提示都跟着参数走（单一来源、可传参）
+  const asked = [];
+  installPage(async (url, init) => {
+    if (url.includes('/student/')) return jsonResponse(studentPayload());
+    const qs = JSON.parse(new URLSearchParams(String(init.body)).get('querySetting'));
+    asked.push(Number(qs.pageNumber));
+    return jsonResponse({ code: '1', totalCount: '100', dataList: [] });
+  });
+  const small = await Reader.readCatalogInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassType: 'TJKC', pageSize: 10, maxPages: 3, concurrency: 2 });
+  assert.equal(small.pageCount, 3);
+  assert.deepEqual(asked.sort((a, b) => a - b), [0, 1, 2]);
+  assert.equal(small.truncated, true);
+  assert.equal(small.maxRows, 30);
+  const smallBuilt = Reader.buildCatalogFromPages(small);
+  assert.ok(smallBuilt.catalog.incompleteReasons.some(r => r.includes('30') && r.includes('截断')), JSON.stringify(smallBuilt.catalog.incompleteReasons));
 });
 
 test('type routing matches v8 endpoints and isMajor rules; auth/JSON failures are reported', async () => {
