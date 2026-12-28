@@ -6,7 +6,7 @@ const { normalizeTimeString, normalizeCourseIsMajor } = require('./catalog-schem
 // page functions are self-contained so they can be passed to Playwright page.evaluate().
 
 const PAGE_SIZE = 50;
-const MAX_PAGES = 20;
+const MAX_PAGES = 40;
 const MAX_ROWS = PAGE_SIZE * MAX_PAGES;
 const CONCURRENCY = 6;
 const KNOWN_TYPES = ['TJKC', 'FANKC', 'FAWKC', 'XGXK', 'CXKC', 'TYKC', 'FXKC', 'QXKC'];
@@ -250,7 +250,7 @@ async function readCatalogInPage({ pathPrefix, batchCode, teachingClassType, cam
     const totalRaw = first.totalCount;
     const hasTotal = totalRaw !== undefined && totalRaw !== null && totalRaw !== '' && Number.isFinite(Number(totalRaw)) && Number(totalRaw) >= 0;
     const total = hasTotal ? Number(totalRaw) : 0;
-    const MAXP = 20;
+    const MAXP = 40; // page.evaluate 独立执行，与模块的 MAX_PAGES 同步。
     const pageCount = hasTotal ? Math.max(1, Math.min(MAXP, Math.ceil(total / PAGE) || 1)) : 1;
     const truncated = hasTotal && total > PAGE * MAXP;
     const pages = new Array(pageCount);

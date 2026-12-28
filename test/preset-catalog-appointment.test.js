@@ -490,9 +490,9 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state);
 
     // 未勾选时只绑定当前模式的全部任务。
-    const sentModes = [];
+    const sentBodies = [];
     page.on('request', request => {
-      if (request.method() === 'POST' && request.url().endsWith('/api/appointment')) sentModes.push(request.postDataJSON().mode);
+      if (request.method() === 'POST' && request.url().endsWith('/api/appointment')) sentBodies.push(request.postDataJSON());
     });
     await page.click('#openAppointmentButton');
     await page.waitForSelector('#apptScopeText');
@@ -549,11 +549,18 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     await page.click('#apptSaveButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.mode === 'rush');
     assert.deepEqual(service.agent.store.state.appointment.taskIds, [rushId]);
-    assert.deepEqual(sentModes, ['snip', 'garb']);
+    assert.deepEqual(sentBodies.map(b => b.mode), ['watch', 'rush'], '两个模式入口显式发送后端契约 mode=watch/rush');
     await page.waitForFunction(() => document.getElementById('apptScopeText')?.textContent.includes('保留原预约范围'));
     await page.click('#modalCloseButton');
     await page.click('#appointmentBadge');
-    assert.match(await page.textContent('#apptScopeText'), /保留原预约范围.*1 个抢课任务/);
+    assert.match(await page.textContent('#apptScopeText'), /保留原预约范围.*模式：抢课/);
+    const changedTime = isoToBeijingInput(new Date(Date.now() + 30 * 60_000).toISOString());
+    await page.fill('#apptTimeInput', changedTime);
+    await page.click('#apptSaveButton');
+    await page.waitForFunction(time => Date.parse(window.jnuWorkbench.state.appointment?.startAt) === time, Date.parse(beijingInputToIso(changedTime)));
+    assert.equal(service.agent.store.state.appointment.mode, 'rush', '顶部改约保留原模式');
+    assert.deepEqual(sentBodies.map(b => b.mode), ['watch', 'rush', 'rush']);
+    assert.deepEqual(sentBodies[2].taskIds, [rushId], '徽标管理替换保持原绑定任务范围');
 
     // 通过 UI 取消
     await page.click('#apptCancelButton');
@@ -1877,4 +1884,105 @@ test('首页学分读取独立弹窗：自动读取、手填清空、参数设�
   }
 
   assert.deepEqual(pageErrors, [], '页面无未捕获异常');
+});
+
+test('预约入口任务栏顺序、980/1280首屏、混合范围与过期重确认', { timeout: 60_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const restore = stubEngineLifecycle(service);
+  const browser = await launchEdge(t);
+  try {
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '虚构预约入口人', accountId: '007755' });
+    const profileId = profile.json.activeProfileId || profile.json.profile?.profileId;
+    const futureIso = new Date(Date.now() + 15 * 60_000).toISOString();
+    await api(base, '/api/courses/batch-add', 'POST', {
+      profileId,
+      tasks: [
+        { courseNumber: 'W001', courseName: '蹲课甲', teachingClassId: 'TC-W1', mode: 'snip', term: '2026-2027-2', batchCode: 'B1' },
+        { courseNumber: 'R001', courseName: '抢课甲', teachingClassId: 'TC-R1', mode: 'garb', startAt: futureIso, term: '2026-2027-2', batchCode: 'B1' },
+        { courseNumber: 'R002', courseName: '抢课乙', teachingClassId: 'TC-R2', mode: 'garb', startAt: futureIso, term: '2026-2027-2', batchCode: 'B1' },
+      ],
+    });
+    if (!browser) return;
+    const page = await browser.newPage({ viewport: { width: 980, height: 860 } });
+    page.setDefaultTimeout(8000);
+    page.on('dialog', d => d.accept());
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    const bodies = [];
+    page.on('request', req => {
+      if (req.method() === 'POST' && (req.url().endsWith('/api/appointment') || req.url().endsWith('/api/appointment/reconfirm'))) bodies.push({ path: new URL(req.url()).pathname, body: req.postDataJSON() });
+    });
+
+    await page.goto(base, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 3);
+    const order = await page.evaluate(() => Array.from(document.querySelectorAll('.mode-run-bar button')).map(b => b.id));
+    assert.equal(order.indexOf('openAppointmentButton'), order.indexOf('startRushButton') - 1, '预约抢课紧邻开始抢课前');
+    assert.equal(order.indexOf('openWatchAppointmentButton'), order.indexOf('startWatchButton') - 1, '预约蹲课紧邻开始蹲课前');
+    assert.equal(await page.locator('.list-group #openAppointmentButton').count(), 0, '原顶部通用预约按钮已移出列表工具栏');
+
+    for (const [width, height] of [[980, 860], [1280, 860]]) {
+      await page.setViewportSize({ width, height });
+      const vis = await page.evaluate(() => {
+        const ids = ['openAppointmentButton', 'startRushButton', 'openWatchAppointmentButton', 'startWatchButton'];
+        return ids.every(id => {
+          const r = document.getElementById(id).getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= window.innerHeight && r.left >= 0 && r.right <= window.innerWidth;
+        }) && document.documentElement.scrollWidth <= window.innerWidth;
+      });
+      assert.equal(vis, true, width + ' 宽首屏预约与启动主要按钮全部可见且无横向溢出');
+    }
+
+    const mixedPreset = {
+      term: '2026-2027-2', batchCode: 'B1', name: '混合预设草稿',
+      targets: [
+        { courseNumber: 'W001', courseName: '蹲课甲', teachingClassId: 'TC-W1', mode: 'watch', term: '2026-2027-2', batchCode: 'B1', credits: 2, teachingClassType: 'TJKC' },
+        { courseNumber: 'R001', courseName: '抢课甲', teachingClassId: 'TC-R1', mode: 'garb', term: '2026-2027-2', batchCode: 'B1', credits: 2, teachingClassType: 'FANKC' },
+      ],
+    };
+    await page.evaluate(draft => window.jnuWorkbench.openAppointmentModal({ presetDraft: draft }), mixedPreset);
+    await page.waitForSelector('#apptScopeText');
+    assert.match(await page.textContent('#apptScopeText'), /按预设范围绑定 2 个匹配任务/);
+    await page.fill('#apptTimeInput', isoToBeijingInput(futureIso));
+    await page.click('#apptSaveButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.status === 'scheduled');
+    assert.equal('mode' in bodies[bodies.length - 1].body, false, '预设预约不发送 mode');
+    assert.equal(service.agent.store.state.appointment.mode, undefined);
+    assert.equal(service.agent.store.state.appointment.taskIds.length, 2, '混合绑定保留蹲课与抢课两个任务');
+
+    await page.click('#modalCloseButton');
+    await page.click('#openAppointmentButton');
+    assert.match(await page.textContent('#apptScopeText'), /【预约抢课】/);
+    assert.match(await page.textContent('#apptScopeText'), /全部 2 个抢课任务/);
+    await page.fill('#apptTimeInput', isoToBeijingInput(futureIso));
+    await page.click('#apptSaveButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.mode === 'rush');
+    assert.deepEqual(bodies[bodies.length - 1].body.mode, 'rush');
+    assert.equal(service.agent.store.state.appointment.taskIds.length, 2);
+    await page.click('#modalCloseButton');
+
+    service.agent.store.state.appointment = {
+      ...service.agent.store.state.appointment, status: 'expired-pending-confirm', scheduledAt: new Date(Date.now() - 60_000).toISOString(), startAt: new Date(Date.now() - 60_000).toISOString(), note: '模拟过期需本人确认',
+    };
+    service.agent.store.save();
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.appointment?.status === 'expired-pending-confirm');
+    await page.click('#openWatchAppointmentButton');
+    await page.waitForSelector('#apptTimeInput');
+    assert.match(await page.textContent('#modalBody'), /不自动补跑|本人确认/);
+    assert.match(await page.textContent('#apptScopeText'), /保留原预约范围/);
+    await page.fill('#apptTimeInput', isoToBeijingInput(new Date(Date.now() + 25 * 60_000).toISOString()));
+    await page.click('#apptSaveButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.status === 'scheduled');
+    const last = bodies[bodies.length - 1];
+    assert.equal(last.path, '/api/appointment/reconfirm');
+    assert.equal('mode' in last.body, false, '过期重确认不发送 mode');
+    assert.equal(service.agent.store.state.appointment.mode, 'rush', '过期重确认保持原预约模式');
+    assert.equal(service.agent.store.state.appointment.taskIds.length, 2, '过期重确认保持原范围不扩大');
+    assert.deepEqual(errors, []);
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    restore();
+    await service.shutdown();
+  }
 });

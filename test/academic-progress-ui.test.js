@@ -282,6 +282,7 @@ test('学业分类联动目录：下级、同学期可选班、关键词与本�
   try {
     if (!browser) return;
     const profileId = await stub.createProfile('学业选课', '009958');
+    stub.state.creditSettings = { creditTerm: '2026-2027-2', termCreditLimit: 22, termCredits: 4 };
     const course = (courseNumber, status = '3') => ({ courseNumber, courseName: '虚构' + courseNumber, credits: 2, status });
     const node = (id, parentId, name, courses) => ({ id, parentId, name, courses, requiredCredits: 8, earnedCredits: 0, currentCredits: 0 });
     const progress = { currentTerm: '2026-2027-1', selectionTerm: '2026-2027-2', nodes: [
@@ -319,6 +320,13 @@ test('学业分类联动目录：下级、同学期可选班、关键词与本�
     assert.equal(await group.inputValue(), 'one');
     assert.ok(await available.isChecked());
     assert.deepEqual(await classIds(), ['B1']);
+    const gaps = page.locator('#catalogGaps');
+    const first = gaps.getByRole('button', { name: /第一知识群/ });
+    const second = gaps.getByRole('button', { name: /第二知识群/ });
+    assert.ok(await first.isVisible(), '目录首屏直接显示课程群缺口');
+    assert.match(await first.innerText(), /还差 8.*可选 1 门.*1 班/s);
+    assert.match(await gaps.getByRole('button', { name: /专业课/ }).innerText(), /可选 3 门.*3 班/);
+    assert.match(await gaps.innerText(), /还可选 18 分/);
     await available.uncheck();
     const allClasses = await classIds();
     for (const id of ['B2', 'B4', 'B5']) assert.ok(allClasses.includes(id), id);
@@ -332,18 +340,35 @@ test('学业分类联动目录：下级、同学期可选班、关键词与本�
     await page.fill('#catKeywordInput', '虚构B');
     assert.deepEqual(await classIds(), ['B1']);
     await rows.check();
-    await group.selectOption('two');
+    await available.uncheck();
+    await second.press('Enter');
+    assert.equal(await group.inputValue(), 'two');
+    assert.ok(await available.isChecked());
+    assert.equal(await second.getAttribute('aria-pressed'), 'true');
     assert.deepEqual(await classIds(), []);
     await page.fill('#catKeywordInput', '');
     assert.deepEqual(await classIds(), ['F1']);
     await rows.check();
     await page.click('#addCheckedCatalogRowsButton');
     assert.deepEqual(await page.locator('#catalogBasketBox .basket-ids').allTextContents(), ['课号 F · 班号 F1']);
+    assert.match(await page.innerText('#catalogBasketBox .basket-item'), /2 分.*虚构教师.*星期一/s);
+    assert.match(await page.innerText('#catalogRowsBody'), /取消「只看可选」/);
     assert.deepEqual(await classIds(), []);
     assert.match(await page.innerText('#catalogRowCount'), /0 行 · 已勾选 0/);
+    assert.match(await second.innerText(), /还差 6.*可选 0 门/s);
+    assert.match(await first.innerText(), /还差 8.*可选 0 门/s);
+    assert.match(await gaps.innerText(), /预选 2 分.*还可选 16 分/);
+    await page.getByRole('button', { name: '清空目标篮' }).click();
+    assert.match(await second.innerText(), /还差 8.*可选 1 门/s);
+    await page.getByRole('button', { name: '取消分类筛选' }).click();
+    assert.equal(await group.inputValue(), '');
+    assert.ok((await classIds()).includes('X1'));
     await page.click('#modalCloseButton');
 
     // 重新打开页面，保证分类来自本档案已保存的查询。
+    await page.setViewportSize({ width: 980, height: 680 });
+    stub.state.catalogs[0].rows.push(row('B', 'B6'));
+    stub.state.catalogs.push({ ...stub.state.catalogs[0], catalogId: 'duplicate', rows: [row('B', 'B1')] });
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
     const reads = stub.state.savedReads.length;
@@ -351,7 +376,14 @@ test('学业分类联动目录：下级、同学期可选班、关键词与本�
     await group.selectOption('one');
     await available.check();
     await rows.first().waitFor();
-    assert.deepEqual(await classIds(), ['B1']);
+    await page.waitForSelector('#liveCatalogBatchSelect[data-context-ok="1"]');
+    assert.ok((await page.locator('.catalog-table-wrap').boundingBox()).height >= 250, '低窗口保留选班空间');
+    assert.match(await page.innerText('#catalogScope'), /第一知识群.*还差 8.*可选 1 门.*2 班/);
+    assert.deepEqual(await classIds(), ['B1', 'B6']);
+    await gaps.locator('summary').click();
+    assert.ok(await first.isVisible());
+    await second.click();
+    assert.deepEqual(await classIds(), ['F1']);
     assert.deepEqual(stub.state.savedReads.slice(reads), [profileId]);
     assert.equal(stub.state.academicCalls.length, 1);
   } finally {
@@ -421,6 +453,11 @@ test('学业明细按学期分开核对已选与首选，切换预设不重复�
     assert.doesNotMatch(await page.innerText('.ap-detail'), /在读已选 ·/);
     assert.doesNotMatch(await page.innerText('.ap-passed'), /虚构甲|虚构乙/);
 
+    await page.click('#academicBrowseButton');
+    await page.waitForSelector('#catalogScope');
+    assert.match(await page.innerText('#catalogScope'), /专业必修.*还差 2 分/);
+    assert.match(await page.innerText('#catalogGaps'), /还可选 2 分/);
+
     // 已同步且结果为空时，预设和目录旧标记都不能让 A、B 重新成为已选。
     progress.currentTerm = term;
     stub.state.creditSettings.termCredits = 0;
@@ -439,6 +476,16 @@ test('学业明细按学期分开核对已选与首选，切换预设不重复�
     assert.match(detail, /预设首选 · 1 门\s*虚构甲/);
     assert.match(detail, /目录推荐 · 1 门\s*虚构乙/);
     assert.doesNotMatch(detail, /在读已选 ·/);
+    await page.click('#academicBrowseButton');
+    await page.waitForSelector('#catalogScope');
+    const candidate = page.locator('#catalogRowsBody input[data-cat-row]');
+    await candidate.waitFor();
+    assert.match(await page.innerText('#catalogRowsBody'), /虚构乙.*可选/s);
+    await candidate.check();
+    await page.click('#addCheckedCatalogRowsButton');
+    await page.uncheck('#catAvailableOnly');
+    assert.ok(await candidate.isEnabled(), '目标篮首选不是学校已选');
+    assert.match(await page.innerText('#catalogScope'), /预计达标/);
   } finally {
     if (browser) await browser.close();
     await stub.close();

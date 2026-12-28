@@ -271,7 +271,8 @@ test('buildCatalogFromPages accepts a short last page when totalCount is smaller
   assert.equal(validateCatalog(built.catalog).ok, true);
 });
 
-test('readCatalogInPage fetches pages 0..N with pageSize 50 and handles 120 rows', async () => {
+test('全校课程按每页 50 条读取 1811 条记录，跨过原来的 20 页上限', async () => {
+  const total = 1811;
   const requested = [];
   installPage(async (url, init) => {
     if (url.includes('/student/')) return jsonResponse(studentPayload());
@@ -279,19 +280,20 @@ test('readCatalogInPage fetches pages 0..N with pageSize 50 and handles 120 rows
     const page = Number(qs.pageNumber);
     requested.push(page);
     const start = page * 50;
-    const count = Math.max(0, Math.min(50, 120 - start));
+    const count = Math.max(0, Math.min(50, total - start));
     const dataList = Array.from({ length: count }, (_, i) => sampleRow('TC_' + String(start + i).padStart(4, '0'), { courseNumber: 'C' + String(start + i).padStart(4, '0'), courseName: '示例课程 ' + (start + i) }));
-    return jsonResponse({ code: '1', totalCount: '120', dataList });
+    return jsonResponse({ code: '1', totalCount: String(total), dataList });
   });
-  const raw = await Reader.readCatalogInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassType: 'TJKC', campus: '2' });
+  const raw = await Reader.readCatalogInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassType: 'QXKC', campus: '2' });
   assert.equal(raw.ok, true, raw.error);
-  assert.equal(raw.pages.length, 3);
-  assert.equal(raw.total, 120);
+  assert.equal(raw.pages.length, 37);
+  assert.equal(raw.total, total);
   assert.equal(raw.hasTotal, true);
-  assert.deepEqual([...new Set(requested)].sort(), [0, 1, 2]);
+  assert.deepEqual(requested.sort((a, b) => a - b), Array.from({ length: 37 }, (_, i) => i));
   const built = Reader.buildCatalogFromPages(raw);
   assert.equal(built.catalog.complete, true);
-  assert.equal(built.catalog.rows.length, 120);
+  assert.equal(built.catalog.rows.length, total);
+  assert.equal(validateCatalog(built.catalog).ok, true);
   assert.equal(built.catalog.truncated, false);
 });
 
@@ -341,12 +343,12 @@ test('duplicate rows and truncation are reported as incomplete reasons', async (
     if (url.includes('/student/')) return jsonResponse(studentPayload());
     const qs = JSON.parse(new URLSearchParams(String(init.body)).get('querySetting'));
     pagesSeen.push(Number(qs.pageNumber));
-    return jsonResponse({ code: '1', totalCount: '1200', dataList: [] });
+    return jsonResponse({ code: '1', totalCount: String(Reader.MAX_ROWS + 1), dataList: [] });
   });
   raw = await Reader.readCatalogInPage({ pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassType: 'TJKC' });
   assert.equal(raw.truncated, true);
-  assert.equal(raw.pages.length, 20);
-  assert.deepEqual(pagesSeen.sort((x, y) => x - y), Array.from({ length: 20 }, (_, i) => i));
+  assert.equal(raw.pages.length, Reader.MAX_PAGES);
+  assert.deepEqual(pagesSeen.sort((x, y) => x - y), Array.from({ length: Reader.MAX_PAGES }, (_, i) => i));
   built = Reader.buildCatalogFromPages(raw);
   assert.equal(built.catalog.complete, false);
   assert.ok(built.catalog.incompleteReasons.some(r => r.includes('截断')));
