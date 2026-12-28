@@ -624,6 +624,7 @@ class CourseAgent {
     const conflict = others.find(row => row.courseNumber === course.courseNumber || CourseRules.scheduleRelation(course, row) === 'conflict');
     if (conflict) {
       course.fallbackConflict = true;
+      this.traceRush(course, 'skip', { kind: 'fallback_conflict' });
       this.requireTaskReview(course, 'fallback_review', '与已选 ' + conflict.courseNumber + ' 冲突，跳过此备选');
       return false;
     }
@@ -656,6 +657,7 @@ class CourseAgent {
                  (!this.runTaskIds || this.runTaskIds.has(item.id))) {
         const relation = CourseRules.scheduleRelation(item, selected);
         if (item.courseNumber === selected.courseNumber || relation === 'conflict') {
+          if (!item.fallbackConflict) this.traceRush(item, 'skip', { kind: 'fallback_conflict' });
           item.fallbackConflict = true;
           item.status = 'manual';
           item.lastResult = { checkedAt: nowIso(), message: '与已选 ' + selected.courseNumber + ' 冲突，跳过此备选' };
@@ -1203,7 +1205,15 @@ class CourseAgent {
 
   traceRush(course, event, details = {}) {
     if (course.mode !== 'rush' || this.isDryRun(course)) return;
-    traceRush(this.store.runtimeDir, course, event, details);
+    const result = traceRush(this.store.runtimeDir, course, event, details);
+    if (result.receipt && !result.receipt.written && !this.receiptWarning) {
+      this.receiptWarning = true;
+      this.log('warn', '12 月 29 日抢课回执写入失败，请检查运行目录权限和日志大小');
+    }
+    if (['size-limit', 'io-error'].includes(result.reason) && !this.traceWarning) {
+      this.traceWarning = true;
+      this.log('warn', '12 月 29 日抢课时间线写入失败，请检查运行目录权限和日志大小');
+    }
   }
 
   async verifyCourseResult(course, { timeoutMs = this.verifyTimeoutMs, pollMs = this.verifyPollMs, runToken, stateRef, modeToken, requireFinalRead = false } = {}) {
@@ -2392,14 +2402,26 @@ class CourseAgent {
       const code = String(reply?.code ?? '');
       let kind = CourseRules.classifyFailure(code, reply?.message);
       if (reply?.stage === 'prepare') kind = 'prepare';
-      else if (code === '1' && kind === 'temporary') kind = event === 'status' ? 'finished' : 'accepted';
-      this.traceRush(course, event, { attempt: attemptNumber, code, kind, elapsedMs: this.now() - dispatchedAt });
+      else if (code === '1' && kind === 'temporary') kind = event === 'status' || reply?.stage === 'confirm' ? 'finished' : 'accepted';
+      this.traceRush(course, event, {
+        attempt: attemptNumber, code, kind, elapsedMs: reply?.elapsedMs ?? this.now() - dispatchedAt,
+        stage: event === 'status' ? 'status' : reply?.stage || 'submit', msg: reply?.message,
+      });
+    };
+    const recordReplies = (event, reply) => {
+      if (!reply?.initialReply) {
+        recordResponse(event, reply);
+        return reply;
+      }
+      const { initialReply, ...confirmation } = reply;
+      recordResponse(event, initialReply);
+      recordResponse(event, confirmation);
+      return confirmation;
     };
     const waitForResponse = async (evaluator, timeoutMs, message) => {
       const reply = await waitForSubmit(evaluator, timeoutMs, message);
-      recordResponse('response', reply);
-      if (reply?.pagePending) evaluator.then(late => recordResponse('late', late));
-      return reply;
+      if (reply?.pagePending) evaluator.then(late => recordReplies('late', late));
+      return recordReplies('response', reply);
     };
     let submit;
     if (submitType) {
@@ -2419,6 +2441,7 @@ class CourseAgent {
       submit = await waitForResponse(evaluator, 3500, '直选请求超时无响应');
     } else {
       const evaluator = this.page.evaluate(async teachingClassId => {
+        const pageStart = Date.now();
         const clean = value => ({ code: value?.code == null ? '' : String(value.code), message: String(value?.msg ?? value?.message ?? '').replace(/\s+/g, ' ').trim().slice(0, 500) });
         if (typeof window.buildAddVolunteerParam !== 'function' || typeof window.addVolunteer !== 'function') {
           return { stage: 'prepare', code: 'FUNCTION_MISSING', message: '学校页面直选函数不可用，且任务缺少课程类别上下文' };
@@ -2433,15 +2456,16 @@ class CourseAgent {
           }
         });
         if (first.code !== '1') return first;
+        const initialReply = { ...first, elapsedMs: Date.now() - pageStart };
         if (typeof window.initProcessInterval !== 'function') {
-          return { stage: 'confirm', code: 'FUNCTION_MISSING', message: '学校结果确认函数不可用' };
+          return { stage: 'confirm', code: 'FUNCTION_MISSING', message: '学校结果确认函数不可用', initialReply };
         }
         return new Promise(resolve => {
           let settled = false;
           const finish = value => {
             if (settled) return;
             settled = true;
-            resolve({ stage: 'confirm', ...clean(value) });
+            resolve({ stage: 'confirm', ...clean(value), initialReply });
           };
           window.initProcessInterval(finish);
           setTimeout(() => finish({ code: 'TIMEOUT', msg: '学校未在 15 秒内返回最终结果' }), 15_000);
@@ -2489,9 +2513,9 @@ class CourseAgent {
         try {
           status = await this.page.evaluate(EnrollApi.readStudentStatusInPage, { pathPrefix, timeoutMs: 2000 });
         } catch (_) { status = null; }
+        if (status) recordResponse('status', status);
         if (!this.modeTokenValid(modeToken)) return;
         const statusCode = status && status.code !== undefined && status.code !== null ? String(status.code) : '';
-        if (status) recordResponse('status', status);
         if (status) evidence[1] = status;
         if (statusCode === '302' || status?.auth) break;
         if (statusCode === '429') {
@@ -2711,6 +2735,7 @@ class CourseAgent {
       if (course.mode === 'rush' && affectsGroup && !attempt.accepted && !attempt.success &&
           ['-1', '0'].includes(String(attempt.code ?? attempt.evidence?.at(-1)?.code)) && CourseRules.isCapacityRejection(msg)) {
         course.capacityRejected = true;
+        this.traceRush(course, 'capacity-rejected', { kind, code: String(attempt.code ?? attempt.evidence?.at(-1)?.code) });
         course.status = 'manual';
         course.lastResult.message = msg + '，停止该目标并按顺位评估备选';
         this.rushWarmups.delete(course.id);

@@ -46,6 +46,48 @@ function readRecords(dir) {
   return readRaw(dir).split('\n').filter(Boolean).map(line => JSON.parse(line));
 }
 
+test('实战回执独立保存未知措辞、顺位与迟到尝试，主时间线满后仍能记录', () => {
+  reset();
+  const dir = tempDir();
+  const course = { id: 'backup', fallbackFor: 'primary', fallbackRank: 2, attempts: 3 };
+  T.traceRush(dir, { id: 'primary' }, 'submit');
+  const msg = '该教学班选课人数达到课容量限制，' + '请查看详情。'.repeat(70);
+  const details = { code: '-1', stage: 'submit', kind: 'temporary', msg, attempt: 2 };
+  T.traceRush(dir, course, 'late', details);
+  const [primary, late] = readRecords(dir);
+  assert.equal(late.primary, primary.task);
+  assert.equal(late.rank, 2);
+  assert.equal(late.msg, undefined);
+  T.__setMaxBytesForTests(1);
+  T.traceRush(dir, course, 'status', { code: '0', stage: 'status', msg: '人数已满，但选课时间未到' });
+  const rows = fs.readFileSync(path.join(dir, T.RECEIPT_FILE_NAME), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(rows[0], { ...late, msg });
+  assert.equal(rows[0].attempts, 2);
+  assert.equal(rows[1].msg, '人数已满，但选课时间未到');
+  assert.equal(rows[1].attempts, 3);
+  assert.equal(readRecords(dir).length, 2);
+});
+
+test('回执限定实战日和响应事件，拒绝写入凭据、页面内容和本机异常', () => {
+  const dir = tempDir();
+  const file = path.join(dir, T.RECEIPT_FILE_NAME);
+  for (const time of [DAY_START - 1, DAY_END]) {
+    reset(time);
+    T.traceRush(dir, {}, 'response', { code: '-1', msg: '人数已满' });
+  }
+  reset();
+  T.traceRush(dir, {}, 'verify', { code: '1', msg: '不应记录' });
+  assert.equal(fs.existsSync(file), false);
+  for (const msg of ['Cookie: test', 'Bearer fake', 'access_token=fake', '<html>私有页面</html>', 'https://example.test/private']) {
+    T.traceRush(dir, {}, 'response', { code: '-1', msg });
+  }
+  T.traceRush(dir, {}, 'response', { code: 'NETWORK', msg: '本机异常' });
+  T.traceRush(dir, {}, 'status', { code: '-1', msg: '学号00990123，demo@example.test，课程人数已满' });
+  const raw = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(raw, /fake|test|私有|本机异常|00990123/);
+  assert.match(raw, /课程人数已满/);
+});
+
 test('窗口内为抢课写一行 JSONL：毫秒时间、别名、事件、序号齐全', () => {
   reset();
   const dir = tempDir();

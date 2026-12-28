@@ -561,11 +561,17 @@ test('备选遇到已选时间冲突跳到下一项，缺少完整时间则等�
   }
 });
 
-test('模拟直选和队列的满员回包均能放行下一顺位，核验未完成时锁住整组', async () => {
+test('模拟直选和队列的满员回包均能放行下一顺位，核验未完成时锁住整组', async t => {
+  const trace = require('../src/rush-trace');
+  trace.__setNowForTests(() => trace.TRACE_DAY_START_MS + 36_000_000);
+  t.after(() => trace.__resetForTests());
   for (const queued of [false, true]) {
     const a = rushChoice('A', '一', { fallbackIds: ['A1'] });
     const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
-    const { agent } = setupAgent([a, a1], { dryRun: false });
+    const { agent, store } = setupAgent([a, a1], { dryRun: false });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rush-full-'));
+    store.runtimeDir = dir;
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     agent.running = true;
     agent.runningModes.add('rush');
     agent.page.evaluate = async fn => {
@@ -575,11 +581,47 @@ test('模拟直选和队列的满员回包均能放行下一顺位，核验未�
     };
     await agent.processDueCourses([a]);
     assert.equal(a.capacityRejected, true);
+    const receipt = JSON.parse(fs.readFileSync(path.join(dir, trace.RECEIPT_FILE_NAME), 'utf8').trim().split('\n').at(-1));
+    assert.equal(receipt.msg, capacityReply.message);
+    assert.equal(receipt.kind, 'full');
+    assert.equal(receipt.stage, queued ? 'status' : 'submit');
+    assert.equal(receipt.code, '-1');
+    assert.match(fs.readFileSync(path.join(dir, trace.TRACE_FILE_NAME), 'utf8'), /capacity-rejected/);
     assert.equal(agent.fallbackReady(a1), true);
     a1.pendingVerification = { reason: '核验中' };
     delete a.capacityRejected;
     assert.equal(agent.fallbackReady(a), false);
   }
+});
+
+test('页面抢课分开记录首次受理和最终回执，演练及蹲课不写实战回执', async t => {
+  const trace = require('../src/rush-trace');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rush-page-'));
+  trace.__setNowForTests(() => trace.TRACE_DAY_START_MS + 36_000_000);
+  t.after(() => {
+    trace.__resetForTests();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const task = makeRushTask('page');
+  const { agent, store } = setupAgent([task], { dryRun: false });
+  store.runtimeDir = dir;
+  agent.running = true;
+  agent.runningModes.add('rush');
+  agent.traceRush({ ...task, dryRun: true }, 'response', { msg: '演练' });
+  agent.traceRush({ ...task, mode: 'watch' }, 'response', { msg: '蹲课' });
+  agent.page.evaluate = (fn, arg) => require('node:vm').runInNewContext('(' + fn + ')(arg)', {
+    arg, setTimeout() {},
+    window: {
+      buildAddVolunteerParam: id => id,
+      addVolunteer: () => ({ done(cb) { cb({ code: '1', msg: '已受理' }); return this; }, fail() {} }),
+      initProcessInterval: cb => cb({ code: '-1', msg: '课容量不足，请重新选择' }),
+    },
+  });
+  await agent.attemptStandardFastEnrollment(task);
+  const receipts = fs.readFileSync(path.join(dir, trace.RECEIPT_FILE_NAME), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(receipts.map(row => [row.stage, row.code, row.msg]), [
+    ['submit', '1', '已受理'], ['confirm', '-1', '课容量不足，请重新选择'],
+  ]);
 });
 
 test('只有明确容量拒绝才转备选，同课不同班按三个顺位逐项执行', async () => {
