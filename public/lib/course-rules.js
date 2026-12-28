@@ -43,11 +43,23 @@
   }
   function isValidCredit(c) { return typeof c === 'number' && Number.isFinite(c) && c > 0; }
 
+  // 学期统一归一为学校代码 'YYYY-YYYY-N'；只接受字符串/有限数字，布尔/数组/对象不转字符串冒充学期。
+  function normalizeTerm(value) {
+    const text = typeof value === 'string' ? value.trim() : (typeof value === 'number' && Number.isFinite(value) ? String(value) : '');
+    if (!text || text === '未识别学期') return '';
+    const cn = /^(\d{4}-\d{4})\s*学年\s*第?\s*(一|二|[0-9]+)\s*学期$/.exec(text);
+    if (cn) {
+      const idx = cn[2] === '一' ? '1' : (cn[2] === '二' ? '2' : String(Number(cn[2])));
+      return cn[1] + '-' + idx;
+    }
+    const code = /^(\d{4}-\d{4})-0*([1-9]\d*)$/.exec(text);
+    return code ? code[1] + '-' + code[2] : text;
+  }
+
   function sameTerm(left, right) {
-    const key = value => sstr(value).trim().replace(/^(\d{4}-\d{4})\s*学年\s*第?\s*([0-9一二])\s*学期$/, (_, year, index) =>
-      year + '-' + ({ 一: 1, 二: 2 }[index] || index));
-    const term = key(left);
-    return !!term && term !== '未识别学期' && term === key(right);
+    const a = normalizeTerm(left);
+    const b = normalizeTerm(right);
+    return !!a && a === b;
   }
 
   function validateCourseItem(item, label, onlyFive) {
@@ -432,7 +444,9 @@
       const error = new Error('第 ' + (index + 1) + ' 条请核对课程名、学分、课程号、班号和实验班');
       if (!isObj(row) || !validId(row.courseNumber) || !validId(row.teachingClassId ?? row.teachingClassID ?? row.id)) throw error;
       if (data.batchCode && row.batchCode && row.batchCode !== data.batchCode) throw new Error('第 ' + (index + 1) + ' 条批次与目录不符');
-      if (data.term && row.term && row.term !== data.term) throw new Error('第 ' + (index + 1) + ' 条学期与目录不符');
+      if (row.term != null && typeof row.term !== 'string') throw new Error('第 ' + (index + 1) + ' 条学期必须是字符串');
+      const rowTerm = row.term?.trim();
+      if (data.term && rowTerm && rowTerm !== data.term && !sameTerm(rowTerm, data.term)) throw new Error('第 ' + (index + 1) + ' 条学期与目录不符');
       const singleTest = row.testTeachingClassId || row.testTeachingClassID || row.testId;
       if (singleTest != null && singleTest !== '' && !validId(singleTest)) throw error;
       const tests = row.testClasses ?? row.testClassList ?? row.testList ?? [];
@@ -442,7 +456,7 @@
         batchCode: row.batchCode || data.batchCode,
         teachingClassType: row.teachingClassType || type,
         typeCode: row.typeCode || data.typeCode,
-        term: row.term || data.term,
+        term: normalizeTerm(row.term) || normalizeTerm(data.term),
         campus: row.campus || data.campus,
         isMajor: row.isMajor ?? data.isMajor,
         beginTime: row.beginTime ?? data.beginTime,
@@ -573,6 +587,7 @@
       if (!parsed.ok) blockers.push({ code: 'time_unparseable', teachingClassId: t.teachingClassId, message: `${label} 上课时间无法解析，需人工复核` });
       else if (parsed.partial === true) blockers.push({ code: 'time_unparseable', teachingClassId: t.teachingClassId, message: `${label} 上课时间只解析出一部分，已知时段照常判冲突，未覆盖时段的安排需人工复核` });
       for (const s of selected) {
+        if (t.term && s.term && !sameTerm(t.term, s.term)) continue;
         const sp = meetingsOfTarget(s);
         if (!sp.ok) continue;
         const selectedLabel = s.courseName || s.courseNumber || s.teachingClassId;
@@ -591,6 +606,7 @@
         // 抢课备选与其它抢课目标的互斥由执行时的满员和核验结果决定。
         if ((a.t.fallbackForOrder || b.t.fallbackForOrder) &&
             storedTaskMode(o.mode || a.t.mode) === 'rush' && storedTaskMode(o.mode || b.t.mode) === 'rush') continue;
+        if (a.t.term && b.t.term && !sameTerm(a.t.term, b.t.term)) continue;
         const cn = sstr(a.t.courseNumber);
         if (cn && cn === sstr(b.t.courseNumber)) {
           blockers.push({ code: 'same_course_mutex', teachingClassId: b.t.teachingClassId,
@@ -741,8 +757,8 @@
         if (candidate.batchCode === course.batchCode) score += 4;
       }
       if (course.term) {
-        if (candidate.term && candidate.term !== course.term) continue;
-        if (candidate.term === course.term) score += 2;
+        if (candidate.term && !sameTerm(candidate.term, course.term)) continue;
+        if (sameTerm(candidate.term, course.term)) score += 2;
       }
       scored.push({ teachingPlace: candidate.teachingPlace, score });
     }
@@ -768,7 +784,7 @@
   // 批次或学期在两边都有值且不一致时不算同一门，避免把跨学期的同名班合并。
   function sameTimetableCourse(existing, course) {
     if (existing.batchCode && course.batchCode && existing.batchCode !== course.batchCode) return false;
-    if (existing.term && course.term && existing.term !== course.term) return false;
+    if (existing.term && course.term && !sameTerm(existing.term, course.term)) return false;
     return true;
   }
 
@@ -792,7 +808,7 @@
       const source = pickText(row, ['source']);
       if (!course.teachingPlace) course.teachingPlace = resolveTeachingPlace(course, index);
       if (course.credits === null && course.term && course.batchCode) {
-        const matches = (index.get(course.teachingClassId) || []).filter(row => row.term === course.term &&
+        const matches = (index.get(course.teachingClassId) || []).filter(row => sameTerm(row.term, course.term) &&
           row.batchCode === course.batchCode && row.testTeachingClassId === course.testTeachingClassId &&
           (!course.courseNumber || row.courseNumber === course.courseNumber) && row.credits !== null);
         const values = new Set(matches.map(row => row.credits));
@@ -1138,8 +1154,9 @@
   function buildAcademicPlan(nodes, targets) {
     const DONE_STATUS = new Set(['已通过', '已选']);
     const RETAKE_STATUS = new Set(['不及格', '需重修', '待重修']);
-    const isDoneStatus = (s) => DONE_STATUS.has(sstr(s).trim());
-    const isRetakeStatus = (s) => RETAKE_STATUS.has(sstr(s).trim());
+    const statusText = (s) => (typeof s === 'string' ? s.trim() : '');
+    const isDoneStatus = (s) => DONE_STATUS.has(statusText(s));
+    const isRetakeStatus = (s) => RETAKE_STATUS.has(statusText(s));
     const progressNum = (v) => {
       if (v === null || v === undefined || (typeof v !== 'number' && typeof v !== 'string')) return null;
       if (typeof v === 'string' && !v.trim()) return null;
@@ -1154,7 +1171,7 @@
       }
       return null;
     };
-    const codeOf = (item) => (isObj(item) ? sstr(item.courseNumber).trim() : '');
+    const codeOf = (item) => (isObj(item) && typeof item.courseNumber === 'string' ? item.courseNumber.trim() : '');
     const isFallback = (t) => (t.fallbackForOrder !== undefined && t.fallbackForOrder !== null)
       || (t.fallbackFor !== undefined && t.fallbackFor !== null && t.fallbackFor !== '');
     const cents = (n) => Math.round(n * 100);
@@ -1181,7 +1198,7 @@
       for (const c of courses) {
         const code = codeOf(c);
         if (isDoneStatus(c.status) && code) doneCodes.add(code);
-        if (code && sstr(c.status).trim() === '已通过') passedCodes.add(code);
+        if (code && statusText(c.status) === '已通过') passedCodes.add(code);
         if (!code || map.has(code)) continue;
         map.set(code, c);
         if (!codeToNodes.has(code)) codeToNodes.set(code, []);
@@ -1239,8 +1256,8 @@
       const t = targets[i];
       if (!isObj(t) || isFallback(t)) continue;
       const code = codeOf(t);
-      const tc = sstr(t.teachingClassId).trim();
-      const testTc = sstr(t.testTeachingClassId).trim();
+      const tc = typeof t.teachingClassId === 'string' ? t.teachingClassId.trim() : '';
+      const testTc = typeof t.testTeachingClassId === 'string' ? t.testTeachingClassId.trim() : '';
       const key = code ? 'cn:' + code : (tc ? 'tc:' + tc + '|' + testTc : 'obj:' + i);
       if (seenPrimary.has(key)) continue;
       seenPrimary.add(key);
@@ -1321,8 +1338,8 @@
         detailCodes.add(code);
         if (!doneCodes.has(code) && !pickedCodes.has(code) && !poolMap.has(code)) poolMap.set(code, c);
         if (isRetakeStatus(c.status) && !passedCodes.has(code) && !retakeMap.has(code)) retakeMap.set(code, c);
-        if (sstr(c.status).trim() === '已通过' && !passedMap.has(code)) passedMap.set(code, c);
-        if (sstr(c.status).trim() === '已选' && !passedCodes.has(code) && !enrolledMap.has(code)) enrolledMap.set(code, c);
+        if (statusText(c.status) === '已通过' && !passedMap.has(code)) passedMap.set(code, c);
+        if (statusText(c.status) === '已选' && !passedCodes.has(code) && !enrolledMap.has(code)) enrolledMap.set(code, c);
       }
       for (const kid of kids) {
         for (const c of (rowCodes.get(kid) || [])) codes.add(c);
@@ -1390,7 +1407,8 @@
     const slots = [];
     const byCode = new Map();
     for (const a of record.attempts) {
-      const code = sstr(a.courseCode).trim();
+      const rawCode = a.courseCode;
+      const code = typeof rawCode === 'string' ? rawCode.trim() : (typeof rawCode === 'number' && Number.isFinite(rawCode) ? String(rawCode) : '');
       let slot = code ? byCode.get(code) : null;
       if (!slot) {
         slot = { row: { courseNumber: code, courseName: '', credits: null, category: '', group: '', status: '' }, passed: false, failed: false };
@@ -1417,6 +1435,7 @@
     storedTaskMode,
     taskModeName,
     sameTerm,
+    normalizeTerm,
     UUID_RE,
     isObj,
     sstr,

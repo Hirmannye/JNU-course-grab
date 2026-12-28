@@ -576,6 +576,18 @@ test('preset import keeps teacher and class time from legacy aliases and still r
   assert.equal(bare.status, 200);
   assert.equal(bare.body.preset.targets[0].teacherName, '', '缺失教师不臆造');
   assert.equal(bare.body.preset.targets[0].teachingPlace, '', '缺失时间不臆造');
+
+  // 同义学期写法（代码 vs 中文学期）不应被拒；真正跨学期仍然拒绝
+  const sameTermPreview = await request('/api/presets/import/preview', { method: 'POST', body: { profileId, payload: {
+    schemaVersion: 1, kind: 'selection-preset', name: '同义学期', term: '2026-2027学年 第1学期', batchCode: 'B',
+    targets: [{ ...legacy, term: '2026-2027-1' }],
+  } } });
+  assert.equal(sameTermPreview.status, 200, '代码学期与中文学期按同一学期接受');
+  const crossTermPreview = await request('/api/presets/import/preview', { method: 'POST', body: { profileId, payload: {
+    schemaVersion: 1, kind: 'selection-preset', name: '跨学期', term: '2026-2027学年 第1学期', batchCode: 'B',
+    targets: [{ ...legacy, term: '2026-2027学年 第2学期' }],
+  } } });
+  assert.equal(crossTermPreview.status, 400, '真正跨学期仍必须拒绝');
 });
 
 
@@ -683,6 +695,12 @@ test('snapshot summary fields stay consistent through preview, save, restart and
   const createdA = await request('/api/profiles', { method: 'POST', body: { displayName: '快照甲', accountId: '901' } });
   assert.equal(createdA.status, 200);
   const profileA = createdA.body.profile.profileId;
+  for (const term of ['2026-2027-1', 0]) {
+    catA.rows[0].term = term;
+    const invalid = await request('/api/catalogs/import/preview', { method: 'POST', body: { payload: catA, profileId: profileA } });
+    assert.equal(invalid.status, 400);
+  }
+  catA.rows[0].term = '2026-2027-2';
   const previewA = await request('/api/catalogs/import/preview', { method: 'POST', body: { payload: catA, profileId: profileA } });
   assert.equal(previewA.status, 200, JSON.stringify(previewA.body));
   checkSummary(previewA.body.summary, expectedA);
@@ -940,6 +958,16 @@ test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过�
   for (const ids of [[a], [b, b], [b, c, d, e], [e]]) assert.equal((await group(a, ids)).status, 400);
   assert.equal((await group(a, [c, b])).status, 200);
   assert.equal((await group(b, [d])).status, 400);
+  // 学期写法不同但同属一个学期：备选分组必须能建立（代码学期 vs 中文学期）
+  const mixedTasks = [
+    { courseNumber: 'X1', teachingClassId: 'TC-X1', mode: 'garb', startAt: scheduledAt, term: '2026-2027-1', credit: 2 },
+    { courseNumber: 'X2', teachingClassId: 'TC-X2', mode: 'garb', startAt: scheduledAt, term: '2026-2027学年 第1学期', credit: 2 },
+  ];
+  const mixed = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks: mixedTasks } });
+  assert.equal(mixed.status, 200);
+  const x1 = mixed.body.courses.find(row => row.teachingClassId === 'TC-X1').id;
+  const x2 = mixed.body.courses.find(row => row.teachingClassId === 'TC-X2').id;
+  assert.equal((await group(x1, [x2])).status, 200, '中文学期与代码学期视为同一学期，应允许合并备选组');
   assert.equal((await group(d, [b])).status, 400);
   assert.equal((await request('/api/courses/' + b, { method: 'PATCH', body: { mode: 'snip' } })).status, 409);
   assert.equal((await request('/api/courses/' + a, { method: 'DELETE' })).status, 409);

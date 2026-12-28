@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { storedTaskMode, fallbackPlanError } = require('../public/lib/course-rules');
+const { storedTaskMode, fallbackPlanError, sameTerm } = require('../public/lib/course-rules');
 const { isPlainObject, ID_RE, TYPE_RE, UUID_RE, normalizeTimeString, validateCatalog, catalogFileName } = require('./catalog-schema');
 
 function requireValue(ok, message, statusCode = 400) {
@@ -53,7 +53,7 @@ function normalizePreset(raw) {
     const mode = isPlainObject(item) && storedTaskMode(item.mode);
     requireValue(mode, label + '模式无效');
     const targetTerm = readText(item.term, label + '学期', true);
-    requireValue(!targetTerm || targetTerm === '未识别学期' || targetTerm === term, label + '学期与预设不一致');
+    requireValue(!targetTerm || targetTerm === '未识别学期' || targetTerm === term || sameTerm(targetTerm, term), label + '学期与预设不一致');
     const courseNumber = readText(item.courseNumber, label + '课程号');
     const teachingClassId = readText(item.teachingClassId, label + '教学班号');
     const testTeachingClassId = readText(item.testTeachingClassId, label + '实验班号', true);

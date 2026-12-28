@@ -4,15 +4,20 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-test('allows duplicate course tasks and returns both to the frontend', async () => {
+test('allows duplicate course tasks and returns both to the frontend', async t => {
   const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-course-test-'));
   process.env.JNU_RUNTIME_DIR = runtimeDir;
   const { startServer } = require('../src/server');
+  // 模拟 Windows 给本机服务分配了浏览器禁用的临时端口。
+  const { Server } = require('node:http');
+  const address = t.mock.method(Server.prototype, 'address', () => ({ port: 6667 }), { times: 1 });
   const service = await startServer(0);
+  address.mock.restore();
   const endpoint = `http://127.0.0.1:${service.port}/api/courses`;
   const payload = { courseNumber: '08060169', teachingClassId: '2627100562', mode: 'watch' };
 
   try {
+    assert.notEqual(service.port, 6667);
     const externalOrigin = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: 'https://example.com', Connection: 'close' },

@@ -1160,3 +1160,102 @@ test('academicRecordCourses 非法结构抛简明中文错误且不泄露个人�
   assert.throws(() => R.academicRecordCourses({ schemaVersion: 1, kind: 'student-academic-record', recordId: 'r1', attempts: 'x' }), /attempts/);
   assert.throws(() => R.academicRecordCourses({ schemaVersion: 1, kind: 'student-academic-record', recordId: 'r1', attempts: [null] }), /attempts/);
 });
+
+test('a24 学期归一：中文与代码同一学期等价且目录行学期不误拒', () => {
+  assert.equal(typeof R.normalizeTerm, 'function', '导出统一学期归一函数');
+  assert.equal(R.normalizeTerm('2026-2027学年 第2学期'), '2026-2027-2');
+  assert.equal(R.normalizeTerm('2026-2027学年第二学期'), '2026-2027-2');
+  assert.equal(R.normalizeTerm('2026-2027学年第1学期'), '2026-2027-1');
+  assert.equal(R.normalizeTerm('2026-2027-2'), '2026-2027-2');
+  assert.equal(R.normalizeTerm('未识别学期'), '');
+  assert.equal(R.normalizeTerm(null), '');
+  assert.equal(R.normalizeTerm(true), '', '布尔不当作学期文本');
+  assert.equal(R.sameTerm('2026-2027学年 第2学期', '2026-2027-2'), true);
+  assert.equal(R.sameTerm('2026-2027学年 第1学期', '2026-2027-2'), false);
+
+  const parsed = R.parseCatalog({
+    schemaVersion: 1, kind: 'course-catalog', term: '2026-2027-2', batchCode: 'B-T1',
+    rows: [{ courseNumber: 'C001', teachingClassId: 'TC001', courseName: '目录课', credit: 2, term: '2026-2027学年 第2学期' }],
+  });
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].term, '2026-2027-2', '目录行学期归一为代码格式');
+  for (const term of [0, false, '2026-2027-1']) {
+    assert.throws(() => R.parseCatalog({ term: '2026-2027-2', rows: [{ ...parsed[0], term }] }), /学期/);
+  }
+});
+
+test('a24 课表模型：中文与代码同一学期补教学时间/学分并合并，不同学期不合并', () => {
+  const catalogs = [{
+    schemaVersion: 1, kind: 'course-catalog', term: '2026-2027-2', batchCode: 'B-T2', complete: true,
+    rows: [{ courseNumber: 'CA01', teachingClassId: 'TC1', courseName: '课甲', credit: 2.5, teachingPlace: '1-16周 星期一 第1节-第2节 虚构A101' }],
+  }];
+  const merged = R.buildTimetableCourses([
+    { courseNumber: 'CA01', teachingClassId: 'TC1', term: '2026-2027学年 第2学期', batchCode: 'B-T2', courseName: '课甲' },
+    { courseNumber: 'CA01', teachingClassId: 'TC1', term: '2026-2027-2', batchCode: 'B-T2', courseName: '课甲' },
+  ], catalogs);
+  assert.equal(merged.length, 1, '同一学期的中文与代码两种写法合并为一条');
+  assert.equal(merged[0].teachingPlace, '1-16周 星期一 第1节-第2节 虚构A101', '跨格式学期仍从目录补出教学时间');
+  assert.equal(merged[0].credits, 2.5, '跨格式学期仍从目录补出学分');
+  assert.ok(merged[0].meetings.length > 0, '补出时间后生成课表时段');
+
+  const separate = R.buildTimetableCourses([
+    { courseNumber: 'CA01', teachingClassId: 'TC1', term: '2026-2027-1', batchCode: 'B-T2' },
+    { courseNumber: 'CA01', teachingClassId: 'TC1', term: '2026-2027-2', batchCode: 'B-T2' },
+  ], []);
+  assert.equal(separate.length, 2, '不同学期同班号不合并');
+});
+
+test('a24 冲突预检：同学期中文/代码重叠照报，跨学期同节次不误判冲突', () => {
+  const t1 = { courseNumber: 'X1', courseName: '甲课', teachingClassId: 'TX1', term: '2026-2027-2', mode: 'snip', teachingPlace: '1-16周 星期一 第1节-第2节' };
+  const selectedSameCn = { courseNumber: 'X9', teachingClassId: 'TX9', term: '2026-2027学年 第2学期', teachingPlace: '1-16周 星期一 第2节-第3节' };
+  const selectedPrev = { ...selectedSameCn, term: '2026-2027学年 第1学期' };
+
+  const sameHit = R.preflightPlanTargets([t1], { selectedCourses: [selectedSameCn] }).blockers.filter(b => b.code === 'time_conflict');
+  assert.ok(sameHit.length > 0, '同一学期的中文已选与代码目标重叠必须报冲突');
+
+  const otherMiss = R.preflightPlanTargets([t1], { selectedCourses: [selectedPrev] }).blockers.filter(b => b.code === 'time_conflict');
+  assert.deepEqual(otherMiss, [], '上学期已选与下学期目标同节次不算冲突');
+
+  const crossPair = R.preflightPlanTargets([
+    t1, { courseNumber: 'X2', teachingClassId: 'TX2', term: '2026-2027学年 第1学期', mode: 'snip', teachingPlace: '1-16周 星期一 第1节-第2节' },
+  ], {}).blockers.filter(b => b.code === 'time_conflict');
+  assert.deepEqual(crossPair, [], '计划内跨学期目标不按周节次判冲突');
+});
+
+test('a24 成绩与学业计划禁止布尔/数组/对象冒充课号或通过状态', () => {
+  const list = R.academicRecordCourses({
+    schemaVersion: 1, kind: 'student-academic-record', recordId: 'rec-guard',
+    attempts: [
+      { courseCode: true, courseName: '布尔课号甲', credits: 2, passed: true, score: 90 },
+      { courseCode: ['C777'], courseName: '数组课号', credits: 2, passed: true, score: 90 },
+      { courseCode: {}, courseName: '对象课号', credits: 2, passed: true, score: 90 },
+      { courseCode: 'G1', courseName: '字符串通过', credits: 2, passed: 'true', score: 90 },
+      { courseCode: 'G2', courseName: '对象通过', credits: 2, passed: {}, score: 90 },
+      { courseCode: 'G3', courseName: '数组未通过', credits: 2, passed: ['x'], score: 40 },
+    ],
+  });
+  assert.equal(list.every(c => typeof c.courseNumber === 'string'), true);
+  assert.equal(list.filter(c => c.courseNumber === 'true' || c.courseNumber === 'C777' || c.courseNumber === '[object Object]').length, 0, '布尔/数组/对象不得变成课号字符串');
+  const uncoded = list.filter(c => c.courseNumber === '');
+  assert.equal(uncoded.length, 3, '非法课号按缺课号逐行保留');
+  assert.equal(list.some(c => c.courseNumber === 'G1' || c.courseNumber === 'G2' || c.courseNumber === 'G3'), false, '非布尔 passed 不得冒充通过或未通过状态');
+
+  const nodes = [
+    { id: 'N1', parentId: '-1', name: '池布尔号', requiredCredits: 4, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: true, credits: 2, status: '方案池' },
+    ] },
+    { id: 'N2', parentId: '-1', name: '数组状态池', requiredCredits: 4, earnedCredits: 0, currentCredits: 0, courses: [
+      { courseNumber: 'P1', credits: 2, status: ['已通过'] },
+    ] },
+  ];
+  const plan = R.buildAcademicPlan(nodes, [
+    { courseNumber: true, courseName: '布尔目标', credits: 2, mode: 'snip' },
+    { courseNumber: 'P1', courseName: '数组状态目标', credits: 2, mode: 'snip' },
+  ]);
+  const n1 = plan.rows.find(r => r.id === 'N1');
+  const n2 = plan.rows.find(r => r.id === 'N2');
+  assert.equal(n1.picked.length, 0, '布尔 courseNumber 不与池里布尔 courseNumber 匹配抵扣');
+  assert.deepEqual(n1.picked, []);
+  assert.deepEqual(n2.picked.map(t => t.courseNumber), ['P1'], "数组 ['已通过'] 不得冒充 '已通过' 而排除抵扣");
+  assert.equal(n2.pickedCredits, 2);
+});

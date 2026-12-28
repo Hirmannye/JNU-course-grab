@@ -10,6 +10,8 @@ const { readAcademicProgress, academicPages } = require('./academic-progress');
 const EnrollApi = require('./enroll-api');
 
 const { TERMINAL_TASK_STATUSES } = CourseRules;
+// 备选和已选互斥检查兼容学期代码与中文名称。
+const termMatches = (left, right) => left === right || CourseRules.sameTerm(left, right);
 const DEFAULT_MAX_ATTEMPTS = 8;
 const SUBMIT_TYPE_ROTATION = ['QXKC', 'XGXK', 'FANKC', 'TJKC'];
 
@@ -598,7 +600,7 @@ class CourseAgent {
     }
     if (!course.fallbackFor) return true;
     const primary = tasks.find(item => item.id === course.fallbackFor);
-    if (!primary?.capacityRejected || primary.status === 'paused' || primary.pendingVerification || primary.term !== course.term ||
+    if (!primary?.capacityRejected || primary.status === 'paused' || primary.pendingVerification || !termMatches(primary.term, course.term) ||
         !primary.fallbackIds?.includes(course.id) || (this.runTaskIds && !this.runTaskIds.has(primary.id))) return false;
     for (const id of primary.fallbackIds) {
       if (id === course.id) break;
@@ -606,7 +608,7 @@ class CourseAgent {
       if (!earlier || (!earlier.capacityRejected && !earlier.fallbackConflict)) return false;
     }
     return !tasks.some(other => {
-      if (other.mode !== 'rush' || other.capacityRejected || other.groupCompleted || other.term !== course.term) return false;
+      if (other.mode !== 'rush' || other.capacityRejected || other.groupCompleted || !termMatches(other.term, course.term)) return false;
       if (other === course) return false;
       const pending = other.pendingVerification || other.verifyBeforeRetry || other.submissionInFlight;
       if (pending && other.fallbackFor === primary.id) return true;
@@ -617,9 +619,9 @@ class CourseAgent {
 
   checkFallbackSchedule(course) {
     if (!course.fallbackFor || course.verifyBeforeRetry || this.isDryRun(course)) return true;
-    const selected = this.knownSelectedRows.filter(row => row.term ? row.term === course.term : row.batchCode === course.batchCode);
+    const selected = this.knownSelectedRows.filter(row => row.term ? termMatches(row.term, course.term) : row.batchCode === course.batchCode);
     if (this.findExactResultRow(course, selected.filter(row => row.batchCode === course.batchCode))) return true;
-    const completed = this.store.state.completed.filter(row => row.term === course.term);
+    const completed = this.store.state.completed.filter(row => termMatches(row.term, course.term));
     const others = [...selected, ...completed];
     const conflict = others.find(row => row.courseNumber === course.courseNumber || CourseRules.scheduleRelation(course, row) === 'conflict');
     if (conflict) {
@@ -629,7 +631,7 @@ class CourseAgent {
       return false;
     }
     const primaries = this.runCourses().filter(item => item.mode === 'rush' && !item.fallbackFor && !item.capacityRejected &&
-      !item.groupCompleted && item.term === course.term);
+      !item.groupCompleted && termMatches(item.term, course.term));
     const schedule = CourseRules.meetingsOfTarget(course);
     if (!schedule.ok || schedule.partial ||
         [...others, ...primaries].some(item => CourseRules.scheduleRelation(course, item) === 'unknown')) {
@@ -653,7 +655,7 @@ class CourseAgent {
         delete item.fallbackConflict;
         this.rushWarmups.delete(item.id);
         this.entryWarmupAttempts.delete(item.id);
-      } else if (item.fallbackFor && item.term === selected.term && !item.pendingVerification && !item.verifyBeforeRetry &&
+      } else if (item.fallbackFor && termMatches(item.term, selected.term) && !item.pendingVerification && !item.verifyBeforeRetry &&
                  (!this.runTaskIds || this.runTaskIds.has(item.id))) {
         const relation = CourseRules.scheduleRelation(item, selected);
         if (item.courseNumber === selected.courseNumber || relation === 'conflict') {
@@ -2108,7 +2110,7 @@ class CourseAgent {
         const rowText = (await result.row.innerText().catch(() => '')).replace(/\s+/g, ' ');
         const selected = await result.row.locator('.cv-setting-col.cv-selected, .cv-selected').count().catch(() => 0);
         if (selected || /已选/.test(rowText) && !/已选人数/.test(rowText)) {
-          return { success: true, exactSelected: true, kind: 'dom-selected', message: '选课结果行已标记已选', evidence: networkEvidence };
+          return { success: false, kind: 'dom-selected', message: '页面显示已选，等待核验', evidence: networkEvidence };
         }
 
         const failure = [...networkEvidence].reverse().find(item =>
@@ -2263,6 +2265,28 @@ class CourseAgent {
     return true;
   }
 
+  async verifyDisplayedSelection(course, modeToken) {
+    // 搜索页的已选标记只属于主班，无法证明批次和实验班也匹配。
+    if (this.findStoredTask(course) !== course || TERMINAL_TASK_STATUSES.has(course.status)) return;
+    if (this.isDryRun(course)) {
+      course.status = 'dry-run-ok';
+      course.lastResult = { checkedAt: nowIso(), message: '演练发现页面显示已选，未提交' };
+      this.scheduleNext(course);
+      this.persistAndEmit();
+      return;
+    }
+    const stateRef = this.store.state;
+    const identityMatches = await this.sessionIdentityMatchesProfile();
+    const check = identityMatches && await this.verifyCourseResult(course, { timeoutMs: 0, stateRef, modeToken });
+    if (stateRef !== this.store.state || this.findStoredTask(course) !== course || this.abortStoppedModeCheck(course, modeToken) ||
+        TERMINAL_TASK_STATUSES.has(course.status)) return;
+    if (check.verified) {
+      this.completeCourse(course, check.row, true);
+      return;
+    }
+    this.recordPendingVerification(course, '页面显示已选', '尚未确认目标批次、教学班和实验班，仅复查结果', stateRef);
+  }
+
   async preheatRushCourse(course, phase = 'final') {
     if (TERMINAL_TASK_STATUSES.has(course.status) || !this.fallbackReady(course)) return false;
     return this.portalAdapter().preheatRush(course, phase);
@@ -2294,8 +2318,7 @@ class CourseAgent {
     }
     if (this.needsLabChoice(course, match)) return false;
     if (match.alreadySelected) {
-      if (!this.modeTokenValid(runModeToken)) return false;
-      this.completeCourse(course, match, true);
+      await this.verifyDisplayedSelection(course, runModeToken);
       return false;
     }
     const directSubmitType = String(course.submitType || course.queryType || course.teachingClassType || '').trim();
@@ -2709,10 +2732,6 @@ class CourseAgent {
         this.recordPendingVerification(course, '停止或切换档案时核验中断', '请重新核验选课结果', stateRef);
         return;
       }
-      if (!check.verified && kind === 'dom-selected' && attempt.exactSelected && !check.stopped) {
-        this.completeCourse(course, { ...fallbackMatch, teachingClassId: course.teachingClassId, testTeachingClassId: course.testTeachingClassId || '' }, false);
-        return;
-      }
       if (check.verified) {
         this.completeCourse(course, {
           ...fallbackMatch,
@@ -2724,7 +2743,7 @@ class CourseAgent {
         }, alreadySelected);
         return;
       }
-      if (alreadySelected || kind === 'processing') {
+      if (alreadySelected || kind === 'processing' || kind === 'dom-selected') {
         this.recordPendingVerification(course, msg, '学校提示已选或处理中，尚未确认目标教学班和实验班，仅复查结果', stateRef);
         return;
       }
@@ -2761,7 +2780,7 @@ class CourseAgent {
       return;
     }
     if (kind === 'full') {
-      const alternatives = this.store.state.courses.filter(item => item.fallbackFor && item.term === course.term &&
+      const alternatives = this.store.state.courses.filter(item => item.fallbackFor && termMatches(item.term, course.term) &&
         (!this.runTaskIds || this.runTaskIds.has(item.id)));
       const affectsGroup = course.fallbackFor || course.fallbackIds?.length || alternatives.some(item =>
         item.courseNumber === course.courseNumber || CourseRules.scheduleRelation(course, item) === 'conflict');
@@ -2936,7 +2955,11 @@ class CourseAgent {
     const warmupStale = !warmup || warmup.page !== this.page || warmup.generation !== this.selectionGeneration || this.page.isClosed();
     if (warmupStale && !directSubmitType) {
       await this.preheatRushCourse(course, 'final');
-      if (!this.findStoredTask(course) || course.status === 'manual' || !this.modeTokenValid(runModeToken)) { this.rushWarmups.delete(course.id); return; }
+      if (this.findStoredTask(course) !== course || course.pendingVerification || TERMINAL_TASK_STATUSES.has(course.status) ||
+          course.status === 'dry-run-ok' || !this.modeTokenValid(runModeToken)) {
+        this.rushWarmups.delete(course.id);
+        return;
+      }
       warmup = this.rushWarmups.get(course.id);
     } else if (warmupStale) {
       warmup = null;
@@ -3089,8 +3112,7 @@ class CourseAgent {
     const alreadySelected = summaries.find(result => result.alreadySelected);
     if (alreadySelected) {
       if (this.needsLabChoice(course, alreadySelected)) return;
-      this.completeCourse(course, alreadySelected, true);
-      return;
+      return this.verifyDisplayedSelection(course, runModeToken);
     }
 
     if (summaries.some(result => !result.reliable)) {
