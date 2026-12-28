@@ -1,3 +1,4 @@
+const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
@@ -868,6 +869,23 @@ app.post('/api/term-credits', async (request, response, next) => {
   } catch (error) { next(error); }
 });
 
+// 学校查询的学业进度存档：只落本人档案目录，写入走原子替换，失败不动旧文件。
+function academicProgressFile(profileId) {
+  return path.join(store.profilesDir, profileId, 'academic-progress.json');
+}
+
+function readSavedAcademicProgress(profileId) {
+  if (!profileId) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(academicProgressFile(profileId), 'utf8'));
+    // 损坏、结构不符或档案标记不符都按「没有记录」处理，绝不改写或删除文件。
+    if (!raw || typeof raw !== 'object' || raw.profileId !== profileId) return null;
+    if (!raw.progress || typeof raw.progress !== 'object' || Array.isArray(raw.progress)) return null;
+    const savedAt = typeof raw.savedAt === 'string' && Number.isFinite(Date.parse(raw.savedAt)) ? raw.savedAt : null;
+    return { progress: raw.progress, savedAt };
+  } catch (_) { return null; }
+}
+
 app.post('/api/academic-progress', async (request, response, next) => {
   try {
     const { profileId, includeDetails = false } = request.body || {};
@@ -876,7 +894,25 @@ app.post('/api/academic-progress', async (request, response, next) => {
     const result = await agent.readAcademicProgress(includeDetails);
     requireValue(profileId === store.activeProfileId, '档案已切换，请重新查询', 409);
     agent.log(result.ok ? 'info' : 'warn', result.ok ? '已读取学业进度' : '学业进度读取失败，请查看查询面板');
+    // 只有本人档案里的学校查询结果才入库；读取失败、切档或写入异常都不污染上一次的存档。
+    if (result.ok && includeDetails) {
+      const savedAt = new Date().toISOString();
+      try {
+        store._writeAtomic(academicProgressFile(profileId), JSON.stringify({ profileId, savedAt, progress: result.progress }) + '\n');
+        result.savedAt = savedAt;
+      } catch (_) {
+        result.saveError = '已读取学业进度，但保存到本地失败，请稍后重试';
+      }
+    }
     response.status(result.ok ? 200 : 409).json(result);
+  } catch (error) { next(error); }
+});
+
+app.get('/api/academic-progress', (request, response, next) => {
+  try {
+    const { profileId = store.activeProfileId } = request.query;
+    requireValue(profileId === store.activeProfileId, '请核对当前档案', 409);
+    response.json(readSavedAcademicProgress(profileId) || { progress: null });
   } catch (error) { next(error); }
 });
 
@@ -1014,7 +1050,8 @@ async function fireAppointment(appointment) {
   // Consume before handing off to the engine so a restart cannot fire it twice.
   saveAppointment({ ...appointment, status: 'fired' });
   try {
-    await agent.start({ taskIds: appointment.taskIds });
+    const { taskIds, mode } = appointment;
+    await agent.start(mode ? { taskIds, mode } : { taskIds });
   } catch (error) {
     if (store.activeProfileId === appointment.profileId && store.state.appointment?.id === appointment.id) {
       saveAppointment({ ...appointment, status: 'failed' });
@@ -1086,12 +1123,16 @@ async function createAppointment(req, res, isReconfirm = false) {
   requireValue(profileId === store.activeProfileId, '档案已切换，请重新核对预约', 409);
   requireValue(Boolean(profileId), '请先选择个人档案', 409);
   requireValue(confirm === true, '请确认预约');
+  // 旧预约和预设可省略模式，按绑定的任务启动。
+  const bodyMode = storedTaskMode(req.body.mode);
+  requireValue(req.body.mode === undefined || bodyMode, '预约模式必须是抢课(rush/garb)或蹲课(watch/snip)');
   const previous = store.state.appointment;
   if (req.body.appointmentId !== undefined || req.body.runNow === true) {
     requireValue(previous && previous.id === req.body.appointmentId, '预约已变化，请重新打开', 409);
   }
   if (isReconfirm) {
     requireValue(previous?.profileId === profileId && ['expired-pending-confirm', 'pending-confirm'].includes(previous.status), '当前没有待重新确认的预约', 409);
+    requireValue(!bodyMode || bodyMode === previous.mode, '改约不能更换抢课/蹲课模式', 409);
     requireValue(Array.isArray(previous.taskIds) && previous.taskIds.length, '旧预约缺少绑定任务，请取消后重新创建', 409);
     if (req.body.taskIds !== undefined) {
       requireValue(JSON.stringify(req.body.taskIds) === JSON.stringify(previous.taskIds), '改约不能更换目标，请重新创建预约', 409);
@@ -1100,13 +1141,17 @@ async function createAppointment(req, res, isReconfirm = false) {
   requireValue(store.state.courses.length > 0, '请先添加任务');
   requireValue(!agent.schedulerBusy, '请先停止运行中的任务', 409);
   const { dryRun, portal, autoConfirm } = store.state.settings;
-  let taskIds = store.state.courses.map(task => task.id);
+  const mode = isReconfirm ? previous.mode : bodyMode;
+  const modeLabel = mode === 'rush' ? '抢课' : '蹲课';
+  let taskIds = store.state.courses.filter(task => !mode || storedTaskMode(task.mode || 'watch') === mode).map(task => task.id);
+  if (mode && !isReconfirm) requireValue(taskIds.length > 0, '当前没有可预约的' + modeLabel + '任务', 409);
   const requestedTaskIds = isReconfirm ? previous.taskIds : req.body.taskIds;
   if (requestedTaskIds !== undefined) {
     requireValue(Array.isArray(requestedTaskIds) && requestedTaskIds.length > 0 && requestedTaskIds.every(id => typeof id === 'string'), '预约 taskIds 必须为非空字符串数组');
     requireValue(new Set(requestedTaskIds).size === requestedTaskIds.length, '预约 taskIds 不能重复');
     const found = new Set(taskIds);
-    requireValue(requestedTaskIds.every(id => found.has(id)), '预约目标已变化，请重新应用预设', 409);
+    requireValue(requestedTaskIds.every(id => found.has(id)),
+      mode ? '预约目标已变化，请重新选择' + modeLabel + '任务' : '预约目标已变化，请重新应用预设', 409);
     taskIds = requestedTaskIds.slice();
   }
   const selected = new Set(taskIds);
@@ -1119,7 +1164,7 @@ async function createAppointment(req, res, isReconfirm = false) {
   }
   const scheduledAt = instant(req.body.scheduledAt || req.body.startAt);
   requireValue(Date.parse(scheduledAt) > appointmentClock.now(), '请指定未来的预约时间');
-  const appointment = { id: crypto.randomUUID(), profileId, scheduledAt, startAt: scheduledAt, status: 'scheduled', taskIds, dryRun, portal, autoConfirm, snapshot: appointmentSnapshot(taskIds) };
+  const appointment = { id: crypto.randomUUID(), profileId, scheduledAt, startAt: scheduledAt, status: 'scheduled', taskIds, ...(mode ? { mode } : {}), dryRun, portal, autoConfirm, snapshot: appointmentSnapshot(taskIds) };
   saveAppointment(appointment);
   armAppointment(appointment);
   sendState(res);

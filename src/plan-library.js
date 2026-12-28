@@ -207,12 +207,46 @@ function createLibrary(store) {
       changed();
       res.json({ catalogId: catalog.catalogId, fileName, items: catalogs });
     });
-    app.delete('/api/catalogs/:id', (req, res) => {
-      const name = locateCatalog(req.params.id);
-      fs.unlinkSync(path.join(folder('catalogs'), name));
-      catalogs = catalogs.filter(item => item.fileName !== name);
+
+    function removeCatalogs(ids, res) {
+      const dir = folder('catalogs');
+      const byId = new Map(catalogs.map(item => [item.catalogId, item.fileName]));
+      // 同名文件可能已被新快照复用，全部核对通过后才开始删除。
+      const names = ids.map(id => {
+        const name = byId.get(id);
+        requireValue(name, '目录不存在', 404);
+        requireValue(path.basename(name) === name, '目录文件已变化，请重新确认', 409);
+        let catalog;
+        try {
+          catalog = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+        } catch (_) { catalog = null; }
+        requireValue(catalog?.catalogId === id, '目录已变化，请重新确认', 409);
+        return name;
+      });
+      const removed = new Set();
+      for (const name of names) {
+        try {
+          fs.unlinkSync(path.join(dir, name));
+          removed.add(name);
+        } catch (_) { /* 循环结束后按实际删除数量报告失败。 */ }
+      }
+      const failed = names.length - removed.size;
+      if (failed) refresh();
+      else catalogs = catalogs.filter(item => !removed.has(item.fileName));
       changed();
+      requireValue(!failed, `已删除 ${removed.size} 份，失败 ${failed} 份，请核对列表后重试`, 500);
       res.json({ items: catalogs });
+    }
+
+    app.delete('/api/catalogs/:id', (req, res) => removeCatalogs([req.params.id], res));
+    app.post('/api/catalogs/batch-delete', (req, res) => {
+      const { catalogIds, confirm } = req.body;
+      requireValue(Array.isArray(catalogIds), 'catalogIds 必须是数组');
+      const ids = catalogIds.map(id => readText(id, '目录 ID'));
+      requireValue(ids.length > 0, '请选择要删除的目录');
+      requireValue(new Set(ids).size === ids.length, '目录 ID 不能重复');
+      requireValue(confirm === true, '请确认删除目录');
+      removeCatalogs(ids, res);
     });
 
     function findPreset(id) {

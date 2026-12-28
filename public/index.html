@@ -34,7 +34,8 @@
       <div class="top-actions">
         <button type="button" class="btn primary" id="startButton" title="打开选课系统，抢课和蹲课由活动任务栏控制">登入</button>
         <button type="button" class="btn danger" id="stopButton" title="停止抢课和蹲课并关闭受控浏览器" disabled>停止全部</button>
-        <button type="button" class="btn" id="settingsButton">参数设置</button>
+        <button type="button" class="btn primary-soft" id="openCreditsButton" title="读取并核对本学期已选学分与学分上限">读取学分</button>
+        <button type="button" class="btn" id="settingsButton">时间间隔设置</button>
         <button type="button" class="btn ghost" id="toggleDrawerButton" aria-expanded="false" aria-controls="sideDrawer">展开日志/诊断</button>
       </div>
     </header>
@@ -54,10 +55,9 @@
           <button type="button" class="btn primary-soft" id="importCourseListButton">导入清单 / 清单预览</button>
           <input type="file" id="courseListFileInput" accept=".json,application/json" class="hidden">
           <button type="button" class="btn primary" id="openCatalogsButton">课程目录与选班</button>
-          <button type="button" class="btn primary-soft" id="academicProgressButton" aria-controls="academicProgressBox" title="登入本科选课系统后，点击打开学业详情并读取学分">学业完成查询</button>
+          <button type="button" class="btn primary-soft" id="academicProgressButton" aria-haspopup="dialog" title="读取学业详情并保存到当前档案">学业完成查询</button>
           <button type="button" class="btn primary-soft" id="openPresetsButton">选课预设</button>
           <button type="button" class="btn primary-soft" id="openTimetableButton">我的课表</button>
-          <button type="button" class="btn primary-soft" id="openAppointmentButton">预约</button>
           <label class="check-label" title="默认演练只读核对，不提交选课">
             <input type="checkbox" id="dryRunCheckbox" checked> 默认演练
           </label>
@@ -85,7 +85,6 @@
 
     <main class="workbench">
       <div class="task-column">
-        <section class="academic-progress-box" id="academicProgressBox" aria-label="学业完成查询结果" hidden></section>
         <section class="panel task-panel" aria-labelledby="taskPanelTitle">
           <div class="panel-head">
             <div class="panel-title">
@@ -96,12 +95,14 @@
             <label class="check-label compact-check"><input type="checkbox" id="selectAllCheckbox"> 全选</label>
           </div>
           <div class="btn-bar mode-run-bar" role="group" aria-label="分模式运行控制">
+            <button type="button" class="btn small primary-soft" id="openAppointmentButton">预约抢课</button>
             <button type="button" class="btn small primary" id="startRushButton">开始抢课</button>
             <button type="button" class="btn small danger" id="stopRushButton" disabled>结束抢课</button>
+            <button type="button" class="btn small primary-soft" id="openWatchAppointmentButton">预约蹲课</button>
             <button type="button" class="btn small primary" id="startWatchButton">开始蹲课</button>
             <button type="button" class="btn small danger" id="stopWatchButton" disabled>结束蹲课</button>
             <button type="button" class="btn small primary-soft" id="selectedToPresetButton" title="将勾选的活动任务加入新建或已有预设" disabled>加入预设</button>
-            <button type="button" class="btn small" id="watchPreviewButton" title="按勾选顺序在本地模拟蹲课替换" disabled>替换预览</button>
+            <button type="button" class="btn small" id="watchPreviewButton" title="按偏好依次勾选蹲课任务，模拟选中一门后还要等哪些课" disabled>模拟蹲课顺序</button>
             <button type="button" class="btn small" id="collapseAllFallbacksButton" title="折叠所有首选下的备选任务" disabled>全部折叠备选</button>
             <button type="button" class="btn small" id="expandAllFallbacksButton" title="展开所有首选下的备选任务" disabled>全部展开备选</button>
           </div>
