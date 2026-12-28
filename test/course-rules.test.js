@@ -1061,6 +1061,8 @@ test('buildAcademicPlan 叶子 availableCount 大于明细去重数按缺明细�
       { courseNumber: 'A1', credits: 2, status: '方案池' }, { courseNumber: 'A2', credits: 2, status: '方案池' },
     ] },
     { id: 'partial', parentId: '-1', coursesComplete: false, courses: [{ courseNumber: 'F1', credits: 1 }] },
+    { id: 'parent', parentId: '-1', coursesComplete: true, courses: [] },
+    { id: 'unknown', parentId: 'parent', coursesComplete: null, courses: [{ courseNumber: 'F2', credits: 3 }] },
     { id: 'okRoot', parentId: '-1', name: '正常父非叶', availableCount: 99, requiredCredits: 6, courses: [] },
     { id: 'leafEq', parentId: 'okRoot', name: '刚好相等叶', availableCount: 2, requiredCredits: 3, courses: [
       { courseNumber: 'E1', credits: 1.5, status: '方案池' }, { courseNumber: 'E2', credits: 1.5, status: '方案池' },
@@ -1073,6 +1075,9 @@ test('buildAcademicPlan 叶子 availableCount 大于明细去重数按缺明细�
   const byId = Object.fromEntries(res.rows.map(r => [r.id, r]));
   assert.equal(byId.leafShort.pool.length, 2);
   assert.equal(byId.partial.poolCredits, null, '分页不完整不可判定必修是否够分');
+  assert.equal(byId.unknown.poolCredits, null, '学校未返回分页总数时不能确认候选总学分');
+  assert.equal(byId.parent.poolCredits, null, '下级分页未知时父级也待核对');
+  assert.equal(byId.parent.pool.length, 1, '仍展示已读取的候选课程');
   assert.equal(byId.leafShort.poolCredits, null, '叶子可用数 3 > 明细去重 2 视为明细不全');
   assert.equal(byId.p.poolCredits, null, '缺明细向祖先行传递 poolCredits=null');
   assert.equal(byId.leafEq.poolCredits, 3, 'availableCount == 明细去重数不算缺失');

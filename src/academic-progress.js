@@ -174,11 +174,12 @@ async function queryProgress({ studentCode, entry, includeDetails }) {
           courses = null;
         }
         const name = String(node.KZM ?? '').trim();
-        // 节点性质只取学校显示文本（必修/选修），缺失留 null；可修门数按非负整数校验。
-        const kindText = String(node.KCXZDM_DISPLAY ?? '').trim();
+        // full-v10 的培养方案节点使用 KCXZ，仅采用能直接识别的文字。
+        const displayKind = typeof node.KCXZDM_DISPLAY === 'string' ? node.KCXZDM_DISPLAY.trim() : '';
+        const planKind = typeof node.KCXZ === 'string' ? node.KCXZ.trim() : '';
         return {
           id, parentId: parentText || null, name: name || null,
-          kind: kindText || null,
+          kind: displayKind || (['必修', '选修'].includes(planKind) ? planKind : null),
           requiredCredits: credit(node.YQXF), earnedCredits: credit(node.WCXF), currentCredits: current,
           availableCount: count(node.KXKCS),
           courses, coursesComplete,
