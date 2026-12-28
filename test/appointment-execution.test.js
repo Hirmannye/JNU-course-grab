@@ -14,6 +14,9 @@ test('真实时钟预约唤醒已登入的抢课循环，按绑定范围和任�
   if (!executablePath) return t.skip('未找到本机 Edge');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-appointment-'));
   process.env.JNU_RUNTIME_DIR = dir;
+  const trace = require('../src/rush-trace');
+  trace.__setNowForTests(() => trace.TRACE_DAY_START_MS + 36_000_000);
+  t.after(() => trace.__resetForTests());
   const { startServer } = require('../src/server');
   const { agent, store, port, shutdown } = await startServer(0);
   const origin = 'http://127.0.0.1:' + port;
@@ -51,7 +54,7 @@ test('真实时钟预约唤醒已登入的抢课循环，按绑定范围和任�
       submits.push({ id: JSON.parse(form.get('addParam')).data.teachingClassId, at: Date.now() });
     }
     const dataList = submits.map(({ id }) => ({ teachingClassID: id, batchCode: 'B1' }));
-    return route.fulfill({ json: { code: '1', dataList, totalCount: dataList.length } });
+    return route.fulfill({ json: { code: '1', msg: name === 'volunteer.do' ? '受理成功' : '处理完成', dataList, totalCount: dataList.length } });
   });
   await page.goto(origin);
   await page.evaluate(() => {
@@ -87,6 +90,9 @@ test('真实时钟预约唤醒已登入的抢课循环，按绑定范围和任�
   assert.deepEqual(submits.map(s => s.id), ['A1', 'B1']);
   assert.ok(submits[0].at >= target && submits[1].at >= target + 1000);
   assert.deepEqual(endpoints, Array(2).fill(['volunteer.do', 'studentstatus.do', 'courseResult.do']).flat());
+  const records = fs.readFileSync(path.join(dir, trace.RECEIPT_FILE_NAME), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(records.map(r => r.msg), ['受理成功', '处理完成', '受理成功', '处理完成']);
+  assert.equal(new Set(records.map(r => r.task)).size, 2);
   assert.deepEqual(store.state.completed.map(c => c.id), taskIds.reverse());
   assert.equal(agent.running, false);
   t.diagnostic('预约启动 +' + (started[0] - target) + ' ms，首单 +' + (submits[0].at - target) + ' ms，第二单相对自己的开抢时间 +' + (submits[1].at - target - 1000) + ' ms');

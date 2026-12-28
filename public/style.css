@@ -112,8 +112,14 @@ img.brand-mark { display: block; object-fit: contain; background: transparent; p
 .pill.warn, .pill.pending-verification, .pill.preheated, .pill.manual, .pill.retry-wait { background: var(--amber-bg); color: var(--amber); }
 .pill.bad, .pill.full, .pill.error, .pill.permanent-failed, .pill.deadline, .pill.max-attempts { background: var(--danger-bg); color: var(--danger); }
 .row-actions { display: inline-flex; gap: 4px; flex-wrap: wrap; }
-.data-table tbody tr.fallback-row { background: #fbfcff; }
-.data-table tbody tr.fallback-row td:first-child { border-left: 3px solid #93c5fd; }
+.data-table tbody tr.fallback-row:not(.row-selected):not(:hover) { background: #f8fbff; }
+.fallback-group-toggle { display: inline-flex; align-items: center; gap: 3px; margin: 0 0 2px; padding: 1px 7px; border: 1px solid #bfdbfe; border-radius: 999px; background: var(--blue-bg); color: var(--blue); font-size: 11px; font-weight: 700; line-height: 1.4; cursor: pointer; }
+.fallback-group-toggle:hover { border-color: var(--blue); background: #e0edff; }
+.fallback-group-toggle:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+.fallback-branch { position: absolute; top: 0; left: 12px; height: 50%; width: 10px; font-size: 0; border: solid #8ab3dc; border-width: 0 0 1px 1px; border-bottom-left-radius: 4px; }
+.fallback-row:has(+ .fallback-row) .fallback-branch::after { content: ''; position: absolute; left: -1px; top: 90%; height: calc(110% + 4px); border-left: 1px solid #8ab3dc; }
+.fallback-rank { display: inline-block; margin: 0 4px 2px 0; padding: 0 6px; border-radius: 999px; background: #eef6ff; color: #1d4ed8; font-size: 11px; font-weight: 700; }
+.data-table tbody tr.fallback-row td:nth-child(2) { position: relative; padding-left: 27px; }
 .term-credit-chip { background: var(--blue-bg); color: var(--blue); font-weight: 700; border-color: #bfd7f8; }
 .term-credit-chip.reached { background: var(--danger-bg); color: var(--danger); border-color: #f5c6ce; }
 .fallback-config-box { display: grid; gap: 10px; }

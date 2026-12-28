@@ -326,6 +326,7 @@
       state: null,
       logs: [],
       selectedIds: new Set(),
+      collapsedFallbackIds: new Set(),
       catalogCandidates: [],
       candidateChoices: new Map(),
       lastCourseListPayload: null,
@@ -504,6 +505,8 @@
           else ids.forEach(id => this.selectedIds.delete(id));
           this.renderTaskTable();
         });
+        $('collapseAllFallbacksButton')?.addEventListener('click', () => this.setAllFallbacksCollapsed(true));
+        $('expandAllFallbacksButton')?.addEventListener('click', () => this.setAllFallbacksCollapsed(false));
 
         $('taskSearchInput').addEventListener('input', () => this.renderTaskTable());
         $('taskStatusFilter').addEventListener('change', () => this.renderTaskTable());
@@ -576,6 +579,15 @@
           if (!btn) return;
           const id = btn.getAttribute('data-id');
           const action = btn.getAttribute('data-action');
+          if (action === 'toggle-fallbacks') {
+            const keepFocus = doc.activeElement === btn;
+            this.toggleFallbackGroup(id);
+            if (keepFocus) {
+              const nextBtn = Array.from($('courseRows').querySelectorAll('[data-action="toggle-fallbacks"]')).find(b => b.getAttribute('data-id') === id);
+              nextBtn?.focus();
+            }
+            return;
+          }
           try {
             if (action === 'delete') {
               if (!confirmFn('从本地任务表删除该任务？（仅删除本地任务，不代表退选学校课程）')) return;
@@ -644,6 +656,7 @@
           this.closeModal();
           this.hideAcademicProgress();
           this.selectedIds.clear();
+          this.collapsedFallbackIds.clear();
           this.lastCourseListPayload = null;
           this.catalogCandidates = [];
           this.candidateChoices.clear();
@@ -751,7 +764,7 @@
             if (byId.has(id)) ordered.add(byId.get(id));
           }
         }
-        return Array.from(ordered).filter(c => {
+        const filtered = Array.from(ordered).filter(c => {
           const pending = this.taskNeedsVerification(c);
           if (filter === 'pending' && !pending) return false;
           if (filter === 'running' && (pending || ['manual', 'paused', 'permanent-failed', 'max-attempts', 'deadline'].includes(c.status))) return false;
@@ -763,31 +776,86 @@
           }
           return true;
         });
+        if (!this.collapsedFallbackIds.size) return filtered;
+        const passed = new Set(filtered.map(c => c.id));
+        return filtered.filter(c => !this.collapsedFallbackIds.has(c.fallbackFor) || !passed.has(c.fallbackFor));
+      },
+
+      toggleFallbackGroup(id) {
+        if (this.collapsedFallbackIds.has(id)) {
+          this.collapsedFallbackIds.delete(id);
+        } else {
+          this.collapsedFallbackIds.add(id);
+        }
+        this.renderTaskTable();
+      },
+
+      setAllFallbacksCollapsed(collapsed) {
+        this.collapsedFallbackIds.clear();
+        if (collapsed) {
+          for (const task of this.state?.courses || []) {
+            if (task.fallbackIds?.length) this.collapsedFallbackIds.add(task.id);
+          }
+        }
+        this.renderTaskTable();
       },
 
       renderTaskTable() {
         const all = (this.state && Array.isArray(this.state.courses)) ? this.state.courses : [];
-        if (this.selectedIds.size) {
-          const active = new Set(all.map(course => course.id));
-          for (const id of this.selectedIds) if (!active.has(id)) this.selectedIds.delete(id);
+        const byId = new Map(all.map(course => [course.id, course]));
+        for (const id of this.collapsedFallbackIds) {
+          if (!byId.get(id)?.fallbackIds?.some(fid => byId.has(fid))) this.collapsedFallbackIds.delete(id);
         }
         const visible = this.visibleCourses();
+        const visibleIds = new Set(visible.map(c => c.id));
+        for (const id of this.selectedIds) {
+          const task = byId.get(id);
+          if (!task || (this.collapsedFallbackIds.has(task.fallbackFor) && !visibleIds.has(id))) this.selectedIds.delete(id);
+        }
         const tbody = $('courseRows');
         const rows = visible.map(c => {
           const pending = this.taskNeedsVerification(c);
-          const grouped = !!(c.fallbackFor || c.fallbackIds?.length);
+          const childFallbacks = (c.fallbackIds || []).map(fid => byId.get(fid)).filter(Boolean);
+          const hasFallbacks = childFallbacks.length > 0;
+          const grouped = !!(c.fallbackFor || hasFallbacks);
+          const isCollapsed = this.collapsedFallbackIds.has(c.id);
           const status = pending && (c.status === 'paused' || c.status === 'queued') ? 'pending-verification' : c.status;
           const label = pending && status !== 'pending-verification' ? '待核验' : (STATUS_LABELS[status] || status);
           const pillClass = pending ? 'pending-verification' : (['dry-run-ok', 'available'].includes(status) ? 'ok' : (['full', 'error', 'permanent-failed', 'max-attempts', 'deadline'].includes(status) ? 'bad' : (['retry-wait', 'preheated', 'manual', 'checking'].includes(status) ? 'warn' : '')));
-          const tr = el('tr', { className: this.selectedIds.has(c.id) ? 'row-selected' : '' });
-          if (c.fallbackFor) tr.classList.add('fallback-row');
+          const tr = el('tr', {
+            className: this.selectedIds.has(c.id) ? 'row-selected' : '',
+            attrs: { 'data-row-id': c.id },
+          });
+          if (c.fallbackFor) {
+            tr.classList.add('fallback-row');
+            tr.setAttribute('data-fallback-for', c.fallbackFor);
+          }
 
           const checkTd = el('td');
           checkTd.appendChild(el('input', { type: 'checkbox', checked: this.selectedIds.has(c.id), attrs: { 'data-select-id': c.id, 'aria-label': `选择 ${c.courseNumber}` } }));
           tr.appendChild(checkTd);
 
           const courseTd = el('td');
-          if (grouped) courseTd.appendChild(el('span', { className: 'cell-sub', text: c.fallbackFor ? '备选 ' + c.fallbackRank : '首选' }));
+          if (hasFallbacks) {
+            courseTd.appendChild(el('div', {}, [el('button', {
+              className: 'fallback-group-toggle',
+              type: 'button',
+              text: `${isCollapsed ? '▸' : '▾'} 备选 ${childFallbacks.length}`,
+              title: isCollapsed ? '展开该首选的备选任务' : '折叠该首选的备选任务',
+              attrs: {
+                'data-action': 'toggle-fallbacks',
+                'data-id': c.id,
+                'aria-expanded': String(!isCollapsed),
+                'aria-label': `${isCollapsed ? '展开' : '收起'} ${c.courseNumber || c.teachingClassId} 的 ${childFallbacks.length} 个备选`,
+              },
+            })]));
+          }
+          if (c.fallbackFor) {
+            courseTd.appendChild(el('span', { className: 'fallback-branch', text: '└─', attrs: { 'aria-hidden': 'true' } }));
+            courseTd.appendChild(el('span', { className: 'fallback-rank', text: '顺位 ' + (c.fallbackRank || '') }));
+          } else if (grouped) {
+            courseTd.appendChild(el('span', { className: 'cell-sub', text: '首选' }));
+          }
           courseTd.appendChild(el('span', { className: 'cell-main', text: c.courseNumber || '—' }));
           if (c.courseName) courseTd.appendChild(el('span', { className: 'cell-sub', text: c.courseName }));
           tr.appendChild(courseTd);
@@ -861,6 +929,9 @@
         $('batchResumeButton').disabled = n === 0;
         $('selectedToPresetButton').disabled = n === 0;
         $('watchPreviewButton').disabled = n === 0;
+        const hasGroups = this.state?.courses?.some(c => c.fallbackIds?.length);
+        $('expandAllFallbacksButton').disabled = !hasGroups;
+        $('collapseAllFallbacksButton').disabled = !hasGroups;
         const vis = this.visibleCourses();
         const checkedCount = vis.filter(c => this.selectedIds.has(c.id)).length;
         const allBox = $('selectAllCheckbox');
@@ -885,15 +956,13 @@
         this.renderAppointmentBadge();
         const apptCd = $('apptCountdownText');
         if (apptCd) apptCd.textContent = this.appointmentCountdownText();
-        const cells = $('courseRows').querySelectorAll('tr');
+        const cells = $('courseRows').querySelectorAll('tr[data-row-id]');
         if (doc.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(doc.activeElement.tagName) && doc.activeElement.closest('.toolbar, .panel-head, .modal-backdrop')) return;
-        const visible = this.visibleCourses();
-        visible.forEach((c, i) => {
-          const row = cells[i];
-          if (!row) return;
-          const td = row.querySelector('.countdown-cell');
+        const rowById = new Map(Array.from(cells).map(row => [row.getAttribute('data-row-id'), row]));
+        for (const c of this.visibleCourses()) {
+          const td = rowById.get(c.id)?.querySelector('.countdown-cell');
           if (td) td.textContent = this.nextCheckText(c);
-        });
+        }
       },
 
       filteredCompleted() {

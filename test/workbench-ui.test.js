@@ -445,6 +445,8 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
       ['startWatchButton', '开始蹲课'], ['stopWatchButton', '结束蹲课'],
       ['selectedToPresetButton', '加入预设'],
       ['watchPreviewButton', '替换预览'],
+      ['collapseAllFallbacksButton', '全部折叠备选'],
+      ['expandAllFallbacksButton', '全部展开备选'],
     ]);
     await page.click('#startWatchButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.runtime.watchRunning === true && window.jnuWorkbench.state.runtime.rushRunning === false);
@@ -622,5 +624,144 @@ test('待核验任务在工作台显示核验与清标记入口，点击核验�
     service.agent.courseResultProvider = null;
     await service.shutdown();
     fs.rmSync(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test('首选备选内联展开折叠：默认展开、单组与全部切换、键盘、隐藏选择、搜索/倒计时/SSE/切档兼容且无「另需」', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  t.after(async () => {
+    await service.shutdown();
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${service.port}`;
+  await api(base, '/api/profiles', 'POST', { displayName: '备选折叠测试', accountId: '009910', activate: true });
+  const profileId = service.agent.store.activeProfileId;
+  assert.ok(profileId);
+  const term = '2026-2027学年 第1学期';
+  const startAt = new Date(Date.now() + 3600_000).toISOString();
+  const mk = (courseNumber, teachingClassId, mode = 'rush') => api(base, '/api/courses', 'POST', {
+    courseNumber, teachingClassId, mode, term, startAt, dryRun: true,
+  }).then(s => s.courses.find(c => c.teachingClassId === teachingClassId));
+  const p1 = await mk('FBA001', 'T101');
+  const f1a = await mk('FBA002', 'T102');
+  const f1b = await mk('FBA003', 'T103');
+  const p2 = await mk('FBA004', 'T104');
+  const f2a = await mk('FBA005', 'T105');
+  const u1 = await mk('U1001', 'U1', 'watch');
+  await api(base, `/api/courses/${p1.id}`, 'PATCH', { profileId, fallbackIds: [f1a.id, f1b.id] });
+  await api(base, `/api/courses/${p2.id}`, 'PATCH', { profileId, fallbackIds: [f2a.id] });
+
+  const browser = await launchBrowser(t);
+  if (!browser) return;
+  const errors = [];
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(15000);
+    page.on('pageerror', err => errors.push(`pageerror: ${err.message}`));
+    page.on('console', msg => { if (msg.type() === 'error') errors.push(`console: ${msg.text()}`); });
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded', timeout: 20000 });
+    await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.courses.length === 6);
+
+    const rowCount = () => page.locator('#courseRows tr').count();
+    const toggle = id => page.locator(`[data-action="toggle-fallbacks"][data-id="${id}"]`);
+    const rowIds = () => page.locator('#courseRows tr[data-row-id]').evaluateAll(rows => rows.map(r => r.getAttribute('data-row-id')));
+
+    // 1) 默认展开，首选显示备选数量箭头，备选显示缩进连线与顺位，无「另需」，保留「备选」设置入口
+    assert.equal(await rowCount(), 6);
+    assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'true');
+    assert.match(await toggle(p1.id).textContent(), /备选\s*2/);
+    assert.match(await toggle(p2.id).textContent(), /备选\s*1/);
+    assert.match(await page.locator(`#courseRows tr[data-row-id="${f1b.id}"]`).textContent(), /└─\s*顺位\s*2/);
+    assert.equal(await page.locator(`#courseRows tr[data-fallback-for="${p1.id}"]`).count(), 2);
+    assert.doesNotMatch(await page.textContent('#courseRows'), /另需/);
+    assert.equal(await page.locator(`[data-action="fallback"][data-id="${p1.id}"]`).isEnabled(), true);
+
+    // 2) 单组展开/收起 + 键盘 Enter/Space 操作与焦点保持
+    await toggle(p1.id).click();
+    assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'false');
+    assert.deepEqual(await rowIds(), [p1.id, p2.id, f2a.id, u1.id]);
+    await toggle(p1.id).focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'true');
+    assert.equal(await rowCount(), 6);
+    assert.equal(await page.evaluate(id => document.activeElement?.getAttribute('data-id') === id, p1.id), true, '键盘切换后焦点留在该组按钮');
+    await page.keyboard.press('Space');
+    assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'false');
+    await page.keyboard.press('Enter');
+    assert.equal(await rowCount(), 6);
+
+    // 3) 隐藏备选的选择行为：折叠时清除组内备选勾选，全选只选可见行
+    await page.check(`[data-select-id="${f1a.id}"]`);
+    await page.check(`[data-select-id="${p1.id}"]`);
+    assert.equal(await page.textContent('#selectedCountLabel'), '2');
+    await toggle(p1.id).click();
+    assert.equal(await page.textContent('#selectedCountLabel'), '1', '折叠后隐藏的备选不再计入已选');
+    await page.check('#selectAllCheckbox');
+    const selectedSet = await page.evaluate(() => Array.from(window.jnuWorkbench.selectedIds));
+    assert.ok(selectedSet.includes(p1.id) && selectedSet.includes(u1.id));
+    assert.ok(!selectedSet.includes(f1a.id) && !selectedSet.includes(f1b.id), '全选不包含折叠隐藏的备选');
+    assert.equal(await page.isChecked('#selectAllCheckbox'), true);
+    await page.uncheck('#selectAllCheckbox');
+
+    // 4) 全部折叠 / 全部展开按钮
+    await page.click('#collapseAllFallbacksButton');
+    assert.deepEqual(await rowIds(), [p1.id, p2.id, u1.id]);
+    assert.equal(await toggle(p2.id).getAttribute('aria-expanded'), 'false');
+    await page.click('#expandAllFallbacksButton');
+    assert.equal(await rowCount(), 6);
+    assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'true');
+    assert.equal(await toggle(p2.id).getAttribute('aria-expanded'), 'true');
+
+    // 5) 搜索命中已折叠组内的备选时仍显示，清除搜索后恢复折叠
+    await toggle(p1.id).click();
+    await page.fill('#taskSearchInput', 'FBA003');
+    assert.deepEqual(await rowIds(), [f1b.id]);
+    assert.equal(await toggle(p1.id).count(), 0);
+    await page.check(`[data-select-id="${f1b.id}"]`);
+    await page.fill('#taskSearchInput', '');
+    assert.equal(await page.textContent('#selectedCountLabel'), '0');
+    assert.deepEqual(await rowIds(), [p1.id, p2.id, f2a.id, u1.id]);
+    await page.fill('#taskSearchInput', 'FBA00');
+    assert.deepEqual(await rowIds(), [p1.id, p2.id, f2a.id]);
+    assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'false');
+    await toggle(p1.id).click();
+    assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'true');
+    assert.deepEqual(await rowIds(), [p1.id, f1a.id, f1b.id, p2.id, f2a.id]);
+    await page.fill('#taskSearchInput', '');
+    await page.click('#expandAllFallbacksButton');
+
+    // 6) 倒计时刷新按 data-row-id 定位，折叠/展开后均不串行
+    await page.evaluate(({ fid, future }) => {
+      window.jnuWorkbench.state.courses.find(c => c.id === fid).nextCheckAt = future;
+      window.jnuWorkbench.renderTaskTable();
+    }, { fid: f2a.id, future: Date.now() + 600_000 });
+    await toggle(p2.id).click();
+    await page.evaluate(() => window.jnuWorkbench.refreshCountdowns());
+    assert.equal(await page.locator(`tr[data-row-id="${f2a.id}"] .countdown-cell`).count(), 0);
+    await toggle(p2.id).click();
+    await page.evaluate(() => window.jnuWorkbench.refreshCountdowns());
+    assert.match(await page.locator(`tr[data-row-id="${f2a.id}"] .countdown-cell`).textContent(), /^10m0s$|^9m59s$/);
+
+    // 7) SSE 刷新（后端 PATCH 广播 state）保留该组折叠状态
+    await page.click('#collapseAllFallbacksButton');
+    await api(base, `/api/courses/${p1.id}`, 'PATCH', { paused: true });
+    await page.waitForFunction(() => window.jnuWorkbench.state.courses.find(c => c.teachingClassId === 'T101')?.status === 'paused');
+    assert.equal(await rowCount(), 3);
+    assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'false');
+    await page.click('#expandAllFallbacksButton');
+
+    // 8) 切档重置折叠集合并禁用无分组时的全部按钮
+    await page.click('#collapseAllFallbacksButton');
+    assert.equal(await page.evaluate(() => window.jnuWorkbench.collapsedFallbackIds.size), 2);
+    await api(base, '/api/profiles', 'POST', { displayName: '空档案', accountId: '009911', activate: true });
+    await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.courses.length === 0);
+    assert.equal(await page.evaluate(() => window.jnuWorkbench.collapsedFallbackIds.size), 0);
+    assert.equal(await page.locator('#collapseAllFallbacksButton').isDisabled(), true);
+    assert.equal(await page.locator('#expandAllFallbacksButton').isDisabled(), true);
+
+    assert.deepEqual(errors, [], '不得有浏览器脚本或 CSP 报错');
+    await page.close();
+  } finally {
+    await browser.close().catch(() => {});
   }
 });
