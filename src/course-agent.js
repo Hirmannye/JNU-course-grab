@@ -382,6 +382,7 @@ class CourseAgent {
     this.lastActionAt = 0;
     this.lastRushReadinessRefreshAt = 0;
     this.rushWarmups = new Map();
+    this.fallbackQueue = new Set();
     this.runTaskIds = null;
     this.runningModes = new Set();
     this.modeGenerations = new Map([['watch', 0], ['rush', 0]]);
@@ -498,6 +499,7 @@ class CourseAgent {
   recoverInterruptedChecks(taskIds = null, modes = null) {
     const courses = Array.isArray(this.store.state.courses) ? this.store.state.courses : [];
     const modeSet = modes instanceof Set ? modes : (Array.isArray(modes) ? new Set(modes) : null);
+    if (!modeSet || modeSet.has('rush')) this.fallbackQueue.clear();
     let changed = false;
     for (const course of courses) {
       if (taskIds && !taskIds.has(course.id)) continue;
@@ -604,8 +606,32 @@ class CourseAgent {
     });
   }
 
-  // 同一组只放行第一个未满员且未与已选课冲突的目标。
   fallbackReady(course) {
+    if (!course.fallbackFor || course.pendingVerification) return this.fallbackEligible(course);
+    return this.activeCourses().includes(course);
+  }
+
+  activeCourses() {
+    const active = this.runCourses().filter(item => !TERMINAL_TASK_STATUSES.has(item.status) && this.fallbackEligible(item));
+    const candidates = active.filter(item => item.fallbackFor && !item.pendingVerification && !this.isDryRun(item));
+    // 恢复运行时保留退避中的备选，只有实际入队的任务才占用时段。
+    const current = candidates.filter(item => this.fallbackQueue.has(item));
+    const retries = candidates.filter(item => item.status === 'retry-wait' || item.status === 'full');
+    const due = sortDueCourses(candidates, this.now());
+    const queue = [];
+    const waiting = new Set();
+    for (const item of new Set([...current, ...retries, ...due])) {
+      const blocked = queue.some(other => termMatches(item.term, other.term) &&
+        (item.courseNumber === other.courseNumber || CourseRules.scheduleRelation(item, other) === 'conflict'));
+      if (blocked) waiting.add(item);
+      else queue.push(item);
+    }
+    this.fallbackQueue = new Set(queue);
+    return active.filter(item => !waiting.has(item));
+  }
+
+  // 同一组只放行第一个未满员且未与已选课冲突的目标。
+  fallbackEligible(course) {
     if (course.pendingVerification) return true;
     if (course.capacityRejected || course.fallbackConflict || course.groupCompleted) return false;
     const tasks = this.store.state.courses;
@@ -955,7 +981,7 @@ class CourseAgent {
     return this.store.state.courses.find(other => {
       if (other.id === course.id || String(other.courseNumber || '').trim() !== cn || String(other.batchCode || '') !== bc) return false;
       if (other.submissionInFlight || other.pendingVerification || other.verifyBeforeRetry || other.status === 'pending-verification') return true;
-      if (other.fallbackFor && !this.fallbackReady(other)) return false;
+      if (other.fallbackFor && !this.fallbackQueue.has(other)) return false;
       if (TERMINAL_TASK_STATUSES.has(other.status)) return false;
       const otherCreated = Date.parse(other.createdAt) || 0;
       return otherCreated < created || (otherCreated === created && String(other.id) < String(course.id));
@@ -2843,6 +2869,8 @@ class CourseAgent {
         course.status = 'manual';
         course.lastResult.message = msg + '，停止该目标并按顺位评估备选';
         this.rushWarmups.delete(course.id);
+        // 同一轮下一个首选也可能满员，先让这次解锁的备选入队。
+        this.activeCourses();
         this.persistAndEmit();
         return;
       }
@@ -3339,8 +3367,7 @@ class CourseAgent {
         if (!this.running) continue;
         this.stopRushAtLimit();
         if (!this.running) continue;
-        const notStoppedTask = course => !TERMINAL_TASK_STATUSES.has(course.status) && this.fallbackReady(course);
-        let active = this.runCourses().filter(notStoppedTask);
+        let active = this.activeCourses();
         if (!active.length) {
           if (this.runTaskIds) {
             this.finishTasks();
@@ -3352,7 +3379,7 @@ class CourseAgent {
         }
         await this.preheatRushAfterEntry(active.filter(course => !course.pendingVerification && !this.isDryRun(course)));
         if (!this.running) continue;
-        active = this.runCourses().filter(notStoppedTask);
+        active = this.activeCourses();
         if (!active.length) {
           if (this.runTaskIds) {
             this.finishTasks();
@@ -3366,7 +3393,7 @@ class CourseAgent {
         if (!this.running) continue;
         await this.preheatRushCourses(active.filter(course => !course.pendingVerification));
         if (!this.running) continue;
-        active = this.runCourses().filter(notStoppedTask);
+        active = this.activeCourses();
         for (const course of active) {
           if (course.pendingVerification || course.status === 'pending-verification') continue; // 待核验只查结果，由 nextCheckAt 控制频率
           if (course.mode === 'rush' && course.startAt && new Date(course.startAt).getTime() > Date.now() && course.status !== 'dry-run-ok') {

@@ -325,14 +325,13 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
       assert.equal(await page.locator('.preset-target-row').nth(0).locator('.tc-id-input').inputValue(), 'TC-ORDER-2');
 
       await page.click('#presetSaveButton');
-      await page.waitForFunction(async () => {
-        const r = await fetch('/api/presets').then(x => x.json());
-        return Array.isArray(r.items) && r.items.length === 1 && window.jnuWorkbench.activePresetDraft?.presetId;
-      });
-
-      // 另存为 -> 2 个预设
+      await page.locator('#toast', { hasText: '预设已新建并保存' }).waitFor();
+      assert.equal((await api(base, '/api/presets')).json.items.length, 1);
+      assert.ok(await page.evaluate(() => window.jnuWorkbench.activePresetDraft?.presetId));
       assert.equal(await page.locator('#presetTargetsBody input:not([readonly])').count(), 0, '手动新增行保存后锁定');
       assert.equal(await row1.locator('.test-input').inputValue(), 'LAB-F1');
+
+      // 另存为 -> 2 个预设
       await page.locator('#presetEditorBox').getByRole('button', { name: '另存为', exact: true }).click();
       await page.waitForFunction(async () => {
         const r = await fetch('/api/presets').then(x => x.json());
@@ -415,17 +414,14 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
   const browser = await launchEdge(t);
   try {
     let base = serviceUrl(service);
-    const st = (await api(base, '/api/state')).json;
-    const profileId = st.activeProfileId;
-    assert.ok(profileId, '沿用前面测试的激活档案');
-    if (!service.agent.store.state.courses.length) {
-      await api(base, '/api/courses/batch-add', 'POST', {
-        profileId, tasks: [
-          { courseNumber: 'APPT01', teachingClassId: 'TC-APPT-1', mode: 'watch', courseName: '预约课' },
-          { courseNumber: 'APPT02', teachingClassId: 'TC-APPT-2', mode: 'watch', courseName: '预约课乙' },
-        ],
-      });
-    }
+    const p = await api(base, '/api/profiles', 'POST', { displayName: '预约测试人', accountId: '008803' });
+    const profileId = p.json.profile?.profileId || service.agent.store.activeProfileId;
+    await api(base, '/api/courses/batch-add', 'POST', {
+      profileId, tasks: [
+        { courseNumber: 'APPT01', teachingClassId: 'TC-APPT-1', mode: 'watch', courseName: '预约课' },
+        { courseNumber: 'APPT02', teachingClassId: 'TC-APPT-2', mode: 'watch', courseName: '预约课乙' },
+      ],
+    });
     service.agent.store.state.courses = service.agent.store.state.courses.map(c => ({ ...c, nextCheckAt: Date.now() + 3600_000 }));
     service.agent.store.save();
 
