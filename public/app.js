@@ -2003,8 +2003,7 @@
         liveBar.appendChild(liveStatus);
         liveBatch.addEventListener('change', () => {
           liveBatch.dataset.userChosen = '1';
-          const batch = this.liveCatalogContext?.batches?.find(item => item.code === liveBatch.value);
-          liveCampusInfo.textContent = '校区：' + (batch?.campusName || batch?.campus || '待读取');
+          this.updateCatalogCampus(liveBatch.value);
           liveStatus.textContent = '';
         });
 
@@ -2231,14 +2230,44 @@
         this.loadCatalogLiveContext({ reason: 'auto-login', preserveSelection: true });
       },
 
+      updateCatalogBatches(select, ctx, preserveSelection) {
+        const batches = ctx.batches;
+        const previous = select.value;
+        const options = batches.map(b => {
+          const state = b.typeCode === '01' ? '预选' : (b.typeCode === '02' ? '正选' : b.typeCode);
+          const label = batchLabel(b.name, b.code) + (state ? ' [' + state + ']' : '')
+            + (b.beginTime ? ' · ' + formatDateTime(b.beginTime) : '');
+          return option(b.code, label);
+        });
+        const changed = options.length !== select.length || options.some((item, i) =>
+          item.value !== select.options[i].value || item.textContent !== select.options[i].textContent);
+        if (changed) select.replaceChildren(...options);
+        const keep = preserveSelection || select.dataset.userChosen === '1';
+        if (keep && batches.some(b => b.code === previous)) {
+          if (changed) select.value = previous;
+        } else {
+          select.value = batches.some(b => b.code === ctx.currentBatchCode) ? ctx.currentBatchCode : batches[0].code;
+        }
+        this.updateCatalogCampus(select.value);
+      },
+
+      updateCatalogCampus(batchCode) {
+        const campusInfo = $('liveCatalogCampusInfo');
+        const ctx = this.liveCatalogContext || {};
+        const batch = ctx.batches?.find(b => b.code === batchCode);
+        const name = batch?.campusName || ctx.campusName || '';
+        const code = batch?.campus || ctx.campus || '';
+        campusInfo.textContent = '校区：' + (name || (code ? '校区 ' + code : '待读取')) + (code && name ? '（' + code + '）' : '');
+        campusInfo.title = name;
+      },
+
       loadCatalogLiveContext(options = {}) {
         const opts = { ...options };
-        opts._modalToken = options.modalToken || this._catalogModalToken;
+        opts._modalToken = this._catalogModalToken;
         opts._profileId = this.state?.activeProfileId || null;
         opts._statusEl = $('liveCatalogStatus');
         opts._batchEl = $('liveCatalogBatchSelect');
         opts._typeEl = $('liveCatalogTypeSelect');
-        opts._campusEl = $('liveCatalogCampusInfo');
         opts._refreshBtn = $('refreshCatalogBatchButton');
         const prevChain = this._catalogCtxChain || Promise.resolve();
         const run = prevChain.catch(() => {}).then(() => this._fetchCatalogLiveContext(opts));
@@ -2247,7 +2276,7 @@
       },
 
       async _fetchCatalogLiveContext(opts) {
-        const { _statusEl: status, _batchEl: batchSel, _typeEl: typeSel, _campusEl: campusInfo, _refreshBtn: refreshBtn } = opts;
+        const { _statusEl: status, _batchEl: batchSel, _typeEl: typeSel, _refreshBtn: refreshBtn } = opts;
         const modalToken = opts._modalToken;
         const profileId = opts._profileId;
         if (!status || !batchSel || !batchSel.isConnected) return { ok: false, skipped: true };
@@ -2264,9 +2293,7 @@
         const isStale = () => !this._catalogModalIsLive(status, batchSel, modalToken, profileId);
         status.classList.remove('red');
         status.textContent = '正在读取批次…';
-        if (opts.reason !== 'after-save') {
-          this._setCatalogNotice({ source: 'context', label: '批次：', text: '正在读取批次列表（不保存目录）…', kind: 'info', title: 'POST /api/catalogs/context（只读批次上下文，不保存快照）' });
-        }
+        this._setCatalogNotice({ source: 'context', label: '批次：', text: '正在读取批次列表（不保存目录）…', kind: 'info', title: 'POST /api/catalogs/context（只读批次上下文，不保存快照）' });
         if (refreshBtn && refreshBtn.isConnected) refreshBtn.disabled = true;
         try {
           const res = await api('/api/catalogs/context', 'POST', { profileId });
@@ -2277,32 +2304,20 @@
             this.toast('本机与学校时间相差约 ' + Math.round(Math.abs(ctx.clockOffsetMs) / 1000) + ' 秒，请核对预约时间', true);
           }
           const batches = Array.isArray(ctx.batches) ? ctx.batches : [];
-          const prevBatchCode = batchSel.value || '';
           const prevType = typeSel ? typeSel.value : '';
-          batchSel.replaceChildren();
           batchSel.dataset.contextOk = batches.length ? '1' : '0';
           if (!batches.length) {
-            batchSel.appendChild(el('option', { value: '', text: '未读到批次（点刷新重试）' }));
+            batchSel.replaceChildren(option('', '未读到批次（点刷新重试）'));
             status.classList.add('red');
             status.textContent = '未读到批次';
             this._setCatalogNotice({
-              source: 'context', label: opts.reason === 'after-save' ? '批次刷新：' : '批次：',
-              text: opts.reason === 'after-save' ? '目录已保存，但未读到批次列表' : '未读到可用批次，可点刷新批次重试',
+              source: 'context', label: '批次：', text: '未读到可用批次，可点刷新批次重试',
               kind: 'error', title: 'POST /api/catalogs/context：接口成功但批次列表为 0 项',
             });
-            if (opts.reason !== 'after-save') this.toast('未读到可用批次，请点「刷新批次」重试', true);
+            this.toast('未读到可用批次，请点「刷新批次」重试', true);
             return { ok: false, batches, context: ctx };
           }
-          for (const b of batches) {
-            const stateText = b.typeCode === '01' ? '预选' : (b.typeCode === '02' ? '正选' : (b.typeCode || ''));
-            const label = `${batchLabel(b.name, b.code)}${stateText ? ' [' + stateText + ']' : ''}${b.beginTime ? ' · ' + formatDateTime(b.beginTime) : ''}`;
-            batchSel.appendChild(el('option', { value: b.code, text: label }));
-          }
-          const prevStillValid = prevBatchCode && batches.some(b => b.code === prevBatchCode);
-          const currentStillValid = ctx.currentBatchCode && batches.some(b => b.code === ctx.currentBatchCode);
-          if (prevStillValid && (opts.preserveSelection || batchSel.dataset.userChosen === '1')) batchSel.value = prevBatchCode;
-          else if (currentStillValid) batchSel.value = ctx.currentBatchCode;
-          else batchSel.value = batches[0].code;
+          this.updateCatalogBatches(batchSel, ctx, opts.preserveSelection);
 
           if (typeSel) {
             const prevTypeValid = prevType && Array.from(typeSel.options).some(o => o.value === prevType);
@@ -2313,42 +2328,32 @@
             else if (prevTypeValid) typeSel.value = prevType;
           }
 
-          if (campusInfo && campusInfo.isConnected) {
-            const selBatch = batches.find(b => b.code === batchSel.value) || {};
-            const cName = selBatch.campusName || ctx.campusName || '';
-            const cCode = selBatch.campus || ctx.campus || '';
-            campusInfo.textContent = '校区：' + (cName || (cCode ? '校区 ' + cCode : '待读取')) + (cCode && cName ? '（' + cCode + '）' : '');
-            campusInfo.title = cName;
-          }
           status.classList.remove('red');
-          status.textContent = opts.reason === 'after-save' ? (opts.savedStatusText || `已保存，${batches.length} 个批次可选`) : `已加载 ${batches.length} 个批次`;
-          if (opts.reason !== 'after-save') {
-            this._setCatalogNotice({ source: 'context', label: '批次：', text: `已加载 ${batches.length} 个批次`, kind: 'ok', title: 'POST /api/catalogs/context：只读加载批次列表，未保存目录快照' });
-          }
+          status.textContent = '已加载 ' + batches.length + ' 个批次';
+          this._setCatalogNotice({ source: 'context', label: '批次：', text: status.textContent, kind: 'ok', title: 'POST /api/catalogs/context：只读加载批次列表，未保存目录快照' });
           return { ok: true, batches, context: ctx };
         } catch (e) {
           if (isStale()) return { ok: false, skipped: true };
           batchSel.dataset.contextOk = '0';
           const msg = (e && e.message) || String(e || '未知错误');
           const isNetwork = !e || !e.status;
-          const afterSave = opts.reason === 'after-save';
           status.classList.add('red');
-          status.textContent = afterSave ? '目录已保存，刷新失败' : '批次读取失败';
+          status.textContent = '批次读取失败';
           if (isNetwork) {
             this._setCatalogNotice({
-              source: 'local-service', label: afterSave ? '已保存，' : '本地服务：',
-              text: afterSave ? '目录已保存，但本地服务响应中断' : '本机服务未响应，请检查工作台服务',
+              source: 'local-service', label: '本地服务：',
+              text: '本机服务未响应，请检查工作台服务',
               kind: 'error', title: `POST /api/catalogs/context · 无 HTTP 状态（本地网络异常）：${msg}`,
             });
-            if (!afterSave) this.toast('批次列表读取失败：本机服务未响应', true);
+            this.toast('批次列表读取失败：本机服务未响应', true);
           } else {
             const loginOkHint = this.state?.runtime?.login === 'ok' ? '（当前登录正常）' : '';
             this._setCatalogNotice({
-              source: 'context', label: afterSave ? '批次刷新：' : '批次：',
-              text: afterSave ? `目录已保存，批次刷新失败：${msg}` : `批次读取失败${loginOkHint}：${msg}`,
+              source: 'context', label: '批次：',
+              text: `批次读取失败${loginOkHint}：${msg}`,
               kind: 'error', title: `POST /api/catalogs/context · HTTP ${e.status} · ${msg}（可点刷新批次重试）`,
             });
-            if (!afterSave) this.toast(`批次列表读取失败：${msg}`, true);
+            this.toast(`批次列表读取失败：${msg}`, true);
           }
           return { ok: false, error: msg, status: e?.status || 0 };
         } finally {
@@ -2440,7 +2445,12 @@
               kind: 'ok', title: `POST /api/catalogs/read · 已保存快照 ${res.fileName || ''} · ${incomplete ? '快照不完整' : '完整快照'}`,
             });
             this.toast(`已保存批次 ${savedCode} 的 ${count} 个教学班`);
-            await this.loadCatalogLiveContext({ reason: 'after-save', preserveSelection: true, savedStatusText: savedText, modalToken });
+            // 目录查询已取得批次。手动刷新或换批后，迟到的目录响应不能覆盖新选择。
+            if (this.liveCatalogContext === ctx && batchSel.dataset.contextOk === '1' &&
+                Array.isArray(res.batches) && res.batches.some(b => b.code === batchSel.value)) {
+              this.liveCatalogContext = { ...ctx, batches: res.batches };
+              this.updateCatalogBatches(batchSel, this.liveCatalogContext, true);
+            }
           }
           return { ok: true, catalog, res };
         } catch (e) {

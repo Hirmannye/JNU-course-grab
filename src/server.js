@@ -924,7 +924,7 @@ app.post('/api/catalogs/read', async (request, response, next) => {
     const { rows, complete } = saved.catalog;
     agent.log('info', '目录已保存 · ' + rows.length + ' 个教学班 · ' + (complete ? '完整' : '不完整') + '（' + (Date.now() - started) + ' ms）');
     broadcast('state', agent.publicState());
-    response.json({ ok: true, catalogId: saved.catalogId, fileName: saved.fileName, catalog: saved.catalog, items: saved.items });
+    response.json({ ok: true, catalogId: saved.catalogId, fileName: saved.fileName, catalog: saved.catalog, items: saved.items, batches: result.batches });
   } catch (error) { next(error); }
 });
 

@@ -181,6 +181,8 @@ test('readCatalogInPage + buildCatalogFromPages: tcList flatten, parent fields, 
   const built = Reader.buildCatalogFromPages(raw);
   assert.equal(built.ok, true);
   const { catalog } = built;
+  assert.deepEqual(built.batches.map(batch => batch.code), ['B1', 'B2']);
+  assert.equal(catalog.batches, undefined);
   const checked = validateCatalog(catalog);
   assert.equal(checked.ok, true, checked.errors.join('；'));
   assert.equal(catalog.complete, true);
