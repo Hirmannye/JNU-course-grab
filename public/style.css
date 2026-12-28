@@ -267,6 +267,11 @@ button.appt-chip { cursor: pointer; font: inherit; }
 .basket-rows .check-label { white-space: normal; margin-bottom: 6px; }
 .basket-rows .check-label input { flex: none; }
 .basket-rows .basket-item { gap: 4px; padding: 6px; }
+.basket-item.plan-fallback { margin-left: 14px; border-left: 3px solid var(--blue); background: var(--blue-bg); }
+.plan-fallback td:nth-child(3) { border-left: 3px solid var(--blue); background: var(--blue-bg); }
+.plan-role { display: block; flex-basis: 100%; min-width: 0; color: var(--blue); font-size: 12px; margin-top: 3px; }
+.plan-role select { display: block; width: 100%; min-width: 0; max-width: 100%; font-size: 12px; padding: 3px 5px; }
+.preset-table .plan-role select { width: 180px; }
 .basket-ids { flex-basis: 100%; font-size: 12px; }
 .basket-rows .cell-sub { flex: 1; min-width: 0; }
 .basket-rows .btn { padding-inline: 5px; }

@@ -2,7 +2,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
 const { Store, parseRushActionGap, validCreditSettings } = require('./store');
-const { storedTaskMode, TERMINAL_TASK_STATUSES } = require('../public/lib/course-rules');
+const { storedTaskMode, TERMINAL_TASK_STATUSES, fallbackPlanError, targetGroups } = require('../public/lib/course-rules');
 const { CourseAgent } = require('./course-agent');
 const profileModel = require('./profile');
 const { createLibrary, instant, requireValue } = require('./plan-library');
@@ -381,6 +381,16 @@ function addCourses(request, response) {
     return response.status(400).json({ error: '请选择要加入的教学班' });
   }
   const tasks = items.map(buildTask);
+  if (items.some(item => item.fallbackForOrder !== undefined)) {
+    const groupError = fallbackPlanError(items);
+    requireValue(!groupError, groupError);
+    let offset = 0;
+    for (const group of targetGroups(items)) {
+      const members = tasks.slice(offset, offset + group.length);
+      if (members.length > 1) assignFallbacks(members[0], members.slice(1).map(item => item.id), members);
+      offset += group.length;
+    }
+  }
   const previous = store.state.courses;
   store.state.courses = previous.concat(tasks);
   try {
@@ -422,11 +432,10 @@ function restoreCourse(course, backup) {
   Object.assign(course, backup);
 }
 
-function setFallbacks(primary, ids) {
+function assignFallbacks(primary, ids, courses) {
   requireValue(!agent.schedulerBusy, '请先停止任务再调整备选', 409);
   requireValue(primary.mode === 'rush' && !primary.fallbackFor, '只能为首选抢课任务设置备选');
   requireValue(Array.isArray(ids) && ids.length <= 3 && new Set(ids).size === ids.length && !ids.includes(primary.id), '最多选择三个不同的备选，不能选择首选自身');
-  const courses = store.state.courses;
   if (ids.length) requireValue(primary.term?.trim() && primary.term.trim() !== '未识别学期', '请先确认任务学期');
   for (const id of ids) {
     const target = courses.find(item => item.id === id);
@@ -454,6 +463,11 @@ function setFallbacks(primary, ids) {
     }
   }
   if (ids.length) primary.fallbackIds = ids;
+  return { members, backups };
+}
+
+function setFallbacks(primary, ids) {
+  const { members, backups } = assignFallbacks(primary, ids, store.state.courses);
   try {
     store.save();
   } catch (error) {

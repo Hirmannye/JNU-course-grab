@@ -454,6 +454,27 @@ test('quickPickCategory：同课号只选一个班、跳过冲突/已满/不可�
   assert.equal(capped.capReached, true);
 });
 
+test('备选只延后与抢课目标的互斥判断，合并同一首选保留顺位和跨组边界', () => {
+  const a = { courseNumber: 'A', teachingClassId: 'A', mode: 'rush', teachingPlace: '1-8周 周一 第1-2节' };
+  const b = { courseNumber: 'B', teachingClassId: 'B', mode: 'garb', teachingPlace: '1-8周 周三 第1-2节' };
+  const a1 = { ...a, teachingClassId: 'A1', fallbackForOrder: 1, teachingPlace: b.teachingPlace };
+  const a2 = { ...a, teachingClassId: 'A2', fallbackForOrder: 1 };
+  const preflight = (child, other = b, selectedCourses = []) => R.preflightPlanTargets([a, child, other], { selectedCourses });
+  assert.equal(preflight(a1).ok, true);
+  assert.equal(preflight(a1, { ...b, mode: 'snip' }).ok, false);
+  assert.equal(preflight(a1, b, [a1]).ok, false);
+  assert.equal(preflight({ ...a1, hasTest: true }).ok, false);
+  assert.equal(preflight({ ...a1, canSelect: false }).ok, false);
+  assert.equal(preflight(a1, { ...b, teachingPlace: a.teachingPlace }).ok, false);
+  const base = [b, a, { ...a1, fallbackForOrder: 2 }];
+  const merged = R.mergePresetTargets(base, [a, a1, a2]);
+  assert.deepEqual(merged.targets.map(t => t.teachingClassId), ['B', 'A', 'A1', 'A2']);
+  assert.equal(merged.targets[3].fallbackForOrder, 2);
+  assert.equal(merged.added.length, 1);
+  assert.ok(R.mergePresetTargets(base, [b, a1]).error);
+  assert.equal(base.length, 3);
+});
+
 test('mergePresetTargets：目标篮并入已有预设时按班号去重、保留原顺序、新增追加在后', () => {
   const existing = [
     { courseNumber: 'C1', teachingClassId: 'T1', testTeachingClassId: '', courseName: '甲' },

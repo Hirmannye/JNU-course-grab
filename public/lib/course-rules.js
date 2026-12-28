@@ -478,6 +478,53 @@
     return { course: courseItem, status, matchBy, courseNumberMissed, incomplete, candidates, count: candidates.length };
   }
 
+  // 备选紧跟首选，只引用本清单的顺序，不携带档案里的任务 ID。
+  function fallbackPlanError(targets, mode) {
+    if (!targets.some(t => t.fallbackForOrder !== undefined)) return '';
+    let primary;
+    let primaryOrder;
+    const classes = new Set();
+    for (const [index, target] of targets.entries()) {
+      const order = index + 1;
+      if (target.order !== undefined && target.order !== order) return '含备选的目标顺序必须从 1 连续递增';
+      const key = JSON.stringify([target.batchCode || '', target.teachingClassId, target.testTeachingClassId || '']);
+      if (classes.has(key)) return '含备选的计划不能重复指定同一教学班和实验班';
+      classes.add(key);
+      if (target.fallbackForOrder === undefined) {
+        primary = target;
+        primaryOrder = order;
+        continue;
+      }
+      if (!primary || target.fallbackForOrder !== primaryOrder) return '备选必须紧跟所属首选，不能嵌套或跨组';
+      if (order - primaryOrder > 3) return '每个首选最多三个备选';
+      if (storedTaskMode(mode || primary.mode) !== 'rush' || storedTaskMode(mode || target.mode) !== 'rush') return '只有抢课目标可以设置备选';
+    }
+    return '';
+  }
+
+  function targetGroups(targets) {
+    const groups = [];
+    for (const target of targets) {
+      if (target.fallbackForOrder === undefined) groups.push([target]);
+      else groups.at(-1).push(target);
+    }
+    return groups;
+  }
+
+  function flattenTargetGroups(groups) {
+    const targets = [];
+    for (const group of groups) {
+      const primaryOrder = targets.length + 1;
+      for (const target of group) {
+        target.order = targets.length + 1;
+        if (target.order === primaryOrder) delete target.fallbackForOrder;
+        else target.fallbackForOrder = primaryOrder;
+        targets.push(target);
+      }
+    }
+    return targets;
+  }
+
   // ---------- 预检：同课互斥、精确身份、已选/冲突/不可选/时间解析 ----------
   function preflightPlanTargets(targets, opts) {
     const o = opts || {};
@@ -485,7 +532,8 @@
     const selected = o.selectedCourses || [];
     const selectedKeys = new Set(selected.map((s) => sstr(s.teachingClassId || s.id)));
     const selectedNumbers = new Set(selected.map((s) => sstr(s.courseNumber)).filter(Boolean));
-    const seenCourseNumbers = new Map();
+    const groupError = fallbackPlanError(targets || [], o.mode);
+    if (groupError) return { ok: false, blockers: [{ code: 'invalid_fallback', message: groupError }] };
     const prepared = [];
     const limit = o.maxBlockers || Infinity;
 
@@ -495,13 +543,6 @@
       if (!t.teachingClassId) blockers.push({ code: 'missing_class_id', teachingClassId: '', message: label + ' 缺少教学班号' });
       const cn = sstr(t.courseNumber);
       if (cn) {
-        if (seenCourseNumbers.has(cn)) {
-          blockers.push({
-            code: 'same_course_mutex',
-            teachingClassId: t.teachingClassId,
-            message: `同课互斥：课程号 ${cn} 同时指向多个班号（${seenCourseNumbers.get(cn)} 与 ${t.teachingClassId}），每次执行只允许一个确认班`,
-          });
-        } else seenCourseNumbers.set(cn, t.teachingClassId);
         if (selectedNumbers.has(cn) && !o.allowAlreadySelectedCourse) {
           blockers.push({ code: 'course_already_selected', teachingClassId: t.teachingClassId, message: `${label} 课程号已在已选结果中` });
         }
@@ -539,6 +580,14 @@
       for (let j = i + 1; j < prepared.length; j++) {
         if (blockers.length >= limit) return { ok: false, blockers: blockers.slice(0, limit) };
         const a = prepared[i], b = prepared[j];
+        // 抢课备选与其它抢课目标的互斥由执行时的满员和核验结果决定。
+        if ((a.t.fallbackForOrder || b.t.fallbackForOrder) &&
+            storedTaskMode(o.mode || a.t.mode) === 'rush' && storedTaskMode(o.mode || b.t.mode) === 'rush') continue;
+        const cn = sstr(a.t.courseNumber);
+        if (cn && cn === sstr(b.t.courseNumber)) {
+          blockers.push({ code: 'same_course_mutex', teachingClassId: b.t.teachingClassId,
+            message: '同课互斥：课程号 ' + cn + ' 同时指向多个班号（' + a.t.teachingClassId + ' 与 ' + b.t.teachingClassId + '），请只保留一个首选' });
+        }
         if (sstr(a.t.teachingClassId) && sstr(a.t.teachingClassId) === sstr(b.t.teachingClassId)) continue;
         const c = findTimeConflict(a.meetings, b.meetings);
         if (c) {
@@ -1005,6 +1054,39 @@
     const targets = base.map((item) => ({ ...item }));
     const added = [];
     const duplicates = [];
+    if (extra.some(item => item.fallbackForOrder !== undefined) || (opts.replace && base.some(item => item.fallbackForOrder))) {
+      const error = fallbackPlanError(extra);
+      if (error) return { error };
+      if (opts.replace) return { targets: extra.map(item => ({ ...item })), added: extra, duplicates, unchanged: false };
+      const groups = targetGroups(targets);
+      for (const incomingGroup of targetGroups(extra)) {
+        const [primary, ...children] = incomingGroup;
+        if (!primary.teachingClassId && !children.length) continue;
+        let group = groups.find(([row]) => keyOf(row) === keyOf(primary));
+        if (seen.has(keyOf(primary))) {
+          duplicates.push(primary);
+          if (!children.length) continue;
+          if (!group || storedTaskMode(group[0].mode) !== 'rush') return { error: '该首选已是备选或蹲课目标，请先调整原预设' };
+        } else {
+          group = [{ ...primary }];
+          groups.push(group);
+          seen.add(keyOf(primary));
+          added.push(primary);
+        }
+        for (const child of children) {
+          const key = keyOf(child);
+          if (group.slice(1).some(row => keyOf(row) === key)) duplicates.push(child);
+          else if (seen.has(key)) return { error: '备选已在其它组或已是首选，请先调整原预设' };
+          else {
+            if (group.length >= 4) return { error: '合并后同一首选超过三个备选，请先调整原预设' };
+            group.push({ ...child });
+            seen.add(key);
+            added.push(child);
+          }
+        }
+      }
+      return { targets: flattenTargetGroups(groups), added, duplicates, unchanged: !added.length };
+    }
     for (const item of extra) {
       const key = keyOf(item);
       if (!sstr(item.teachingClassId)) continue;
@@ -1052,6 +1134,9 @@
     parseCatalog,
     matchCourseToCandidates,
     preflightPlanTargets,
+    fallbackPlanError,
+    targetGroups,
+    flattenTargetGroups,
     classifyFailure,
     explicitMaxAttempts,
     computeBackoffMs,

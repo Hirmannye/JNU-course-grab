@@ -7,7 +7,7 @@
 ## 版本
 
 - 当前版本：**0.1.2**（独立发布）。
-- 数据格式：`course-list`、`course-catalog`、`selection-preset` 均为 v1（`schemaVersion:1`）；本地路由与 SSE 覆盖档案、目录、预设、预约、任务与诊断。
+- 数据格式：`course-list`、`course-catalog` 和普通 `selection-preset` 使用 v1，含备选的 `selection-preset` 使用 v2；本地路由与 SSE 覆盖档案、目录、预设、预约、任务与诊断。
 - 桌面端将个人档案、快照、预设、预约、完成历史和浏览器数据保存在 `%APPDATA%\JNU-course\grab\runtime`，跨工具交换的课程 JSON 放在 `%APPDATA%\JNU-course\exchange`。
 
 ## 功能总览
@@ -78,7 +78,9 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 
 - **本学期学分**。停止任务后，在「参数设置」填写与目录一致的学期、当前已选学分和上限，最多两位小数。三项一起留空可关闭限制。已选学分由本人初始化，建议对照学业完成查询核对。只同步一个批次得到的合计可能覆盖不全。在官网另行选退课后请手动校正。
 - **达限停抢**。同学期新核验成功的课程按课程号去重，计入已选学分。待核验任务预留额度，学期不符、学分缺失或单门超出剩余额度的抢课任务转人工核对。达到本地上限后停止抢课，蹲课继续运行。学校明确返回学分上限时停止全部任务。
-- **抢课备选**。从目录把目标教学班加入活动任务，互相冲突或同课不同班的目标分批加入。停止任务后，在首选行按顺序指定同学期的 1–3 个抢课任务。每个备选保留自己的开抢时间和截止条件，预约需包含整组。分组只保存在当前档案的活动任务中。改组后请核对暂停状态，重新预约。解除分组会暂停移出的备选。
+- **添加抢课备选**。先把首选加入目标篮。在目录按偏好勾选同学期的 1–3 个备选班，再点首选行的「＋备选」。目标篮处于蹲课模式时需确认整篮切换为定时抢课。也可在抢课模式下将篮内已有班级从「首选」下拉框改为指定课程的备选。同课不同班可以直接编为一组。
+- **保存和调整**。拖动或上下移动首选会带着整组移动，备选只在组内排序。备选可改挂到其他首选或改为独立首选。移除首选时确认整组移除。点「生成选课预设」或「并入已有预设」并保存，或直接「按顺序加入任务表」。合并同一首选时保留已有顺位，新备选接在末尾。勾选部分活动任务加入预设时可确认带上整组。
+- **应用预设**。含备选的预设使用 v2，旧版会拒绝导入，避免误把备选都当作首选。备选紧跟所属首选，`fallbackForOrder` 指向首选的 `order`，按出现顺序确定顺位。应用时生成本档案的新任务 ID 并一次保存整组。预约需包含整组。停止任务后可在任务表改组，改组后请核对暂停状态并重新预约。解除分组会暂停移出的备选。
 - **查看备选**。备选默认按顺位展开。点击首选课程号上方的箭头可以单独收起或展开一组，也可以在活动任务栏点击「全部折叠备选」「全部展开备选」。行末的「备选」用于调整分组和顺序。折叠只影响列表显示和勾选，预约和执行仍按整组处理。
 - **何时切换**。只有明确的课程满员拒绝才会启动备选。超时、限流、网络错误、混合错误和结果待核验时均等待原目标处理。若 A 的备选 A1 与另一个首选 B 同课或上课时间冲突，先等 B。B 核验成功后跳过 A1 评估 A2，B 明确满员后才允许 A1。无法核对时间时交回本人确认。组内选中一门后其余任务暂停并解除分组。
 - **蹲课替换预览**。按偏好从高到低勾选同学期的蹲课任务，点「替换预览」，可选本学期已选原课。模拟选中 D 后只保留排在 D 前面的 B、C，模拟选中 B 后结束。预览仅供本地推演，实际蹲课按独立任务执行。自动退换仍需核实学校换课与失败恢复机制。
@@ -141,7 +143,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 | 个人档案 | `profile` v1 | 本人姓名/学校/账号、候选课程 `courses`、计划 `plans` | `%APPDATA%\JNU-course\grab\runtime\profiles\<profileId>\profile.json`（旧数据可在同目录 `state.json` 默认工作区） |
 | 计划课程清单 | `course-list` v1（也接受 `credit-plan` v1） | 114 输出的五字段课程（名称/学分/类别/组/状态） | 导入到当前档案 `courses`；跨工具交换放 `%APPDATA%\JNU-course\exchange` |
 | 获取到的课程列表 | `course-catalog` v1 | 学期/批次/校区/课型 + 教学班行 + 完整性 | `%APPDATA%\JNU-course\grab\runtime\profiles\<profileId>\catalogs\` |
-| 选课预设 | `selection-preset` v1 | 名称/term/batchCode/startAt/有序 targets | `%APPDATA%\JNU-course\grab\runtime\profiles\<profileId>\presets\<presetId>.json` |
+| 选课预设 | `selection-preset` v1 / v2 | 名称/term/batchCode/startAt/有序 targets | `%APPDATA%\JNU-course\grab\runtime\profiles\<profileId>\presets\<presetId>.json` |
 | 任务（按模式分开） | 当前工作区模式文件 | watch/rush 任务数组（API/引擎仍聚合为 `courses`） | `<runtime>\watch-tasks.json`、`<runtime>\rush-tasks.json`（个人档案在其 `profiles\<profileId>\` 下） |
 | 完成/预约/设置 | 当前工作区 state | `completed`、`appointment`、`settings` 等（不再重复保存课程任务） | `<runtime>\state.json` 或 `<runtime>\profiles\<profileId>\state.json`；旧 state.json 中的 `courses` 仍可读取并迁移 |
 | 浏览器数据 | Chromium profile | Cookie/登录状态 | `<runtime>\browser-profile*\`（按门户区分） |
@@ -199,7 +201,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 - 任务：`POST /api/courses/batch-add`、`POST /api/courses/batch-delete`、`POST /api/courses/batch-status`（pause/resume）、`POST /api/courses/batch`、`PATCH /api/courses/:id {paused}` 或 `{mode:'snip'|'garb', startAt?}`（`PATCH /api/courses/:id/mode` 同义）、`POST /api/courses/:id/verify`、`POST /api/courses/:id/clear-pending`。切换到 `garb` 需要具体教学班号和有效的 `startAt`。工作台按顺序取未来的任务时间、批次开始时间，两者均不可用时提议 5 分钟后开抢。弹窗显示北京时间，确认后生效。检查、提交或核验期间暂缓切换。切换保留原班号、批次、校区、课型、演练及暂停和待核验状态。
 - 历史：`GET /api/completed?q=&mode=&status=&from=&to=&limit=&offset=`、`DELETE /api/completed`。
 - 学分设置随 `PATCH /api/settings` 一起提交 `profileId`、`creditTerm`、`termCredits`、`termCreditLimit`。清空时学期传空字符串，两个学分值传 `null`。
-- 抢课分组用 `PATCH /api/courses/:id` 单独提交 `{profileId, fallbackIds}`，路径指定首选任务，数组按优先级列出备选任务 ID。空数组解除分组。组内有未决提交时先核验。
+- 批量添加任务时，`POST /api/courses/batch-add` 接收与预设相同的 `fallbackForOrder`，引用本次请求内的首选。调整已有抢课分组用 `PATCH /api/courses/:id` 单独提交 `{profileId, fallbackIds}`，路径指定首选任务，数组按优先级列出备选任务 ID。空数组解除分组。组内有未决提交时先核验。
 - 预约：`GET/POST /api/appointment`、`POST /api/appointment/reconfirm`、`POST /api/appointment/cancel` 或 `DELETE /api/appointment`。
 - 所有接口只监听 `127.0.0.1`；`/api/state` 与 SSE `state` 事件包含 `activeProfileId`、`profile`（脱敏）、`profiles`、`catalogs`、`presets`、`appointment`、`pendingVerifications`、`selectedCourses`、`knownSelectedRows` 等；响应的 `logs` 保留最近日志。
 
