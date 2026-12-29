@@ -325,16 +325,33 @@
     }
 
     function orderedCourses(courses) {
-      const byId = new Map(courses.map(task => [task.id, task]));
-      const ordered = new Set();
-      for (const task of courses) {
-        if (byId.get(task.fallbackFor)?.fallbackIds?.includes(task.id)) continue;
-        ordered.add(task);
-        for (const id of task.fallbackIds || []) {
-          if (byId.has(id)) ordered.add(byId.get(id));
+      const list = Array.isArray(courses) ? courses : [];
+      const byId = new Map(list.map(task => [task.id, task]));
+      const roots = [];
+      const used = new Set();
+      for (const task of list) {
+        if (used.has(task.id) || byId.get(task.fallbackFor)?.fallbackIds?.includes(task.id)) continue;
+        roots.push(task);
+        used.add(task.id);
+        for (const id of task.fallbackIds || []) used.add(id);
+      }
+      const orderOf = t => (Number.isInteger(t.order) && t.order > 0 ? t.order : null);
+      roots.sort((a, b) => {
+        const ao = orderOf(a), bo = orderOf(b);
+        if (ao !== null && bo !== null && ao !== bo) return ao - bo;
+        if ((ao !== null) !== (bo !== null)) return ao !== null ? -1 : 1;
+        return list.indexOf(a) - list.indexOf(b);
+      });
+      const out = [];
+      const emitted = new Set();
+      for (const root of roots) {
+        if (!emitted.has(root.id)) { emitted.add(root.id); out.push(root); }
+        for (const id of root.fallbackIds || []) {
+          if (byId.has(id) && !emitted.has(id)) { emitted.add(id); out.push(byId.get(id)); }
         }
       }
-      return Array.from(ordered);
+      for (const task of list) if (!emitted.has(task.id)) out.push(task);
+      return out;
     }
 
     function commonRushStart(courses) {
@@ -745,12 +762,14 @@
         });
 
         $('newProfileButton').addEventListener('click', () => this.openNewProfileModal());
+        $('editAccountButton').addEventListener('click', () => this.openAccountModal());
         $('importProfileButton').addEventListener('click', () => { $('profileFileInput').value = ''; $('profileFileInput').click(); });
         $('profileFileInput').addEventListener('change', async ev => {
           const file = ev.target.files && ev.target.files[0];
           if (file) await this.handleProfileFile(file);
         });
         $('exportProfileButton').addEventListener('click', () => this.exportProfile());
+        $('exportShareProfileButton').addEventListener('click', () => this.exportShareProfile());
 
         $('importCourseListButton').addEventListener('click', () => this.openCourseListModal());
         $('courseListFileInput').addEventListener('change', async ev => {
@@ -1013,6 +1032,8 @@
           ? `当前档案：${profile.displayName}（${profile.maskedAccountId || Rules.maskAccountId(profile.accountId)}）`
           : '未启用个人档案（默认工作区）';
         $('exportProfileButton').disabled = !profile && activeId === 'default';
+        $('exportShareProfileButton').disabled = !profile || activeId === 'default';
+        $('editAccountButton').disabled = !profile || activeId === 'default';
       },
 
       taskNeedsVerification(c) {
@@ -1073,7 +1094,7 @@
           if (!task || (this.collapsedFallbackIds.has(task.fallbackFor) && !visibleIds.has(id))) this.selectedIds.delete(id);
         }
         const tbody = $('courseRows');
-        const rows = visible.map(c => {
+        const rows = visible.map((c, rowIndex) => {
           const pending = this.taskNeedsVerification(c);
           const childFallbacks = (c.fallbackIds || []).map(fid => byId.get(fid)).filter(Boolean);
           const hasFallbacks = childFallbacks.length > 0;
@@ -1094,6 +1115,47 @@
           const checkTd = el('td');
           checkTd.appendChild(el('input', { type: 'checkbox', checked: this.selectedIds.has(c.id), attrs: { 'data-select-id': c.id, 'aria-label': `选择 ${c.courseNumber}` } }));
           tr.appendChild(checkTd);
+
+          const orderTd = el('td', { className: 'order-cell' });
+          const stepFlags = this.taskOrderStepFlags(c.id);
+          const orderValue = Number.isInteger(c.order) && c.order > 0 ? c.order : (rowIndex + 1);
+          const orderInput = el('input', {
+            type: 'number', className: 'order-input', value: String(orderValue),
+            attrs: { 'data-order-input': c.id, min: '1', max: '100000', step: '1', 'aria-label': `${c.courseNumber || c.teachingClassId} 顺序号`, title: '顺序号 1–100000，回车或失焦保存' },
+          });
+          orderInput.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); orderInput.blur(); } });
+          orderInput.addEventListener('change', () => { this.saveSingleTaskOrder(c.id, orderInput.value).catch(e => this.toast(e.message || '保存序号失败', true)); });
+          const dragHandle = el('span', {
+            className: 'drag-handle task-drag-handle', text: '⋮⋮',
+            attrs: { draggable: 'true', 'data-order-drag': c.id, title: '按住拖拽调整顺序（首选带动备选整组移动）' },
+          });
+          dragHandle.addEventListener('dragstart', ev => {
+            this._draggedTaskId = c.id;
+            if (ev.dataTransfer) { ev.dataTransfer.effectAllowed = 'move'; try { ev.dataTransfer.setData('text/plain', c.id); } catch (_) {} }
+          });
+          dragHandle.addEventListener('dragend', () => { this._draggedTaskId = null; tbody.querySelectorAll('.drag-over').forEach(n => n.classList.remove('drag-over')); });
+          const upBtn = el('button', { className: 'btn tiny order-step-btn', type: 'button', text: '↑', disabled: stepFlags.up, attrs: { 'data-order-up': c.id, 'aria-label': `上移 ${c.courseNumber || c.teachingClassId}`, title: '上移（首选带动备选整组移动）' } });
+          const downBtn = el('button', { className: 'btn tiny order-step-btn', type: 'button', text: '↓', disabled: stepFlags.down, attrs: { 'data-order-down': c.id, 'aria-label': `下移 ${c.courseNumber || c.teachingClassId}`, title: '下移（首选带动备选整组移动）' } });
+          upBtn.addEventListener('click', () => { this.moveTaskOrderStep(c.id, -1).catch(e => this.toast(e.message || '调整顺序失败', true)); });
+          downBtn.addEventListener('click', () => { this.moveTaskOrderStep(c.id, 1).catch(e => this.toast(e.message || '调整顺序失败', true)); });
+          orderTd.append(
+            el('div', { className: 'order-cell-line' }, [orderInput, dragHandle]),
+            el('div', { className: 'order-cell-line' }, [upBtn, downBtn]),
+          );
+          tr.appendChild(orderTd);
+          tr.addEventListener('dragover', ev => {
+            if (!this._draggedTaskId || this._draggedTaskId === c.id) return;
+            ev.preventDefault();
+            tr.classList.add('drag-over');
+          });
+          tr.addEventListener('dragleave', () => tr.classList.remove('drag-over'));
+          tr.addEventListener('drop', ev => {
+            ev.preventDefault();
+            const from = this._draggedTaskId || (ev.dataTransfer ? ev.dataTransfer.getData('text/plain') : '');
+            this._draggedTaskId = null;
+            tr.classList.remove('drag-over');
+            if (from && from !== c.id) this.dropReorderTasks(from, c.id).catch(e => this.toast(e.message || '拖拽排序失败', true));
+          });
 
           const courseTd = el('td');
           if (hasFallbacks) {
@@ -1117,7 +1179,21 @@
             courseTd.appendChild(el('span', { className: 'cell-sub', text: '首选' }));
           }
           courseTd.appendChild(el('span', { className: 'cell-main', text: c.courseNumber || '—' }));
-          if (c.courseName) courseTd.appendChild(el('span', { className: 'cell-sub', text: c.courseName }));
+          if (c.courseName) courseTd.appendChild(el('span', { className: 'cell-sub task-info-line', text: c.courseName }));
+          const creditRaw = c.credit ?? c.credits;
+          const creditText = creditRaw !== undefined && creditRaw !== null && creditRaw !== '' ? `${creditRaw} 学分` : '学分未知';
+          courseTd.appendChild(el('span', { className: 'cell-sub task-info-line task-teacher-credit', text: `${c.teacher || c.teacherName || '教师待核对'} · ${creditText}` }));
+          const placeText = c.teachingPlace || c.place || '';
+          courseTd.appendChild(el('span', { className: 'cell-sub task-info-line task-place', text: placeText || '上课时间待核对', attrs: { title: placeText || '上课时间待核对' } }));
+          const catIssue = this._catalogIssues instanceof Map ? this._catalogIssues.get(c.id) : null;
+          if (catIssue) {
+            if (catIssue.mismatches && catIssue.mismatches.length) {
+              const diffText = catIssue.mismatches.map(m => (m.field === 'courseNumber' ? '课程号' : '课程名') + ` ${m.task}→${m.catalog}`).join('；');
+              courseTd.appendChild(el('span', { className: 'catalog-issue-tag mismatch', text: '目录差异', attrs: { title: '与最新目录不一致：' + diffText } }));
+            } else if (catIssue.missingInCatalog) {
+              courseTd.appendChild(el('span', { className: 'catalog-issue-tag missing', text: '目录未匹配', attrs: { title: '该班未在本机已保存的目录快照中匹配到（若未导入对应批次快照可忽略）' } }));
+            }
+          }
           tr.appendChild(courseTd);
 
           const classTd = el('td');
@@ -1179,6 +1255,8 @@
         $('emptyState').classList.toggle('hidden', all.length > 0);
         $('activeCountBadge').textContent = `${visible.length}/${all.length}`;
         this.updateSelectionUi();
+        this.paintCatalogAlert();
+        this.scheduleCatalogCheckRefresh();
       },
 
       updateSelectionUi() {
@@ -1197,6 +1275,197 @@
         const allBox = $('selectAllCheckbox');
         allBox.checked = vis.length > 0 && checkedCount === vis.length;
         allBox.indeterminate = checkedCount > 0 && checkedCount < vis.length;
+      },
+
+      taskOrderBlocks() {
+        const flat = orderedCourses(this.state?.courses || []);
+        const blocks = [];
+        for (const t of flat) {
+          const key = t.fallbackFor || t.id;
+          const last = blocks[blocks.length - 1];
+          if (last && last.key === key) last.ids.push(t.id);
+          else blocks.push({ key, ids: [t.id] });
+        }
+        return blocks;
+      },
+
+      taskVisibleBlockMap() {
+        const fullBlocks = this.taskOrderBlocks();
+        const idToBlockIdx = new Map();
+        fullBlocks.forEach((b, idx) => b.ids.forEach(id => idToBlockIdx.set(id, idx)));
+        const visSlots = [];
+        for (const t of this.visibleCourses()) {
+          const bi = idToBlockIdx.get(t.id);
+          if (bi !== undefined && !visSlots.includes(bi)) visSlots.push(bi);
+        }
+        return { fullBlocks, visSlots };
+      },
+
+      taskOrderStepFlags(taskId) {
+        const { fullBlocks, visSlots } = this.taskVisibleBlockMap();
+        const bi = fullBlocks.findIndex(b => b.ids.includes(taskId));
+        if (bi < 0) return { up: true, down: true };
+        const ii = fullBlocks[bi].ids.indexOf(taskId);
+        if (ii === 0) {
+          const vp = visSlots.indexOf(bi);
+          if (vp < 0) return { up: bi === 0, down: bi === fullBlocks.length - 1 };
+          return { up: vp === 0, down: vp === visSlots.length - 1 };
+        }
+        return { up: ii <= 1, down: ii >= fullBlocks[bi].ids.length - 1 };
+      },
+
+      async reorderTasksToIds(ids) {
+        const all = this.state?.courses || [];
+        const profileId = this.state?.activeProfileId || null;
+        if (ids.length !== all.length || new Set(ids).size !== ids.length || ids.some(id => !all.some(t => t.id === id))) {
+          throw new Error('任务列表已变化，请刷新后重试排序');
+        }
+        if (!ids.length) return;
+        const next = await api('/api/courses/reorder', 'POST', { profileId, ids });
+        this.renderState(next);
+        this.toast('已更新任务顺序');
+      },
+
+      async moveTaskOrderStep(taskId, delta) {
+        const { fullBlocks, visSlots } = this.taskVisibleBlockMap();
+        const blocks = fullBlocks.map(b => b.ids.slice());
+        const bi = blocks.findIndex(ids => ids.includes(taskId));
+        if (bi < 0 || !delta) return;
+        const ii = blocks[bi].indexOf(taskId);
+        if (ii === 0) {
+          const vp = visSlots.indexOf(bi);
+          if (vp < 0) return;
+          const targetVp = vp + delta;
+          if (targetVp < 0 || targetVp >= visSlots.length) return;
+          const slotA = visSlots[vp], slotB = visSlots[targetVp];
+          const tmp = blocks[slotA];
+          blocks[slotA] = blocks[slotB];
+          blocks[slotB] = tmp;
+        } else {
+          const nextIdx = ii + delta;
+          if (nextIdx < 1 || nextIdx >= blocks[bi].length) return;
+          const item = blocks[bi].splice(ii, 1)[0];
+          blocks[bi].splice(nextIdx, 0, item);
+        }
+        await this.reorderTasksToIds(blocks.flat());
+      },
+
+      async dropReorderTasks(draggedId, targetId) {
+        if (!draggedId || draggedId === targetId) return;
+        const all = this.state?.courses || [];
+        const dt = all.find(t => t.id === draggedId);
+        const tt = all.find(t => t.id === targetId);
+        if (!dt || !tt) return;
+        const isFallback = t => !!t.fallbackFor;
+        if (isFallback(dt) !== isFallback(tt) || (isFallback(dt) && dt.fallbackFor !== tt.fallbackFor)) {
+          this.toast('首选请拖至其它首选位置，备选只能在同组内调整顺序', true);
+          return;
+        }
+        if (isFallback(dt)) {
+          const blocks = this.taskOrderBlocks().map(b => b.ids.slice());
+          const block = blocks.find(ids => ids.includes(draggedId));
+          if (!block) return;
+          const from = block.indexOf(draggedId);
+          const to = block.indexOf(targetId);
+          block.splice(to, 0, block.splice(from, 1)[0]);
+          await this.reorderTasksToIds(blocks.flat());
+          return;
+        }
+        const { fullBlocks, visSlots } = this.taskVisibleBlockMap();
+        const fromB = fullBlocks.findIndex(b => b.ids.includes(draggedId));
+        const toB = fullBlocks.findIndex(b => b.ids.includes(targetId));
+        const fromV = visSlots.indexOf(fromB), toV = visSlots.indexOf(toB);
+        if (fromV < 0 || toV < 0 || fromV === toV) return;
+        const visBlocks = visSlots.map(i => fullBlocks[i].ids.slice());
+        visBlocks.splice(toV, 0, visBlocks.splice(fromV, 1)[0]);
+        const nextBlocks = fullBlocks.map(b => b.ids.slice());
+        visSlots.forEach((slotIdx, i) => { nextBlocks[slotIdx] = visBlocks[i]; });
+        await this.reorderTasksToIds(nextBlocks.flat());
+      },
+
+      async saveSingleTaskOrder(taskId, value) {
+        const n = Number(String(value || '').trim());
+        const task = (this.state?.courses || []).find(t => t.id === taskId);
+        if (!task) return;
+        if (!Number.isInteger(n) || n < 1 || n > 100000) {
+          this.toast('顺序号必须是 1–100000 的整数', true);
+          this.renderTaskTable();
+          return;
+        }
+        if (task.order === n) return;
+        const profileId = this.state?.activeProfileId || null;
+        const next = await api('/api/courses/' + encodeURIComponent(taskId), 'PATCH', { profileId, order: n });
+        this.renderState(next);
+        this.toast('已保存任务顺序号');
+      },
+
+      scheduleCatalogCheckRefresh() {
+        try {
+          if (!$('taskCatalogAlert') || this._catalogCheckTimer || this._catalogCheckInflight) return;
+          const delay = Math.max(80, 5000 - (Date.now() - (this._catalogCheckAt || 0)));
+          this._catalogCheckTimer = setTimeout(() => {
+            this._catalogCheckTimer = null;
+            if (!lifecycle.signal.aborted) this.refreshCatalogCheck(false).catch(() => {});
+          }, delay);
+        } catch (_) {}
+      },
+
+      async refreshCatalogCheck(force = false) {
+        const profileId = this.state?.activeProfileId || null;
+        if (!profileId) {
+          this._catalogIssues = new Map();
+          this._catalogCheckCounts = { staleCount: 0, missingCount: 0 };
+          this._catalogCheckKnown = false;
+          this.paintCatalogAlert();
+          return;
+        }
+        if (this._catalogCheckInflight) return;
+        this._catalogCheckInflight = true;
+        try {
+          const res = await api('/api/courses/catalog-check');
+          if (this.state?.activeProfileId !== profileId) return;
+          this._catalogIssues = new Map((Array.isArray(res.items) ? res.items : []).map(item => [item.id, item]));
+          this._catalogCheckCounts = { staleCount: Number(res.staleCount) || 0, missingCount: Number(res.missingCount) || 0 };
+          this._catalogCheckKnown = true;
+          this._catalogCheckAt = Date.now();
+          this.renderTaskTable();
+        } catch (_) {
+          this._catalogCheckAt = Date.now();
+        } finally {
+          this._catalogCheckInflight = false;
+        }
+      },
+
+      paintCatalogAlert() {
+        let box = null;
+        try { box = $('taskCatalogAlert'); } catch (_) { return; }
+        if (!box) return;
+        const counts = this._catalogCheckCounts || { staleCount: 0, missingCount: 0 };
+        if (!this._catalogCheckKnown || (counts.staleCount <= 0 && counts.missingCount <= 0)) {
+          box.hidden = true;
+          box.replaceChildren();
+          return;
+        }
+        box.hidden = false;
+        const parts = [];
+        if (counts.staleCount > 0) parts.push(`${counts.staleCount} 项课程号/课名与最新目录不一致`);
+        if (counts.missingCount > 0) parts.push(`${counts.missingCount} 项未在本机目录快照中匹配到`);
+        const banner = el('div', { className: 'banner-note warn' }, [
+          el('div', { text: '目录核对：' + parts.join('，') + '。不一致项提交时可能搜不到班（依据本机已保存的目录快照；未导入对应批次快照时未匹配提示可忽略）。' }),
+        ]);
+        const details = [];
+        for (const item of (this._catalogIssues instanceof Map ? this._catalogIssues.values() : [])) {
+          if (item.mismatches && item.mismatches.length) {
+            const d = item.mismatches.map(m => (m.field === 'courseNumber' ? '课号 ' : '课名 ') + `${m.task}→${m.catalog}`).join('，');
+            details.push(`${item.courseName || item.teachingClassId}：${d}`);
+          }
+          if (details.length >= 5) break;
+        }
+        for (const line of details) banner.appendChild(el('div', { className: 'cell-sub', text: line }));
+        const btn = el('button', { className: 'btn tiny', type: 'button', text: '重新核对', attrs: { id: 'recheckCatalogIssuesButton' } });
+        btn.addEventListener('click', () => { this.refreshCatalogCheck(true).catch(e => this.toast(e.message || '目录核对失败', true)); });
+        banner.appendChild(el('div', { className: 'btn-bar' }, [btn]));
+        box.replaceChildren(banner);
       },
 
       nextCheckText(c) {
@@ -1232,7 +1501,7 @@
         if (!q) return all;
         return all.filter(item => {
           const r = item.result || {};
-          return `${item.courseNumber || ''} ${item.teachingClassId || ''} ${r.courseName || item.courseName || ''} ${r.teacher || item.teacher || ''}`.toLowerCase().includes(q);
+          return `${item.courseNumber || ''} ${item.teachingClassId || ''} ${r.courseName || item.courseName || ''} ${r.teacher || item.teacher || ''} ${r.teachingPlace || item.teachingPlace || item.place || ''}`.toLowerCase().includes(q);
         });
       },
 
@@ -1248,7 +1517,14 @@
           tc.appendChild(el('span', { className: 'cell-main', text: r.teachingClassId || item.teachingClassId || '—' }));
           tc.appendChild(el('span', { className: 'cell-sub', text: r.testTeachingClassId ? `实验 ${r.testTeachingClassId}` : (item.testTeachingClassId ? `实验 ${item.testTeachingClassId}` : '') }));
           tr.appendChild(tc);
-          tr.appendChild(el('td', { text: `${r.courseName || item.courseName || ''} ${r.teacher || item.teacher || ''}`.trim() || '—' }));
+          const courseInfoTd = el('td');
+          courseInfoTd.appendChild(el('span', { className: 'cell-main', text: r.courseName || item.courseName || '—' }));
+          const doneCredit = r.credit ?? item.credit ?? item.credits;
+          const doneCreditText = doneCredit !== undefined && doneCredit !== null && doneCredit !== '' ? `${doneCredit} 学分` : '学分未知';
+          courseInfoTd.appendChild(el('span', { className: 'cell-sub task-info-line', text: `${r.teacher || item.teacher || item.teacherName || '教师待核对'} · ${doneCreditText}` }));
+          const donePlace = r.teachingPlace || item.teachingPlace || r.place || item.place || '';
+          courseInfoTd.appendChild(el('span', { className: 'cell-sub task-info-line', text: donePlace || '上课时间待核对', attrs: { title: donePlace || '上课时间待核对' } }));
+          tr.appendChild(courseInfoTd);
           tr.appendChild(el('td', {}, [el('span', { className: 'pill ok', text: r.alreadySelected ? '已在已选' : '核验成功' })]));
           tr.appendChild(el('td', { text: formatDateTime(item.selectedAt || item.completedAt || item.createdAt) }));
           return tr;
@@ -1285,6 +1561,7 @@
       },
 
       pushLog(entry) {
+        if (entry.data?.identityWarning) this.toast(entry.message);
         this.logs.unshift(entry);
         if (this.logs.length > 100) this.logs.length = 100;
         this.renderLogs();
@@ -1327,15 +1604,79 @@
       },
 
       // ---------- 个人档案 ----------
+      openAccountModal() {
+        const profile = this.state?.profile;
+        const activeId = this.state?.activeProfileId || null;
+        if (!profile || !activeId || activeId === 'default' || profile.profileId === 'default') {
+          this.toast('默认工作区未绑定个人档案，请先新建或导入个人档案后再修改学号', true);
+          return;
+        }
+        const targetProfileId = profile.profileId;
+        const previousAccountId = String(profile.accountId || '');
+        const nameInput = el('input', { id: 'editProfileName', value: String(profile.displayName || ''), attrs: { required: '', maxlength: '60', 'aria-label': '显示名称（昵称）' } });
+        const schoolInput = el('input', { id: 'editProfileSchool', value: String(profile.school || 'JNU'), attrs: { required: '', maxlength: '40', 'aria-label': '学校 school' } });
+        const input = el('input', {
+          id: 'editAccountId', value: previousAccountId,
+          attrs: { required: '', inputmode: 'numeric', pattern: '[0-9]{1,20}', maxlength: '20', autocomplete: 'off', 'aria-label': '修改本人学号' },
+        });
+        const cancel = el('button', { type: 'button', className: 'btn', text: '取消', attrs: { id: 'cancelAccountEditButton' } });
+        const save = el('button', { type: 'button', className: 'btn primary', text: '保存档案信息', attrs: { id: 'saveAccountEditButton' } });
+        const stillOnTarget = () => save.isConnected && this.state?.activeProfileId === targetProfileId && this.state?.profile?.profileId === targetProfileId;
+        cancel.addEventListener('click', () => this.closeModal());
+        save.addEventListener('click', async () => {
+          const displayName = nameInput.value.trim();
+          const school = schoolInput.value.trim();
+          const accountId = input.value.trim();
+          if (!displayName) { this.toast('显示名称（昵称）不能为空', true); nameInput.focus(); return; }
+          if (!school) { this.toast('学校 school 不能为空', true); schoolInput.focus(); return; }
+          if (!/^[0-9]{1,20}$/.test(accountId)) {
+            this.toast('学号（accountId）必须是 1–20 位纯数字，请填写本人学号', true);
+            input.focus();
+            return;
+          }
+          if (save.disabled) return;
+          save.disabled = true;
+          try {
+            const next = await api('/api/profiles/' + encodeURIComponent(targetProfileId) + '/info', 'PATCH', {
+              displayName, school, accountId,
+              previousDisplayName: String(profile.displayName ?? ''),
+              previousSchool: String(profile.school ?? ''),
+              previousAccountId,
+            });
+            if (!stillOnTarget() || next.activeProfileId !== targetProfileId) return;
+            this.renderState(next);
+            this.closeModal();
+            this.toast('已保存当前档案学号与档案信息');
+          } catch (error) {
+            if (stillOnTarget()) this.toast(error.message || '修改档案信息失败', true);
+          } finally {
+            if (save.isConnected) save.disabled = false;
+          }
+        });
+        input.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); save.click(); } });
+        this.openModal('编辑档案信息', [
+          el('p', { text: `当前档案：${profile.displayName}。可自定义昵称、学校与本机学号；实际选课仍使用学校网页当前登录的账号。` }),
+          el('div', { className: 'banner-note warn', text: '若学号与学校网页登录学号不一致，选课前和提交后会弹出提示，但仅提示、不拦截发送。' }),
+          el('div', { className: 'form-grid' }, [
+            el('div', { className: 'form-field' }, [el('label', { text: '显示名称（昵称）', attrs: { for: nameInput.id } }), nameInput]),
+            el('div', { className: 'form-field' }, [el('label', { text: '学校 school', attrs: { for: schoolInput.id } }), schoolInput]),
+            el('div', { className: 'form-field full' }, [el('label', { text: '本人学号（1–20 位数字，保留前导零）', attrs: { for: input.id } }), input]),
+          ]),
+          el('p', { className: 'muted', text: '档案身份 profileId 保持不变；课程清单与修读计划可通过「导入清单」或导出后编辑 JSON 再导入维护。' }),
+        ], [cancel, save]);
+        input.select();
+      },
+
       openNewProfileModal(onCreated) {
         const nameInput = el('input', { id: 'npName', placeholder: '例如：样例甲（可用昵称）' });
-        const accountInput = el('input', { id: 'npAccount', placeholder: '学号/账号字符串（保留前导零）' });
+        const accountInput = el('input', { id: 'npAccount', placeholder: '必填：1–20 位数字学号（保留前导零）', attrs: { required: '', inputmode: 'numeric', maxlength: '20', pattern: '[0-9]{1,20}', 'aria-label': '学号 accountId' } });
         const schoolInput = el('input', { id: 'npSchool', value: 'JNU' });
         const body = [
+          el('div', { className: 'banner-note warn', text: '请填写本人学号（accountId）：用于与学校登录学号核对，仅提示，不会拦截发送。' }),
           el('div', { className: 'banner-note', text: '新建后生成独立 profileId（UUID），与已有档案的任务和已完成历史隔离。个人数据只保存在本机 runtime 目录，不上传。' }),
           el('div', { className: 'form-grid' }, [
             el('div', { className: 'form-field' }, [el('label', { text: '显示名称（昵称）' }), nameInput]),
-            el('div', { className: 'form-field' }, [el('label', { text: '账号标识 accountId（字符串）' }), accountInput]),
+            el('div', { className: 'form-field' }, [el('label', { text: '学号（accountId，必填）' }), accountInput]),
             el('div', { className: 'form-field' }, [el('label', { text: '学校 school' }), schoolInput]),
           ]),
         ];
@@ -1343,7 +1684,8 @@
         createBtn.addEventListener('click', async () => {
           const displayName = nameInput.value.trim();
           const accountId = accountInput.value.trim();
-          if (!accountId) { this.toast('请填写账号标识 accountId（字符串，可含前导零）', true); return; }
+          if (!accountId) { this.toast('请填写本人学号（accountId）：用于与学校登录学号核对，仅提示，不会拦截发送', true); accountInput.focus(); return; }
+          if (!/^\d{1,20}$/.test(accountId)) { this.toast('学号（accountId）必须是 1–20 位纯数字，请填写本人学号', true); accountInput.focus(); return; }
           try {
             const next = await api('/api/profiles', 'POST', { displayName: displayName || '未命名档案', accountId, school: schoolInput.value.trim() || 'JNU', activate: true });
             this.selectedIds.clear();
@@ -1357,51 +1699,130 @@
         $('modalFoot').firstChild.addEventListener('click', () => this.closeModal());
       },
 
-      async handleProfileFile(file) {
-        try {
-          const raw = JSON.parse(await file.text());
-          const preview = await api('/api/profiles/import/preview', 'POST', { profile: raw });
-          this.openProfileImportModal(preview, raw);
-        } catch (e) { this.toast(`档案导入预览失败：${e.message}`, true); }
+      makeProfileUuid() {
+        const c = (typeof win !== 'undefined' && win.crypto) || (typeof crypto !== 'undefined' ? crypto : null);
+        if (c && typeof c.randomUUID === 'function') return c.randomUUID();
+        const hex = n => Math.floor(Math.random() * 16 ** n).toString(16).padStart(n, '0');
+        return `${hex(8)}-${hex(4)}-4${hex(3)}-${(8 + Math.floor(Math.random() * 4)).toString(16)}${hex(3)}-${hex(12)}`;
       },
 
-      openProfileImportModal(preview, raw) {
-        const p = preview.profile || {};
-        const changes = preview.changes || {};
-        const cc = changes.courses || preview.coursesChanges || {};
+      async handleProfileFile(file) {
+        let raw = null;
+        try { raw = JSON.parse(await file.text()); } catch (e) { this.toast(`档案 JSON 解析失败：${e.message}`, true); return; }
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) { this.toast('档案导入预览失败：档案文件必须是 JSON 对象', true); return; }
+        await this.previewProfileImportDraft(raw, {});
+      },
+
+      async previewProfileImportDraft(candidate, shareState) {
+        const seq = (this._importPreviewSeq = (this._importPreviewSeq || 0) + 1);
+        try {
+          const preview = await api('/api/profiles/import/preview', 'POST', { profile: candidate });
+          if (seq === this._importPreviewSeq) this.openProfileImportModal(preview, candidate, shareState);
+        } catch (e) {
+          if (seq === this._importPreviewSeq) this.openProfileImportModal({ ok: false, status: e.status || 400, errors: (e.body && e.body.errors) || [e.message] }, candidate, shareState);
+        }
+      },
+
+      openProfileImportModal(preview, raw, shareState = {}) {
+        const origProfileId = shareState.origProfileId || (raw && raw.profileId) || '';
+        const asNewInitial = shareState.asNew !== undefined ? !!shareState.asNew : !!(preview && preview.ok === false);
+        const newId = shareState.newId || this.makeProfileUuid();
+        const previewOk = !!(preview && preview.ok !== false && !preview.errors);
         const box = el('div', {});
-        box.appendChild(el('div', { className: 'banner-note', text: preview.action === 'update' ? `将更新已有档案（保留 profileId 与本地待核验记录）：${p.displayName || ''}` : '将导入为新个人档案并激活（保留文件中的原 profileId）' }));
-        box.appendChild(el('p', { text: `显示名称：${p.displayName || '—'} ｜ 账号（脱敏）：${p.maskedAccountId || Rules.maskAccountId(p.accountId)} ｜ 学校：${p.school || 'JNU'}` }));
-        if (changes.courses || Array.isArray(preview.added) || Array.isArray(cc.added)) {
-          const added = arrLen(cc.added !== undefined ? cc.added : preview.added);
-          const removed = arrLen(cc.removed !== undefined ? cc.removed : preview.removed);
-          const unchanged = arrLen(cc.unchanged !== undefined ? cc.unchanged : preview.unchanged);
-          const changed = arrLen(cc.changed !== undefined ? cc.changed : preview.changed);
-          box.appendChild(el('div', { className: 'stat-row' }, [
-            el('div', { className: 'stat-box' }, [el('b', { text: added }), el('small', { text: '新增课程' })]),
-            el('div', { className: 'stat-box' }, [el('b', { text: removed }), el('small', { text: '移除课程' })]),
-            el('div', { className: 'stat-box' }, [el('b', { text: unchanged }), el('small', { text: '不变课程' })]),
-            el('div', { className: 'stat-box' }, [el('b', { text: changed }), el('small', { text: '变更课程' })]),
+
+        const nameInput = el('input', { id: 'impProfileName', value: String(raw.displayName ?? ''), attrs: { maxlength: '60', 'aria-label': '导入显示名称' } });
+        const schoolInput = el('input', { id: 'impProfileSchool', value: String(raw.school || 'JNU'), attrs: { maxlength: '40', 'aria-label': '导入学校' } });
+        const accountInput = el('input', { id: 'impProfileAccount', value: String(raw.accountId ?? ''), attrs: { inputmode: 'numeric', maxlength: '20', 'aria-label': '导入学号', placeholder: '请填写接收方本人学号（1–20 位数字）' } });
+        const asNewCb = el('input', { type: 'checkbox', id: 'importAsNewProfileCheckbox', checked: asNewInitial });
+        const effectivePid = asNewInitial ? newId : origProfileId;
+        const rePreviewBtn = el('button', { className: 'btn small', type: 'button', text: '更新预览', attrs: { id: 'rePreviewImportButton' } });
+
+        const buildCandidate = () => {
+          const cand = JSON.parse(JSON.stringify(raw));
+          cand.schemaVersion = cand.schemaVersion || 1;
+          cand.displayName = nameInput.value.trim();
+          cand.school = schoolInput.value.trim();
+          cand.accountId = accountInput.value.trim();
+          cand.profileId = asNewCb.checked ? newId : origProfileId;
+          if (asNewCb.checked) delete cand.pendingVerifications;
+          return cand;
+        };
+        const nextShare = () => ({ origProfileId, asNew: asNewCb.checked, newId });
+        rePreviewBtn.addEventListener('click', () => {
+          rePreviewBtn.disabled = true;
+          this.previewProfileImportDraft(buildCandidate(), nextShare()).finally(() => {});
+        });
+        asNewCb.addEventListener('change', () => { this.previewProfileImportDraft(buildCandidate(), nextShare()); });
+
+        box.appendChild(el('div', { className: 'banner-note', text: '导入前可直接修改昵称、学校和学号；勾选「作为新档案导入」可生成新 profileId、避免与他人或本机已有档案冲突（自动去掉原文件的待核验记录）。' }));
+        if (!previewOk) {
+          box.appendChild(el('div', { className: 'banner-note bad', id: 'importPreviewErrors' }, [
+            el('strong', { text: '预览暂未通过：' }),
+            el('div', { text: (preview && preview.errors ? preview.errors.join('；') : '请检查档案字段') }),
+            el('div', { text: '可修改上方字段、或勾选「作为新档案导入」后点击「确认导入档案」（保存前会自动重新预览）或先点「更新预览」。' }),
           ]));
         } else {
-          box.appendChild(el('p', { className: 'muted', text: `课程数：${Array.isArray(p.courses) ? p.courses.length : 0}，计划数：${Array.isArray(p.plans) ? p.plans.length : 0}` }));
+          box.appendChild(el('div', { className: 'banner-note', text: preview.action === 'update' ? `将更新已有档案（保留 profileId 与本机待核验记录）` : `将导入为新个人档案并激活` }));
         }
-        if (preview.pending) {
-          box.appendChild(el('p', { className: 'muted', text: `待核验记录合并：现有 ${preview.pending.existing ?? preview.pending.existingCount ?? 0}，导入含 ${preview.pending.incoming ?? preview.pending.incomingCount ?? 0}（不会覆盖本地待核验）` }));
+
+        const formGrid = el('div', { className: 'form-grid' }, [
+          el('div', { className: 'form-field' }, [el('label', { text: '显示名称（昵称）', attrs: { for: nameInput.id } }), nameInput]),
+          el('div', { className: 'form-field' }, [el('label', { text: '学校 school', attrs: { for: schoolInput.id } }), schoolInput]),
+          el('div', { className: 'form-field full' }, [el('label', { text: '学号 accountId（1–20 位数字，保留前导零）', attrs: { for: accountInput.id } }), accountInput]),
+        ]);
+        box.appendChild(formGrid);
+        box.appendChild(el('div', { className: 'btn-bar' }, [rePreviewBtn]));
+        box.appendChild(el('p', { className: 'muted cell-sub', id: 'importEffectivePid', text: `导入使用的 profileId：${effectivePid}` }));
+        box.appendChild(el('label', { className: 'check-label' }, [asNewCb, el('span', { text: ' 作为新档案导入（生成新 profileId、不带原文件待核验记录，不覆盖任何已有档案）' })]));
+
+        if (previewOk) {
+          const changes = preview.changes || {};
+          const cc = changes.courses || preview.coursesChanges || {};
+          if (changes.courses || Array.isArray(preview.added) || Array.isArray(cc.added)) {
+            const added = arrLen(cc.added !== undefined ? cc.added : preview.added);
+            const removed = arrLen(cc.removed !== undefined ? cc.removed : preview.removed);
+            const unchanged = arrLen(cc.unchanged !== undefined ? cc.unchanged : preview.unchanged);
+            const changed = arrLen(cc.changed !== undefined ? cc.changed : preview.changed);
+            box.appendChild(el('div', { className: 'stat-row' }, [
+              el('div', { className: 'stat-box' }, [el('b', { text: added }), el('small', { text: '新增课程' })]),
+              el('div', { className: 'stat-box' }, [el('b', { text: removed }), el('small', { text: '移除课程' })]),
+              el('div', { className: 'stat-box' }, [el('b', { text: unchanged }), el('small', { text: '不变课程' })]),
+              el('div', { className: 'stat-box' }, [el('b', { text: changed }), el('small', { text: '变更课程' })]),
+            ]));
+          } else {
+            const p = preview.profile || {};
+            box.appendChild(el('p', { className: 'muted', text: `课程数：${Array.isArray(p.courses) ? p.courses.length : (Array.isArray(raw.courses) ? raw.courses.length : 0)}，计划数：${Array.isArray(p.plans) ? p.plans.length : (Array.isArray(raw.plans) ? raw.plans.length : 0)}` }));
+          }
+          if (preview.pending && !asNewInitial) {
+            box.appendChild(el('p', { className: 'muted', text: `待核验记录合并：现有 ${preview.pending.existing ?? preview.pending.existingCount ?? 0}，导入含 ${preview.pending.incoming ?? preview.pending.incomingCount ?? 0}（不会覆盖本地待核验）` }));
+          }
         }
+
         const confirmLabel = el('label', { className: 'check-label' });
-        const cb = el('input', { type: 'checkbox' });
+        const cb = el('input', { type: 'checkbox', id: 'importConfirmCheckbox' });
         confirmLabel.appendChild(cb);
-        confirmLabel.appendChild(el('span', { text: `我确认这是本人（或指定所有者）的档案，且同意${preview.action === 'update' ? '更新同 profileId 档案' : '导入并切换至该档案'}（旧任务会先停止）` }));
+        confirmLabel.appendChild(el('span', { text: `我确认这是本人（或指定所有者）的档案，且同意${asNewInitial ? '作为新档案导入并切换' : (previewOk && preview.action === 'update' ? '更新同 profileId 档案' : '导入并切换至该档案')}（旧任务会先停止）` }));
         box.appendChild(el('div', { className: 'banner-note warn' }, [confirmLabel]));
 
-        const okBtn = el('button', { className: 'btn primary', type: 'button', text: '确认导入档案', disabled: true });
+        const okBtn = el('button', { className: 'btn primary', type: 'button', text: '确认导入档案', disabled: true, attrs: { id: 'importConfirmOkButton' } });
         cb.addEventListener('change', () => { okBtn.disabled = !cb.checked; });
         okBtn.addEventListener('click', async () => {
+          const cand = buildCandidate();
+          if (!cand.displayName) { this.toast('导入档案显示名称不能为空', true); nameInput.focus(); return; }
+          if (!cand.school) { this.toast('导入档案学校不能为空', true); schoolInput.focus(); return; }
+          if (!cand.accountId) { this.toast('请填写接收方本人学号后再确认导入', true); accountInput.focus(); return; }
+          if (!/^[0-9]{1,20}$/.test(cand.accountId)) { this.toast('学号（accountId）必须是 1–20 位纯数字，请填写本人学号', true); accountInput.focus(); return; }
+          okBtn.disabled = true;
+          cb.disabled = true;
           try {
+            const freshPv = await api('/api/profiles/import/preview', 'POST', { profile: cand });
+            if (!okBtn.isConnected) return;
+            if ((preview.baseFingerprint ?? null) !== freshPv.baseFingerprint) {
+              throw new Error('当前档案已变化，请点击「更新预览」重新预览并确认');
+            }
             const next = await api('/api/profiles/import', 'POST', {
-              profile: raw,
-              baseFingerprint: preview.baseFingerprint,
+              profile: cand,
+              baseFingerprint: preview.baseFingerprint ?? null,
               confirm: true,
               activate: true,
             });
@@ -1409,7 +1830,11 @@
             this.renderState(next);
             this.closeModal();
             this.toast('档案已导入并切换');
-          } catch (e) { this.toast(`导入失败：${e.message}`, true); }
+          } catch (e) {
+            this.toast(`导入失败：${e.message}`, true);
+            cb.disabled = false;
+            okBtn.disabled = !cb.checked;
+          }
         });
         const cancelBtn = el('button', { className: 'btn', type: 'button', text: '取消' });
         cancelBtn.addEventListener('click', () => this.closeModal());
@@ -1423,6 +1848,27 @@
           const res = await api(`/api/profiles/${encodeURIComponent(pid)}/export`);
           downloadFn(res.fileName || `${pid}.json`, JSON.stringify(res.profile, null, 2) + '\n');
           this.toast(`已导出档案 ${res.fileName || pid + '.json'}（请存到个人目录，勿上传仓库）`);
+        } catch (e) { this.toast(e.message, true); }
+      },
+
+      async exportShareProfile() {
+        const pid = this.state && this.state.activeProfileId;
+        if (!pid || pid === 'default' || !this.state?.profile) { this.toast('请先新建或选择一个个人档案再导出分享副本', true); return; }
+        try {
+          const res = await api(`/api/profiles/${encodeURIComponent(pid)}/export`);
+          const p = res.profile || {};
+          const shareCopy = {
+            schemaVersion: 1,
+            profileId: this.makeProfileUuid(),
+            displayName: '共享课程档案',
+            school: String(p.school || 'JNU'),
+            accountId: '',
+            courses: Array.isArray(p.courses) ? p.courses : [],
+            plans: Array.isArray(p.plans) ? p.plans : [],
+          };
+          const fileName = '课程档案-分享副本.json';
+          downloadFn(fileName, JSON.stringify(shareCopy, null, 2) + '\n');
+          this.toast('已导出分享副本（新档案标识、不含原学号与待核验记录），接收方导入时填写本人资料');
         } catch (e) { this.toast(e.message, true); }
       },
 
@@ -1822,6 +2268,7 @@
         });
         const autoConfirm = el('input', { type: 'checkbox', checked: s.autoConfirm !== false });
         const keepAlive = el('input', { type: 'checkbox', checked: s.keepAlive === true });
+        const ignoreBatchOpenTime = el('input', { type: 'checkbox', id: 'ignoreBatchOpenTime', checked: s.ignoreBatchOpenTime === true });
         const dryRun = el('input', { type: 'checkbox', checked: s.dryRun !== false });
         const note = el('div', { className: 'banner-note warn', text: '默认演练开启时，引擎只读检查不提交。关闭演练（取消勾选）需要本人在弹窗二次确认。' });
         const grid = el('div', { className: 'form-grid' }, [
@@ -1832,6 +2279,9 @@
           ]),
           el('div', { className: 'form-field' }, [el('label', { className: 'check-label' }, [dryRun, el('span', { text: ' 默认演练（0 提交）' })]), el('label', { className: 'check-label' }, [autoConfirm, el('span', { text: ' 自动点击确认弹窗' })])]),
           el('label', { className: 'check-label' }, [keepAlive, el('span', { text: ' 等待任务时每分钟只读检查登录状态' })]),
+          el('label', { className: 'check-label', title: '开启后跳过批次 beginTime 未开放与任务 startAt 未到的本地等待，立即尝试提交；批次截止时间保护仍生效' }, [
+            ignoreBatchOpenTime, el('span', { text: ' 忽略批次开放时间检验（跳过批次与开抢时间等待）' }),
+          ]),
         ]);
         const saveBtn = el('button', { className: 'btn primary', type: 'button', text: '保存设置' });
         saveBtn.addEventListener('click', async () => {
@@ -1844,6 +2294,7 @@
             rushActionGapMs: Number(gap.value),
             autoConfirm: autoConfirm.checked,
             keepAlive: keepAlive.checked,
+            ignoreBatchOpenTime: ignoreBatchOpenTime.checked,
             dryRun: wantDry,
             ...(!wantDry ? { realSubmissionConfirmed: true } : {}),
           });
@@ -4508,7 +4959,7 @@
         if (!options.presetDraft) {
           const wantMode = Rules.storedTaskMode(options.mode);
           return courses.filter(course => wantMode && Rules.storedTaskMode(course.mode || 'snip') === wantMode &&
-            (!this.selectedIds.size || this.selectedIds.has(course.id))).map(course => course.id);
+            (options.rebuild ? this.selectedIds.has(course.id) : (!this.selectedIds.size || this.selectedIds.has(course.id)))).map(course => course.id);
         }
         if (!Array.isArray(targets) || !targets.length || termMismatch(targets, options.presetDraft.term)) return [];
         const matches = targets.map(target => courses.filter(course =>
@@ -4547,7 +4998,7 @@
         return `剩余 ${formatCountdownText(ms)}`;
       },
 
-      renderAppointmentBadge() {
+      paintAppointmentBadge() {
         const b = $('appointmentBadge');
         if (!b) return;
         const a = this.getAppointment();
@@ -4570,6 +5021,47 @@
         } else {
           b.textContent = '无预约';
         }
+        if (a && a.status !== 'fired' && a.status !== 'cancelled' && this._appointmentProblemsPid === this.state?.activeProfileId && Array.isArray(this._appointmentProblems) && this._appointmentProblems.length) {
+          b.classList.add('invalid');
+          b.textContent += ' · 预约失效';
+          b.title = '预约存在问题，到点不会执行，点击查看详情并重新预约';
+        }
+      },
+
+      renderAppointmentBadge() {
+        this.paintAppointmentBadge();
+        try {
+          if (!$('appointmentBadge') || this._apptProbTimer || this._apptProbInflight) return;
+          const delay = Math.max(60, 4000 - (Date.now() - (this._apptProbFetchAt || 0)));
+          this._apptProbTimer = setTimeout(() => {
+            this._apptProbTimer = null;
+            if (!lifecycle.signal.aborted) this.refreshAppointmentProblems().catch(() => {});
+          }, delay);
+        } catch (_) {}
+      },
+
+      async refreshAppointmentProblems() {
+        const profileId = this.state?.activeProfileId || null;
+        if (!profileId) {
+          this._appointmentProblems = [];
+          this._appointmentProblemsPid = null;
+          this.paintAppointmentBadge();
+          return;
+        }
+        if (this._apptProbInflight) return;
+        this._apptProbInflight = true;
+        try {
+          const res = await api('/api/appointment');
+          this._apptProbFetchAt = Date.now();
+          if (this.state?.activeProfileId !== profileId) return;
+          this._appointmentProblems = Array.isArray(res.problems) ? res.problems : [];
+          this._appointmentProblemsPid = profileId;
+          this.paintAppointmentBadge();
+        } catch (_) {
+          this._apptProbFetchAt = Date.now();
+        } finally {
+          this._apptProbInflight = false;
+        }
       },
 
       async openAppointmentModal(options = {}) {
@@ -4586,9 +5078,11 @@
           return;
         }
 
-        // 拉一次最新 state 确保看到持久化恢复后的预约（过期/条件变更 → pending-confirm）
+        // 拉一次最新 state 确保看到持久化恢复后的预约（过期/条件变更 → pending-confirm），同时取预约自检 problems
+        let apptCheck = null;
         try {
-          const fresh = await api('/api/state');
+          const [fresh, ap] = await Promise.all([api('/api/state'), api('/api/appointment').catch(() => null)]);
+          apptCheck = ap;
           if (this.state?.activeProfileId !== profileId || fresh.activeProfileId !== profileId) return;
           this.renderState(fresh);
         } catch (_) {}
@@ -4596,7 +5090,12 @@
         const cur = this.state || {};
         const a = this.getAppointment();
         const startIso = this.apptStartIso(a);
-        const pending = this.isApptPending(a);
+        const pending = !options.rebuild && this.isApptPending(a);
+        if (apptCheck && Array.isArray(apptCheck.problems) && cur.activeProfileId === profileId) {
+          this._appointmentProblems = apptCheck.problems;
+          this._appointmentProblemsPid = profileId;
+          this.paintAppointmentBadge();
+        }
         const body = [];
 
         const card = el('div', { className: 'appt-card' });
@@ -4618,11 +5117,30 @@
           card.appendChild(el('p', { className: 'muted', text: `预约模式：${this.appointmentModeLabel(a.mode) || '按绑定任务执行'} ｜ 绑定任务数：${Array.isArray(a.taskIds) ? a.taskIds.length : '—'} ｜ 预约设定时演练状态：${a.dryRun === false ? '非演练' : '默认演练 0 提交'}` }));
         }
         card.appendChild(el('p', { className: 'muted', text: `预约只触发一次，重启后恢复预约信息；过期或条件变化均交回本人确认。执行遵守当前演练开关（当前：${cur.settings?.dryRun !== false ? '默认演练 0 提交' : '非演练模式'}）与待核验保护。` }));
+        const apptProblems = (this._appointmentProblemsPid === profileId && Array.isArray(this._appointmentProblems)) ? this._appointmentProblems : [];
+        if (!options.rebuild && a && a.status !== 'fired' && a.status !== 'cancelled' && apptProblems.length) {
+          const banner = el('div', { className: 'banner-note bad', id: 'apptProblemsBanner' }, [
+            el('strong', { text: '预约已失效，到点不会执行，请重新预约' }),
+            ...apptProblems.map(p => el('div', { text: `• ${p.message || p.code}` })),
+          ]);
+          const rebuildBtn = el('button', { className: 'btn small primary', type: 'button', text: '重建预约', attrs: { id: 'apptRebuildButton' } });
+          rebuildBtn.addEventListener('click', () => {
+            const origIds = Array.isArray(a.taskIds) ? a.taskIds : [];
+            const curCourses = this.state?.courses || [];
+            const survivingAll = origIds.filter(id => curCourses.some(t => t.id === id));
+            const wantMode = Rules.storedTaskMode(a.mode) || Rules.storedTaskMode(curCourses.find(t => t.id === survivingAll[0])?.mode) || 'rush';
+            this.selectedIds = new Set(survivingAll.filter(id => Rules.storedTaskMode(curCourses.find(t => t.id === id)?.mode || 'watch') === wantMode));
+            this.renderTaskTable();
+            this.openAppointmentModal({ mode: wantMode, rebuild: true, rebuildOrigIds: origIds }).catch(e => this.toast(e.message || '打开重建预约失败', true));
+          });
+          banner.appendChild(el('div', { className: 'btn-bar' }, [rebuildBtn]));
+          body.push(banner);
+        }
         body.push(card);
 
         // 徽标只管理原绑定。过期时从任一入口打开都必须保留原范围。
         const entryMode = Rules.storedTaskMode(options.mode);
-        const manage = pending || (!entryMode && !options.presetDraft);
+        const manage = options.rebuild ? false : (pending || (!entryMode && !options.presetDraft));
         const mode = manage ? Rules.storedTaskMode(a?.mode) : entryMode;
         const modeLabel = this.appointmentModeLabel(mode);
         const boundIds = pending || a?.status === 'scheduled' ? a.taskIds || [] : [];
@@ -4636,8 +5154,8 @@
             if (groupIds.has(task.fallbackFor)) groupIds.add(task.id);
           }
         }
-        const taskIds = Array.from(groupIds);
-        const currentCount = taskIds.length;
+        let taskIds = Array.from(groupIds);
+        let currentCount = taskIds.length;
         const running = !!cur.runtime?.running;
         if (pending) {
           body.push(el('div', { className: 'banner-note warn', text: `当前预约处于待确认状态：${a.note || (new Date(startIso).getTime() <= Date.now() ? '预约时间已过未执行' : '任务列表或演练/入口设置已发生变化')}。请选择立即执行、改约或取消。` }));
@@ -4673,7 +5191,9 @@
           else scopeText = `${prefix}未勾选任何任务：本次预约将绑定全部 ${currentCount} 个${modeLabel}任务。`;
         }
         if (currentCount && a?.status === 'scheduled') scopeText += '每个档案只保留一份预约，保存后将替换当前预约。';
-        body.push(el('p', { className: currentCount ? 'muted' : 'red', text: scopeText, attrs: { id: 'apptScopeText' } }));
+        if (options.rebuild) scopeText = `【重建预约】本次绑定 ${currentCount} 个任务（请核对下方勾选并确认保存）。`;
+        const scopeEl = el('p', { className: currentCount ? 'muted' : 'red', text: scopeText, attrs: { id: 'apptScopeText' } });
+        body.push(scopeEl);
         if (cur.settings?.dryRun !== false) {
           body.push(el('div', { className: 'banner-note warn', text: '默认演练已开启，到点仅演练，0 次选课提交。正式抢课请先关闭演练并确认，再设置预约。', attrs: { id: 'apptDryRunNotice' } }));
         }
@@ -4692,6 +5212,7 @@
           if (new Date(iso).getTime() <= Date.now()) { this.toast('预约时间必须晚于当前北京时间', true); return; }
           try {
             if (!taskIds.length) { this.toast('预约目标已变化，请先将预设目标应用到任务表或重新选择任务', true); return; }
+            if (options.rebuild && !taskIds.length) { this.toast('请先勾选至少一个任务再保存预约', true); return; }
             const route = pending ? '/api/appointment/reconfirm' : '/api/appointment';
             const body = { profileId, appointmentId: a?.id, scheduledAt: iso, confirm: true, taskIds };
             if (!pending && mode) body.mode = mode;
@@ -4702,6 +5223,45 @@
           } catch (e) { this.toast('设置预约失败：' + e.message, true); }
         });
         setBtn.disabled = !currentCount || running;
+        if (options.rebuild) {
+          const origIds = Array.isArray(options.rebuildOrigIds) ? options.rebuildOrigIds : (Array.isArray(a?.taskIds) ? a.taskIds : []);
+          const curCourses = this.state?.courses || [];
+          const missingCount = origIds.filter(id => !curCourses.some(t => t.id === id)).length;
+          const rebuildNotice = el('div', { className: 'banner-note warn', id: 'apptRebuildNotice' });
+          const listBox = el('div', { id: 'apptRebuildTaskList', className: 'appt-rebuild-list' });
+          const candidates = curCourses.filter(t => Rules.storedTaskMode(t.mode || 'watch') === mode);
+          const syncRebuild = () => {
+            const selected = Array.from(this.selectedIds);
+            const req = candidates.filter(t => selected.includes(t.id)).map(t => t.id);
+            const idsSet = new Set(req);
+            for (const t of curCourses) if (t.fallbackFor && idsSet.has(t.id)) idsSet.add(t.fallbackFor);
+            for (const t of curCourses) if (idsSet.has(t.fallbackFor)) idsSet.add(t.id);
+            taskIds = Array.from(idsSet);
+            currentCount = taskIds.length;
+            this.selectedIds = new Set(taskIds);
+            listBox.querySelectorAll('input[type="checkbox"]').forEach(cb => { cb.checked = idsSet.has(cb.getAttribute('data-appt-rebuild-id')); });
+            scopeEl.textContent = `【重建预约】本次绑定 ${currentCount} 个任务（原绑定 ${origIds.length} 个，缺失 ${missingCount} 个）。`;
+            scopeEl.className = currentCount ? 'muted' : 'red';
+            setBtn.disabled = !currentCount || running;
+            rebuildNotice.replaceChildren(
+              el('div', { text: `重建预约：原绑定 ${origIds.length} 个任务，缺失 ${missingCount} 个（已不在任务表）；当前勾选/绑定 ${currentCount} 个。请核对勾选后确认保存。` }),
+              currentCount ? null : el('div', { text: '当前未选中任何任务，请在下方重新勾选任务后再保存。' }),
+            );
+          };
+          for (const t of candidates) {
+            const cb = el('input', { type: 'checkbox', checked: this.selectedIds.has(t.id), attrs: { 'data-appt-rebuild-id': t.id, 'aria-label': `选择重建任务 ${t.courseName || t.courseNumber} ${t.teachingClassId}` } });
+            cb.addEventListener('change', () => {
+              if (cb.checked) this.selectedIds.add(t.id); else this.selectedIds.delete(t.id);
+              syncRebuild();
+            });
+            listBox.appendChild(el('label', { className: 'check-label rebuild-item' }, [
+              cb, el('span', { text: `${t.courseName || t.courseNumber}（${t.courseNumber} / 班号 ${t.teachingClassId}${t.fallbackFor ? ' · 备选' : ''}）` }),
+            ]));
+          }
+          body.splice(body.indexOf(scopeEl) + 1, 0, rebuildNotice, listBox);
+          syncRebuild();
+          setBtn.textContent = '确认保存新预约';
+        }
 
         const cancelBtn = el('button', { className: 'btn danger', type: 'button', text: '取消预约', disabled: !(validAppt && (a.status === 'scheduled' || pending)), attrs: { id: 'apptCancelButton' } });
         cancelBtn.addEventListener('click', async () => {

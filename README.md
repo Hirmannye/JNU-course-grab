@@ -76,7 +76,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 - **抢课与蹲课**提供课程目录、预设、任务、预约和课表，默认打开这一页。
 - **学分与学业完成**可以设置本学期抢课额度、手动查询学校记录，或打开 114 的 `credit-audit` v1 核算结果。要从原始文件核算，点「选择培养方案」打开 `curriculum-plan` v1，再点「选择历次成绩并核算」打开 `student-academic-record` v1。两份文件的 `programId` 必须相同。
 - **未来学分与课程规划**可以打开单份 `ideal-study-plan` v1 查看目标学分、分学期课程和占位项。下方另列当前档案的候选清单。通过「导入候选清单」预览并确认 `course-list` 或 `credit-plan`，再点「匹配课程目录」选择具体教学班。
-- **档案管理**提供脱敏档案列表、新建、导入与导出。
+- **档案管理**提供脱敏档案列表、新建、编辑档案信息（昵称/学校/学号）、完整备份导入与导出，以及独立的「导出分享副本」入口供不同用户间分享模板。
 
 本地核算按课程号归并历次成绩，缺号时按课程名归并，同名课程可能合并。已选包含未通过课程，已修只计通过课程。知识群列在所属分类下。学校学业记录和抢课额度以对应学期的学校数据为准。
 
@@ -84,7 +84,10 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 
 ## 典型使用流程
 
-1. **新建或导入个人档案**。进入「档案管理」新建档案或预览并确认导入。顶部显示当前档案名和脱敏账号。
+1. **新建、自定义或分享个人档案**。进入「档案管理」新建档案或预览并确认导入。顶部显示当前档案名和脱敏账号。要修改基础信息，先选中该档案，再点「档案管理 → 编辑档案信息」，可同时修改显示名称（昵称）、学校 `school` 和学号（1–20 位纯数字、保留前导零）并一次原子保存；三项旧值任一已被并发修改都会拒绝覆盖并提示重开窗口。档案 `profileId`、原有清单、任务和历史记录都会保留。选课前或提交后核验时，若档案学号与学校登录学号不一致，工作台会弹出提示并继续使用网页当前登录的账号。修改档案信息不会切换网页登录账号。
+   - **完整备份导出与分享副本分开**：「导出当前档案」导出完整备份（含原 `profileId`、学号、`pendingVerifications` 待核验记录等，文件名 `<profileId>.json`），适合本人备份迁移。「导出分享副本」导出中性名称文件 `课程档案-分享副本.json`：使用新 UUID `profileId`、清空 `accountId`、去除 `pendingVerifications`、名称固定为中性名称（`共享课程档案`），只带课程清单 `courses` 和计划 `plans`，适合发给其他用户。
+   - **导入前自定义与防覆盖**：导入档案预览弹窗中可直接修改昵称、学校和学号（接收方分享副本需填写本人学号），也可勾选「作为新档案导入」生成新 `profileId` 并不带入原文件待核验记录。同一 `profileId` 但学校或学号不同会被后端拒绝覆盖（409 保护跨人档案），前端会打开弹窗并预选「作为新档案导入」供安全导入，不会覆盖已有档案。
+   - 如果预览后本机档案又有修改，点击「更新预览」核对最新差异，再确认导入。
 2. **导入 114 清单**：在独立的学分/planner 工具生成 `course-list` v1；回到工作台「导入清单 / 清单预览」，核对差异后确认。也可导入本地教学班目录 JSON（数组或带 `rows` 对象），编号一律按字符串保留前导零。
 3. **读取教务课程目录**：点击右上角「登入」，在受控浏览器中本人登录并进入选课系统；回到工作台打开「课程目录与选班」，选择批次和常用课型（推荐班/专业课 `TJKC`、通识选修 `XGXK`、方案内 `FANKC`、全校 `QXKC`），校区由批次与选课上下文自动带出（不提供手填跨校区入口），点击「从选课系统读取并保存」。保存时复用本次目录查询返回的批次列表，保留有效的批次和课型。看到「已保存」后，可立即在左上角切换批次继续读取。要重新获取最新批次时，点「刷新批次」。读取结果按 `course-catalog` v1 保存在当前档案的 `catalogs/`，文件名 `catalog-YYYYMMDD-HHmmss.json`（北京时间，同秒加序号）。旧课型（如 `FXKC`）或旧快照/预设/任务中的类别仍可兼容读取与使用。
 4. **筛选与勾选**。批次清单的「全选」可勾选或取消全部快照。「全部删除」确认后会清空当前档案列表中包括未勾选项在内的全部快照，并清除临时快照，已有任务和预设保留。
@@ -229,7 +232,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 - 分模式运行用 `POST /api/start` 和 `POST /api/stop`，在 JSON 请求体传 `{"mode":"snip"}`（蹲课）或 `{"mode":"garb"}`（抢课），也支持查询参数 `?mode=`。省略模式会同时启停两种模式。`/api/start-mode`、`/api/stop-mode` 要求指定模式。
 - HTTP 和 SSE 通过 `runtime.snipRunning` 和 `runtime.garbRunning` 返回运行状态。启停、添加、切换、历史筛选和预设导入兼容 `watch`（snip）和 `rush`（garb）。任务与预设的 v1 返回值、`runtime.runningModes`、任务文件沿用旧格式。任务文件损坏时会提示文件路径并停止加载，修复原文件后再打开。
 - 停止某一模式后，已发出的请求可能仍在学校处理。结果未确认的任务会保留为待核验，重启后先查选课结果。
-- 档案：`GET/POST /api/profiles`、`POST /api/profiles/import/preview|import`、`POST /api/profiles/:profileId/activate`（`default` 回旧默认工作区）、`GET /api/profiles/:profileId/export`、`POST /api/profiles/:profileId/course-list/preview|apply`。
+- 档案：`GET/POST /api/profiles`、`POST /api/profiles/import/preview|import`、`POST /api/profiles/:profileId/activate`（`default` 回旧默认工作区）、`GET /api/profiles/:profileId/export`（完整备份）、`PATCH /api/profiles/:profileId/account-id`（`{ previousAccountId, accountId }`）、`PATCH /api/profiles/:profileId/info`（`{ previousDisplayName, previousSchool, previousAccountId, displayName, school, accountId }` 三旧值并发保护原子更新）、`POST /api/profiles/:profileId/course-list/preview|apply`。
 - 目录包括 `GET /api/catalogs`、`GET /api/catalogs/:catalogId`、`GET /api/catalogs/:catalogId/export`、`DELETE /api/catalogs/:catalogId`、`POST /api/catalogs/batch-delete`（传当前档案 `profileId`、确认过的 `catalogIds` 和 `confirm: true`）、`POST /api/catalogs/import/preview|import`、`POST /api/catalogs/read`（登录后传入当前档案 `profileId` 和所选批次 `batchCode`，课程或教学班批次不符时拒绝保存）、`POST /api/catalogs/context`。
 - 预设：`GET /api/presets`、`POST /api/presets`、`PUT /api/presets/:id`、`DELETE /api/presets/:id`、`POST /api/presets/import/preview|import`、`GET /api/presets/:id/export`。
 - 任务：`POST /api/courses/batch-add`、`POST /api/courses/batch-delete`、`POST /api/courses/batch-status`（pause/resume）、`POST /api/courses/batch`、`PATCH /api/courses/:id {paused}` 或 `{mode:'snip'|'garb', startAt?}`（`PATCH /api/courses/:id/mode` 同义）、`POST /api/courses/:id/verify`、`POST /api/courses/:id/clear-pending`。切换到 `garb` 需要具体教学班号和有效的 `startAt`。工作台按顺序取未来的任务时间、批次开始时间，两者均不可用时提议 5 分钟后开抢。弹窗显示北京时间，确认后生效。检查、提交或核验期间暂缓切换。切换保留原班号、批次、校区、课型、演练及暂停和待核验状态。

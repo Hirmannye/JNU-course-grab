@@ -121,14 +121,14 @@ test('readStudentStatusInPage posts studentCode and maps code/msg or auth loss',
   assert.equal(auth.code, '302');
 });
 
-function makeAgent(page, settings = {}) {
+function makeAgent(page, settings = {}, emit = () => {}) {
   const store = {
     state: { courses: [], completed: [], settings: { dryRun: false, autoConfirm: true, rushActionGapMs: 0, maxAttempts: 8, ...settings } },
     profile: { accountId: 'TEST-ACCOUNT' },
     save() {},
     snapshot: () => ({ settings: {}, courses: [], completed: [] }),
   };
-  const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
+  const agent = new CourseAgent({ store, profileDir: '', emit });
   agent.sleep = async () => {};
   agent.page = page;
   agent.running = true;
@@ -661,7 +661,7 @@ test('submitVolunteerInPage refuses missing campus with manual result and no vol
   assert.equal(fetched, 0, '缺失校区不得发送任何 volunteer.do 请求');
 });
 
-test('default workspace and mismatched/switching profiles fail closed on identity check', async () => {
+test('学号核对只发去重脱敏提示日志，不拦截发送也不写任务字段', async () => {
   function makeEnv(profile, activeProfileId, sessionCode) {
     const store = {
       state: { settings: { dryRun: false }, courses: [], completed: [], profile },
@@ -670,58 +670,112 @@ test('default workspace and mismatched/switching profiles fail closed on identit
       save() {},
       snapshot() { return { settings: { dryRun: false }, courses: [], completed: [] }; },
     };
-    const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
+    const events = [];
+    const agent = new CourseAgent({ store, profileDir: '', emit: (type, payload) => events.push({ type, payload }) });
     agent.page = { evaluate: async () => sessionCode };
-    return { agent, store };
+    return { agent, store, events };
   }
+  const warns = env => env.events.filter(e => e.type === 'log' && e.payload.data && e.payload.data.identityWarning === true);
+  const warnPayload = env => JSON.stringify(warns(env).map(e => ({ message: e.payload.message, data: e.payload.data })));
   const course = id => ({ id, courseNumber: 'C1', teachingClassId: 'T1', mode: 'watch', status: 'queued' });
 
   let env = makeEnv(null, null, '20260001');
   let c = course('default-workspace');
-  assert.equal(await env.agent.checkIdentityBeforeAction(c), false);
-  assert.equal(c.status, 'manual');
-  assert.match(c.lastError, /默认工作区/);
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), true);
+  assert.equal(c.status, 'queued');
+  assert.equal(warns(env).length, 1);
+  assert.match(warns(env)[0].payload.message, /默认工作区/);
+  assert.equal(warnPayload(env).includes('20260001'), false);
   assert.equal(env.agent.running, false);
 
   env = makeEnv({ accountId: '001' }, 'p1', '002');
   c = course('mismatch');
-  assert.equal(await env.agent.checkIdentityBeforeAction(c), false);
-  assert.match(c.lastError, /不一致/);
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), true);
+  assert.equal(c.status, 'queued');
+  assert.equal(c.identityMismatch, undefined);
+  assert.equal(c.lastError, undefined);
+  assert.equal(warns(env).length, 1);
+  assert.equal(warns(env)[0].payload.level, 'warn');
+  assert.deepEqual(warns(env)[0].payload.data, { identityWarning: true });
+  assert.match(warns(env)[0].payload.message, /仅提示/);
+  const warnJson = warnPayload(env);
+  assert.equal(warnJson.includes('001'), false);
+  assert.equal(warnJson.includes('002'), false);
+  // 同一阶段重复检查去重
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), true);
+  assert.equal(warns(env).length, 1);
+  // 一致后清除去重，再次不一致可再次提示
+  env.agent.page.evaluate = async () => '001';
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), true);
+  assert.equal(warns(env).length, 1);
+  env.agent.page.evaluate = async () => '002';
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), true);
+  assert.equal(warns(env).length, 2);
+  // 连续不一致但切换登录账号：重新提示
+  env.agent.page.evaluate = async () => '003';
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), true);
+  assert.equal(warns(env).length, 3, '切换登录账号后重新提示');
+  env.agent.page.evaluate = async () => '002';
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), true);
+  assert.equal(warns(env).length, 4, '切回先前的登录账号也要重新提示');
+  // 学号变更：重新提示
+  env.store.profile.accountId = '004';
+  env.store.state.profile = { accountId: '004' };
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), true);
+  assert.equal(warns(env).length, 5, '学号变更后重新提示');
 
   env = makeEnv({ accountId: '001' }, 'p1', '001');
   c = course('match');
   assert.equal(await env.agent.checkIdentityBeforeAction(c), true);
   assert.equal(c.status, 'queued');
+  assert.equal(warns(env).length, 0);
 
   env.store.profile = { accountId: '002' };
   env.store.state.profile = { accountId: '002' };
   c = course('after-switch');
-  assert.equal(await env.agent.checkIdentityBeforeAction(c), false, '切换档案后必须重新校验会话学号');
-  assert.match(c.lastError, /不一致/);
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), true, '切换档案后继续按登录账号发送');
+  assert.equal(warns(env).length, 1);
 
   env = makeEnv({ accountId: '001' }, 'p1', '');
   c = course('no-session-code');
-  assert.equal(await env.agent.checkIdentityBeforeAction(c), false);
-  assert.match(c.lastError, /无法从当前选课页面确认/);
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), true);
+  assert.match(warns(env)[0].payload.message, /无法从选课页面确认/);
 
   env = makeEnv({}, 'p1', '001');
   c = course('missing-account');
-  assert.equal(await env.agent.checkIdentityBeforeAction(c), false);
-  assert.match(c.lastError, /缺少 accountId/);
+  assert.equal(await env.agent.checkIdentityBeforeAction(c), true);
+  assert.match(warns(env)[0].payload.message, /未填写学号/);
 });
 
-test('status confirmation polling refuses to continue when session student no longer matches profile', async () => {
+test('身份不一致时继续状态轮询并精确核验，只提示一次且同一任务不重复提交', async () => {
+  const events = [];
+  const exactRow = {
+    courseNumber: '01009075', teachingClassId: '000123', testTeachingClassId: '',
+    batchCode: 'B1', courseName: '日语I',
+  };
   const page = fakePage({
     submit: { stage: 'submit', code: '1', message: '选课请求已提交' },
     status: { ok: true, code: '0', message: '处理中' },
-    results: { ok: true, rows: [] },
+    results: { ok: true, rows: [exactRow] },
     studentCode: () => 'OTHER-STUDENT',
   });
-  const { agent } = makeAgent(page.page, { dryRun: false });
-  const res = await agent.attemptStandardFastEnrollment(rushCourse(), {});
-  assert.equal(res.kind, 'manual');
-  assert.equal(res.code, 'IDENTITY_MISMATCH');
-  assert.equal(res.accepted, true);
-  assert.equal(page.calls.status.length, 0, '身份不一致时不得继续状态轮询');
-  assert.equal(page.calls.results.length, 0, '身份不一致时不得继续结果确认');
+  const { agent } = makeAgent(page.page, { dryRun: false }, (type, payload) => events.push({ type, payload }));
+  const course = rushCourse();
+  const res = await agent.attemptStandardFastEnrollment(course, {});
+  assert.equal(res.success, true, JSON.stringify(res));
+  assert.equal(res.kind, 'accepted-confirmed');
+  assert.equal(res.exactSelected, true);
+  assert.ok(page.calls.status.length >= 1, '身份不一致时仍继续状态轮询');
+  assert.ok(page.calls.results.length >= 1, '身份不一致时仍继续精确结果核验');
+  assert.equal(page.calls.submit.length, 1, '同一任务不得重复提交');
+  const warns = events.filter(e => e.type === 'log' && e.payload.data && e.payload.data.identityWarning === true);
+  assert.equal(warns.length, 1, '提交后阶段只提示一次');
+  assert.equal(warns[0].payload.level, 'warn');
+  assert.deepEqual(warns[0].payload.data, { identityWarning: true });
+  assert.match(warns[0].payload.message, /仅提示/);
+  const warnJson = JSON.stringify(warns.map(e => ({ message: e.payload.message, data: e.payload.data })));
+  assert.equal(warnJson.includes('OTHER-STUDENT'), false, '日志不得写入登录学号');
+  assert.equal(warnJson.includes('TEST-ACCOUNT'), false, '日志不得写入档案学号');
+  assert.equal(course.identityMismatch, undefined);
+  assert.equal(course.lastResult && course.lastResult.identityWarning, undefined);
 });

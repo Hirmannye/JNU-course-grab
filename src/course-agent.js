@@ -279,7 +279,7 @@ const DIAGNOSTIC_CATALOG = {
   program_error: ['error', '本机程序', '程序执行异常', '程序会重试；若连续出现，请复制诊断信息反馈。'],
   dry_run_ok: ['ok', '演练模式', '演练预检通过（未提交选课）', '当前为默认演练模式，不会点击学校页面的选择/确认或调用直选提交；确认无误后可在本人确认下关闭演练。'],
   pending_verification: ['warn', '结果待核验', '提交结果尚未精确核验', '已受理或超时/断线的请求不会盲目重发；程序只定期查询学校选课结果，或请你到官网核对后再决定是否清除待核验。'],
-  identity_mismatch: ['error', '身份核对', '当前登录身份与所选档案不一致', '已停止自动任务。请切换到本人对应档案，或在受控浏览器中登录与档案 accountId 一致的账号。'],
+  identity_mismatch: ['warn', '身份核对', '登录学号与档案学号不一致', '仅提示，不拦截；程序会继续按当前登录账号执行。'],
   permanent_rejected: ['warn', '学校拒绝', '选课被永久拒绝（停止自动重试）', '学校明确返回不可选/限制类原因，继续重试无效；请核对选课条件或在本地调整计划。'],
   max_attempts: ['warn', '尝试上限', '已达到设置的最大尝试次数', '达到尝试上限后自动停止该目标重试，请在任务表中核对最后未受理原因。'],
   deadline_reached: ['warn', '批次截止', '已超过批次截止时间', '批次窗口已结束，程序停止对该目标的提交。'],
@@ -362,6 +362,7 @@ class CourseAgent {
     this.now = nowFn || (() => Date.now());
     this.runSeq = 0;
     this.lateResults = [];
+    this.identityWarning = null;
     this.knownSelectedRows = [];
     this.selectionSessions = new WeakMap();
     this.selectionReadSeq = 0;
@@ -940,37 +941,33 @@ class CourseAgent {
     }).catch(() => '');
   }
 
-  async sessionIdentityMatchesProfile() {
-    const profile = this.activeProfileInfo();
-    const expected = profile && profile.accountId !== undefined && profile.accountId !== null ? String(profile.accountId).trim() : '';
-    if (!expected) return false;
+  async sessionIdentityMatchesProfile(stage) {
     const code = await this.getSessionStudentCode();
-    return Boolean(code) && String(code) === expected;
+    const profile = this.activeProfileInfo();
+    const profileId = profile?.profileId || this.store.activeProfileId;
+    const expected = String(profile?.accountId ?? '').trim();
+    if (expected && code === expected) {
+      this.identityWarning = null;
+      return true;
+    }
+    // 只对连续相同的身份组合去重，切回之前的账号也要重新提示。
+    const last = this.identityWarning;
+    if (!last || last.profileId !== profileId || last.expected !== expected || last.code !== code) {
+      this.identityWarning = { profileId, expected, code, stages: new Set() };
+    }
+    if (!stage || this.identityWarning.stages.has(stage)) return false;
+    this.identityWarning.stages.add(stage);
+    let reason = '当前登录学号与所选档案学号不一致';
+    if (!expected) reason = profileId ? '当前档案未填写学号' : '当前为默认工作区，未绑定个人档案学号';
+    else if (!code) reason = '无法从选课页面确认登录学号';
+    const action = stage === 'before' ? '发送' : '核验';
+    this.log('warn', reason + '，已按当前登录账号继续' + action + '（仅提示，不拦截）', { identityWarning: true });
+    return false;
   }
 
-  async checkIdentityBeforeAction(course) {
-    const profile = this.activeProfileInfo();
-    const code = await this.getSessionStudentCode();
-    const expected = profile && profile.accountId !== undefined && profile.accountId !== null ? String(profile.accountId).trim() : '';
-    if (expected && code && String(code) === expected) return true;
-    const msg = !expected
-      ? (this.store.activeProfileId
-        ? '当前档案缺少 accountId，无法确认登录学号与档案绑定，已停止自动任务（安全保护）'
-        : '当前为默认工作区，未绑定个人档案 accountId；请新建或选择本人档案并核对登录学号后再执行自动任务（安全保护）')
-      : (code
-        ? '当前登录账号与所选档案 accountId 不一致，已停止自动任务（身份不符保护）'
-        : '无法从当前选课页面确认登录学号与档案 accountId 一致，已停止自动任务（安全保护）');
-    course.status = 'manual';
-    course.lastError = msg;
-    course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message: msg, diagnostic: makeDiagnostic('identity_mismatch', msg) };
-    const diagnostic = makeDiagnostic('identity_mismatch', msg);
-    this.running = false;
-    this.runningModes.clear();
-    this.runSeq += 1;
-    this.persistAndEmit();
-    this.updateRuntime({ running: false, ...this.runningModesPatch(), currentCourseId: null, message: diagnostic.title, diagnostic });
-    this.log('error', diagnostic.title, { detail: msg });
-    return false;
+  async checkIdentityBeforeAction() {
+    await this.sessionIdentityMatchesProfile('before');
+    return true;
   }
 
   hasSameCourseConflict(course) {
@@ -1411,8 +1408,8 @@ class CourseAgent {
     if (modeToken && !this.modeTokenValid(modeToken)) return;
     stored.status = 'pending-verification';
     const runToken = this.runSeq;
-    const identityMatches = await this.sessionIdentityMatchesProfile();
-    const check = identityMatches && await this.verifyCourseResult(stored, { timeoutMs: 0, runToken, stateRef, modeToken });
+    await this.sessionIdentityMatchesProfile('after-submit');
+    const check = await this.verifyCourseResult(stored, { timeoutMs: 0, runToken, stateRef, modeToken });
     if (runToken !== this.runSeq) return;
     if (check.stopped || stateRef !== this.store.state || !this.findStoredTask(stored) || (modeToken && !this.modeTokenValid(modeToken))) return;
     if (check.verified) {
@@ -1431,7 +1428,7 @@ class CourseAgent {
     target.lastResult = {
       ...(target.lastResult || {}),
       checkedAt: nowIso(),
-      message: identityMatches ? target.pendingVerification?.message || '待核验：暂未查到精确选课结果，未重发' : '待核验：请恢复原档案对应的登录身份',
+      message: target.pendingVerification?.message || '待核验：暂未查到精确选课结果，未重发',
       diagnostic: makeDiagnostic('pending_verification', target.pendingVerification?.reason || ''),
     };
     this.persistAndEmit();
@@ -2362,8 +2359,8 @@ class CourseAgent {
       return;
     }
     const stateRef = this.store.state;
-    const identityMatches = await this.sessionIdentityMatchesProfile();
-    const check = identityMatches && await this.verifyCourseResult(course, { timeoutMs: 0, stateRef, modeToken });
+    await this.sessionIdentityMatchesProfile('after-submit');
+    const check = await this.verifyCourseResult(course, { timeoutMs: 0, stateRef, modeToken });
     if (stateRef !== this.store.state || this.findStoredTask(course) !== course || this.abortStoppedModeCheck(course, modeToken) ||
         TERMINAL_TASK_STATUSES.has(course.status)) return;
     if (check.verified) {
@@ -2642,13 +2639,7 @@ class CourseAgent {
       const uncertainQueue = this.store.state.courses.some(other =>
         other.verifyBeforeRetry || (other.pendingVerification && !other.pendingVerification.queueFinished));
       do {
-        if (!await this.sessionIdentityMatchesProfile()) {
-          return {
-            success: false, accepted: true, code: 'IDENTITY_MISMATCH', stage: 'confirm', kind: 'manual', manual: true,
-            message: '核验期间无法确认当前登录学号与档案 accountId 一致，已停止自动确认；请核对登录身份后手动核验',
-            evidence, durationMs: Date.now() - startedAt,
-          };
-        }
+        await this.sessionIdentityMatchesProfile('after-submit');
         if (!this.modeTokenValid(modeToken)) return;
         if (submitKind === 'already_selected' || submitKind === 'processing') {
           return { success: false, accepted: true, code: '1', kind: submitKind,
@@ -3033,13 +3024,15 @@ class CourseAgent {
     }
     if (!this.fallbackReady(course) || !this.checkFallbackSchedule(course)) return;
     if (!course.verifyBeforeRetry && !this.checkCreditBudget(course)) return;
-    if (course.mode === 'rush' && course.startAt && new Date(course.startAt).getTime() > this.now()) {
+    // 同一开关也覆盖「任务开抢时间」等待：开启后立即进入提交（默认关闭，保持原行为）。
+    if (!this.store.state.settings.ignoreBatchOpenTime && course.mode === 'rush' && course.startAt && new Date(course.startAt).getTime() > this.now()) {
       this.scheduleNext(course, false);
       this.persistAndEmit();
       return;
     }
     const opening = CourseRules.parseBeijingTime(course.beginTime);
-    if (opening > this.now() && !this.isDryRun(course) && !course.verifyBeforeRetry) {
+    // settings.ignoreBatchOpenTime 打开时不等待批次开放时间（默认关闭，保持原行为）。
+    if (opening > this.now() && !this.isDryRun(course) && !course.verifyBeforeRetry && !this.store.state.settings.ignoreBatchOpenTime) {
       const deadline = this.batchDeadlineMs(course);
       const wakeAt = deadline < opening ? deadline : opening;
       if (wakeAt > this.now()) {
@@ -3418,7 +3411,8 @@ class CourseAgent {
         active = this.activeCourses();
         for (const course of active) {
           if (course.pendingVerification || course.status === 'pending-verification') continue; // 待核验只查结果，由 nextCheckAt 控制频率
-          if (course.mode === 'rush' && course.startAt && new Date(course.startAt).getTime() > Date.now() && course.status !== 'dry-run-ok') {
+          // ignoreBatchOpenTime 打开时也不按 startAt 压回 scheduled（默认关闭，保持原行为）。
+        if (!this.store.state.settings.ignoreBatchOpenTime && course.mode === 'rush' && course.startAt && new Date(course.startAt).getTime() > Date.now() && course.status !== 'dry-run-ok') {
             course.status = this.rushWarmups.has(course.id) ? 'preheated' : 'scheduled';
             course.nextCheckAt = new Date(course.startAt).getTime();
           }

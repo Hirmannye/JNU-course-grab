@@ -8,6 +8,7 @@ const { CourseAgent } = require('./course-agent');
 const profileModel = require('./profile');
 const { createLibrary, instant, requireValue } = require('./plan-library');
 const { validateCatalog } = require('./catalog-schema');
+const { refreshTasksFromCatalog, inspectTasksFromCatalog } = require('./catalog-refresh');
 
 const ROOT = path.resolve(__dirname, '..');
 const PORT = Number(process.env.PORT || 3210);
@@ -391,6 +392,9 @@ function addCourses(request, response) {
     return response.status(400).json({ error: '请选择要加入的教学班' });
   }
   const tasks = items.map(buildTask);
+  // 应用预设/加任务时按最新目录回填课程号与课程名（学校改号/改名后不再沿用旧值）。
+  const refreshed = refreshTasksFromCatalog(tasks, path.join(store.profilesDir, String(store.activeProfileId || ''), 'catalogs'));
+  if (refreshed.length) agent.log('info', '已按最新目录回填 ' + refreshed.length + ' 项课程号/课程名：' + refreshed.slice(0, 3).map(item => (item.from || '(空)') + '→' + item.to).join('、') + (refreshed.length > 3 ? ' 等' : ''));
   if (items.some(item => item.fallbackForOrder !== undefined)) {
     const groupError = fallbackPlanError(items);
     requireValue(!groupError, groupError);
@@ -418,6 +422,30 @@ app.post('/api/courses/batch-add', addCourses);
 
 app.post('/api/courses/batch-delete', (request, response) => {
   batchResponse(response, mutateCourses(request.body && request.body.ids, 'delete'));
+});
+
+// 批量重排：按传入 id 顺序写入 order = 1..N（用于拖动排序或按编号插入）。
+app.post('/api/courses/reorder', (request, response) => {
+  const body = request.body && typeof request.body === 'object' ? request.body : {};
+  requireValue(body.profileId === undefined || body.profileId === store.activeProfileId, '档案已切换，请重新核对目标', 409);
+  const ids = body.ids;
+  requireValue(Array.isArray(ids) && ids.length > 0 && ids.every(id => typeof id === 'string'), 'ids 必须为非空字符串数组');
+  requireValue(new Set(ids).size === ids.length, 'ids 不能重复');
+  const current = new Set(store.state.courses.map(task => task.id));
+  requireValue(ids.every(id => current.has(id)), '任务已变化，请刷新后重试', 409);
+  ids.forEach((id, index) => { const task = store.state.courses.find(item => item.id === id); if (task) task.order = index + 1; });
+  store.save();
+  broadcast('state', agent.publicState());
+  sendState(response);
+});
+
+// 任务与最新目录的课程号/课名一致性检查（只读）：旧课程号会在学校搜索/点击阶段匹配不到班级。
+app.get('/api/courses/catalog-check', (request, response) => {
+  const asked = request.query && request.query.profileId;
+  requireValue(asked === undefined || asked === '' || asked === store.activeProfileId, '请核对当前档案', 409);
+  const dir = path.join(store.profilesDir, String(store.activeProfileId || ''), 'catalogs');
+  const items = inspectTasksFromCatalog(store.state.courses, dir);
+  response.json({ items, staleCount: items.filter(item => item.mismatches.length).length, missingCount: items.filter(item => item.missingInCatalog).length });
 });
 
 app.post('/api/courses/batch-status', (request, response) => {
@@ -489,18 +517,19 @@ function setFallbacks(primary, ids) {
 function patchCourse(request, response) {
   const body = request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : {};
   const hasPaused = body.paused !== undefined;
+  const hasOrder = body.order !== undefined;
   const hasMode = body.mode !== undefined;
   if (body.fallbackIds !== undefined) {
     requireValue(body.profileId === store.activeProfileId, '请核对当前档案', 409);
-    requireValue(!hasMode && !hasPaused, '请单独设置备选');
+    requireValue(!hasMode && !hasPaused && !hasOrder, '请单独设置备选');
     const primary = store.state.courses.find(item => item.id === request.params.id);
     requireValue(primary, '任务不存在', 404);
     setFallbacks(primary, body.fallbackIds);
     broadcast('state', agent.publicState());
     return sendState(response);
   }
-  if (!hasPaused && !hasMode) {
-    return response.status(400).json({ error: 'paused 或 mode 必须提供' });
+  if (!hasPaused && !hasMode && !hasOrder) {
+    return response.status(400).json({ error: 'paused、mode 或 order 必须提供' });
   }
   if (hasPaused && typeof body.paused !== 'boolean') {
     return response.status(400).json({ error: 'paused 必须是布尔值' });
@@ -520,6 +549,10 @@ function patchCourse(request, response) {
       else applyResume(course);
     }
     if (hasMode) applyCourseMode(course, body);
+  if (hasOrder) {
+    requireValue(Number.isSafeInteger(body.order) && body.order >= 1 && body.order <= 100000, "order 必须为 1–100000 的整数");
+    course.order = body.order;
+  }
     store.save();
   } catch (error) {
     restoreCourse(course, backup);
@@ -632,6 +665,10 @@ app.patch('/api/settings', (request, response) => {
     if (typeof body.keepAlive !== 'boolean') return response.status(400).json({ error: 'keepAlive 必须是布尔值' });
     nextSettings.keepAlive = body.keepAlive;
   }
+  if (body.ignoreBatchOpenTime !== undefined) {
+    if (typeof body.ignoreBatchOpenTime !== 'boolean') return response.status(400).json({ error: 'ignoreBatchOpenTime 必须是布尔值' });
+    nextSettings.ignoreBatchOpenTime = body.ignoreBatchOpenTime;
+  }
   if (typeof nextSettings.dryRun !== 'boolean') {
     return response.status(400).json({ error: 'dryRun 必须是布尔值' });
   }
@@ -677,15 +714,45 @@ app.get('/api/profiles', (_request, response) => {
   response.json({ activeProfileId: store.activeProfileId, profiles: store.listProfiles() });
 });
 
+function validatedAccountId(value = '') {
+  requireValue(typeof value === 'string', 'accountId 必须是字符串');
+  const accountId = value.trim();
+  requireValue(accountId, '请填写本人学号（accountId）：用于与学校登录学号核对，仅提示，不会拦截发送');
+  requireValue(/^[0-9]{1,20}$/.test(accountId), '学号（accountId）必须是 1–20 位纯数字，请填写本人学号');
+  return accountId;
+}
+
+app.patch('/api/profiles/:profileId/account-id', (request, response) => {
+  const { accountId, previousAccountId } = request.body || {};
+  store.updateAccountId(request.params.profileId, previousAccountId, validatedAccountId(accountId));
+  broadcast('state', agent.publicState());
+  sendState(response);
+});
+
+app.patch('/api/profiles/:profileId/info', (request, response) => {
+  const body = request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : {};
+  const accountId = validatedAccountId(body.accountId);
+  store.updateProfileInfo(request.params.profileId, {
+    previousDisplayName: body.previousDisplayName,
+    previousSchool: body.previousSchool,
+    previousAccountId: body.previousAccountId,
+    displayName: body.displayName,
+    school: body.school,
+    accountId,
+  });
+  broadcast('state', agent.publicState());
+  sendState(response);
+});
+
 app.post('/api/profiles', async (request, response, next) => {
   try {
     const body = request.body && typeof request.body === 'object' ? request.body : {};
-    for (const key of ['displayName', 'school', 'accountId']) {
+    for (const key of ['displayName', 'school']) {
       if (body[key] !== undefined && typeof body[key] !== 'string') {
         return response.status(400).json({ error: `${key} 必须是字符串` });
       }
     }
-    const created = store.createProfile({ displayName: body.displayName, school: body.school, accountId: body.accountId });
+    const created = store.createProfile({ displayName: body.displayName, school: body.school, accountId: validatedAccountId(body.accountId) });
     if (body.activate !== false) {
       await switchProfile(created.profileId);
     }
@@ -863,8 +930,9 @@ app.post('/api/term-credits', async (request, response, next) => {
   try {
     const { profileId } = request.body || {};
     requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
+    const accountId = store.profile.accountId;
     const result = await agent.readTermCredits();
-    requireValue(profileId === store.activeProfileId, '档案已切换，请重新查询', 409);
+    requireValue(profileId === store.activeProfileId && accountId === store.profile.accountId, '档案或学号已变化，请重新查询', 409);
     response.status(result.ok ? 200 : 409).json(result);
   } catch (error) { next(error); }
 });
@@ -908,8 +976,9 @@ app.post('/api/academic-progress', async (request, response, next) => {
       if (saved) return response.json({ ok: true, source: 'local', ...saved });
     }
     const refreshSeq = includeDetails ? ++academicRefreshSeq : null;
+    const accountId = store.profile.accountId;
     const result = await agent.readAcademicProgress(includeDetails);
-    requireValue(profileId === store.activeProfileId, '档案已切换，请重新查询', 409);
+    requireValue(profileId === store.activeProfileId && accountId === store.profile.accountId, '档案或学号已变化，请重新查询', 409);
     requireValue(!includeDetails || refreshSeq === academicRefreshSeq, '已有更新的学业查询，请读取最新结果', 409);
     if (result.ok) requireValue(validAcademicProgress(result.progress), '学业进度格式异常，请重新查询', 409);
     agent.log(result.ok ? 'info' : 'warn', result.ok ? '已读取学业进度' : '学业进度读取失败，请查看查询面板');
@@ -1137,7 +1206,23 @@ function restoreAppointment() {
   armAppointment(appointment);
 }
 
-app.get('/api/appointment', (_req, res) => res.json({ appointment: store.state.appointment || null }));
+// 预约是否还能按原计划触发的自检：任务丢失、快照漂移、演练/入口设置变化都会让预约转待确认。
+function appointmentProblems(appointment) {
+  if (!appointment) return [];
+  const problems = [];
+  const ids = Array.isArray(appointment.taskIds) ? appointment.taskIds : [];
+  const current = new Set(store.state.courses.map(task => task.id));
+  const missing = ids.filter(id => !current.has(id));
+  if (missing.length) problems.push({ code: "missing_tasks", message: "预约绑定的 " + missing.length + " 个任务已不在任务表（任务被删除或重建），到点不会执行，请取消后重新预约", count: missing.length });
+  const s = store.state.settings || {};
+  if (appointment.dryRun !== undefined && appointment.dryRun !== s.dryRun) problems.push({ code: "dry_run_changed", message: "演练开关与预约时不一致，到点不会执行，请重新预约" });
+  if (appointment.portal !== undefined && appointment.portal !== s.portal) problems.push({ code: "portal_changed", message: "入口设置与预约时不一致，到点不会执行，请重新预约" });
+  if (appointment.autoConfirm !== undefined && appointment.autoConfirm !== s.autoConfirm) problems.push({ code: "auto_confirm_changed", message: "自动确认设置与预约时不一致，到点不会执行，请重新预约" });
+  if (!missing.length && appointment.snapshot && appointment.snapshot !== appointmentSnapshot(ids)) problems.push({ code: "snapshot_changed", message: "预约绑定的任务已变化（增删/改班/改顺序/改模式/改学分都可能触发），到点不会执行，请重新预约" });
+  return problems;
+}
+
+app.get('/api/appointment', (_req, res) => res.json({ appointment: store.state.appointment || null, problems: appointmentProblems(store.state.appointment) }));
 async function createAppointment(req, res, isReconfirm = false) {
   const { profileId, confirm } = req.body;
   requireValue(profileId === store.activeProfileId, '档案已切换，请重新核对预约', 409);
@@ -1174,6 +1259,9 @@ async function createAppointment(req, res, isReconfirm = false) {
       mode ? '预约目标已变化，请重新选择' + modeLabel + '任务' : '预约目标已变化，请重新应用预设', 409);
     taskIds = requestedTaskIds.slice();
   }
+  // 建预约前同样按最新目录回填，避免预约快照携带旧课程号/课名。
+  const refreshedAppointment = refreshTasksFromCatalog(store.state.courses.filter(task => taskIds.includes(task.id)), path.join(store.profilesDir, String(store.activeProfileId || ''), 'catalogs'));
+  if (refreshedAppointment.length) agent.log('info', '预约已按最新目录回填 ' + refreshedAppointment.length + ' 项课程号/课程名');
   const selected = new Set(taskIds);
   requireValue(includesWholeGroups(selected), '预约必须整组选择首选与备选', 409);
   requireValue(hasRunnableTarget(taskIds), '预约范围内没有可执行的任务，请先恢复任务或重新选择', 409);

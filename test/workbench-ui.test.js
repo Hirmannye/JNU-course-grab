@@ -965,3 +965,584 @@ test('P7 折叠组删除确认：确认连带隐藏备选、取消不删、待�
     await service.shutdown().catch(() => {});
   }
 });
+
+test('活动与已完成表显示教师/学分/上课时间，新建档案学号必填校验', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const created = await api(base, '/api/profiles', 'POST', { displayName: '显示测试档案', accountId: '0099880011', activate: true });
+  const profileId = service.agent.store.activeProfileId || created.profileId;
+  const added = await api(base, '/api/courses/batch-add', 'POST', {
+    profileId,
+    tasks: [{ courseNumber: 'SHOW01', courseName: '虚构教师学分课', teachingClassId: 'SH101', mode: 'watch', dryRun: true, teacher: '测试教师甲', credit: 2.5, place: '1-8周 星期一 第3节-第4节 测试楼201' }],
+  });
+  assert.ok(added.courses.length >= 1);
+  const st = service.agent.store.state;
+  const target = st.courses.find(c => c.teachingClassId === 'SH101');
+  assert.ok(target);
+  st.completed = [{
+    id: 'done-fake-1', courseNumber: 'DONE01', teachingClassId: 'DN101', courseName: '已完成虚构课',
+    teacher: '完成教师乙', teachingPlace: '3-6周 周五 第5节-第6节 完成楼302', credit: 3,
+    status: 'selected', selectedAt: new Date().toISOString(), result: { courseName: '已完成虚构课' },
+  }];
+  service.agent.store.save();
+
+  const browser = await launchBrowser(t);
+  if (!browser) { await service.shutdown(); return; }
+  let browserOpen = false;
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(10000);
+    let dialogs = 0;
+    page.on('dialog', d => { dialogs++; d.dismiss(); });
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.some(c => c.teachingClassId === 'SH101'));
+
+    const activeRow = page.locator('#courseRows tr', { has: page.locator('[data-select-id]') }).first();
+    assert.match(await activeRow.locator('.task-teacher-credit').textContent(), /测试教师甲/);
+    assert.match(await activeRow.locator('.task-teacher-credit').textContent(), /2\.5\s*学分/);
+    assert.match(await activeRow.locator('.task-place').textContent(), /1-8周 星期一 第3节-第4节 测试楼201/);
+    assert.equal(dialogs, 0, '活动表渲染不得弹拦截弹窗');
+    assert.equal((await page.locator('#courseRows').textContent()).includes('已停止自动任务'), false);
+
+    const histRow = page.locator('#completedRows tr').first();
+    const histText = await histRow.textContent();
+    assert.match(histText, /已完成虚构课/);
+    assert.match(histText, /完成教师乙/);
+    assert.match(histText, /3\s*学分/);
+    assert.match(histText, /3-6周 周五 第5节-第6节 完成楼302/);
+
+    await page.click('[aria-controls="profilesPage"]');
+    await page.click('#newProfileButton');
+    await page.waitForSelector('#npAccount');
+    assert.match(await page.locator('#modalBody').textContent(), /请填写本人学号（accountId）：用于与学校登录学号核对，仅提示，不会拦截发送/);
+    const profilesCountBefore = service.agent.store.listProfiles().length;
+    await page.getByRole('button', { name: '创建并激活', exact: true }).click();
+    await page.waitForFunction(() => (document.getElementById('toast').textContent || '').includes('请填写本人学号'));
+    assert.equal(await page.locator('#npAccount').count(), 1, '空学号时弹窗不关闭');
+
+    await page.fill('#npAccount', '12ab34');
+    await page.getByRole('button', { name: '创建并激活', exact: true }).click();
+    await page.waitForFunction(() => (document.getElementById('toast').textContent || '').includes('1–20 位纯数字'));
+    assert.equal(await page.locator('#npAccount').count(), 1, '非纯数字学号时弹窗不关闭');
+
+    await page.fill('#npAccount', '0099887766');
+    await page.getByRole('button', { name: '创建并激活', exact: true }).click();
+    await page.waitForFunction(() => window.jnuWorkbench.state.profile?.accountId === '0099887766' && document.getElementById('modalBackdrop').classList.contains('hidden'));
+    assert.equal(service.agent.store.listProfiles().length, profilesCountBefore + 1);
+    await page.close();
+  } finally {
+    await browser.close().catch(() => {});
+    service.agent.store.state.courses = [];
+    service.agent.store.state.completed = [];
+    service.agent.store.save();
+    await service.shutdown().catch(() => {});
+  }
+});
+
+
+test('预约失效 problems 红色徽标与弹窗横幅，重建预约剔除已删任务并恢复有效', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  await api(base, '/api/profiles', 'POST', { displayName: '预约失效测试', accountId: '0099770011', activate: true });
+  const profileId = service.agent.store.activeProfileId;
+  const startAt = new Date(Date.now() + 2 * 3600_000).toISOString();
+  const added = await api(base, '/api/courses/batch-add', 'POST', {
+    profileId,
+    tasks: ['AP001', 'AP002', 'AP003'].map((cn, i) => ({
+      courseNumber: cn, courseName: '预约课' + (i + 1), teachingClassId: 'AP10' + i, mode: 'rush', startAt, dryRun: true, teachingClassType: 'FANKC',
+    })),
+  });
+  const ids = added.courses.map(c => c.id);
+  const futureIso = new Date(Date.now() + 3 * 3600_000).toISOString();
+  await api(base, '/api/appointment', 'POST', { profileId, scheduledAt: futureIso, confirm: true, taskIds: ids, mode: 'rush' });
+  assert.deepEqual((await (await fetch(base + '/api/appointment')).json()).problems, []);
+
+  await api(base, '/api/courses/batch-delete', 'POST', { ids: [ids[2]] });
+  const extraAdd = await api(base, '/api/courses/batch-add', 'POST', {
+    profileId,
+    tasks: [{ courseNumber: 'AP004', courseName: '预约课额外', teachingClassId: 'AP109', mode: 'rush', startAt, dryRun: true, teachingClassType: 'FANKC' }],
+  });
+  const extraId = extraAdd.courses.find(c => c.teachingClassId === 'AP109').id;
+  const apBefore = await (await fetch(base + '/api/appointment')).json();
+  assert.equal(apBefore.problems.some(p => p.code === 'missing_tasks'), true);
+
+  const browser = await launchBrowser(t);
+  if (!browser) { await service.shutdown(); return; }
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(12000);
+    page.on('dialog', d => d.accept());
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#appointmentBadge.invalid');
+    await page.click('#appointmentBadge');
+    await page.waitForSelector('#apptProblemsBanner');
+    const bannerText = await page.textContent('#apptProblemsBanner');
+    assert.match(bannerText, /预约已失效/);
+    assert.match(bannerText, /已不在任务表/);
+    assert.equal(await page.locator('#apptRebuildButton').count(), 1);
+
+    await page.click('#apptRebuildButton');
+    await page.waitForSelector('#apptRebuildNotice');
+    assert.match(await page.textContent('#apptRebuildNotice'), /原绑定 3 个任务，缺失 1 个/);
+    assert.match(await page.textContent('#apptRebuildNotice'), /当前勾选\/绑定 2 个/);
+    assert.equal(await page.locator('#apptRebuildTaskList input[type="checkbox"]:checked').count(), 2, '仅预勾仍存在的 2 个原绑定任务');
+    assert.equal(await page.locator('#apptSaveButton').isDisabled(), false);
+    const futureLocal = new Date(Date.now() + 8 * 3600_000 + 3600_000).toISOString().slice(0, 16);
+    await page.fill('#apptTimeInput', futureLocal);
+    await page.click('#apptSaveButton');
+    await page.waitForFunction(() => document.getElementById('toast')?.textContent.includes('预约已保存'));
+    await page.waitForFunction(() => document.getElementById('apptScopeText') && !document.getElementById('apptProblemsBanner'));
+    const apAfter = await (await fetch(base + '/api/appointment')).json();
+    assert.deepEqual(apAfter.problems, [], '重建后 problems 清空');
+    assert.equal(apAfter.appointment.status, 'scheduled');
+    assert.deepEqual(apAfter.appointment.taskIds.slice().sort(), ids.slice(0, 2).sort(), '重建只绑定仍存在的 2 个原任务');
+    assert.equal(await page.locator('#appointmentBadge.invalid').count(), 0, '徽标恢复非失效状态');
+    await page.click('#modalCloseButton');
+
+    // 交集为空：所有原绑定任务被删后，重建不自动全选模式任务，弹窗内由用户重选
+    await api(base, '/api/courses/batch-delete', 'POST', { ids: ids.slice(0, 2) });
+    await page.waitForSelector('#appointmentBadge.invalid');
+    await page.click('#appointmentBadge');
+    await page.waitForSelector('#apptRebuildButton');
+    await page.click('#apptRebuildButton');
+    await page.waitForSelector('#apptRebuildNotice');
+    assert.match(await page.textContent('#apptRebuildNotice'), /缺失 2 个/);
+    assert.equal(await page.locator('#apptRebuildTaskList input[type="checkbox"]:checked').count(), 0);
+    assert.equal(await page.locator('#apptSaveButton').isDisabled(), true, '交集为空时保存按钮禁用而非默认全选');
+    await page.check(`[data-appt-rebuild-id="${extraId}"]`);
+    await page.waitForFunction(() => !document.getElementById('apptSaveButton').disabled);
+    assert.match(await page.textContent('#apptRebuildNotice'), /当前勾选\/绑定 1 个/);
+    await page.fill('#apptTimeInput', futureLocal);
+    await page.click('#apptSaveButton');
+    await page.waitForFunction(() => document.getElementById('toast')?.textContent.includes('预约已保存'));
+    const apRebuilt = await (await fetch(base + '/api/appointment')).json();
+    assert.deepEqual(apRebuilt.appointment.taskIds, [extraId], '用户重选后只绑定所选任务');
+    await page.click('#modalCloseButton');
+
+    // 已触发历史预约：即使有缺失问题也按历史展示，不标红失效
+    service.agent.store.state.appointment.status = 'fired';
+    service.agent.store.state.appointment.taskIds.push('gone-history-id');
+    service.agent.store.save();
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.getElementById('appointmentBadge')?.textContent.includes('已触发'));
+    await page.evaluate(() => window.jnuWorkbench.refreshAppointmentProblems());
+    await page.waitForTimeout(200);
+    assert.match(await page.textContent('#appointmentBadge'), /已触发/);
+    assert.equal(await page.locator('#appointmentBadge.invalid').count(), 0, '已触发历史预约不标失效');
+    await page.click('#appointmentBadge');
+    await page.waitForSelector('#apptTimeInput');
+    assert.equal(await page.locator('#apptProblemsBanner').count(), 0, '历史预约弹窗不挂失效重建横幅');
+    assert.match(await page.textContent('#modalBody'), /已触发执行/);
+    await page.click('#modalCloseButton');
+    await page.close();
+  } finally {
+    await browser.close().catch(() => {});
+    service.agent.store.state.courses = [];
+    service.agent.store.save();
+    await service.shutdown().catch(() => {});
+  }
+});
+
+test('目录差异提示、活动任务排序（上下移/单条序号/拖拽）与预设排序保存闭环', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  await api(base, '/api/profiles', 'POST', { displayName: '目录差异与排序测试', accountId: '0099770022', activate: true });
+  const profileId = service.agent.store.activeProfileId;
+  const added = await api(base, '/api/courses/batch-add', 'POST', {
+    profileId,
+    tasks: [
+      { courseNumber: 'OLD001', courseName: '旧课名', teachingClassId: 'TC100', mode: 'watch', dryRun: true, batchCode: 'B-CAT1', teachingClassType: 'FANKC', term: '2026-2027-2', credit: 2 },
+      { courseNumber: 'C200', courseName: '排序课B', teachingClassId: 'TC200', mode: 'watch', dryRun: true, batchCode: 'B-CAT1', teachingClassType: 'FANKC', term: '2026-2027-2', credit: 2 },
+      { courseNumber: 'C300', courseName: '排序课C', teachingClassId: 'TC300', mode: 'watch', dryRun: true, batchCode: 'B-CAT1', teachingClassType: 'FANKC', term: '2026-2027-2', credit: 2 },
+    ],
+  });
+  const [t1, t2] = added.courses.map(c => c.id);
+  // 先建任务后落新目录快照：模拟任务保存后学校改了课号/课名的真实时序（避免 batch-add 自动回填）
+  const catDir = path.join(service.store.profilesDir, profileId, 'catalogs');
+  fs.mkdirSync(catDir, { recursive: true });
+  fs.writeFileSync(path.join(catDir, 'snap-fake.json'), JSON.stringify({
+    kind: 'course-catalog', batchCode: 'B-CAT1', teachingClassType: 'FANKC', fetchedAt: new Date().toISOString(),
+    rows: [
+      { courseNumber: 'NEW001', courseName: '目录新课名', teachingClassId: 'TC100', testTeachingClassId: '' },
+      { courseNumber: 'C300', courseName: '排序课C', teachingClassId: 'TC300', testTeachingClassId: '' },
+    ],
+  }), 'utf8');
+
+  const browser = await launchBrowser(t);
+  if (!browser) { await service.shutdown(); return; }
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(12000);
+    page.on('dialog', d => d.accept());
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.getElementById('taskCatalogAlert') && !document.getElementById('taskCatalogAlert').hidden);
+    assert.match(await page.textContent('#taskCatalogAlert'), /1 项课程号\/课名与最新目录不一致/);
+    assert.match(await page.textContent('#taskCatalogAlert'), /1 项未在本机目录快照中匹配到/);
+    assert.match(await page.textContent('#taskCatalogAlert'), /OLD001→NEW001/);
+    const t1Row = page.locator(`#courseRows tr[data-row-id="${t1}"]`);
+    const t2Row = page.locator(`#courseRows tr[data-row-id="${t2}"]`);
+    assert.equal(await t1Row.locator('.catalog-issue-tag.mismatch').isVisible(), true);
+    assert.equal(await t2Row.locator('.catalog-issue-tag.missing').isVisible(), true);
+    await page.click('#recheckCatalogIssuesButton');
+    assert.equal(await page.locator('#taskCatalogAlert:not([hidden])').count(), 1);
+
+    const domCourseNumbers = () => page.evaluate(() => Array.from(document.querySelectorAll('#courseRows tr')).map(tr => tr.querySelector('.order-cell + td .cell-main')?.textContent));
+
+    await page.click(`[data-order-down="${t1}"]`);
+    await page.waitForFunction(() => window.jnuWorkbench.visibleCourses().map(c => c.courseNumber).join(',') === 'C200,OLD001,C300');
+    const ordersAfterMove = await page.evaluate(() => window.jnuWorkbench.state.courses.map(c => [c.courseNumber, c.order]));
+    assert.deepEqual(Object.fromEntries(ordersAfterMove), { OLD001: 2, C200: 1, C300: 3 }, 'reorder 按新顺序写入 order 1..N');
+    assert.deepEqual(await domCourseNumbers(), ['C200', 'OLD001', 'C300'], 'DOM 行显示按 order 排序');
+
+    const input1 = page.locator(`[data-order-input="${t1}"]`);
+    await input1.fill('30');
+    await input1.press('Enter');
+    await page.waitForFunction(() => window.jnuWorkbench.visibleCourses().map(c => c.courseNumber).join(',') === 'C200,C300,OLD001');
+    assert.equal(service.agent.store.state.courses.find(c => c.id === t1).order, 30);
+
+    await page.evaluate(([dragId, targetRowId]) => {
+      const handle = document.querySelector(`[data-order-drag="${dragId}"]`);
+      const targetRow = document.querySelector(`tr[data-row-id="${targetRowId}"]`);
+      const dt = new DataTransfer();
+      handle.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+      targetRow.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      targetRow.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      handle.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+    }, [t1, t2]);
+    await page.waitForFunction(() => window.jnuWorkbench.visibleCourses().map(c => c.courseNumber).join(',') === 'OLD001,C200,C300');
+
+    await page.click('#openPresetsButton');
+    await page.click('#presetNewButton');
+    await page.fill('#presetNameInput', '排序持久化预设');
+    await page.fill('#presetTermInput', '2026-2027-2');
+    await page.fill('#presetBatchInput', 'B-CAT1');
+    await page.getByRole('button', { name: '从当前任务导入目标', exact: true }).click();
+    await page.waitForSelector('[data-preset-up="1"]');
+    await page.click('[data-preset-up="1"]');
+    await page.click('#presetSaveButton');
+    await page.waitForFunction(() => (document.getElementById('toast')?.textContent || '').includes('预设已新建并保存'));
+    const listRes = await api(base, '/api/presets');
+    const saved = listRes.items.find(p => p.name === '排序持久化预设');
+    assert.ok(saved, '预设已落库');
+    assert.deepEqual(saved.targets.map(t => t.courseNumber), ['C200', 'OLD001', 'C300'], '预设第 2 项上移后排在首位');
+    assert.deepEqual(saved.targets.map(t => t.order), [1, 2, 3], '预设保存时 order 按新顺序 1..N');
+    await page.click(`[data-preset-item="${saved.presetId}"]`);
+    await page.waitForFunction(expected => {
+      const vals = Array.from(document.querySelectorAll('.preset-target-row .cn-id-input')).map(i => i.value);
+      return vals.join(',') === expected.join(',');
+    }, ['C200', 'OLD001', 'C300']);
+    await page.close();
+  } finally {
+    await browser.close().catch(() => {});
+    service.agent.store.state.courses = [];
+    service.agent.store.save();
+    await service.shutdown().catch(() => {});
+  }
+});
+
+test('筛选隐藏部分组时整组排序映射回全量槽位，隐藏组相对位置不动', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  await api(base, '/api/profiles', 'POST', { displayName: '筛选排序测试', accountId: '0099770033', activate: true });
+  const profileId = service.agent.store.activeProfileId;
+  const startAt = new Date(Date.now() + 3600_000).toISOString();
+  const mk = (cn, name, tc) => api(base, '/api/courses/batch-add', 'POST', {
+    profileId,
+    tasks: [{ courseNumber: cn, courseName: name, teachingClassId: tc, mode: 'rush', startAt, dryRun: true, teachingClassType: 'FANKC', term: '2026-2027-2' }],
+  }).then(s => s.courses.find(c => c.teachingClassId === tc));
+  const pa = await mk('PA01', '普通课甲', 'PA101');
+  const fa = await mk('FA01', '备选甲', 'FA101');
+  const pb = await mk('PB01', '特殊课乙', 'PB101');
+  const fb = await mk('FB01', '备选乙', 'FB101');
+  const pc = await mk('PC01', '普通课丙', 'PC101');
+  const fc = await mk('FC01', '备选丙', 'FC101');
+  await api(base, `/api/courses/${pa.id}`, 'PATCH', { profileId, fallbackIds: [fa.id] });
+  await api(base, `/api/courses/${pb.id}`, 'PATCH', { profileId, fallbackIds: [fb.id] });
+  await api(base, `/api/courses/${pc.id}`, 'PATCH', { profileId, fallbackIds: [fc.id] });
+  // 初始顺序按 A B C 三组规范化
+  await api(base, '/api/courses/reorder', 'POST', { profileId, ids: [pa.id, fa.id, pb.id, fb.id, pc.id, fc.id] });
+
+  const browser = await launchBrowser(t);
+  if (!browser) { await service.shutdown(); return; }
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(12000);
+    page.on('dialog', d => d.accept());
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 6);
+    await page.fill('#taskSearchInput', '普通课');
+    await page.evaluate(() => window.jnuWorkbench.renderTaskTable());
+    const visBefore = await page.evaluate(() => window.jnuWorkbench.visibleCourses().map(c => c.id));
+    assert.deepEqual(visBefore, [pa.id, pc.id], '搜索只显示 A、C 两组首选（备选名称不含关键字不显示）');
+
+    await page.click(`[data-order-up="${pc.id}"]`);
+    await page.waitForFunction(() => window.jnuWorkbench.visibleCourses().map(c => c.courseName).join(',') === '普通课丙,普通课甲');
+    const expectedFullIds = [pc.id, fc.id, pb.id, fb.id, pa.id, fa.id];
+    const actualOrders = await page.evaluate(() => {
+      return window.jnuWorkbench.state.courses.slice().sort((a, b) => (a.order || 0) - (b.order || 0)).map(c => c.id);
+    });
+    assert.deepEqual(actualOrders, expectedFullIds, '可见 C 与 A 交换槽位，隐藏 B 组留在中间原位且组内顺序不变');
+    await page.close();
+  } finally {
+    await browser.close().catch(() => {});
+    service.agent.store.state.courses = [];
+    service.agent.store.save();
+    await service.shutdown().catch(() => {});
+  }
+});
+
+test('编辑档案信息弹窗、SSE 身份提示非阻塞 toast、默认工作区/取消/重载/切档旧响应与 980 宽', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const postApi = (p, body) => fetch(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }).then(r => r.json());
+  await postApi('/api/profiles/default/activate', {});
+  service.agent.store.state.courses = [];
+  service.agent.store.save();
+
+  const browser = await launchBrowser(t);
+  if (!browser) { await service.shutdown(); return; }
+  try {
+    const page = await browser.newPage({ viewport: { width: 980, height: 680 } });
+    page.setDefaultTimeout(12000);
+    let blockingDialogs = 0;
+    page.on('dialog', d => { blockingDialogs++; d.dismiss(); });
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench?.state);
+    await page.click('[aria-controls="profilesPage"]');
+
+    // 1) 默认工作区：修改按钮禁用，强制调弹窗也不打开
+    await page.waitForFunction(() => document.getElementById('profileLabel')?.textContent.includes('默认工作区'));
+    assert.equal(await page.locator('#editAccountButton').isDisabled(), true, '默认工作区修改学号按钮禁用');
+    await page.evaluate(() => window.jnuWorkbench.openAccountModal());
+    assert.equal(await page.locator('#editAccountId').count(), 0, '默认工作区不弹学号编辑窗');
+    assert.match(await page.textContent('#toast'), /默认工作区/);
+
+    // 2) 新建带前导零学号的档案 A
+    await page.click('#newProfileButton');
+    await page.fill('#npName', '学号甲');
+    await page.fill('#npAccount', '00112233');
+    await page.getByRole('button', { name: '创建并激活', exact: true }).click();
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.profile?.accountId === '00112233' && document.getElementById('modalBackdrop').classList.contains('hidden'));
+    const pidA = service.agent.store.activeProfileId;
+    assert.equal(await page.locator('#editAccountButton').isDisabled(), false);
+
+    // 3) SSE 身份提示弹非阻塞 toast；普通日志不误弹
+    await page.evaluate(() => { const n = document.getElementById('toast'); n.className = 'toast'; n.textContent = ''; });
+    service.agent.log('warn', '普通运行警告（无身份标记，不应弹身份提示）', {});
+    await page.waitForTimeout(300);
+    assert.equal(await page.textContent('#toast'), '', '无 identityWarning 标记的普通日志不触发 toast');
+    service.agent.log('warn', '身份核对提示：本机档案学号与当前登录账号不一致，仅提示不拦截发送', { identityWarning: true });
+    await page.waitForFunction(() => document.getElementById('toast')?.classList.contains('show') && document.getElementById('toast').textContent.includes('仅提示不拦截发送'));
+    assert.equal(await page.locator('#modalBackdrop:not(.hidden)').count(), 0, 'SSE 身份提示不打开模态弹窗');
+    assert.equal(blockingDialogs, 0, 'SSE 身份提示不弹原生 confirm/alert');
+
+    // 4) 弹窗取消与非法学号：不落盘
+    await page.click('#editAccountButton');
+    await page.waitForSelector('#editAccountId');
+    assert.equal(await page.inputValue('#editAccountId'), '00112233', '前导零初值保留');
+    const fit = await page.evaluate(() => {
+      const box = document.querySelector('.modal-box').getBoundingClientRect();
+      const save = document.getElementById('saveAccountEditButton').getBoundingClientRect();
+      return { bottom: Math.max(box.bottom, save.bottom), right: Math.max(box.right, save.right), w: window.innerWidth, h: window.innerHeight };
+    });
+    assert.ok(fit.bottom <= fit.h && fit.right <= fit.w, '980×680 下弹窗与保存按钮首屏可见: ' + JSON.stringify(fit));
+    await page.fill('#editAccountId', '00999999');
+    await page.click('#cancelAccountEditButton');
+    await page.waitForSelector('#modalBackdrop.hidden', { state: 'attached' });
+    assert.equal(service.agent.store.profile.accountId, '00112233', '取消保存后学号不变');
+
+    await page.click('#editAccountButton');
+    await page.fill('#editAccountId', '12ab');
+    await page.click('#saveAccountEditButton');
+    await page.waitForFunction(() => (document.getElementById('toast').textContent || '').includes('1–20 位纯数字'));
+    assert.equal(await page.locator('#editAccountId').count(), 1, '非法学号拦截不关弹窗');
+    assert.equal(service.agent.store.profile.accountId, '00112233');
+
+    // 5) 切档旧响应保护：请求在途时切到档案 B，迟到的 A 修改响应不得覆盖 B
+    const pb = await postApi('/api/profiles', { displayName: '档案乙B', accountId: '00556677', activate: false });
+    const pidB = service.agent.store.listProfiles().find(p => p.displayName === '档案乙B')?.profileId;
+    assert.ok(pidB && pidB !== pidA);
+    assert.equal(service.agent.store.activeProfileId, pidA, 'activate:false 不切换当前激活档案');
+    let releaseGate, markStarted;
+    const gate = new Promise(r => { releaseGate = r; });
+    const started = new Promise(r => { markStarted = r; });
+    await page.route('**/api/profiles/*/info', async route => {
+      markStarted();
+      await gate;
+      await route.continue().catch(() => {});
+    });
+    await page.evaluate(() => { document.getElementById('toast').textContent = ''; });
+    await page.fill('#editAccountId', '00999999');
+    await page.click('#saveAccountEditButton');
+    await started;
+    await postApi(`/api/profiles/${pidB}/activate`);
+    await page.waitForFunction(id => window.jnuWorkbench.state?.activeProfileId === id, pidB);
+    releaseGate();
+    await page.waitForTimeout(500);
+    assert.equal(await page.evaluate(() => window.jnuWorkbench.state.activeProfileId), pidB, '切档后旧响应不得改回档案 A');
+    assert.match(await page.textContent('#profileLabel'), /档案乙B/);
+    assert.equal((await page.textContent('#toast')).includes('已保存当前档案学号'), false, '切档后不弹旧保存成功提示');
+    assert.equal(service.agent.store.listProfiles().find(p => p.profileId === pidA)?.accountId || JSON.parse(fs.readFileSync(path.join(service.store.profilesDir, pidA, 'profile.json'), 'utf8')).accountId, '00112233', 'A 学号未被过期请求改写');
+    await page.unroute('**/api/profiles/*/info');
+
+    // 6) 切回 A 正常修改保存并保留前导零，重载后持久化
+    await postApi(`/api/profiles/${pidA}/activate`);
+    await page.waitForFunction(id => window.jnuWorkbench.state?.activeProfileId === id, pidA);
+    await page.click('#editAccountButton');
+    await page.fill('#editAccountId', '0077889900');
+    await page.click('#saveAccountEditButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state?.profile?.accountId === '0077889900' && document.getElementById('modalBackdrop').classList.contains('hidden'));
+    assert.doesNotMatch(await page.textContent('#profileLabel'), /0077889900/, '顶栏仍只显示脱敏学号');
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.profile?.accountId === '0077889900');
+    await page.click('[aria-controls="profilesPage"]');
+    await page.click('#editAccountButton');
+    assert.equal(await page.inputValue('#editAccountId'), '0077889900', '重载后重开学号编辑框为新学号');
+    await page.click('#cancelAccountEditButton');
+    assert.equal(blockingDialogs, 0);
+    await page.close();
+  } finally {
+    await browser.close().catch(() => {});
+    service.agent.store.state.courses = [];
+    service.agent.store.save();
+    await service.shutdown().catch(() => {});
+  }
+});
+
+test('档案信息自定义编辑、完整备份与分享副本分离、导入改资料与新 UUID 防跨人覆盖', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const postApi = (p, body) => fetch(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }).then(r => r.json());
+  const created = await postApi('/api/profiles', { displayName: '原创档昵称', accountId: '00112233', activate: true });
+  assert.ok(created);
+  const pidA = service.agent.store.activeProfileId;
+  service.agent.store.state.courses = [];
+  service.agent.store.save();
+  const tmpFiles = [];
+
+  let cur = service.agent.store.profile;
+  cur = service.agent.store._writeProfile({
+    ...cur,
+    courses: [{ name: '分享清单课', credits: 2, category: '公选', group: '', status: '待修' }],
+    plans: [{ term: '2026-2027-2', batchCode: 'B1', targets: [{ courseNumber: 'C1', teachingClassId: 'TC-S1' }] }],
+    pendingVerifications: [{ term: '2026-2027-2', batchCode: 'B1', teachingClassId: 'TC-P1', testTeachingClassId: '', courseNumber: 'C1', courseName: '待核验课', reason: '待核验', updatedAt: new Date().toISOString(), lastMessage: '' }],
+  });
+  service.agent.store.profile = cur;
+
+  const browser = await launchBrowser(t);
+  if (!browser) { await service.shutdown(); return; }
+  try {
+    const page = await browser.newPage({ viewport: { width: 980, height: 860 } });
+    page.setDefaultTimeout(12000);
+    page.on('dialog', d => d.accept());
+    await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(id => window.jnuWorkbench?.state?.activeProfileId === id, pidA);
+    await page.click('[aria-controls="profilesPage"]');
+
+    // 1) 编辑档案信息：昵称、学校、学号一起改并持久保留 profileId 与清单/待核验
+    await page.click('#editAccountButton');
+    await page.fill('#editProfileName', '自定义甲');
+    await page.fill('#editProfileSchool', 'JNU');
+    await page.fill('#editAccountId', '00445566');
+    await page.click('#saveAccountEditButton');
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.profile?.accountId === '00445566' && window.jnuWorkbench?.state?.profile?.displayName === '自定义甲');
+    let diskA = service.agent.store.getProfile(pidA);
+    assert.equal(diskA.school, 'JNU');
+    assert.equal(diskA.profileId, pidA);
+    assert.equal(diskA.courses.length, 1);
+    assert.equal(diskA.pendingVerifications.length, 1);
+
+    // 并发修改昵称/学校旧值保护：弹窗打开后外部改动 school，保存被 409 拒绝且不覆盖
+    await page.click('#editAccountButton');
+    await page.fill('#editAccountId', '00990000');
+    service.agent.store.profile = service.agent.store._writeProfile({ ...service.agent.store.profile, school: 'EXTERNAL' });
+    await page.click('#saveAccountEditButton');
+    await page.waitForFunction(() => (document.getElementById('toast').textContent || '').includes('档案信息已变化'));
+    assert.equal(await page.locator('#editAccountId').count(), 1, '并发冲突时弹窗保持打开');
+    assert.equal(service.agent.store.getProfile(pidA).school, 'EXTERNAL', '未覆盖外部已改字段');
+    await page.click('#cancelAccountEditButton');
+    service.agent.store.profile = service.agent.store._writeProfile({ ...service.agent.store.profile, school: 'JNU' });
+
+    // 2) 完整备份导出保留学号与待核验；分享副本为新 UUID、空学号、中性名、无待核验
+    const [dlBackup] = await Promise.all([page.waitForEvent('download'), page.click('#exportProfileButton')]);
+    const backupJson = JSON.parse(fs.readFileSync(await dlBackup.path(), 'utf8'));
+    assert.equal(dlBackup.suggestedFilename(), pidA + '.json', '完整备份文件名沿用原规则');
+    assert.equal(backupJson.accountId, '00445566');
+    assert.equal(backupJson.pendingVerifications.length, 1, '完整备份保留待核验记录');
+
+    const [dlShare] = await Promise.all([page.waitForEvent('download'), page.click('#exportShareProfileButton')]);
+    const shareJson = JSON.parse(fs.readFileSync(await dlShare.path(), 'utf8'));
+    assert.equal(dlShare.suggestedFilename(), '课程档案-分享副本.json');
+    assert.match(shareJson.profileId, /^[0-9a-f-]{36}$/i);
+    assert.notEqual(shareJson.profileId, pidA, '分享副本使用新 UUID');
+    assert.equal(shareJson.accountId, '', '分享副本清空原学号');
+    assert.equal(shareJson.displayName, '共享课程档案', '分享副本使用中性名称');
+    assert.ok(!('pendingVerifications' in shareJson), '分享副本不含待核验记录');
+    assert.equal(shareJson.courses.length, 1);
+    assert.equal(shareJson.plans.length, 1);
+
+    // 3) 接收方导入分享副本：填自己的学号与昵称后生成独立档案，不覆盖发送方
+    const shareFile = path.join(os.tmpdir(), `kc-share-${Date.now()}.json`);
+    tmpFiles.push(shareFile);
+    fs.writeFileSync(shareFile, JSON.stringify(shareJson, null, 2), 'utf8');
+    const profilesBeforeImport = service.agent.store.listProfiles().length;
+    await page.setInputFiles('#profileFileInput', shareFile);
+    await page.waitForSelector('#importConfirmOkButton');
+    assert.equal(await page.inputValue('#impProfileAccount'), '', '分享副本学号留空待接收方填写');
+    assert.equal(await page.locator('#importPreviewErrors').count(), 0, '分享副本可直接通过预览');
+    await page.fill('#impProfileName', '接收方乙的名字');
+    await page.fill('#impProfileAccount', '00998811');
+    await page.evaluate(() => { document.getElementById('toast').textContent = ''; });
+    await page.check('#importConfirmCheckbox');
+    await page.click('#importConfirmOkButton');
+    await page.waitForFunction(() => document.getElementById('toast')?.textContent.includes('档案已导入并切换'));
+    const newPid = service.agent.store.activeProfileId;
+    assert.notEqual(newPid, pidA, '导入后切换到新档案');
+    const imported = service.agent.store.getProfile(newPid);
+    assert.equal(imported.accountId, '00998811');
+    assert.equal(imported.displayName, '接收方乙的名字');
+    assert.ok(!imported.pendingVerifications || imported.pendingVerifications.length === 0);
+    assert.equal(service.agent.store.listProfiles().length, profilesBeforeImport + 1);
+    const afterA = service.agent.store.getProfile(pidA);
+    assert.equal(afterA.accountId, '00445566');
+    assert.equal(afterA.displayName, '自定义甲');
+
+    // 4) 同 profileId 但跨人不同学号：预览 409 弹窗引导，自动勾选作为新档案导入且不覆盖原档
+    const conflictPayload = { ...shareJson, profileId: pidA, accountId: '00775533', displayName: '他人同名包' };
+    const conflictFile = path.join(os.tmpdir(), `kc-conflict-${Date.now()}.json`);
+    tmpFiles.push(conflictFile);
+    fs.writeFileSync(conflictFile, JSON.stringify(conflictPayload, null, 2), 'utf8');
+    await page.setInputFiles('#profileFileInput', conflictFile);
+    await page.waitForSelector('#importPreviewErrors');
+    assert.equal(await page.locator('#importAsNewProfileCheckbox').isChecked(), true, '预览冲突时自动勾选作为新档案导入');
+    assert.ok(!(await page.textContent('#importEffectivePid')).includes(pidA), '新导入使用不同 profileId');
+    await page.evaluate(() => { document.getElementById('toast').textContent = ''; });
+    await page.check('#importConfirmCheckbox');
+    await page.click('#importConfirmOkButton');
+    await page.waitForFunction(() => document.getElementById('toast')?.textContent.includes('档案已导入并切换'));
+    const pidC = service.agent.store.activeProfileId;
+    assert.notEqual(pidC, pidA);
+    assert.equal(service.agent.store.getProfile(pidC).accountId, '00775533');
+    const stillA = service.agent.store.getProfile(pidA);
+    assert.equal(stillA.accountId, '00445566', '原档案学号未被同 ID 跨人包覆盖');
+    assert.equal(stillA.displayName, '自定义甲', '原档案名称未被覆盖');
+
+    // 本人备份的预览打开后，另一窗口修改了档案，旧预览不能覆盖新值。
+    await page.setInputFiles('#profileFileInput', { name: 'backup.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(backupJson)) });
+    await page.waitForSelector('#importConfirmCheckbox');
+    service.store._writeProfile({ ...stillA, displayName: '另一窗口更新' });
+    await page.check('#importConfirmCheckbox');
+    await page.click('#importConfirmOkButton');
+    await page.waitForFunction(() => !document.getElementById('importConfirmOkButton')?.disabled);
+    assert.equal(service.store.getProfile(pidA).displayName, '另一窗口更新', '旧预览不得覆盖其他窗口的修改');
+    assert.match(await page.textContent('#toast'), /重新预览/);
+    await page.close();
+  } finally {
+    await browser.close().catch(() => {});
+    for (const f of tmpFiles) { try { fs.rmSync(f, { force: true }); } catch (_) {} }
+    service.agent.store.state.courses = [];
+    service.agent.store.save();
+    await service.shutdown().catch(() => {});
+  }
+});

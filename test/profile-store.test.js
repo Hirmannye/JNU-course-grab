@@ -100,12 +100,17 @@ test('creates profiles and keeps tasks, completions and pending verifications se
     store.state.completed.push({ id: 'done-b', courseNumber: 'BBB202', mode: 'watch', status: 'selected', selectedAt: '2026-12-24T01:00:00.000Z' });
     store.save();
 
+    assert.throws(() => store.updateAccountId(alpha.profileId, alpha.accountId, '0007'), { statusCode: 409 });
+    store.updateAccountId(beta.profileId, beta.accountId, '0008');
+
     const reopened = new Store(filePath);
     assert.equal(reopened.activeProfileId, beta.profileId);
+    assert.equal(reopened.profile.accountId, '0008');
     assert.deepEqual(reopened.state.courses.map((c) => c.id), ['task-b']);
     assert.deepEqual(reopened.state.completed.map((c) => c.id), ['done-b']);
 
     reopened.activateProfile(alpha.profileId);
+    assert.equal(reopened.profile.accountId, alpha.accountId);
     assert.deepEqual(reopened.state.courses.map((c) => c.id), ['task-a']);
     assert.deepEqual(reopened.state.completed.map((c) => c.id), ['done-a']);
     assert.equal(reopened.profile.pendingVerifications.length, 1);

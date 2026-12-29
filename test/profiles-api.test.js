@@ -327,6 +327,18 @@ test('profile import preview/apply validates identity and secrets, and preserves
   const secret = await request('/api/profiles/import/preview', { method: 'POST', body: { profile: { ...updatedProfile, token: 'fake-token-1234567890' } } });
   assert.equal(secret.status, 400);
   assert.match(secret.body.error, /令牌|口令/);
+
+  const edit = (profileId, accountId) => request('/api/profiles/' + profileId + '/account-id', {
+    method: 'PATCH', body: { accountId, previousAccountId: '00042' },
+  });
+  for (const bad of ['', '123x', 123, '0'.repeat(21)]) assert.equal((await edit(id, bad)).status, 400);
+  assert.equal((await edit(crypto.randomUUID(), '00099')).status, 409);
+  const changed = await edit(id, ' 00099 ');
+  assert.equal(changed.status, 200);
+  assert.equal(changed.body.activeProfileId, id);
+  assert.deepEqual(changed.body.profile, { ...applied.body.profile, accountId: '00099', maskedAccountId: '***99' });
+  assert.equal((await edit(id, '00098')).status, 409, '旧窗口不能覆盖新学号');
+  assert.deepEqual((await request('/api/profiles/' + id + '/export')).body.profile, { ...exported.body.profile, accountId: '00099' });
 });
 
 test('course-list import requires preview, confirmation and fresh fingerprint', async () => {
@@ -1328,4 +1340,117 @@ test('预约区分抢课与蹲课：模式必须有效、只限该模式任务�
   const reconfirmed = await reconfirm({});
   assert.equal(reconfirmed.status, 200, JSON.stringify(reconfirmed.body));
   assert.deepEqual(startCalls.at(-1), { taskIds: watchIds, mode: 'watch' });
+});
+
+test('reorder 与快速插入排序、预约失配告警、目录不一致告警都按契约工作', async () => {
+  const created = await request('/api/profiles', { method: 'POST', body: { displayName: '排序与告警', accountId: '009933' } });
+  assert.equal(created.status, 200);
+  const profileId = created.body.activeProfileId;
+  const tasks = ['A', 'B', 'C'].map(id => ({ courseNumber: 'C' + id, teachingClassId: 'TC-' + id, mode: 'watch', courseName: '虚构' + id, batchCode: 'B1' }));
+  const added = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks } });
+  assert.equal(added.status, 200, JSON.stringify(added.body));
+  const ids = added.body.courses.map(c => c.id);
+  assert.equal((await request('/api/courses/' + ids[0], { method: 'PATCH', body: { profileId, order: 9 } })).status, 200);
+  assert.equal((await request('/api/courses/' + ids[0], { method: 'PATCH', body: { profileId, order: 0 } })).status, 400);
+  const reordered = await request('/api/courses/reorder', { method: 'POST', body: { profileId, ids: [ids[2], ids[0], ids[1]] } });
+  assert.equal(reordered.status, 200, JSON.stringify(reordered.body));
+  const orderById = Object.fromEntries(reordered.body.courses.map(c => [c.id, c.order]));
+  assert.deepEqual([orderById[ids[2]], orderById[ids[0]], orderById[ids[1]]], [1, 2, 3]);
+  assert.equal((await request('/api/courses/reorder', { method: 'POST', body: { profileId, ids: [ids[0], ids[0]] } })).status, 400);
+  assert.equal((await request('/api/courses/reorder', { method: 'POST', body: { profileId, ids: [ids[0], 'nope'] } })).status, 409);
+  const at = new Date(Date.now() + 3600_000).toISOString();
+  const appt = await request('/api/appointment', { method: 'POST', body: { profileId, confirm: true, scheduledAt: at, taskIds: ids.slice() } });
+  assert.equal(appt.status, 200, JSON.stringify(appt.body));
+  let got = await request('/api/appointment');
+  assert.deepEqual(got.body.problems, []);
+  assert.equal((await request('/api/courses/' + ids[1], { method: 'DELETE' })).status, 200);
+  got = await request('/api/appointment');
+  assert.ok(got.body.problems.some(p => p.code === 'missing_tasks'), JSON.stringify(got.body.problems));
+  const dir = path.join(runtimeDir, 'profiles', profileId, 'catalogs');
+  fs.mkdirSync(dir, { recursive: true });
+  const catalog = { schemaVersion: 1, kind: 'course-catalog', fetchedAt: '2026-12-29T00:00:00.000Z', batchCode: 'B1', rows: [{ teachingClassId: 'TC-A', testTeachingClassId: '', courseNumber: 'NEW-CA', courseName: '新名A' }] };
+  fs.writeFileSync(path.join(dir, 'catalog-test.json'), JSON.stringify(catalog), 'utf8');
+  const check = await request('/api/courses/catalog-check?profileId=' + profileId);
+  assert.equal(check.status, 200, JSON.stringify(check.body));
+  assert.equal(check.body.staleCount, 1, JSON.stringify(check.body.items));
+  assert.equal(check.body.items[0].teachingClassId, 'TC-A');
+  assert.deepEqual(check.body.items[0].mismatches.map(m => m.field), ['courseNumber', 'courseName']);
+  assert.equal((await request('/api/courses/catalog-check?profileId=other')).status, 409);
+});
+
+test('建档必须填写本人学号（仅作与登录学号核对的提示，不拦截发送）', async () => {
+  const missing = await request('/api/profiles', { method: 'POST', body: { displayName: '缺学号' } });
+  assert.equal(missing.status, 400);
+  assert.match(missing.body.error || '', /请填写本人学号/);
+  const bad = await request('/api/profiles', { method: 'POST', body: { displayName: '乱填', accountId: 'abc' } });
+  assert.equal(bad.status, 400);
+  assert.match(bad.body.error || '', /纯数字/);
+  const ok = await request('/api/profiles', { method: 'POST', body: { displayName: '本人', accountId: '2024101762' } });
+  assert.equal(ok.status, 200);
+});
+
+test('PATCH /api/profiles/:id/info 原子更新昵称/学校/学号并做三旧值并发保护，兼容 /account-id', async () => {
+  const created = await request('/api/profiles', { method: 'POST', body: { displayName: '并发原名', accountId: '00012345', activate: true } });
+  assert.equal(created.status, 200);
+  const pid = service.store.activeProfileId;
+  await request('/api/profiles', { method: 'POST', body: { displayName: '其他档案', accountId: '00099999', activate: false } });
+  const pidOther = service.store.listProfiles().find(p => p.displayName === '其他档案').profileId;
+  assert.equal(service.store.activeProfileId, pid);
+
+  let cur = service.store.profile;
+  cur = service.store._writeProfile({
+    ...cur,
+    courses: [{ name: '保留清单课', credits: 2, category: '公选', group: '', status: '待修' }],
+    pendingVerifications: [pendingEntry({ teachingClassId: 'TC-KEEP' })],
+  });
+  service.store.profile = cur;
+
+  const baseBody = { previousDisplayName: cur.displayName, previousSchool: cur.school, previousAccountId: cur.accountId };
+  const ok = await request('/api/profiles/' + pid + '/info', {
+    method: 'PATCH',
+    body: { ...baseBody, displayName: '改后昵称', school: 'JNU', accountId: '00667788' },
+  });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.profile.displayName, '改后昵称');
+  assert.equal(ok.body.profile.accountId, '00667788');
+  const disk = service.store.getProfile(pid);
+  assert.equal(disk.displayName, '改后昵称');
+  assert.equal(disk.school, 'JNU');
+  assert.equal(disk.accountId, '00667788');
+  assert.equal(disk.profileId, pid, 'profileId 不变');
+  assert.equal(disk.courses.length, 1);
+  assert.equal(disk.pendingVerifications.length, 1, '既有待核验记录不受 /info 影响');
+
+  for (const stale of [{ previousDisplayName: '并发原名' }, { previousSchool: '旧学校' }, { previousAccountId: '00012345' }]) {
+    const conflict = await request('/api/profiles/' + pid + '/info', {
+      method: 'PATCH',
+      body: {
+        previousDisplayName: '改后昵称', previousSchool: 'JNU', previousAccountId: '00667788',
+        ...stale, displayName: '不应写入', school: 'JNU', accountId: '00111111',
+      },
+    });
+    assert.equal(conflict.status, 409, '旧值不符必须 409: ' + JSON.stringify(stale));
+  }
+  assert.equal(service.store.getProfile(pid).accountId, '00667788', '409 后原文件未改');
+
+  const otherPatch = await request('/api/profiles/' + pidOther + '/info', {
+    method: 'PATCH',
+    body: { previousDisplayName: '其他档案', previousSchool: 'JNU', previousAccountId: '00099999', displayName: 'X', school: 'JNU', accountId: '00111111' },
+  });
+  assert.equal(otherPatch.status, 409, '非当前激活档案拒绝修改');
+
+  for (const bad of [{ displayName: '' }, { school: '  ' }, { accountId: 'abc' }, { previousAccountId: 12345 }]) {
+    const res = await request('/api/profiles/' + pid + '/info', {
+      method: 'PATCH',
+      body: { previousDisplayName: '改后昵称', previousSchool: 'JNU', previousAccountId: '00667788', displayName: '改后昵称', school: 'JNU', accountId: '00667788', ...bad },
+    });
+    assert.equal(res.status, 400, '非法输入必须 400: ' + JSON.stringify(bad));
+  }
+
+  const legacy = await request('/api/profiles/' + pid + '/account-id', {
+    method: 'PATCH', body: { previousAccountId: '00667788', accountId: '00778899' },
+  });
+  assert.equal(legacy.status, 200);
+  assert.equal(service.store.getProfile(pid).accountId, '00778899');
+  assert.equal(service.store.getProfile(pid).displayName, '改后昵称');
 });

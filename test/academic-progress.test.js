@@ -364,6 +364,19 @@ test('学业进度存档：只写本人档案、原子替换，损坏与保存�
     assert.equal((await earlier).status, 409);
     assert.equal(updated.status, 200);
     assert.deepEqual((await openDetails(otherId)).body.progress, latest);
+
+    const reading = new Promise(resolve => { started = resolve; });
+    service.agent.readAcademicProgress = () => new Promise(resolve => { started(resolve); });
+    const inFlight = refresh();
+    const finishOldAccount = await reading;
+    const edit = await fetch(base + '/api/profiles/' + otherId + '/account-id', {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ previousAccountId: '009902', accountId: '00021' }),
+    });
+    finishOldAccount({ ok: true, progress });
+    assert.equal(edit.status, 200);
+    assert.equal((await inFlight).status, 409, '改号前发起的查询不能覆盖档案');
+    assert.deepEqual((await get('/api/academic-progress')).body.progress, latest);
   } finally {
     await service.shutdown();
     fs.rmSync(runtime, { recursive: true, force: true });

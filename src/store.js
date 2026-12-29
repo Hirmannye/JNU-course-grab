@@ -12,6 +12,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   autoPickExperiment: false,
   dryRun: true,
   keepAlive: false,
+  // 允许跳过「批次开放时间」本地等待（默认关闭）：开启后即使 course.beginTime 未到也会直接提交，
+  // 用于学校已实际开放但目录里的批次起始时间过期/不准的场景。
+  ignoreBatchOpenTime: false,
   maxAttempts: 8,
   baseBackoffMs: 1000,
   batchDeadlineAt: null,
@@ -65,6 +68,7 @@ function normalizeSettings(savedSettings) {
     settings.dryRun = true;
   }
   settings.keepAlive = source.keepAlive === true;
+  settings.ignoreBatchOpenTime = source.ignoreBatchOpenTime === true;
   const attempts = Number(source.maxAttempts);
   settings.maxAttempts = Number.isInteger(attempts) && attempts >= 1 && attempts <= 100 ? attempts : DEFAULT_SETTINGS.maxAttempts;
   settings.maxAttemptsExplicit = source.maxAttemptsExplicit === true || (source.maxAttemptsExplicit === undefined && settings.maxAttempts !== DEFAULT_SETTINGS.maxAttempts);
@@ -426,6 +430,36 @@ class Store {
     const clean = checked.profile;
     this._writeAtomic(this._profilePath(clean.profileId), profileModel.serializeProfile(clean));
     return clean;
+  }
+
+  updateAccountId(profileId, previousAccountId, accountId) {
+    const profile = this._readProfile(profileId);
+    if (!profile || profileId !== this.activeProfileId || profile.profileId !== profileId || profile.accountId !== previousAccountId) {
+      throw Object.assign(new Error('档案或学号已变化，请重新打开修改窗口'), { statusCode: 409 });
+    }
+    this.profile = this._writeProfile({ ...profile, accountId });
+  }
+
+  updateProfileInfo(profileId, info) {
+    const opts = info && typeof info === 'object' && !Array.isArray(info) ? info : {};
+    for (const key of ['previousDisplayName', 'previousSchool', 'previousAccountId', 'displayName', 'school', 'accountId']) {
+      if (typeof opts[key] !== 'string') throw Object.assign(new Error(`${key} 必须是字符串`), { statusCode: 400 });
+    }
+    const displayName = opts.displayName.trim();
+    const school = opts.school.trim();
+    const accountId = opts.accountId.trim();
+    if (!displayName) throw Object.assign(new Error('显示名称（昵称）不能为空'), { statusCode: 400 });
+    if (!school) throw Object.assign(new Error('学校 school 不能为空'), { statusCode: 400 });
+    if (!/^[0-9]{1,20}$/.test(accountId)) throw Object.assign(new Error('学号（accountId）必须是 1–20 位纯数字，请填写本人学号'), { statusCode: 400 });
+    const profile = this._readProfile(profileId);
+    if (!profile || profileId !== this.activeProfileId || profile.profileId !== profileId
+      || profile.displayName !== opts.previousDisplayName
+      || profile.school !== opts.previousSchool
+      || profile.accountId !== opts.previousAccountId) {
+      throw Object.assign(new Error('档案信息已变化，请重新打开修改窗口'), { statusCode: 409 });
+    }
+    this.profile = this._writeProfile({ ...profile, displayName, school, accountId });
+    return this.profile;
   }
 
   createProfile(input = {}) {

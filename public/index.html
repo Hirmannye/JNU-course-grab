@@ -107,12 +107,14 @@
             <button type="button" class="btn small" id="collapseAllFallbacksButton" title="折叠所有首选下的备选任务" disabled>全部折叠备选</button>
             <button type="button" class="btn small" id="expandAllFallbacksButton" title="展开所有首选下的备选任务" disabled>全部展开备选</button>
           </div>
+          <div id="taskCatalogAlert" class="task-catalog-alert" hidden></div>
           <div class="table-scroll" id="taskTableScroll">
             <table class="data-table" aria-label="活动任务表">
               <thead>
                 <tr>
                   <th class="col-check">选</th>
-                  <th>课程号</th>
+                  <th class="col-order">序</th>
+                  <th>课程号 / 教师 / 时间</th>
                   <th>班号 / 实验班</th>
                   <th>模式 / 批次</th>
                   <th>状态</th>
@@ -143,7 +145,7 @@
           <div class="table-scroll history-scroll" id="historyTableScroll">
             <table class="data-table compact-table" aria-label="已完成历史表">
               <thead>
-                <tr><th>课程号</th><th>班号 / 实验班</th><th>课程 / 教师</th><th>结果类型</th><th>完成时间</th></tr>
+                <tr><th>课程号</th><th>班号 / 实验班</th><th>课程 / 教师 / 时间学分</th><th>结果类型</th><th>完成时间</th></tr>
               </thead>
               <tbody id="completedRows"></tbody>
             </table>
@@ -210,9 +212,11 @@
             <h2>本机档案</h2>
             <span id="profileLabel">未启用个人档案（默认工作区）</span>
             <button type="button" class="btn primary" id="newProfileButton">新建档案</button>
+            <button type="button" class="btn" id="editAccountButton" aria-haspopup="dialog" title="修改当前档案的昵称、学校和学号" disabled>编辑档案信息</button>
             <button type="button" class="btn" id="importProfileButton">导入档案</button>
             <input type="file" id="profileFileInput" accept=".json,application/json" class="hidden">
-            <button type="button" class="btn" id="exportProfileButton">导出当前档案</button>
+            <button type="button" class="btn" id="exportProfileButton" title="导出完整备份（含本机学号与待核验记录，用于本机迁移恢复）">导出当前档案</button>
+            <button type="button" class="btn" id="exportShareProfileButton" title="导出供他人导入自定义的分享副本（新标识、不含本机学号与待核验记录）" disabled>导出分享副本</button>
           </div>
           <div id="profileOverview"></div>
         </div>

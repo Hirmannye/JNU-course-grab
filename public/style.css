@@ -125,6 +125,19 @@ img.brand-mark { display: block; object-fit: contain; background: transparent; p
 .compact-table tbody td { padding: 4px 7px; font-size: 12px; }
 .cell-main { font-weight: 600; color: var(--ink); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cell-sub { font-size: 11px; color: var(--muted); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-info-line { white-space: normal; overflow-wrap: anywhere; margin-top: 1px; }
+table[aria-label="活动任务表"] th:nth-child(3) { width: 16%; }
+.col-order { width: 62px; }
+.order-cell-line { display: flex; align-items: center; gap: 2px; margin-top: 2px; }
+.order-input { width: 36px; padding: 1px 2px; font-size: 11px; }
+.order-step-btn { padding-inline: 5px; }
+.task-catalog-alert:not([hidden]) { margin: 2px 0; }
+.task-catalog-alert .banner-note { margin: 4px 0; }
+.appt-rebuild-list { max-height: 210px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+.appt-rebuild-list .rebuild-item { display: flex; align-items: flex-start; gap: 6px; padding: 3px 0; }
+.catalog-issue-tag { display: inline-block; margin-top: 2px; padding: 1px 5px; border-radius: 4px; font-size: 11px; }
+.catalog-issue-tag.mismatch { background: var(--amber-bg); color: var(--amber); }
+.catalog-issue-tag.missing { background: #fff4e5; color: #8a5300; }
 .empty-state { padding: 22px 14px; text-align: center; color: var(--muted); font-size: 12px; }
 
 .pill { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; background: var(--blue-bg); color: var(--blue); white-space: nowrap; }
@@ -139,7 +152,7 @@ img.brand-mark { display: block; object-fit: contain; background: transparent; p
 .fallback-branch { position: absolute; top: 0; left: 12px; height: 50%; width: 10px; font-size: 0; border: solid #8ab3dc; border-width: 0 0 1px 1px; border-bottom-left-radius: 4px; }
 .fallback-row:has(+ .fallback-row) .fallback-branch::after { content: ''; position: absolute; left: -1px; top: 90%; height: calc(110% + 4px); border-left: 1px solid #8ab3dc; }
 .fallback-rank { display: inline-block; margin: 0 4px 2px 0; padding: 0 6px; border-radius: 999px; background: #eef6ff; color: #1d4ed8; font-size: 11px; font-weight: 700; }
-.data-table tbody tr.fallback-row td:nth-child(2) { position: relative; padding-left: 27px; }
+.data-table tbody tr.fallback-row td:nth-child(3) { position: relative; padding-left: 27px; }
 .term-credit-chip { background: var(--blue-bg); color: var(--blue); font-weight: 700; border-color: #bfd7f8; }
 .term-credit-chip.reached { background: var(--danger-bg); color: var(--danger); border-color: #f5c6ce; }
 .fallback-config-box { display: grid; gap: 10px; }
@@ -176,6 +189,7 @@ img.brand-mark { display: block; object-fit: contain; background: transparent; p
 button.appt-chip { cursor: pointer; font: inherit; }
 .appt-chip.scheduled { background: var(--blue-bg); color: var(--blue); border-color: #bfd7f8; font-weight: 700; }
 .appt-chip.expired { background: var(--amber-bg); color: var(--amber); border-color: #f0d29a; font-weight: 700; }
+.appt-chip.invalid { background: var(--danger-bg); color: var(--danger); border-color: #e7a3a3; font-weight: 700; }
 .catalog-source-item { display: flex; align-items: center; gap: 7px; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--line-soft); margin-bottom: 4px; font-size: 12px; background: #fff; flex-wrap: wrap; }
 .catalog-source-item label { flex: 1 1 160px; cursor: pointer; }
 .modal-box:has(.catalog-workspace) { width: 96vw; height: 94vh; max-height: 94vh; }

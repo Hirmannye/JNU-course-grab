@@ -102,16 +102,50 @@ test('cached enrollment alone cannot complete a task', async () => {
   assert.equal(store.state.completed.length, 0);
 });
 
-test('accepted task stays pending while the login differs from the profile', async () => {
+test('accepted task keeps verifying while the login differs from the profile（只提示不拦截，非阻塞去重）', async () => {
   const course = makeRushTask('changed-login');
-  const { agent, store } = setupAgent([course], { dryRun: false });
+  const { agent, store, events } = setupAgent([course], { dryRun: false });
   await agent.handlePostSubmitAttempt(course, { kind: 'manual', accepted: true, message: '身份变更' }, {}, store.state, agent.runSeq);
   assert.equal(course.status, 'pending-verification');
-  agent.sessionIdentityMatchesProfile = async () => false;
-  agent.courseResultProvider = async () => assert.fail('wrong account');
+  agent.page.evaluate = async () => '2024999999';
+  store.profile.accountId = '2024101762';
+  store.state.profile = { accountId: '2024101762' };
+  const identityWarns = () => events.filter(e => e.type === 'log' && e.payload.data && e.payload.data.identityWarning === true);
+  let verified = 0;
+  agent.courseResultProvider = async () => { verified += 1; return { ok: true, complete: true, rows: [] }; };
   await agent.recheckPendingCourse(course, store.state);
+  assert.equal(verified, 1, '身份不一致也必须继续核验，不拦截');
   assert.equal(course.status, 'pending-verification');
-  assert.match(course.lastResult.message, /登录身份/);
+  assert.equal(/请恢复原档案|登录身份/.test(String(course.lastResult?.message || '')), false, '不得出现恢复登录身份的误导提示');
+  assert.equal(identityWarns().length, 1, '提交后阶段只提示一次');
+  assert.equal(identityWarns()[0].payload.level, 'warn');
+  assert.deepEqual(identityWarns()[0].payload.data, { identityWarning: true });
+  assert.match(identityWarns()[0].payload.message, /仅提示/);
+  const warnJson = JSON.stringify(identityWarns().map(e => ({ message: e.payload.message, data: e.payload.data })));
+  assert.equal(warnJson.includes('2024101762'), false, '日志不得写入档案学号');
+  assert.equal(warnJson.includes('2024999999'), false, '日志不得写入登录学号');
+  assert.equal(course.identityMismatch, undefined, '任务不得写入身份不一致明细');
+  assert.equal(course.lastResult && course.lastResult.identityWarning, undefined, '任务不得写入身份提示');
+  assert.notEqual(agent.runtime.diagnostic.code, 'identity_mismatch_advisory');
+  assert.notEqual(agent.runtime.diagnostic.code, 'program_error');
+  // 同一阶段重复核验：不再重复提示，但核验继续
+  await agent.recheckPendingCourse(course, store.state);
+  assert.equal(verified, 2);
+  assert.equal(identityWarns().length, 1);
+  // 登录学号恢复一致后清除去重；再次不一致可再次提示
+  agent.page.evaluate = async () => '2024101762';
+  await agent.recheckPendingCourse(course, store.state);
+  assert.equal(verified, 3);
+  assert.equal(identityWarns().length, 1);
+  agent.page.evaluate = async () => '2024999999';
+  await agent.recheckPendingCourse(course, store.state);
+  assert.equal(verified, 4);
+  assert.equal(identityWarns().length, 2);
+  // 登录账号切换后仍是连续不一致：提交后阶段再次提示
+  agent.page.evaluate = async () => '2024888888';
+  await agent.recheckPendingCourse(course, store.state);
+  assert.equal(verified, 5);
+  assert.equal(identityWarns().length, 3);
 });
 
 test('selected courses sync by batch, count credits once, and discard partial or stale results', async () => {
@@ -1366,4 +1400,64 @@ test('BUG-02 批次截止时间：宽限不越过截止时间，超时后过期�
   await agent.checkCourse(course);
   assert.equal(calls.submit, 1, '截止后过 1 小时也不再提交');
   assert.equal(course.status, 'deadline');
+});
+
+test('选课前学号不一致只发去重脱敏 SSE 日志、继续发送，匹配后可再提示', async () => {
+  const task = makeRushTask('ID-MISMATCH', { courseNumber: 'IM1', teachingClassId: 'TC-IM1', batchCode: 'B1', term: 'T1', credit: 2 });
+  const { agent, store, events } = setupAgent([task], { dryRun: false });
+  store.activeProfileId = 'p1';
+  agent.running = true;
+  agent.runningModes.add('rush');
+  agent.page.evaluate = async () => '2024999999';
+  store.profile.accountId = '2024101762';
+  store.state.profile = { accountId: '2024101762' };
+  const identityWarns = () => events.filter(e => e.type === 'log' && e.payload.data && e.payload.data.identityWarning === true);
+  assert.equal(await agent.checkIdentityBeforeAction(task), true, '不一致不得拦截发送');
+  assert.equal(agent.running, true, '不得因此停止引擎');
+  assert.equal(task.status, 'queued');
+  assert.equal(identityWarns().length, 1);
+  assert.equal(identityWarns()[0].payload.level, 'warn');
+  assert.deepEqual(identityWarns()[0].payload.data, { identityWarning: true });
+  assert.match(identityWarns()[0].payload.message, /仅提示/);
+  const warnJson = JSON.stringify(identityWarns().map(e => ({ message: e.payload.message, data: e.payload.data })));
+  assert.equal(warnJson.includes('2024101762'), false, '日志不得写入档案学号');
+  assert.equal(warnJson.includes('2024999999'), false, '日志不得写入登录学号');
+  assert.equal(task.identityMismatch, undefined);
+  assert.equal(task.lastResult?.identityWarning, undefined);
+  assert.notEqual(agent.runtime.diagnostic.code, 'identity_mismatch_advisory');
+  assert.notEqual(agent.runtime.diagnostic.code, 'program_error');
+  // 同一阶段重复检查：去重，不重复提示
+  assert.equal(await agent.checkIdentityBeforeAction(task), true);
+  assert.equal(identityWarns().length, 1);
+  // 一致后清除去重；再次不一致可再次提示
+  agent.page.evaluate = async () => '2024101762';
+  assert.equal(await agent.checkIdentityBeforeAction(task), true);
+  assert.equal(identityWarns().length, 1);
+  agent.page.evaluate = async () => '2024999999';
+  assert.equal(await agent.checkIdentityBeforeAction(task), true);
+  assert.equal(identityWarns().length, 2);
+  // 连续不一致但切换登录账号：应重新提示
+  agent.page.evaluate = async () => '2024777777';
+  assert.equal(await agent.checkIdentityBeforeAction(task), true);
+  assert.equal(identityWarns().length, 3, '切换登录账号后重新提示');
+  assert.equal(await agent.checkIdentityBeforeAction(task), true);
+  assert.equal(identityWarns().length, 3, '同一档案+登录组合连续检查去重');
+  // 学号变更：应重新提示
+  store.profile.accountId = '2024101763';
+  store.state.profile = { accountId: '2024101763' };
+  assert.equal(await agent.checkIdentityBeforeAction(task), true);
+  assert.equal(identityWarns().length, 4, '档案学号变更后重新提示');
+  // 切换档案：应重新提示
+  store.activeProfileId = 'p2';
+  store.profile = { accountId: '2024101764' };
+  store.state.profile = { accountId: '2024101764' };
+  assert.equal(await agent.checkIdentityBeforeAction(task), true);
+  assert.equal(identityWarns().length, 5, '切换档案后重新提示');
+  // 选课前已提示后，提交后阶段仍可独立提示（阶段去重）
+  const after = makeRushTask('ID-AFTER', { courseNumber: 'IM2', teachingClassId: 'TC-IM2', batchCode: 'B1', term: 'T1', credit: 2 });
+  store.state.courses.push(after);
+  await agent.handlePostSubmitAttempt(after, { kind: 'manual', accepted: true, message: '已受理' }, {}, store.state, agent.runSeq);
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [] });
+  await agent.recheckPendingCourse(after, store.state);
+  assert.equal(identityWarns().length, 6, '选课前与提交后分阶段各提示一次');
 });
