@@ -4,7 +4,7 @@ const { execFileSync, spawn } = require('node:child_process');
 const { chromium } = require('playwright-core');
 const CourseRules = require('../public/lib/course-rules');
 const { validCredits } = require('./store');
-const { traceRush } = require('./rush-trace');
+const { traceGrab } = require('./grab-trace');
 const CatalogReader = require('./catalog-reader');
 const { readAcademicProgress, academicPages } = require('./academic-progress');
 const EnrollApi = require('./enroll-api');
@@ -24,10 +24,10 @@ const PORTALS = Object.freeze({
     startUrl: 'https://jwxk.jnu.edu.cn/',
   },
 });
-const WATCH_ACTION_GAP_MS = 1_500;
+const SNIP_ACTION_GAP_MS = 1_500;
 const DEFAULT_TIMEOUT = 15_000;
-const RUSH_READINESS_REFRESH_MS = 20_000;
-const RUSH_WARMUP_LEAD_MS = 30_000;
+const GRAB_READINESS_REFRESH_MS = 20_000;
+const GRAB_WARMUP_LEAD_MS = 30_000;
 const LOGIN_ENTRY_NAME = /^(?:登\s*录|统一认证|统一认证登录|登录选课系统|进入系统|进入选课系统)$/;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -118,10 +118,14 @@ function assessCourseResult(result) {
   };
 }
 
-function needsFinalRushPreheat(course, warmup, now, page, generation) {
-  if (course.mode !== 'rush' || !course.startAt) return false;
+function taskModeOf(course) {
+  return CourseRules.storedTaskMode(course && course.mode) || 'snip';
+}
+
+function needsFinalGrabPreheat(course, warmup, now, page, generation) {
+  if (taskModeOf(course) !== 'grab' || !course.startAt) return false;
   const untilStart = new Date(course.startAt).getTime() - now;
-  if (untilStart <= 0 || untilStart > RUSH_WARMUP_LEAD_MS) return false;
+  if (untilStart <= 0 || untilStart > GRAB_WARMUP_LEAD_MS) return false;
   return !warmup || warmup.page !== page || warmup.generation !== generation || warmup.phase !== 'final';
 }
 
@@ -146,7 +150,7 @@ function isCourseDueAt(course, nowMs = Date.now()) {
 }
 
 // 先判断目标是否到达执行时间，再按用户指定 order 处理符合条件的目标（#125）。
-// 未带 order 的旧任务保持原 rush 优先与稳定数组顺序。
+// 未带 order 的旧任务保持原 grab 优先与稳定数组顺序。
 function sortDueCourses(courses, nowMs = Date.now()) {
   return (Array.isArray(courses) ? courses : [])
     .map((course, index) => ({ course, index }))
@@ -157,7 +161,9 @@ function sortDueCourses(courses, nowMs = Date.now()) {
       if (ao !== null && bo !== null && ao !== bo) return ao - bo;
       if (ao !== null && bo === null) return -1;
       if (ao === null && bo !== null) return 1;
-      if (a.course.mode !== b.course.mode) return (a.course.mode === 'rush' ? 0 : 1) - (b.course.mode === 'rush' ? 0 : 1);
+      const am = taskModeOf(a.course);
+      const bm = taskModeOf(b.course);
+      if (am !== bm) return (am === 'grab' ? 0 : 1) - (bm === 'grab' ? 0 : 1);
       return a.index - b.index;
     })
     .map(({ course }) => course);
@@ -259,7 +265,7 @@ const DIAGNOSTIC_CATALOG = {
   idle: ['info', '本机程序', '等待登入', '点击右上角“登入”，在浏览器中进入本科选课系统。'],
   starting: ['info', '本机程序', '正在启动', '正在打开可见的受控浏览器。'],
   ready: ['ok', '运行正常', '选课系统已就绪', '可读取课程目录，或在活动任务栏启动抢课、蹲课。'],
-  rush_preheated: ['ok', '抢课预热', '教学班已预热', '到达设定时间后将跳过搜索，直接调用学校页面的选课逻辑。'],
+  grab_preheated: ['ok', '抢课预热', '教学班已预热', '到达设定时间后将跳过搜索，直接调用学校页面的选课逻辑。'],
   auth_recovering: ['warn', '登录状态', '正在恢复登录', '程序正在自动点击登录入口或“开始选课”。'],
   auth_manual: ['warn', '人工认证', '需要你完成认证', '请在受控浏览器中完成账号、验证码或短信验证，完成后程序自动继续。'],
   access_denied: ['error', '学校系统', '当前账号未获得选课系统访问授权', '请用同一账号手动打开暨大选课官网；若仍显示该提示，请确认选课批次或联系教务部门开通权限。'],
@@ -372,7 +378,7 @@ class CourseAgent {
     this.noResponseGraceMs = 8_000;
     this.noResponseGracePollMs = 1_000;
     this.noResponseRetryIntervalMs = 2_000;
-    this.rushPausedUntil = 0;
+    this.grabPausedUntil = 0;
     this.pendingRecheckMs = 30_000;
     this.context = null;
     this.page = null;
@@ -381,21 +387,18 @@ class CourseAgent {
     this.resumeLoop = null;
     this.loopPromise = null;
     this.lastActionAt = 0;
-    this.lastRushReadinessRefreshAt = 0;
-    this.rushWarmups = new Map();
+    this.lastGrabReadinessRefreshAt = 0;
+    this.grabWarmups = new Map();
     this.fallbackQueue = new Set();
     this.runTaskIds = null;
     this.runningModes = new Set();
-    this.modeGenerations = new Map([['watch', 0], ['rush', 0]]);
+    this.modeGenerations = new Map([['snip', 0], ['grab', 0]]);
     this.entryWarmupAttempts = new Map();
     this.selectionGeneration = 0;
     this.selectionReady = false;
     this.runtime = {
       running: false,
-      runningModes: [],
-      watchRunning: false,
-      rushRunning: false,
-      modes: { watch: { running: false }, rush: { running: false } },
+      ...this.runningModesPatch([]),
       browser: 'closed',
       browserName: '',
       browserTabs: 0,
@@ -443,15 +446,13 @@ class CourseAgent {
     for (const { row } of verified.values()) selectedCourses.push({ ...row });
     const activeModes = this.runningModesList();
     const running = activeModes.length > 0 || this.running || this.runtime.running;
-    const modes = this.runningModesPatch(activeModes.length || !running ? activeModes : ['watch', 'rush']);
+    const runningState = this.runningModesPatch(activeModes.length || !running ? activeModes : ['snip', 'grab']);
     return {
       ...snapshot,
-      runtime: { ...this.runtime, running, loginOnly: this.keepBrowserOpen && !running, ...modes },
-      runningModes: modes.runningModes,
-      watchRunning: modes.watchRunning,
-      rushRunning: modes.rushRunning,
-      snipRunning: modes.snipRunning,
-      garbRunning: modes.garbRunning,
+      runtime: { ...this.runtime, running, loginOnly: this.keepBrowserOpen && !running, ...runningState },
+      runningModes: runningState.runningModes,
+      snipRunning: runningState.snipRunning,
+      grabRunning: runningState.grabRunning,
       selectedCourses, knownSelectedRows, syncedSelectionBatches: [...synced.keys()], pendingVerifications, lateResults: lateResults.slice(-20),
     };
   }
@@ -464,12 +465,12 @@ class CourseAgent {
     return {
       id: 'standard',
       verified: true,
-      capabilities: { detectSelectionPage: true, enterSelection: true, searchCourse: true, watch: true, rush: true, fastEnrollment: true },
+      capabilities: { detectSelectionPage: true, enterSelection: true, searchCourse: true, snip: true, grab: true, fastEnrollment: true },
       detectSelectionPage: page => this.adoptStandardSelectionPage(page),
       enterSelectionIfNeeded: () => this.enterStandardSelectionIfNeeded(),
       searchCourse: course => this.searchStandardCourse(course),
       attemptEnrollment: (course, result) => this.attemptStandardEnrollment(course, result),
-      preheatRush: (course, phase) => this.preheatStandardRushCourse(course, phase),
+      preheatGrab: (course, phase) => this.preheatStandardGrabCourse(course, phase),
       attemptFastEnrollment: (course, warmup) => this.attemptStandardFastEnrollment(course, warmup),
     };
   }
@@ -499,12 +500,14 @@ class CourseAgent {
 
   recoverInterruptedChecks(taskIds = null, modes = null) {
     const courses = Array.isArray(this.store.state.courses) ? this.store.state.courses : [];
-    const modeSet = modes instanceof Set ? modes : (Array.isArray(modes) ? new Set(modes) : null);
-    if (!modeSet || modeSet.has('rush')) this.fallbackQueue.clear();
+    const modeSet = modes instanceof Set || Array.isArray(modes)
+      ? new Set([...modes].map(mode => CourseRules.storedTaskMode(mode)).filter(Boolean))
+      : null;
+    if (!modeSet || modeSet.has('grab')) this.fallbackQueue.clear();
     let changed = false;
     for (const course of courses) {
       if (taskIds && !taskIds.has(course.id)) continue;
-      if (modeSet && !modeSet.has(course.mode === 'rush' ? 'rush' : 'watch')) continue;
+      if (modeSet && !modeSet.has(this.modeOf(course))) continue;
       if (course.status === 'paused') continue; // 尊重用户显式暂停；其 pendingVerification 在恢复或手动核验时处理
       const ambiguousInFlight = course.submissionInFlight === true || course.pendingVerification || course.status === 'pending-verification';
       const unknownCheckState = course.status === 'checking' || course.status === 'verifying';
@@ -539,17 +542,18 @@ class CourseAgent {
     if (mode === undefined || mode === null || mode === '') return null;
     const canonical = CourseRules.storedTaskMode(mode);
     if (!canonical) {
-      throw Object.assign(new Error('mode 必须是 watch 或 rush'), { statusCode: 400 });
+      throw Object.assign(new Error('mode 必须是 snip 或 grab'), { statusCode: 400 });
     }
     return canonical;
   }
 
   modeOf(course) {
-    return course && course.mode === 'rush' ? 'rush' : 'watch';
+    return taskModeOf(course);
   }
 
   modeRunning(mode) {
-    return this.runningModes instanceof Set && this.runningModes.has(mode);
+    const canonical = CourseRules.storedTaskMode(mode) || mode;
+    return this.runningModes instanceof Set && this.runningModes.has(canonical);
   }
 
   modeGeneration(mode) {
@@ -583,18 +587,19 @@ class CourseAgent {
   }
 
   runningModesList() {
-    return ['watch', 'rush'].filter(mode => this.modeRunning(mode));
+    return ['snip', 'grab'].filter(mode => this.modeRunning(mode));
   }
 
   runningModesPatch(active = this.runningModesList()) {
-    const snipRunning = active.includes('watch');
-    const garbRunning = active.includes('rush');
+    const snipRunning = active.includes('snip');
+    const grabRunning = active.includes('grab');
     return {
-      runningModes: active, snipRunning, garbRunning,
-      watchRunning: snipRunning, rushRunning: garbRunning,
+      runningModes: active,
+      snipRunning,
+      grabRunning,
       modes: {
-        snip: { running: snipRunning }, garb: { running: garbRunning },
-        watch: { running: snipRunning }, rush: { running: garbRunning },
+        snip: { running: snipRunning },
+        grab: { running: grabRunning },
       },
     };
   }
@@ -650,7 +655,7 @@ class CourseAgent {
       if (!earlier || (!earlier.capacityRejected && !earlier.fallbackConflict)) return false;
     }
     return !tasks.some(other => {
-      if (other.mode !== 'rush' || other.capacityRejected || other.groupCompleted || !termMatches(other.term, course.term)) return false;
+      if (this.modeOf(other) !== 'grab' || other.capacityRejected || other.groupCompleted || !termMatches(other.term, course.term)) return false;
       if (other === course) return false;
       const pending = other.pendingVerification || other.verifyBeforeRetry || other.submissionInFlight;
       if (pending && other.fallbackFor === primary.id) return true;
@@ -668,11 +673,11 @@ class CourseAgent {
     const conflict = others.find(row => row.courseNumber === course.courseNumber || CourseRules.scheduleRelation(course, row) === 'conflict');
     if (conflict) {
       course.fallbackConflict = true;
-      this.traceRush(course, 'skip', { kind: 'fallback_conflict' });
+      this.traceGrab(course, 'skip', { kind: 'fallback_conflict' });
       this.requireTaskReview(course, 'fallback_review', '与已选 ' + conflict.courseNumber + ' 冲突，跳过此备选');
       return false;
     }
-    const primaries = this.runCourses().filter(item => item.mode === 'rush' && !item.fallbackFor && !item.capacityRejected &&
+    const primaries = this.runCourses().filter(item => this.modeOf(item) === 'grab' && !item.fallbackFor && !item.capacityRejected &&
       !item.groupCompleted && termMatches(item.term, course.term));
     const schedule = CourseRules.meetingsOfTarget(course);
     if (!schedule.ok || schedule.partial ||
@@ -695,13 +700,13 @@ class CourseAgent {
         delete item.fallbackRank;
         delete item.capacityRejected;
         delete item.fallbackConflict;
-        this.rushWarmups.delete(item.id);
+        this.grabWarmups.delete(item.id);
         this.entryWarmupAttempts.delete(item.id);
       } else if (item.fallbackFor && termMatches(item.term, selected.term) && !item.pendingVerification && !item.verifyBeforeRetry &&
                  (!this.runTaskIds || this.runTaskIds.has(item.id))) {
         const relation = CourseRules.scheduleRelation(item, selected);
         if (item.courseNumber === selected.courseNumber || relation === 'conflict') {
-          if (!item.fallbackConflict) this.traceRush(item, 'skip', { kind: 'fallback_conflict' });
+          if (!item.fallbackConflict) this.traceGrab(item, 'skip', { kind: 'fallback_conflict' });
           item.fallbackConflict = true;
           item.status = 'manual';
           item.lastResult = { checkedAt: nowIso(), message: '与已选 ' + selected.courseNumber + ' 冲突，跳过此备选' };
@@ -710,12 +715,12 @@ class CourseAgent {
     }
   }
 
-  stopRushAtLimit() {
+  stopGrabAtLimit() {
     const { creditTerm, termCredits, termCreditLimit } = this.store.state.settings;
-    if (!creditTerm || termCredits < termCreditLimit || !this.modeRunning('rush') || this.isDryRun()) return;
-    this.modeGenerations.set('rush', this.modeGeneration('rush') + 1);
-    this.runningModes.delete('rush');
-    this.rushWarmups.clear();
+    if (!creditTerm || termCredits < termCreditLimit || !this.modeRunning('grab') || this.isDryRun()) return;
+    this.modeGenerations.set('grab', this.modeGeneration('grab') + 1);
+    this.runningModes.delete('grab');
+    this.grabWarmups.clear();
     this.entryWarmupAttempts.clear();
     if (!this.runningModes.size) this.finishTasks();
     const message = creditTerm + ' 已选 ' + termCredits + ' 学分，已达到上限，抢课停止';
@@ -733,7 +738,7 @@ class CourseAgent {
     const remaining = Math.round(settings.termCreditLimit * 100) - Math.round(settings.termCredits * 100);
     const needed = Math.round(course.credit * 100);
     if (remaining <= 0) {
-      this.stopRushAtLimit();
+      this.stopGrabAtLimit();
       return false;
     }
     if (needed > remaining) {
@@ -777,7 +782,7 @@ class CourseAgent {
     const startMode = this._normalizeRunMode(mode);
     if (this.running) {
       const added = [];
-      const requested = startMode ? [startMode] : ['watch', 'rush'];
+      const requested = startMode ? [startMode] : ['snip', 'grab'];
       for (const item of requested) {
         if (!this.runningModes.has(item)) {
           this.runningModes.add(item);
@@ -787,7 +792,7 @@ class CourseAgent {
       }
       if (added.length) {
         this.recoverInterruptedChecks(this.runTaskIds, new Set(added));
-        const label = this.runningModesList().map(item => item === 'watch' ? '蹲课' : '抢课').join('+');
+        const label = this.runningModesList().map(item => item === 'snip' ? '蹲课' : '抢课').join('+');
         this.updateRuntime({ running: true, ...this.runningModesPatch(), message: `已启动${label}模式（复用同一受控浏览器与调度器）` });
       }
       return;
@@ -802,7 +807,7 @@ class CourseAgent {
     } else {
       this.runTaskIds = null;
     }
-    this.runningModes = new Set(startMode ? [startMode] : ['watch', 'rush']);
+    this.runningModes = new Set(startMode ? [startMode] : ['snip', 'grab']);
     if (this.runTaskIds && !startMode) {
       this.runningModes = new Set(this.runCourses().map(course => this.modeOf(course)));
     }
@@ -835,7 +840,7 @@ class CourseAgent {
     this.running = false;
     this.runningModes.clear();
     this.runTaskIds = null;
-    this.rushWarmups.clear();
+    this.grabWarmups.clear();
     this.entryWarmupAttempts.clear();
     const message = this.keepBrowserOpen ? '任务已停止，保持登录' : '已停止';
     this.updateRuntime({ running: false, ...this.runningModesPatch(), currentCourseId: null, message });
@@ -850,13 +855,13 @@ class CourseAgent {
       this.runningModes.delete(stopMode);
       for (const course of (this.store.state.courses || [])) {
         if (this.modeOf(course) === stopMode) {
-          this.rushWarmups.delete(course.id);
+          this.grabWarmups.delete(course.id);
           this.entryWarmupAttempts.delete(course.id);
         }
       }
       if (this.runningModes.size > 0) {
-        const label = stopMode === 'watch' ? '蹲课' : '抢课';
-        const remaining = this.runningModesList().map(item => item === 'watch' ? '蹲课' : '抢课').join('+');
+        const label = stopMode === 'snip' ? '蹲课' : '抢课';
+        const remaining = this.runningModesList().map(item => item === 'snip' ? '蹲课' : '抢课').join('+');
         this.updateRuntime({ running: true, ...this.runningModesPatch(), currentCourseId: null, message: `已停止${label}模式；${remaining}模式继续运行` });
         return;
       }
@@ -866,14 +871,14 @@ class CourseAgent {
       }
     }
     if (!stopMode) {
-      for (const item of ['watch', 'rush']) this.modeGenerations.set(item, this.modeGeneration(item) + 1);
+      for (const item of ['snip', 'grab']) this.modeGenerations.set(item, this.modeGeneration(item) + 1);
     }
     this.runningModes.clear();
     this.running = false;
     this.keepBrowserOpen = false;
     this.resumeLoop?.();
     this.runSeq += 1; // 使停止前发出的在途请求回包失效，不触发重排或误写新工作区
-    this.rushWarmups.clear();
+    this.grabWarmups.clear();
     this.entryWarmupAttempts.clear();
     this.selectionReady = false;
     this.updateRuntime({ running: false, ...this.runningModesPatch(), currentCourseId: null, message: '正在停止' });
@@ -1126,7 +1131,7 @@ class CourseAgent {
       }, { pathPrefix: prefix, batchCode: course.batchCode || '' });
       if (result?.code === '429') {
         const waitMs = retryDelayMs(result) || this.pendingRecheckMs;
-        this.rushPausedUntil = Math.max(this.rushPausedUntil, this.now() + waitMs);
+        this.grabPausedUntil = Math.max(this.grabPausedUntil, this.now() + waitMs);
       }
       return result;
     } catch (e) {
@@ -1290,9 +1295,9 @@ class CourseAgent {
     return CatalogReader.buildCatalogFromPages(raw);
   }
 
-  traceRush(course, event, details = {}) {
-    if (course.mode !== 'rush' || this.isDryRun(course)) return;
-    const result = traceRush(this.store.runtimeDir, course, event, details);
+  traceGrab(course, event, details = {}) {
+    if (this.modeOf(course) !== 'grab' || this.isDryRun(course)) return;
+    const result = traceGrab(this.store.runtimeDir, course, event, details);
     if (result.receipt && !result.receipt.written && !this.receiptWarning) {
       this.receiptWarning = true;
       this.log('warn', '12 月 29 日抢课回执写入失败，请检查运行目录权限和日志大小');
@@ -1321,11 +1326,11 @@ class CourseAgent {
       || !this.findStoredTask(course);
     while (true) {
       if (stopped()) return { verified: false, stopped: true };
-      if (this.rushPausedUntil > this.now()) return { verified: false, lastQueryComplete: false };
+      if (this.grabPausedUntil > this.now()) return { verified: false, lastQueryComplete: false };
       const queryStart = this.now();
       const { res, row, complete: lastQueryComplete } = await this.queryExactSelection(course);
       if (stopped()) return { verified: false, stopped: true };
-      this.traceRush(course, 'verify', { complete: lastQueryComplete, matched: !!row, elapsedMs: this.now() - queryStart });
+      this.traceGrab(course, 'verify', { complete: lastQueryComplete, matched: !!row, elapsedMs: this.now() - queryStart });
       if (row) return { verified: true, row };
       if (res?.auth) return { verified: false, auth: true };
       if (res?.code === '429') return { verified: false, lastQueryComplete: false };
@@ -1358,12 +1363,12 @@ class CourseAgent {
     }
     const stored = this.findStoredTask(course);
     if (stored !== course) return false;
-    this.traceRush(course, 'pending');
+    this.traceGrab(course, 'pending');
     delete stored.verifyBeforeRetry;
     stored.submissionInFlight = false;
     if (stored.status !== 'paused') stored.status = 'pending-verification';
     stored.pendingVerification = payload;
-    stored.nextCheckAt = Math.max(this.now() + this.pendingRecheckMs, this.rushPausedUntil);
+    stored.nextCheckAt = Math.max(this.now() + this.pendingRecheckMs, this.grabPausedUntil);
     stored.lastResult = { ...(stored.lastResult || {}), checkedAt: nowIso(), message: stored.pendingVerification.message, verificationOnly: true };
     const diagnostic = makeDiagnostic('pending_verification', stored.pendingVerification.message);
     stored.lastResult.diagnostic = diagnostic;
@@ -1424,7 +1429,7 @@ class CourseAgent {
     }
     const target = this.findStoredTask(stored);
     if (!target) return;
-    target.nextCheckAt = Math.max(this.now() + this.pendingRecheckMs, this.rushPausedUntil);
+    target.nextCheckAt = Math.max(this.now() + this.pendingRecheckMs, this.grabPausedUntil);
     target.lastResult = {
       ...(target.lastResult || {}),
       checkedAt: nowIso(),
@@ -1460,14 +1465,14 @@ class CourseAgent {
     let maxBackoffMs = s.maxBackoffMs || 15_000;
     if (businessWindowRetry) {
       const opening = CourseRules.parseBeijingTime(course.beginTime) || Date.parse(course.startAt);
-      const earlyRush = course.mode === 'rush' && this.now() < opening + 3 * 60_000;
+      const earlyGrab = this.modeOf(course) === 'grab' && this.now() < opening + 3 * 60_000;
       baseBackoffMs = Math.max(500, baseBackoffMs);
-      maxBackoffMs = Math.min(maxBackoffMs, earlyRush ? 3_000 : 10_000);
+      maxBackoffMs = Math.min(maxBackoffMs, earlyGrab ? 3_000 : 10_000);
     }
     const waitMs = CourseRules.computeBackoffMs(Number(course.attempts) || 1, {
       baseBackoffMs, maxBackoffMs, retryAfterMs,
     });
-    this.traceRush(course, 'retry-wait', { waitMs, kind: verifiedMiss ? 'verified_miss' : status });
+    this.traceGrab(course, 'retry-wait', { waitMs, kind: verifiedMiss ? 'verified_miss' : status });
     course.status = status;
     course.businessWindowRetry = Boolean(businessWindowRetry);
     course.nextCheckAt = this.now() + Math.round(waitMs);
@@ -1612,7 +1617,7 @@ class CourseAgent {
       if (this.context !== launchedContext) return;
       this.context = null;
       this.page = null;
-      this.rushWarmups.clear();
+      this.grabWarmups.clear();
       this.entryWarmupAttempts.clear();
       this.selectionReady = false;
       this.clearBrowserSessionRestore(activeProfileDir);
@@ -1714,9 +1719,9 @@ class CourseAgent {
   }
 
   markSelectionUnavailable(reason = '') {
-    const hadState = this.selectionReady || this.rushWarmups.size > 0;
+    const hadState = this.selectionReady || this.grabWarmups.size > 0;
     this.selectionReady = false;
-    this.rushWarmups.clear();
+    this.grabWarmups.clear();
     this.entryWarmupAttempts.clear();
     if (hadState && reason) this.log('info', `选课会话需要重新建立: ${reason}`);
   }
@@ -1725,7 +1730,7 @@ class CourseAgent {
     if (this.selectionReady) return false;
     this.selectionReady = true;
     this.selectionGeneration += 1;
-    this.rushWarmups.clear();
+    this.grabWarmups.clear();
     this.entryWarmupAttempts.clear();
     this.log('success', `已进入选课系统，会话代次 ${this.selectionGeneration}`, { reason });
     return true;
@@ -1781,15 +1786,15 @@ class CourseAgent {
     return false;
   }
 
-  async maintainRushReadiness(courses) {
+  async maintainGrabReadiness(courses) {
     const now = Date.now();
-    const futureRush = courses.filter(course =>
-      course.mode === 'rush' && course.startAt && new Date(course.startAt).getTime() > now,
+    const futureGrab = courses.filter(course =>
+      this.modeOf(course) === 'grab' && course.startAt && new Date(course.startAt).getTime() > now,
     );
-    const waitingRush = futureRush.length > 0;
-    if (!waitingRush || Date.now() - this.lastRushReadinessRefreshAt < RUSH_READINESS_REFRESH_MS) return;
-    const finalWindowStarted = futureRush.some(course =>
-      new Date(course.startAt).getTime() - now <= RUSH_WARMUP_LEAD_MS,
+    const waitingGrab = futureGrab.length > 0;
+    if (!waitingGrab || Date.now() - this.lastGrabReadinessRefreshAt < GRAB_READINESS_REFRESH_MS) return;
+    const finalWindowStarted = futureGrab.some(course =>
+      new Date(course.startAt).getTime() - now <= GRAB_WARMUP_LEAD_MS,
     );
     if (finalWindowStarted) {
       if (!await this.isSelectionApp()) {
@@ -1799,7 +1804,7 @@ class CourseAgent {
       }
       return;
     }
-    this.lastRushReadinessRefreshAt = Date.now();
+    this.lastGrabReadinessRefreshAt = Date.now();
     this.updateRuntime({ message: '抢课待机：正在验证登录状态' });
 
     if (!await this.isSelectionApp()) {
@@ -1876,9 +1881,9 @@ class CourseAgent {
   }
 
   async throttle(mode) {
-    const configuredGap = mode === 'rush'
-      ? (this.store.state.settings.rushActionGapMs ?? CourseRules.DEFAULT_RUSH_ACTION_GAP_MS)
-      : WATCH_ACTION_GAP_MS;
+    const configuredGap = mode === 'grab'
+      ? (this.store.state.settings.grabActionGapMs ?? CourseRules.DEFAULT_GRAB_ACTION_GAP_MS)
+      : SNIP_ACTION_GAP_MS;
     const elapsed = this.now() - this.lastActionAt;
     if (elapsed < configuredGap) await this.sleep(configuredGap - elapsed);
     this.lastActionAt = this.now();
@@ -2232,7 +2237,7 @@ class CourseAgent {
 
   scheduleNext(course, failed = false, opts = {}) {
     const settings = this.store.state.settings || {};
-    if (course.mode === 'rush') {
+    if (this.modeOf(course) === 'grab') {
       const startAt = course.startAt ? new Date(course.startAt).getTime() : 0;
       if (startAt > this.now()) {
         course.status = 'scheduled';
@@ -2257,8 +2262,8 @@ class CourseAgent {
       course.nextCheckAt = this.now() + Math.round(waitMs);
       return;
     }
-    const minS = Number(settings.watchMinSeconds) || 20;
-    const maxS = Math.max(minS, Number(settings.watchMaxSeconds) || 30);
+    const minS = Number(settings.snipMinSeconds) || 20;
+    const maxS = Math.max(minS, Number(settings.snipMaxSeconds) || 30);
     const seconds = minS + Math.random() * (maxS - minS);
     course.nextCheckAt = this.now() + Math.round(seconds * 1_000);
   }
@@ -2283,13 +2288,13 @@ class CourseAgent {
   }
 
   completeCourse(course, result, alreadySelected = false, verifiedRow = result) {
-    this.rushWarmups.delete(course.id);
+    this.grabWarmups.delete(course.id);
     this.entryWarmupAttempts.delete(course.id);
     const index = this.store.state.courses.findIndex(item => item.id === course.id);
     if (index < 0) return false;
     if (this.store.state.courses[index] !== course) return false;
     if (!this.isDryRun(course)) this.rememberSelection(course, verifiedRow);
-    this.traceRush(course, 'done', { kind: alreadySelected ? 'already_selected' : 'selected', matched: true });
+    this.traceGrab(course, 'done', { kind: alreadySelected ? 'already_selected' : 'selected', matched: true });
     const { settings, completed } = this.store.state;
     const newlySelected = !alreadySelected || course.creditPending;
     if (CourseRules.sameTerm(course.term, settings.creditTerm) && newlySelected &&
@@ -2299,7 +2304,7 @@ class CourseAgent {
         settings.termCredits = Number((settings.termCredits + credit).toFixed(2));
       } else {
         for (const target of this.store.state.courses) {
-          if (target.mode === 'rush' && !target.pendingVerification && !TERMINAL_TASK_STATUSES.has(target.status)) {
+          if (this.modeOf(target) === 'grab' && !target.pendingVerification && !TERMINAL_TASK_STATUSES.has(target.status)) {
             target.status = 'manual';
             target.lastResult = { checkedAt: nowIso(), message: '新增已选课程学分未知，请校正学分后恢复' };
           }
@@ -2340,7 +2345,7 @@ class CourseAgent {
       ? `${course.courseNumber} 已在学校已选记录中，已移出任务表`
       : `${course.courseNumber} 选课成功，已移出任务表`, result);
     this.updateRuntime({ diagnostic });
-    this.stopRushAtLimit();
+    this.stopGrabAtLimit();
     if (!alreadySelected) {
       this.beep(10);
       this.notify('选课成功', `${course.courseNumber} ${result.courseName} ${result.teacher}`);
@@ -2370,25 +2375,25 @@ class CourseAgent {
     this.recordPendingVerification(course, '页面显示已选', '尚未确认目标批次、教学班和实验班，仅复查结果', stateRef);
   }
 
-  async preheatRushCourse(course, phase = 'final') {
+  async preheatGrabCourse(course, phase = 'final') {
     if (TERMINAL_TASK_STATUSES.has(course.status) || !this.fallbackReady(course)) return false;
-    return this.portalAdapter().preheatRush(course, phase);
+    return this.portalAdapter().preheatGrab(course, phase);
   }
 
-  async preheatStandardRushCourse(course, phase = 'final') {
+  async preheatStandardGrabCourse(course, phase = 'final') {
     const runModeToken = this.modeToken(this.modeOf(course));
     if (!this.modeTokenValid(runModeToken)) return false;
     course.lastWarmupAttemptAt = Date.now();
     this.updateRuntime({ currentCourseId: course.id, message: `正在预热 ${course.courseNumber} / ${course.teachingClassId}` });
     const search = await this.searchCourse(course);
     if (!this.store.state.courses.some(item => item.id === course.id) || !this.modeTokenValid(runModeToken)) {
-      this.rushWarmups.delete(course.id);
+      this.grabWarmups.delete(course.id);
       return false;
     }
     const summaries = search.matches.map(assessCourseResult);
     const match = summaries.find(result => result.teachingClassId === course.teachingClassId);
     if (!match) {
-      this.rushWarmups.delete(course.id);
+      this.grabWarmups.delete(course.id);
       const diagnostic = makeDiagnostic(
         'course_not_found',
         `预热返回 ${search.totalRows} 行，但没有教学班 ${course.teachingClassId}。`,
@@ -2412,13 +2417,13 @@ class CourseAgent {
         typeof window.initProcessInterval === 'function',
       ).catch(() => false);
       if (!pageFunctionsReady || !this.modeTokenValid(runModeToken)) {
-        this.rushWarmups.delete(course.id);
+        this.grabWarmups.delete(course.id);
         if (!pageFunctionsReady) throw new Error('学校页面的直选函数尚未加载，预热失败');
         return false;
       }
     }
     const publicMatch = (({ row, choice, ...value }) => value)(match);
-    this.rushWarmups.set(course.id, {
+    this.grabWarmups.set(course.id, {
       page: this.page,
       warmedAt: Date.now(),
       generation: this.selectionGeneration,
@@ -2430,7 +2435,7 @@ class CourseAgent {
       checkedAt: nowIso(),
       matches: [publicMatch],
       message: '预热完成，等待开抢',
-      diagnostic: makeDiagnostic('rush_preheated', `${course.courseNumber} / ${course.teachingClassId}`),
+      diagnostic: makeDiagnostic('grab_preheated', `${course.courseNumber} / ${course.teachingClassId}`),
       timing: { preheatSearchMs: search.durationMs, pagesScanned: search.pagesScanned },
     };
     this.store.save();
@@ -2439,22 +2444,22 @@ class CourseAgent {
     return true;
   }
 
-  async preheatRushAfterEntry(courses) {
-    const rushCourses = courses.filter(course =>
-      course.mode === 'rush' && this.entryWarmupAttempts.get(course.id) !== this.selectionGeneration &&
+  async preheatGrabAfterEntry(courses) {
+    const grabCourses = courses.filter(course =>
+      this.modeOf(course) === 'grab' && this.entryWarmupAttempts.get(course.id) !== this.selectionGeneration &&
       !String(course.submitType || course.queryType || course.teachingClassType || '').trim(),
     );
-    if (!rushCourses.length) return;
-    this.log('info', `本次进入选课系统后预热 ${rushCourses.length} 个抢课任务`);
-    for (const course of rushCourses) {
+    if (!grabCourses.length) return;
+    this.log('info', `本次进入选课系统后预热 ${grabCourses.length} 个抢课任务`);
+    for (const course of grabCourses) {
       if (!this.store.state.courses.some(item => item.id === course.id)) continue;
       this.entryWarmupAttempts.set(course.id, this.selectionGeneration);
       try {
         const untilStart = course.startAt ? new Date(course.startAt).getTime() - Date.now() : 0;
-        const phase = untilStart <= RUSH_WARMUP_LEAD_MS ? 'final' : 'entry';
-        await this.preheatRushCourse(course, phase);
+        const phase = untilStart <= GRAB_WARMUP_LEAD_MS ? 'final' : 'entry';
+        await this.preheatGrabCourse(course, phase);
       } catch (error) {
-        this.rushWarmups.delete(course.id);
+        this.grabWarmups.delete(course.id);
         course.status = 'error';
         course.lastError = error.message;
         course.lastResult = { checkedAt: nowIso(), message: '进入后预热失败', diagnostic: classifyError(error) };
@@ -2464,18 +2469,18 @@ class CourseAgent {
     }
   }
 
-  async preheatRushCourses(courses) {
+  async preheatGrabCourses(courses) {
     const now = Date.now();
     for (const course of courses) {
       if (!this.store.state.courses.some(item => item.id === course.id)) continue;
       if (String(course.submitType || course.queryType || course.teachingClassType || '').trim()) continue;
-      const warmup = this.rushWarmups.get(course.id);
-      if (!needsFinalRushPreheat(course, warmup, now, this.page, this.selectionGeneration)) continue;
+      const warmup = this.grabWarmups.get(course.id);
+      if (!needsFinalGrabPreheat(course, warmup, now, this.page, this.selectionGeneration)) continue;
       if (course.lastWarmupAttemptAt && now - course.lastWarmupAttemptAt < 2_000) continue;
       try {
-        await this.preheatRushCourse(course, 'final');
+        await this.preheatGrabCourse(course, 'final');
       } catch (error) {
-        this.rushWarmups.delete(course.id);
+        this.grabWarmups.delete(course.id);
         course.status = 'error';
         course.lastError = error.message;
         course.lastResult = { checkedAt: nowIso(), message: '预热失败', diagnostic: classifyError(error) };
@@ -2537,7 +2542,7 @@ class CourseAgent {
     const accountId = this.activeProfileInfo()?.accountId;
     const dispatchedAt = this.now();
     this.lastActionAt = dispatchedAt;
-    this.traceRush(course, 'submit', { kind: submitType ? 'direct' : 'page' });
+    this.traceGrab(course, 'submit', { kind: submitType ? 'direct' : 'page' });
     const recordResponse = (event, reply) => {
       if (!reply) return reply;
       // 原文仅送本机回执，调度判断和任务存档继续使用原来的短消息。
@@ -2547,7 +2552,7 @@ class CourseAgent {
       let kind = CourseRules.classifyFailure(code, message);
       if (reply.stage === 'prepare') kind = 'prepare';
       else if (code === '1' && kind === 'temporary') kind = event === 'status' || reply.stage === 'confirm' ? 'finished' : 'accepted';
-      this.traceRush(course, event, {
+      this.traceGrab(course, event, {
         attempt: attemptNumber, code, kind, elapsedMs: reply.elapsedMs ?? this.now() - dispatchedAt,
         stage: event === 'status' ? 'status' : reply.stage || 'submit', accountId,
         msg: receiptMessage === undefined ? reply.message : receiptMessage,
@@ -2657,7 +2662,7 @@ class CourseAgent {
         if (statusCode === '302' || status?.auth) break;
         if (statusCode === '429') {
           const waitMs = retryDelayMs(status) || this.pendingRecheckMs;
-          this.rushPausedUntil = Math.max(this.rushPausedUntil, this.now() + waitMs);
+          this.grabPausedUntil = Math.max(this.grabPausedUntil, this.now() + waitMs);
           return { accepted: true, kind: 'processing', code: statusCode, message: '队列查询限流，已受理，等待核验',
             evidence, durationMs: Date.now() - startedAt };
         }
@@ -2674,7 +2679,7 @@ class CourseAgent {
             evidence, durationMs: Date.now() - startedAt };
         }
         const { res, row: verifiedRow, complete } = await this.queryExactSelection(course);
-        this.traceRush(course, 'verify', { matched: !!verifiedRow, complete });
+        this.traceGrab(course, 'verify', { matched: !!verifiedRow, complete });
         if (verifiedRow) {
           return { success: true, accepted: true, exactSelected: true, verifiedRow, code: '1', stage: 'confirm', kind: 'accepted-confirmed', message: '选课结果精确匹配成功', evidence, durationMs: Date.now() - startedAt };
         }
@@ -2776,7 +2781,7 @@ class CourseAgent {
     if (kind === 'dry-run') {
       course.submissionInFlight = false;
       course.status = 'dry-run-ok';
-      course.nextCheckAt = this.now() + (Number(this.store.state.settings?.watchMinSeconds) || 20) * 1000;
+      course.nextCheckAt = this.now() + (Number(this.store.state.settings?.snipMinSeconds) || 20) * 1000;
       course.lastResult.message = '演练通过：未发送任何选课提交（0 提交）';
       this.persistAndEmit();
       return;
@@ -2863,13 +2868,13 @@ class CourseAgent {
         (!this.runTaskIds || this.runTaskIds.has(item.id)));
       const affectsGroup = course.fallbackFor || course.fallbackIds?.length || alternatives.some(item =>
         item.courseNumber === course.courseNumber || CourseRules.scheduleRelation(course, item) === 'conflict');
-      if (course.mode === 'rush' && affectsGroup && !attempt.accepted && !attempt.success &&
+      if (this.modeOf(course) === 'grab' && affectsGroup && !attempt.accepted && !attempt.success &&
           ['-1', '0'].includes(String(attempt.code ?? attempt.evidence?.at(-1)?.code)) && CourseRules.isCapacityRejection(msg)) {
         course.capacityRejected = true;
-        this.traceRush(course, 'capacity-rejected', { kind, code: String(attempt.code ?? attempt.evidence?.at(-1)?.code) });
+        this.traceGrab(course, 'capacity-rejected', { kind, code: String(attempt.code ?? attempt.evidence?.at(-1)?.code) });
         course.status = 'manual';
         course.lastResult.message = msg + '，停止该目标并按顺位评估备选';
-        this.rushWarmups.delete(course.id);
+        this.grabWarmups.delete(course.id);
         // 同一轮下一个首选也可能满员，先让这次解锁的备选入队。
         this.activeCourses();
         this.persistAndEmit();
@@ -2893,9 +2898,9 @@ class CourseAgent {
     const businessWindowRetry = kind !== 'rate_limit' && this.shouldRetryBusinessInWindow(course, kind, attempt);
     const reasonPrefix = kind === 'rate_limit' ? `限流退避（${msg}）` : (msg || '明确未受理的临时失败');
     this.scheduleBoundedRetry(course, { status: 'retry-wait', reasonText: reasonPrefix, retryAfterMs: attempt.retryAfterMs, businessWindowRetry, verifiedMiss: attempt.verifiedMiss });
-    if (kind === 'rate_limit' && course.mode === 'rush') {
+    if (kind === 'rate_limit' && this.modeOf(course) === 'grab') {
       const until = course.status === 'retry-wait' ? course.nextCheckAt : this.now() + (attempt.retryAfterMs || 1000);
-      this.rushPausedUntil = Math.max(this.rushPausedUntil, until);
+      this.grabPausedUntil = Math.max(this.grabPausedUntil, until);
     }
     this.updateRuntime({ diagnostic: course.lastResult.diagnostic });
   }
@@ -3009,13 +3014,13 @@ class CourseAgent {
     return true;
   }
 
-  async checkRushCourse(course) {
+  async checkGrabCourse(course) {
     if (!course || !this.findStoredTask(course)) return;
     const runModeToken = this.modeToken(this.modeOf(course));
     if (!this.modeTokenValid(runModeToken)) return;
-    if (this.rushPausedUntil > this.now()) {
-      course.nextCheckAt = Math.max(course.nextCheckAt || 0, this.rushPausedUntil);
-      this.traceRush(course, 'retry-wait', { kind: 'rate_limit', waitMs: this.rushPausedUntil - this.now() });
+    if (this.grabPausedUntil > this.now()) {
+      course.nextCheckAt = Math.max(course.nextCheckAt || 0, this.grabPausedUntil);
+      this.traceGrab(course, 'retry-wait', { kind: 'rate_limit', waitMs: this.grabPausedUntil - this.now() });
       this.persistAndEmit();
       return;
     }
@@ -3025,7 +3030,7 @@ class CourseAgent {
     if (!this.fallbackReady(course) || !this.checkFallbackSchedule(course)) return;
     if (!course.verifyBeforeRetry && !this.checkCreditBudget(course)) return;
     // 同一开关也覆盖「任务开抢时间」等待：开启后立即进入提交（默认关闭，保持原行为）。
-    if (!this.store.state.settings.ignoreBatchOpenTime && course.mode === 'rush' && course.startAt && new Date(course.startAt).getTime() > this.now()) {
+    if (!this.store.state.settings.ignoreBatchOpenTime && this.modeOf(course) === 'grab' && course.startAt && new Date(course.startAt).getTime() > this.now()) {
       this.scheduleNext(course, false);
       this.persistAndEmit();
       return;
@@ -3045,17 +3050,17 @@ class CourseAgent {
     }
 
     if (this.needsLabChoice(course)) return;
-    let warmup = this.rushWarmups.get(course.id);
+    let warmup = this.grabWarmups.get(course.id);
     const directSubmitType = String(course.submitType || course.queryType || course.teachingClassType || '').trim();
     const warmupStale = !warmup || warmup.page !== this.page || warmup.generation !== this.selectionGeneration || this.page.isClosed();
     if (warmupStale && !directSubmitType) {
-      await this.preheatRushCourse(course, 'final');
+      await this.preheatGrabCourse(course, 'final');
       if (this.findStoredTask(course) !== course || course.pendingVerification || TERMINAL_TASK_STATUSES.has(course.status) ||
           course.status === 'dry-run-ok' || !this.modeTokenValid(runModeToken)) {
-        this.rushWarmups.delete(course.id);
+        this.grabWarmups.delete(course.id);
         return;
       }
-      warmup = this.rushWarmups.get(course.id);
+      warmup = this.grabWarmups.get(course.id);
     } else if (warmupStale) {
       warmup = null;
     }
@@ -3064,7 +3069,7 @@ class CourseAgent {
     if (this.isDryRun(course)) {
       if (warmup || directSubmitType) {
         course.status = 'dry-run-ok';
-        course.nextCheckAt = this.now() + (Number(this.store.state.settings?.watchMinSeconds) || 20) * 1000;
+        course.nextCheckAt = this.now() + (Number(this.store.state.settings?.snipMinSeconds) || 20) * 1000;
         const message = warmup ? '演练预检通过：目标教学班已匹配，演练模式 0 次提交' : '演练已识别目录课型，未向学校提交或确认选课结果';
         course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message, diagnostic: makeDiagnostic('dry_run_ok', `${course.courseNumber} / ${course.teachingClassId}`) };
         this.persistAndEmit();
@@ -3079,8 +3084,8 @@ class CourseAgent {
     }
 
     // 等待期间任务可能暂停、切换模式或到期，预检通过后再计入提交次数。
-    await this.throttle('rush');
-    if (!this.modeTokenValid(runModeToken) || this.findStoredTask(course) !== course || course.mode !== 'rush') return;
+    await this.throttle('grab');
+    if (!this.modeTokenValid(runModeToken) || this.findStoredTask(course) !== course || this.modeOf(course) !== 'grab') return;
     const pf = await this.preflightCourseExecution(course, runModeToken);
     if (pf.handled) await pf.handled;
     if (!pf.ok || this.findStoredTask(course) !== course || !this.modeTokenValid(runModeToken)) return;
@@ -3090,7 +3095,7 @@ class CourseAgent {
       if (check.stopped || this.findStoredTask(course) !== course || TERMINAL_TASK_STATUSES.has(course.status)) return;
       if (!await this.checkIdentityBeforeAction(course)) return;
       if (!this.modeTokenValid(runModeToken) || this.store.state !== pf.stateRef || this.findStoredTask(course) !== course
-          || TERMINAL_TASK_STATUSES.has(course.status) || course.mode !== 'rush' || this.isDryRun(course)) return;
+          || TERMINAL_TASK_STATUSES.has(course.status) || this.modeOf(course) !== 'grab' || this.isDryRun(course)) return;
       if (check.verified) return this.completeCourse(course, check.row, true);
       if (!check.lastQueryComplete) {
         this.recordPendingVerification(course, '重试前核验不完整', '上次提交未确认，仅复查结果', pf.stateRef);
@@ -3137,11 +3142,11 @@ class CourseAgent {
 
   async checkCourse(course) {
     if (!course || TERMINAL_TASK_STATUSES.has(course.status)) return;
-    if (course.mode === 'rush') return this.checkRushCourse(course);
-    return this.checkWatchCourse(course);
+    if (this.modeOf(course) === 'grab') return this.checkGrabCourse(course);
+    return this.checkSnipCourse(course);
   }
 
-  async refreshWatchCourseData() {
+  async refreshSnipCourseData() {
     if (!await this.isSelectionApp()) {
       this.markSelectionUnavailable('蹲课刷新前页面已失效');
       this.updateRuntime({ login: 'unknown' });
@@ -3165,7 +3170,7 @@ class CourseAgent {
     }
   }
 
-  async checkWatchCourse(course) {
+  async checkSnipCourse(course) {
     if (!course || !this.findStoredTask(course)) return;
     const runModeToken = this.modeToken(this.modeOf(course));
     if (!this.modeTokenValid(runModeToken)) return;
@@ -3177,7 +3182,7 @@ class CourseAgent {
     course.status = 'checking';
     course.lastError = null;
     this.store.save();
-    await this.refreshWatchCourseData();
+    await this.refreshSnipCourseData();
     if (!this.modeTokenValid(runModeToken)) return this.abortStoppedModeCheck(course, runModeToken);
     const search = await this.searchCourse(course);
     if (!this.modeTokenValid(runModeToken)) return this.abortStoppedModeCheck(course, runModeToken);
@@ -3380,7 +3385,7 @@ class CourseAgent {
           continue;
         }
         if (!this.running) continue;
-        this.stopRushAtLimit();
+        this.stopGrabAtLimit();
         if (!this.running) continue;
         let active = this.activeCourses();
         if (!active.length) {
@@ -3392,7 +3397,7 @@ class CourseAgent {
           await sleep(1_000);
           continue;
         }
-        await this.preheatRushAfterEntry(active.filter(course => !course.pendingVerification && !this.isDryRun(course)));
+        await this.preheatGrabAfterEntry(active.filter(course => !course.pendingVerification && !this.isDryRun(course)));
         if (!this.running) continue;
         active = this.activeCourses();
         if (!active.length) {
@@ -3404,19 +3409,19 @@ class CourseAgent {
           await sleep(250);
           continue;
         }
-        await this.maintainRushReadiness(active);
+        await this.maintainGrabReadiness(active);
         if (!this.running) continue;
-        await this.preheatRushCourses(active.filter(course => !course.pendingVerification));
+        await this.preheatGrabCourses(active.filter(course => !course.pendingVerification));
         if (!this.running) continue;
         active = this.activeCourses();
         for (const course of active) {
           if (course.pendingVerification || course.status === 'pending-verification') continue; // 待核验只查结果，由 nextCheckAt 控制频率
           // ignoreBatchOpenTime 打开时也不按 startAt 压回 scheduled（默认关闭，保持原行为）。
-        if (!this.store.state.settings.ignoreBatchOpenTime && course.mode === 'rush' && course.startAt && new Date(course.startAt).getTime() > Date.now() && course.status !== 'dry-run-ok') {
-            course.status = this.rushWarmups.has(course.id) ? 'preheated' : 'scheduled';
+        if (!this.store.state.settings.ignoreBatchOpenTime && this.modeOf(course) === 'grab' && course.startAt && new Date(course.startAt).getTime() > Date.now() && course.status !== 'dry-run-ok') {
+            course.status = this.grabWarmups.has(course.id) ? 'preheated' : 'scheduled';
             course.nextCheckAt = new Date(course.startAt).getTime();
           }
-          // 退避中的 rush 保留 course.nextCheckAt，不再强制清零立即重发
+          // 退避中的 grab 保留 course.nextCheckAt，不再强制清零立即重发
         }
         const due = sortDueCourses(active, Date.now());
         if (!due.length) {
@@ -3472,7 +3477,7 @@ module.exports = {
   responseSignals,
   classifyError,
   makeDiagnostic,
-  needsFinalRushPreheat,
+  needsFinalGrabPreheat,
   isCreditLimitMessage,
   isLoginGuideUrl,
   isCourseSearchResponse,

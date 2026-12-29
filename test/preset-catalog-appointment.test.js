@@ -70,7 +70,7 @@ test('旧目录目标缺少课型时，生成任务不会自动指定推荐课 T
   const row = makeCatalog('A', 'B-A').rows[0];
   delete row.teachingClassType;
   ui.catalogBasket.push(row);
-  const [task] = ui.buildBasketTasks('watch', '', '');
+  const [task] = ui.buildBasketTasks('snip', '', '');
   assert.ok(!task.teachingClassType && !task.queryType && !task.submitType);
 });
 
@@ -147,7 +147,7 @@ test('课程目录：导入防覆盖、跨目录勾选、不完整提示、实�
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state);
 
-      for (const sel of ['#openCatalogsButton', '#openPresetsButton', '#openAppointmentButton', '#openWatchAppointmentButton', '#appointmentBadge', '#startButton', '#stopButton']) {
+      for (const sel of ['#openCatalogsButton', '#openPresetsButton', '#openAppointmentButton', '#openSnipAppointmentButton', '#appointmentBadge', '#startButton', '#stopButton']) {
         const box = await page.locator(sel).boundingBox();
         assert.ok(box && box.y >= 0 && box.y + box.height <= 860, `${sel} 应在首屏可见`);
       }
@@ -329,7 +329,7 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
     // 预置一个带待核验记录的任务，验证导入预设不覆盖 pending 与演练设置
     service.agent.store.state.courses = [];
     service.agent.store.state.courses.push({
-      id: 'pending-keep-1', courseNumber: 'PK001', teachingClassId: 'TC-PK', mode: 'watch',
+      id: 'pending-keep-1', courseNumber: 'PK001', teachingClassId: 'TC-PK', mode: 'snip',
       status: 'pending-verification', nextCheckAt: Date.now() + 60000, createdAt: new Date().toISOString(),
       pendingVerification: { reason: '导入预设前已有待核验', updatedAt: new Date().toISOString(), teachingClassId: 'TC-PK' },
     });
@@ -398,7 +398,7 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
         schemaVersion: 1, kind: 'selection-preset',
         name: '导入的预设丙', term: '2026-2027-2', batchCode: 'B-IMP', startAt: null,
         targets: [
-          { order: 1, mode: 'watch', courseNumber: 'C77001', courseName: '导入课一', credits: 2, teachingClassId: 'TC-IMP-1', testTeachingClassId: '', teachingClassType: 'TJKC' },
+          { order: 1, mode: 'snip', courseNumber: 'C77001', courseName: '导入课一', credits: 2, teachingClassId: 'TC-IMP-1', testTeachingClassId: '', teachingClassType: 'TJKC' },
         ],
       };
       await page.setInputFiles('.preset-sidebar input[type="file"]', {
@@ -417,10 +417,10 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
       const keepTask = afterImportState.courses.find(c => c.id === 'pending-keep-1');
       assert.ok(keepTask && keepTask.pendingVerification, '导入预设不得覆盖已有待核验记录');
 
-      // 选中刚导入的预设并应用（导入预设 mode=watch 无需时间；切回带 rush 的预设应用测 order）
+      // 选中刚导入的预设并应用（导入预设 mode=snip 无需时间；切回带 grab 的预设应用测 order）
       const listRes = (await api(base, '/api/presets')).json;
-      const rushPreset = listRes.items.find(x => x.name === '预选顺序预设甲');
-      await page.locator(`[data-preset-item="${rushPreset.presetId}"]`).click();
+      const grabPreset = listRes.items.find(x => x.name === '预选顺序预设甲');
+      await page.locator(`[data-preset-item="${grabPreset.presetId}"]`).click();
       await page.waitForTimeout(100);
       await page.click('#presetApplyButton');
       await page.waitForFunction(() => window.jnuWorkbench.state.courses.some(c => c.order === 1), null, { timeout: 8000 })
@@ -435,7 +435,7 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
         { order: 2, tc: 'TC-ORDER-1' },
       ], '任务按预设调整后的顺序带 order 落盘');
       const task = service.agent.store.state.courses.find(c => c.order === 1);
-      assert.equal(task.presetId, rushPreset.presetId);
+      assert.equal(task.presetId, grabPreset.presetId);
       assert.equal(task.submitType, 'FANKC');
 
       const ignored = await page.evaluate(async () => {
@@ -466,9 +466,9 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     const profileId = p.json.profile?.profileId || service.agent.store.activeProfileId;
     await api(base, '/api/courses/batch-add', 'POST', {
       profileId, tasks: [
-        { courseNumber: 'APPT01', teachingClassId: 'TC-APPT-1', mode: 'watch', courseName: '预约课' },
-        { courseNumber: 'APPT02', teachingClassId: 'TC-APPT-2', mode: 'watch', courseName: '预约课乙' },
-        { courseNumber: 'APPT03', teachingClassId: 'TC-APPT-3', mode: 'garb', courseName: '预约课丙', startAt: new Date(Date.now() + 3600_000).toISOString() },
+        { courseNumber: 'APPT01', teachingClassId: 'TC-APPT-1', mode: 'snip', courseName: '预约课' },
+        { courseNumber: 'APPT02', teachingClassId: 'TC-APPT-2', mode: 'snip', courseName: '预约课乙' },
+        { courseNumber: 'APPT03', teachingClassId: 'TC-APPT-3', mode: 'grab', courseName: '预约课丙', startAt: new Date(Date.now() + 3600_000).toISOString() },
       ],
     });
     service.agent.store.state.courses = service.agent.store.state.courses.map(c => ({ ...c, nextCheckAt: Date.now() + 3600_000 }));
@@ -502,11 +502,11 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     const preconditions = await page.textContent('#apptPreconditionsNotice');
     for (const keyword of ['工作台保持运行', '引擎空闲', '登入', '各自任务开抢时间执行']) assert.ok(preconditions.includes(keyword), keyword);
 
-    await api(base, '/api/settings', 'PATCH', { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, autoConfirm: false, dryRun: true });
-    await page.evaluate(() => window.jnuWorkbench.openAppointmentModal({ mode: 'garb' }));
+    await api(base, '/api/settings', 'PATCH', { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, autoConfirm: false, dryRun: true });
+    await page.evaluate(() => window.jnuWorkbench.openAppointmentModal({ mode: 'grab' }));
     await page.waitForSelector('#apptAutoConfirmNotice');
     assert.match(await page.textContent('#apptAutoConfirmNotice'), /自动确认.*时间间隔设置/);
-    await api(base, '/api/settings', 'PATCH', { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, autoConfirm: true, dryRun: true });
+    await api(base, '/api/settings', 'PATCH', { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, autoConfirm: true, dryRun: true });
 
     // 预设入口保持预设真实范围，不受主页 0 勾选影响。
     await page.evaluate(() => {
@@ -520,15 +520,15 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     await page.evaluate(() => window.jnuWorkbench.closeModal());
 
     // 空交集不能悄悄扩大成全部，混合勾选按模式取交集。
-    const [selectedTaskId, rushId] = ['APPT01', 'APPT03'].map(code => service.agent.store.state.courses.find(c => c.courseNumber === code).id);
+    const [selectedTaskId, grabId] = ['APPT01', 'APPT03'].map(code => service.agent.store.state.courses.find(c => c.courseNumber === code).id);
     await page.locator(`[data-select-id="${selectedTaskId}"]`).check();
     await page.click('#openAppointmentButton');
     await page.waitForSelector('#apptScopeText');
     assert.match(await page.textContent('#apptScopeText'), /已勾选.*没有抢课任务/);
     assert.ok(await page.isDisabled('#apptSaveButton'));
     await page.evaluate(() => window.jnuWorkbench.closeModal());
-    await page.locator(`[data-select-id="${rushId}"]`).check();
-    await page.click('#openWatchAppointmentButton');
+    await page.locator(`[data-select-id="${grabId}"]`).check();
+    await page.click('#openSnipAppointmentButton');
     assert.match(await page.textContent('#apptScopeText'), /勾选.*1 个蹲课任务/);
     await page.fill('#apptTimeInput', isoToBeijingInput(futureIso));
     await page.click('#apptSaveButton');
@@ -540,16 +540,16 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     assert.deepEqual(appt.taskIds, [selectedTaskId], 'appointment binds only the selected task subset');
     assert.ok(service.agent.store.state.courses.some(course => !appt.taskIds.includes(course.id)), 'an unselected task remains outside the appointment scope');
     assert.equal(appt.scheduledAt, appt.startAt);
-    assert.equal(appt.mode, 'watch');
+    assert.equal(appt.mode, 'snip');
     assert.match(await page.textContent('#appointmentBadge'), /预约蹲课.*·/);
     await page.waitForSelector('#apptCancelButton:enabled');
     await page.click('#modalCloseButton');
     await page.click('#openAppointmentButton');
     assert.match(await page.textContent('#apptScopeText'), /1 个抢课任务.*替换当前预约/);
     await page.click('#apptSaveButton');
-    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.mode === 'rush');
-    assert.deepEqual(service.agent.store.state.appointment.taskIds, [rushId]);
-    assert.deepEqual(sentBodies.map(b => b.mode), ['watch', 'rush'], '两个模式入口显式发送后端契约 mode=watch/rush');
+    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.mode === 'grab');
+    assert.deepEqual(service.agent.store.state.appointment.taskIds, [grabId]);
+    assert.deepEqual(sentBodies.map(b => b.mode), ['snip', 'grab'], '两个模式入口显式发送后端契约 mode=snip/grab');
     await page.waitForFunction(() => document.getElementById('apptScopeText')?.textContent.includes('保留原预约范围'));
     await page.click('#modalCloseButton');
     await page.click('#appointmentBadge');
@@ -558,9 +558,9 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     await page.fill('#apptTimeInput', changedTime);
     await page.click('#apptSaveButton');
     await page.waitForFunction(time => Date.parse(window.jnuWorkbench.state.appointment?.startAt) === time, Date.parse(beijingInputToIso(changedTime)));
-    assert.equal(service.agent.store.state.appointment.mode, 'rush', '顶部改约保留原模式');
-    assert.deepEqual(sentBodies.map(b => b.mode), ['watch', 'rush', 'rush']);
-    assert.deepEqual(sentBodies[2].taskIds, [rushId], '徽标管理替换保持原绑定任务范围');
+    assert.equal(service.agent.store.state.appointment.mode, 'grab', '顶部改约保留原模式');
+    assert.deepEqual(sentBodies.map(b => b.mode), ['snip', 'grab', 'grab']);
+    assert.deepEqual(sentBodies[2].taskIds, [grabId], '徽标管理替换保持原绑定任务范围');
 
     // 通过 UI 取消
     await page.click('#apptCancelButton');
@@ -666,7 +666,7 @@ test('学分设置、按顺序分组及整组预约可在工作台完成，退�
     const profile = await api(base, '/api/profiles', 'POST', { displayName: '备选验收', accountId: '009937' });
     const profileId = profile.json.activeProfileId;
     const tasks = ['A', 'B', 'C', 'D'].map(id => ({
-      courseNumber: id, teachingClassId: 'TC-' + id, mode: 'garb', term: 'T1', credit: 2,
+      courseNumber: id, teachingClassId: 'TC-' + id, mode: 'grab', term: 'T1', credit: 2,
       startAt: new Date(Date.now() + 3600000).toISOString(), place: '1-16周 星期一 第1-2节',
     }));
     const added = await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks });
@@ -748,10 +748,10 @@ test('蹲课替换预览按勾选顺序逐级提升，仅在本地模拟', async
     await page.goto(base);
     const checks = page.locator('[data-select-id]');
     for (const index of [2, 1, 0]) await checks.nth(index).check();
-    await page.click('#watchPreviewButton');
-    const buttons = page.locator('#watchPriority button');
+    await page.click('#snipPreviewButton');
+    const buttons = page.locator('#snipPriority button');
     assert.deepEqual(await buttons.allTextContents(), ['模拟选中 B / TC-B', '模拟选中 C / TC-C', '模拟选中 D / TC-D']);
-    await page.selectOption('#watchOriginal', '0');
+    await page.selectOption('#snipOriginal', '0');
     assert.match(await page.innerText('#modalBody'), /当前课程：A/);
     for (const id of ['D', 'C', 'B']) {
       await buttons.last().press('Enter');
@@ -776,7 +776,7 @@ test('勾选活动任务可新建或并入预设，核对保存后才落盘', as
     const profile = await api(base, '/api/profiles', 'POST', { displayName: '勾选任务测试', accountId: '009932' });
     const profileId = profile.json.activeProfileId;
     const catalog = makeCatalog('A', 'B-A');
-    const tasks = catalog.rows.map(row => ({ ...row, term: catalog.term, mode: 'watch', dryRun: true, confirmed: true }));
+    const tasks = catalog.rows.map(row => ({ ...row, term: catalog.term, mode: 'snip', dryRun: true, confirmed: true }));
     tasks[1].testTeachingClassId = 'LAB2';
     await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks });
     const presets = async () => (await api(base, '/api/presets')).json.items;
@@ -823,13 +823,13 @@ test('错误备选关系在预设导入和批量建任务前被拒绝，不写�
     const profileId = profile.json.activeProfileId;
     const catalog = makeCatalog('A', 'B-A');
     const preset = { kind: 'selection-preset', schemaVersion: 2, term: catalog.term, batchCode: catalog.batchCode, name: '虚构分组' };
-    const primary = { ...catalog.rows[0], mode: 'rush', term: catalog.term, startAt: '2030-01-01T10:00:00+08:00' };
+    const primary = { ...catalog.rows[0], mode: 'grab', term: catalog.term, startAt: '2030-01-01T10:00:00+08:00' };
     const backup = { ...primary, teachingClassId: 'A1', fallbackForOrder: 1 };
     const other = { ...primary, teachingClassId: 'B' };
     const last = { ...backup, teachingClassId: 'B1', fallbackForOrder: 3 };
     for (const tasks of [
       [backup], [primary, { ...backup, fallbackForOrder: '1' }], [primary, backup, { ...last, fallbackForOrder: 2 }],
-      [primary, backup, other, { ...last, mode: 'watch' }], [primary, backup, other, { ...last, term: 'T2' }],
+      [primary, backup, other, { ...last, mode: 'snip' }], [primary, backup, other, { ...last, term: 'T2' }],
       [primary, backup, other, { ...last, teachingClassId: 'B' }],
       [primary, ...['A1', 'A2', 'A3', 'A4'].map(teachingClassId => ({ ...backup, teachingClassId }))],
     ]) {
@@ -874,7 +874,7 @@ test('目标篮备选按勾选顺序入组，调整、导入预设和直接应�
     await check('A1');
     await page.click('[data-add-fallback="0"]');
     const rows = page.locator('.basket-item');
-    assert.equal(await page.inputValue('#basketModeSelect'), 'garb');
+    assert.equal(await page.inputValue('#basketModeSelect'), 'grab');
     assert.match(await rows.nth(1).innerText(), /班号 A2/);
     await rows.nth(1).getByText('下移', { exact: true }).click();
     assert.match(await rows.nth(1).innerText(), /班号 A1/);
@@ -883,7 +883,7 @@ test('目标篮备选按勾选顺序入组，调整、导入预设和直接应�
     await rows.nth(2).locator('select').selectOption('0');
     assert.equal(await page.locator('.basket-item.plan-fallback').count(), 2);
     await page.selectOption('#basketModeSelect', 'snip');
-    assert.equal(await page.inputValue('#basketModeSelect'), 'garb');
+    assert.equal(await page.inputValue('#basketModeSelect'), 'grab');
     await page.fill('#basketStartInput', '2030-01-01T10:00');
     await page.click('#basketToPresetButton');
     await page.click('[data-preset-down="0"]');
@@ -964,7 +964,7 @@ test('从目标篮并入已有预设保留草稿、模式和确认状态，改�
     await page.click('#openCatalogsButton');
     await page.check('input[data-cat-row*="|B-A|"]');
     await page.click('#addCheckedCatalogRowsButton');
-    await page.selectOption('#basketModeSelect', 'garb');
+    await page.selectOption('#basketModeSelect', 'grab');
     await page.click('#basketMergePresetButton');
     assert.match(await page.innerText('#toast'), /不完整目录/);
     await page.check('#basketIncompleteConfirm');
@@ -982,7 +982,7 @@ test('从目标篮并入已有预设保留草稿、模式和确认状态，改�
     await page.click('#presetSaveButton');
     await page.locator('#toast', { hasText: '预设已保存' }).waitFor();
     const result = await readPreset();
-    assert.deepEqual(result.targets.map(t => [t.teachingClassId, t.mode]), [['TC-B-1', 'watch'], ['TC-A-1', 'rush']]);
+    assert.deepEqual(result.targets.map(t => [t.teachingClassId, t.mode]), [['TC-B-1', 'snip'], ['TC-A-1', 'grab']]);
     assert.equal(result.targets[1].catalogConfirmed, true);
     assert.equal(await page.locator('.preset-sidebar').getByRole('button', { name: '改名' }).count(), 0);
     assert.equal(await page.locator('#presetTargetsBody input:not([readonly])').count(), 0, '并入的课程资料只读');
@@ -1152,16 +1152,16 @@ test('不完整目录默认阻止进入任务表/预设；显式确认后带 cat
     catalogComplete: false, testClasses: [], hasTest: false,
   };
   ui.catalogBasket = [{ ...item }];
-  assert.equal(ui.buildBasketTasks('watch', '', 'T-2026'), null, '不完整目录默认不得进入任务表');
+  assert.equal(ui.buildBasketTasks('snip', '', 'T-2026'), null, '不完整目录默认不得进入任务表');
   assert.ok(messages.some(m => /不完整目录/.test(m.message)), '应提示不完整目录需确认');
 
   ui._basketIncompleteConfirm = true;
-  const tasks = ui.buildBasketTasks('watch', '', 'T-2026');
+  const tasks = ui.buildBasketTasks('snip', '', 'T-2026');
   assert.ok(tasks && tasks.length === 1);
   assert.equal(tasks[0].catalogComplete, false);
   assert.equal(tasks[0].catalogConfirmed, true);
 
-  const draft = ui.newPresetDraftObject([{ ...item, order: 1, mode: 'watch', catalogConfirmed: true }]);
+  const draft = ui.newPresetDraftObject([{ ...item, order: 1, mode: 'snip', catalogConfirmed: true }]);
   draft.name = '不完整已确认预设';
   draft.term = 'T-2026';
   draft.batchCode = 'B-SIM';
@@ -1171,7 +1171,7 @@ test('不完整目录默认阻止进入任务表/预设；显式确认后带 cat
 
   const unconfirmedDraft = {
     schemaVersion: 1, kind: 'selection-preset', name: '不完整未确认预设', term: 'T-2026', batchCode: 'B-SIM', startAt: null,
-    targets: [{ ...item, order: 1, mode: 'watch', catalogConfirmed: false }],
+    targets: [{ ...item, order: 1, mode: 'snip', catalogConfirmed: false }],
   };
   ui.collectPresetDraftFromDom = () => unconfirmedDraft;
   const presetMessages = [];
@@ -1197,7 +1197,7 @@ test('常用选班字段前端闭环：生成任务/预设保留字段与预检�
     { ...base, campus: '2', isMajor: '0', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00Z' },
     { ...base, courseNumber: 'C101', teachingClassId: 'TC101', teachingPlace: '1-16周 星期二 第3节-第4节', campus: '', isMajor: '', beginTime: '', endTime: '', serverTime: '' },
   ];
-  const tasks = ui.buildBasketTasks('watch', '', 'T-2026');
+  const tasks = ui.buildBasketTasks('snip', '', 'T-2026');
   assert.ok(tasks && tasks.length === 2);
   assert.equal(tasks[0].campus, '2');
   assert.equal(tasks[0].isMajor, '0');
@@ -1211,7 +1211,7 @@ test('常用选班字段前端闭环：生成任务/预设保留字段与预检�
   assert.equal(tasks[1].serverTime, '');
 
   const draft = ui.newPresetDraftObject([
-    { order: 1, mode: 'rush', ...base, campus: '2', isMajor: '0', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00Z', isConflict: true, canSelect: false, catalogComplete: false },
+    { order: 1, mode: 'grab', ...base, campus: '2', isMajor: '0', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00Z', isConflict: true, canSelect: false, catalogComplete: false },
   ]);
   draft.name = '虚构字段预设';
   draft.term = 'T-2026';
@@ -1241,9 +1241,9 @@ test('应用跨批次预设只继承所属批次的时间和校区，缺少开�
     requests.push(JSON.parse(options.body).tasks);
     return Response.json({ ok: true });
   } });
-  const a = { courseNumber: 'C1', teachingClassId: 'F1', mode: 'garb', batchCode: 'A', campus: '1',
+  const a = { courseNumber: 'C1', teachingClassId: 'F1', mode: 'grab', batchCode: 'A', campus: '1',
     beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29 11:00:00' };
-  const b = { courseNumber: 'C2', teachingClassId: 'F2', mode: 'garb', batchCode: 'B' };
+  const b = { courseNumber: 'C2', teachingClassId: 'F2', mode: 'grab', batchCode: 'B' };
   const draft = { term: '2026-2027-2', batchCode: 'A', targets: [a, b] };
   let message;
   ui.collectPresetDraftFromDom = () => draft;
@@ -1310,7 +1310,7 @@ test('已选课程不可加入目标篮并在应用预设时参与冲突预检',
   const draft = {
     schemaVersion: 1, kind: 'selection-preset', name: '虚构冲突预检预设', term: 'T-2026', batchCode: 'B-SIM', startAt: null,
     targets: [{
-      order: 1, mode: 'watch', courseNumber: 'C300', courseName: '虚构冲突课程', credits: 2,
+      order: 1, mode: 'snip', courseNumber: 'C300', courseName: '虚构冲突课程', credits: 2,
       teachingClassId: 'TC300', testTeachingClassId: '', teachingClassType: 'TJKC', queryType: 'TJKC', submitType: 'TJKC',
       batchCode: 'B-SIM', term: 'T-2026', teachingPlace: '1-16周 星期一 第1节-第2节',
       campus: '2', isMajor: '1', isConflict: true, canSelect: false,
@@ -1350,7 +1350,7 @@ test('预设字段经后端规范化保存后可往返（含 ISO/北京时间、
     const profileId = created.json.activeProfileId || created.json.profile?.profileId;
     assert.ok(profileId);
     const target = {
-      order: 1, mode: 'garb', courseNumber: 'C401', courseName: '虚构往返课', credits: 2,
+      order: 1, mode: 'grab', courseNumber: 'C401', courseName: '虚构往返课', credits: 2,
       teachingClassId: 'TC401', testTeachingClassId: '', teachingClassType: 'TJKC', queryType: 'TJKC', submitType: 'TJKC',
       batchCode: 'B-ROUND', term: 'T-ROUND', teachingPlace: '1-16周 星期五 第5节-第6节',
       campus: '2', isMajor: '1', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00',
@@ -1363,7 +1363,7 @@ test('预设字段经后端规范化保存后可往返（含 ISO/北京时间、
     };
     const saved = await api(base, '/api/presets/import', 'POST', { profileId, payload, confirm: true });
     const row = saved.json.preset.targets[0];
-    assert.equal(row.mode, 'rush');
+    assert.equal(row.mode, 'grab');
     assert.equal(saved.json.preset.startAt, null);
     assert.equal(saved.json.preset.campus, '2');
     assert.equal(saved.json.preset.isMajor, '1');
@@ -1393,7 +1393,7 @@ test('预设字段经后端规范化保存后可往返（含 ISO/北京时间、
     assert.equal(oldSaved.json.preset.targets[0].catalogConfirmed, undefined);
 
     const added = await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks: [{
-      courseNumber: 'C500', teachingClassId: 'TC500', mode: 'watch',
+      courseNumber: 'C500', teachingClassId: 'TC500', mode: 'snip',
       courseName: '不完整来源虚构课', catalogComplete: false, catalogConfirmed: true,
     }] });
     const storedTask = added.json.courses.find(c => c.courseNumber === 'C500' && c.teachingClassId === 'TC500');
@@ -1475,8 +1475,8 @@ test('预设表用户四要素与实验班列按需显隐、980宽可用及保�
   await api(base, '/api/courses/batch-add', 'POST', {
     profileId,
     tasks: [
-      { courseNumber: '02010015', courseName: '国际商务虚构', teacher: '虚构教师甲', teachingClassId: '2627206775', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeP, order: 1 },
-      { courseNumber: '02010015', courseName: '国际商务备选甲', teacher: '张<三>&"师', teachingClassId: '2627206776', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeF, fallbackForOrder: 1, order: 2 },
+      { courseNumber: '02010015', courseName: '国际商务虚构', teacher: '虚构教师甲', teachingClassId: '2627206775', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeP, order: 1 },
+      { courseNumber: '02010015', courseName: '国际商务备选甲', teacher: '张<三>&"师', teachingClassId: '2627206776', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeF, fallbackForOrder: 1, order: 2 },
       { courseNumber: '11020140', courseName: '组织理论虚构', teachingClassId: '2627206788', mode: 'snip', term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeB, order: 3 },
     ],
   });
@@ -1584,9 +1584,9 @@ test('预设应用到任务：同课备选组入表、跨课冲突与隐藏异�
   await api(base, '/api/courses/batch-add', 'POST', {
     profileId,
     tasks: [
-      { courseNumber: '02010015', courseName: '国际商务首选虚构', teachingClassId: '2627206901', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期一 第1节-第2节（虚构）', order: 1 },
-      { courseNumber: '02010015', courseName: '国际商务备选甲虚构', teachingClassId: '2627206902', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期一 第3节-第4节（虚构）', fallbackForOrder: 1, order: 2 },
-      { courseNumber: '02010015', courseName: '国际商务备选乙虚构', teachingClassId: '2627206903', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期二 第5节-第6节（虚构）', fallbackForOrder: 1, order: 3 },
+      { courseNumber: '02010015', courseName: '国际商务首选虚构', teachingClassId: '2627206901', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期一 第1节-第2节（虚构）', order: 1 },
+      { courseNumber: '02010015', courseName: '国际商务备选甲虚构', teachingClassId: '2627206902', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期一 第3节-第4节（虚构）', fallbackForOrder: 1, order: 2 },
+      { courseNumber: '02010015', courseName: '国际商务备选乙虚构', teachingClassId: '2627206903', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期二 第5节-第6节（虚构）', fallbackForOrder: 1, order: 3 },
     ],
   });
 
@@ -1922,8 +1922,8 @@ test('预约入口任务栏顺序、980/1280首屏、混合范围与过期重确
       profileId,
       tasks: [
         { courseNumber: 'W001', courseName: '蹲课甲', teachingClassId: 'TC-W1', mode: 'snip', term: '2026-2027-2', batchCode: 'B1' },
-        { courseNumber: 'R001', courseName: '抢课甲', teachingClassId: 'TC-R1', mode: 'garb', startAt: futureIso, term: '2026-2027-2', batchCode: 'B1' },
-        { courseNumber: 'R002', courseName: '抢课乙', teachingClassId: 'TC-R2', mode: 'garb', startAt: futureIso, term: '2026-2027-2', batchCode: 'B1' },
+        { courseNumber: 'R001', courseName: '抢课甲', teachingClassId: 'TC-R1', mode: 'grab', startAt: futureIso, term: '2026-2027-2', batchCode: 'B1' },
+        { courseNumber: 'R002', courseName: '抢课乙', teachingClassId: 'TC-R2', mode: 'grab', startAt: futureIso, term: '2026-2027-2', batchCode: 'B1' },
       ],
     });
     if (!browser) return;
@@ -1940,14 +1940,14 @@ test('预约入口任务栏顺序、980/1280首屏、混合范围与过期重确
     await page.goto(base, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 3);
     const order = await page.evaluate(() => Array.from(document.querySelectorAll('.mode-run-bar button')).map(b => b.id));
-    assert.equal(order.indexOf('openAppointmentButton'), order.indexOf('startRushButton') - 1, '预约抢课紧邻开始抢课前');
-    assert.equal(order.indexOf('openWatchAppointmentButton'), order.indexOf('startWatchButton') - 1, '预约蹲课紧邻开始蹲课前');
+    assert.equal(order.indexOf('openAppointmentButton'), order.indexOf('startGrabButton') - 1, '预约抢课紧邻开始抢课前');
+    assert.equal(order.indexOf('openSnipAppointmentButton'), order.indexOf('startSnipButton') - 1, '预约蹲课紧邻开始蹲课前');
     assert.equal(await page.locator('.list-group #openAppointmentButton').count(), 0, '原顶部通用预约按钮已移出列表工具栏');
 
     for (const [width, height] of [[980, 860], [1280, 860]]) {
       await page.setViewportSize({ width, height });
       const vis = await page.evaluate(() => {
-        const ids = ['openAppointmentButton', 'startRushButton', 'openWatchAppointmentButton', 'startWatchButton'];
+        const ids = ['openAppointmentButton', 'startGrabButton', 'openSnipAppointmentButton', 'startSnipButton'];
         return ids.every(id => {
           const r = document.getElementById(id).getBoundingClientRect();
           return r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= window.innerHeight && r.left >= 0 && r.right <= window.innerWidth;
@@ -1959,8 +1959,8 @@ test('预约入口任务栏顺序、980/1280首屏、混合范围与过期重确
     const mixedPreset = {
       term: '2026-2027-2', batchCode: 'B1', name: '混合预设草稿',
       targets: [
-        { courseNumber: 'W001', courseName: '蹲课甲', teachingClassId: 'TC-W1', mode: 'watch', term: '2026-2027-2', batchCode: 'B1', credits: 2, teachingClassType: 'TJKC' },
-        { courseNumber: 'R001', courseName: '抢课甲', teachingClassId: 'TC-R1', mode: 'garb', term: '2026-2027-2', batchCode: 'B1', credits: 2, teachingClassType: 'FANKC' },
+        { courseNumber: 'W001', courseName: '蹲课甲', teachingClassId: 'TC-W1', mode: 'snip', term: '2026-2027-2', batchCode: 'B1', credits: 2, teachingClassType: 'TJKC' },
+        { courseNumber: 'R001', courseName: '抢课甲', teachingClassId: 'TC-R1', mode: 'grab', term: '2026-2027-2', batchCode: 'B1', credits: 2, teachingClassType: 'FANKC' },
       ],
     };
     await page.evaluate(draft => window.jnuWorkbench.openAppointmentModal({ presetDraft: draft }), mixedPreset);
@@ -1979,8 +1979,8 @@ test('预约入口任务栏顺序、980/1280首屏、混合范围与过期重确
     assert.match(await page.textContent('#apptScopeText'), /全部 2 个抢课任务/);
     await page.fill('#apptTimeInput', isoToBeijingInput(futureIso));
     await page.click('#apptSaveButton');
-    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.mode === 'rush');
-    assert.deepEqual(bodies[bodies.length - 1].body.mode, 'rush');
+    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.mode === 'grab');
+    assert.deepEqual(bodies[bodies.length - 1].body.mode, 'grab');
     assert.equal(service.agent.store.state.appointment.taskIds.length, 2);
     await page.click('#modalCloseButton');
 
@@ -1990,7 +1990,7 @@ test('预约入口任务栏顺序、980/1280首屏、混合范围与过期重确
     service.agent.store.save();
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.jnuWorkbench?.state?.appointment?.status === 'expired-pending-confirm');
-    await page.click('#openWatchAppointmentButton');
+    await page.click('#openSnipAppointmentButton');
     await page.waitForSelector('#apptTimeInput');
     assert.match(await page.textContent('#modalBody'), /不自动补跑|本人确认/);
     assert.match(await page.textContent('#apptScopeText'), /保留原预约范围/);
@@ -2000,7 +2000,7 @@ test('预约入口任务栏顺序、980/1280首屏、混合范围与过期重确
     const last = bodies[bodies.length - 1];
     assert.equal(last.path, '/api/appointment/reconfirm');
     assert.equal('mode' in last.body, false, '过期重确认不发送 mode');
-    assert.equal(service.agent.store.state.appointment.mode, 'rush', '过期重确认保持原预约模式');
+    assert.equal(service.agent.store.state.appointment.mode, 'grab', '过期重确认保持原预约模式');
     assert.equal(service.agent.store.state.appointment.taskIds.length, 2, '过期重确认保持原范围不扩大');
     assert.deepEqual(errors, []);
   } finally {

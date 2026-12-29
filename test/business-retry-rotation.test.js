@@ -27,7 +27,7 @@ function makeEnv({ courses = [], settings = {}, profileAccount = 'ACC-DEMO' } = 
   const clock = makeClock();
   const state = {
     settings: {
-      portal: 'standard', dryRun: false, autoConfirm: true, rushActionGapMs: 0,
+      portal: 'standard', dryRun: false, autoConfirm: true, grabActionGapMs: 0,
       maxAttempts: 8, baseBackoffMs: 1000, maxBackoffMs: 15_000, batchDeadlineAt: null,
       ...settings,
     },
@@ -59,7 +59,7 @@ function makeEnv({ courses = [], settings = {}, profileAccount = 'ACC-DEMO' } = 
 function makeTask(id, extra = {}) {
   return {
     id, courseNumber: 'C60001', courseName: '虚构业务课', teachingClassId: 'TC-6001', testTeachingClassId: '',
-    batchCode: 'B-1', mode: 'rush', submitType: 'XGXK', queryType: 'XGXK', teachingClassType: 'XGXK',
+    batchCode: 'B-1', mode: 'grab', submitType: 'XGXK', queryType: 'XGXK', teachingClassType: 'XGXK',
     startAt: new Date(Date.UTC(2026, 11, 25, 1, 59, 0)).toISOString(), status: 'queued', nextCheckAt: 0, attempts: 0,
     ...extra,
   };
@@ -101,7 +101,7 @@ test('BUG-03 已满按目标退避，开抢前三分钟短间隔，之后延长�
 test('批次开放前等待，学校指定等待只约束被暂拒的目标，其他首发按配置间隔执行', async () => {
   const first = makeTask('first', { beginTime: '2026-12-25 10:01:00', endTime: '2026-12-25 11:00:00' });
   const second = makeTask('second', { courseNumber: 'C60002', teachingClassId: 'TC-6002', batchCode: 'B-2' });
-  const { agent, clock } = makeEnv({ courses: [first, second], settings: { rushActionGapMs: 300 } });
+  const { agent, clock } = makeEnv({ courses: [first, second], settings: { grabActionGapMs: 300 } });
   const calls = [];
   agent.attemptPreheatedEnrollment = async task => {
     calls.push([task.id, clock.now()]);
@@ -169,7 +169,7 @@ test('BUG-03 maxAttemptsExplicit 经 HTTP 设置保存并跨 Store 重启持久�
     try {
       const res = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json', Connection: 'close' },
-        body: JSON.stringify({ portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: true, maxAttempts: 8 }),
+        body: JSON.stringify({ portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, dryRun: true, maxAttempts: 8 }),
       });
       assert.equal(res.status, 200, JSON.stringify(await res.text()));
       assert.equal(service.store.state.settings.maxAttemptsExplicit, true);

@@ -13,19 +13,13 @@
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   function isObj(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
-  // v1 tasks and presets store watch/rush, including data read by older clients.
+  // Normalize legacy inputs before storing or exposing a mode.
   function storedTaskMode(value) {
     if (typeof value !== 'string') return null;
     const mode = value.trim().toLowerCase();
-    if (mode === 'snip' || mode === 'watch') return 'watch';
-    if (mode === 'garb' || mode === 'rush') return 'rush';
+    if (mode === 'snip' || mode === 'watch') return 'snip';
+    if (mode === 'grab' || mode === 'rush' || mode === 'garb') return 'grab';
     return null;
-  }
-
-  function taskModeName(value) {
-    const mode = storedTaskMode(value);
-    if (!mode) return null;
-    return mode === 'rush' ? 'garb' : 'snip';
   }
 
   function sstr(v) { return v == null ? '' : String(v); }
@@ -518,7 +512,7 @@
       }
       if (!primary || target.fallbackForOrder !== primaryOrder) return '备选必须紧跟所属首选，不能嵌套或跨组';
       if (order - primaryOrder > 3) return '每个首选最多三个备选';
-      if (storedTaskMode(mode || primary.mode) !== 'rush' || storedTaskMode(mode || target.mode) !== 'rush') return '只有抢课目标可以设置备选';
+      if (storedTaskMode(mode || primary.mode) !== 'grab' || storedTaskMode(mode || target.mode) !== 'grab') return '只有抢课目标可以设置备选';
     }
     return '';
   }
@@ -605,7 +599,7 @@
         const a = prepared[i], b = prepared[j];
         // 抢课备选与其它抢课目标的互斥由执行时的满员和核验结果决定。
         if ((a.t.fallbackForOrder || b.t.fallbackForOrder) &&
-            storedTaskMode(o.mode || a.t.mode) === 'rush' && storedTaskMode(o.mode || b.t.mode) === 'rush') continue;
+            storedTaskMode(o.mode || a.t.mode) === 'grab' && storedTaskMode(o.mode || b.t.mode) === 'grab') continue;
         if (a.t.term && b.t.term && !sameTerm(a.t.term, b.t.term)) continue;
         const cn = sstr(a.t.courseNumber);
         if (cn && cn === sstr(b.t.courseNumber)) {
@@ -1043,7 +1037,7 @@
   }
 
   // 预览按勾选顺序排列。选中任一候选后，仅保留排在它之前的目标。
-  function planWatchRotation({ candidates = [], selected = [], anchor = null } = {}) {
+  function planSnipRotation({ candidates = [], selected = [], anchor = null } = {}) {
     const fields = ['term', 'batchCode', 'testTeachingClassId'];
     const identify = item => ({
       id: sstr(item.teachingClassId || item.id).trim(),
@@ -1106,7 +1100,7 @@
         if (seen.has(keyOf(primary))) {
           duplicates.push(primary);
           if (!children.length) continue;
-          if (!group || storedTaskMode(group[0].mode) !== 'rush') return { error: '该首选已是备选或蹲课目标，请先调整原预设' };
+          if (!group || storedTaskMode(group[0].mode) !== 'grab') return { error: '该首选已是备选或蹲课目标，请先调整原预设' };
         } else {
           group = [{ ...primary }];
           groups.push(group);
@@ -1433,10 +1427,10 @@
 
   return {
     CANDIDATE_STATUS,
-    DEFAULT_RUSH_ACTION_GAP_MS: 300,
+    DEFAULT_GRAB_ACTION_GAP_MS: 300,
     TERMINAL_TASK_STATUSES: new Set(['paused', 'manual', 'permanent-failed', 'max-attempts', 'deadline']),
     storedTaskMode,
-    taskModeName,
+    taskModeName: storedTaskMode,
     sameTerm,
     normalizeTerm,
     UUID_RE,
@@ -1472,7 +1466,7 @@
     mergePresetTargets,
     isCapacityRejection,
     scheduleRelation,
-    planWatchRotation,
+    planSnipRotation,
     buildAcademicPlan,
     academicRecordCourses,
   };

@@ -100,9 +100,9 @@ before(async () => {
   runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-profiles-api-'));
   process.env.JNU_RUNTIME_DIR = runtimeDir;
   fs.writeFileSync(path.join(runtimeDir, 'state.json'), JSON.stringify({
-    settings: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 },
-    courses: [{ id: 'legacy-1', courseNumber: 'LEG001', teachingClassId: '', mode: 'watch', status: 'queued' }],
-    completed: [{ id: 'legacy-done', courseNumber: 'LEG001', mode: 'watch', status: 'selected', selectedAt: '2026-01-02T03:04:05.000Z', result: { courseName: '旧版完成课', alreadySelected: false } }],
+    settings: { portal: 'graduate', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0 },
+    courses: [{ id: 'legacy-1', courseNumber: 'LEG001', teachingClassId: '', mode: 'snip', status: 'queued' }],
+    completed: [{ id: 'legacy-done', courseNumber: 'LEG001', mode: 'snip', status: 'selected', selectedAt: '2026-01-02T03:04:05.000Z', result: { courseName: '旧版完成课', alreadySelected: false } }],
   }), 'utf8');
   const { startServer } = require('../src/server');
   service = await startServer(0);
@@ -131,28 +131,28 @@ test('state keeps legacy data, exposes profile fields, dryRun default and enrich
 
   const unconfirmedRealSubmission = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: false },
+    body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, dryRun: false },
   });
   assert.equal(unconfirmedRealSubmission.status, 409);
   const patched = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: false, realSubmissionConfirmed: true },
+    body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, dryRun: false, realSubmissionConfirmed: true },
   });
   assert.equal(patched.status, 200);
   assert.equal(patched.body.settings.dryRun, false);  const patchedAgain = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 },
+    body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0 },
   });
   assert.equal(patchedAgain.status, 200);
   assert.equal(patchedAgain.body.settings.dryRun, false);
   const backToDryRun = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: true },
+    body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, dryRun: true },
   });
   assert.equal(backToDryRun.body.settings.dryRun, true);
   const extended = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, maxAttempts: 5, baseBackoffMs: 250, batchDeadlineAt: '2026-12-31T00:00:00.000Z' },
+    body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, maxAttempts: 5, baseBackoffMs: 250, batchDeadlineAt: '2026-12-31T00:00:00.000Z' },
   });
   assert.equal(extended.status, 200);
   assert.equal(extended.body.settings.maxAttempts, 5);
@@ -160,17 +160,17 @@ test('state keeps legacy data, exposes profile fields, dryRun default and enrich
   assert.equal(extended.body.settings.batchDeadlineAt, '2026-12-31T00:00:00.000Z');
   const clearedDeadline = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, batchDeadlineAt: null },
+    body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, batchDeadlineAt: null },
   });
   assert.equal(clearedDeadline.body.settings.batchDeadlineAt, null);
   for (const bad of [
     { autoConfirm: 'false' },
     { dryRun: 'yes' }, { maxAttempts: 0 }, { baseBackoffMs: -1 }, { batchDeadlineAt: 'not-a-date' },
-    { rushActionGapMs: -1 }, { rushActionGapMs: '' }, { rushActionGapMs: false },
+    { grabActionGapMs: -1 }, { grabActionGapMs: '' }, { grabActionGapMs: false },
   ]) {
     const rejected = await request('/api/settings', {
       method: 'PATCH',
-      body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, ...bad },
+      body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, ...bad },
     });
     assert.equal(rejected.status, 400, JSON.stringify(bad));
   }
@@ -198,18 +198,18 @@ test('profiles isolate tasks/completed, switching stops old engine and preserves
   assert.ok(fs.existsSync(path.join(runtimeDir, 'profiles', alphaId, 'profile.json')));
   assert.ok(fs.existsSync(path.join(runtimeDir, 'profiles', alphaId, 'state.json')));
 
-  const addedA = await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA201', teachingClassId: 'TC-A1', mode: 'watch' } });
+  const addedA = await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA201', teachingClassId: 'TC-A1', mode: 'snip' } });
   assert.equal(addedA.status, 200);
   const taskA = addedA.body.courses[0];
   assert.equal(taskA.courseNumber, 'AAA201');
-  const maxOrder = await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA202', teachingClassId: 'TC-A2', mode: 'watch', order: 100000 } });
+  const maxOrder = await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA202', teachingClassId: 'TC-A2', mode: 'snip', order: 100000 } });
   assert.equal(maxOrder.status, 200, 'order accepts the documented upper bound');
   const orderedTask = maxOrder.body.courses.at(-1);
   assert.equal(orderedTask.order, 100000);
   assert.equal((await request('/api/courses/batch-delete', { method: 'POST', body: { ids: [orderedTask.id] } })).status, 200);
-  const oversizedOrder = await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA203', teachingClassId: 'TC-A3', mode: 'watch', order: 100001 } });
+  const oversizedOrder = await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA203', teachingClassId: 'TC-A3', mode: 'snip', order: 100001 } });
   assert.equal(oversizedOrder.status, 400, 'order rejects values above the documented upper bound');
-  service.store.state.completed = [{ id: 'done-a', courseNumber: 'AAA201', mode: 'watch', status: 'selected', selectedAt: '2026-12-24T00:00:00.000Z', result: { courseName: '示例课程甲', alreadySelected: false } }];
+  service.store.state.completed = [{ id: 'done-a', courseNumber: 'AAA201', mode: 'snip', status: 'selected', selectedAt: '2026-12-24T00:00:00.000Z', result: { courseName: '示例课程甲', alreadySelected: false } }];
   service.store.save();
 
   const alphaProfile = service.store.getProfile(alphaId);
@@ -236,7 +236,7 @@ test('profiles isolate tasks/completed, switching stops old engine and preserves
   assert.deepEqual(createdBeta.body.courses, []);
   assert.deepEqual(createdBeta.body.completed, []);
 
-  const addedB = await request('/api/courses', { method: 'POST', body: { courseNumber: 'BBB202', teachingClassId: 'TC-B1', mode: 'watch' } });
+  const addedB = await request('/api/courses', { method: 'POST', body: { courseNumber: 'BBB202', teachingClassId: 'TC-B1', mode: 'snip' } });
   assert.equal(addedB.status, 200);
   assert.equal(addedB.body.courses.length, 1);
   assert.equal(addedB.body.courses[0].courseNumber, 'BBB202');
@@ -386,9 +386,9 @@ test('pause/resume, atomic batch delete and completed history filters work over 
   const created = await request('/api/profiles', { method: 'POST', body: { displayName: '样例丙', accountId: '003' } });
   assert.equal(created.status, 200);
   const startAt = new Date(Date.now() + 3600_000).toISOString();
-  await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA301', teachingClassId: 'TC-A3', mode: 'watch' } });
-  await request('/api/courses', { method: 'POST', body: { courseNumber: 'BBB302', teachingClassId: 'TC-B3', mode: 'watch' } });
-  await request('/api/courses', { method: 'POST', body: { courseNumber: 'CCC303', teachingClassId: 'TC-C3', mode: 'rush', startAt } });
+  await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA301', teachingClassId: 'TC-A3', mode: 'snip' } });
+  await request('/api/courses', { method: 'POST', body: { courseNumber: 'BBB302', teachingClassId: 'TC-B3', mode: 'snip' } });
+  await request('/api/courses', { method: 'POST', body: { courseNumber: 'CCC303', teachingClassId: 'TC-C3', mode: 'grab', startAt } });
   let state = (await request('/api/state')).body;
   assert.equal(state.courses.length, 3);
   const idA = state.courses.find((c) => c.courseNumber === 'AAA301').id;
@@ -431,18 +431,18 @@ test('pause/resume, atomic batch delete and completed history filters work over 
   assert.equal((await request('/api/state')).body.courses.length, 1);
 
   service.store.state.completed = [
-    { id: 'done-1', courseNumber: 'AAA401', mode: 'watch', status: 'selected', selectedAt: '2026-12-01T10:00:00.000Z', result: { courseName: '示例课程甲', teacher: '样例教师甲', alreadySelected: false } },
-    { id: 'done-2', courseNumber: 'BBB402', mode: 'rush', status: 'selected', selectedAt: '2026-12-02T10:00:00.000Z', result: { courseName: '示例课程乙', teacher: '样例教师乙', alreadySelected: true } },
-    { id: 'done-3', courseNumber: 'CCC403', mode: 'watch', status: 'selected', selectedAt: '2026-12-03T10:00:00.000Z', result: { courseName: '示例课程丙', teacher: '样例教师丙', alreadySelected: false } },
-    { id: 'done-4', courseNumber: 'DDD404', mode: 'watch', status: 'selected', selectedAt: '2026-12-04T10:00:00.000Z', result: { courseName: '示例课程丁', teacher: '样例教师丁', alreadySelected: false } },
+    { id: 'done-1', courseNumber: 'AAA401', mode: 'snip', status: 'selected', selectedAt: '2026-12-01T10:00:00.000Z', result: { courseName: '示例课程甲', teacher: '样例教师甲', alreadySelected: false } },
+    { id: 'done-2', courseNumber: 'BBB402', mode: 'grab', status: 'selected', selectedAt: '2026-12-02T10:00:00.000Z', result: { courseName: '示例课程乙', teacher: '样例教师乙', alreadySelected: true } },
+    { id: 'done-3', courseNumber: 'CCC403', mode: 'snip', status: 'selected', selectedAt: '2026-12-03T10:00:00.000Z', result: { courseName: '示例课程丙', teacher: '样例教师丙', alreadySelected: false } },
+    { id: 'done-4', courseNumber: 'DDD404', mode: 'snip', status: 'selected', selectedAt: '2026-12-04T10:00:00.000Z', result: { courseName: '示例课程丁', teacher: '样例教师丁', alreadySelected: false } },
   ];
   service.store.save();
   const all = await request('/api/completed');
   assert.equal(all.status, 200);
   assert.equal(all.body.total, 4);
   assert.equal(all.body.items.length, 4);
-  const watched = await request('/api/completed?mode=watch');
-  assert.deepEqual(watched.body.items.map((i) => i.id), ['done-1', 'done-3', 'done-4']);
+  const snipHistory = await request('/api/completed?mode=snip');
+  assert.deepEqual(snipHistory.body.items.map((i) => i.id), ['done-1', 'done-3', 'done-4']);
   const selected = await request('/api/completed?status=selected');
   assert.deepEqual(selected.body.items.map((i) => i.id), ['done-1', 'done-3', 'done-4']);
   const already = await request('/api/completed?status=alreadySelected');
@@ -470,7 +470,7 @@ test('accepts confirmed task metadata with leading-zero strings, batch status ac
   const longCourseNumber = '0'.repeat(60) + '1234';
   const extended = await request('/api/courses', { method: 'POST', body: {
     courseNumber: longCourseNumber, teachingClassId: '000123', testTeachingClassId: '0099',
-    mode: 'watch', term: '2026-2027学年 第2学期', batchCode: 'BATCH-01', courseName: '示例课程丁',
+    mode: 'snip', term: '2026-2027学年 第2学期', batchCode: 'BATCH-01', courseName: '示例课程丁',
     teacher: '样例教师丁', place: '番禺教学大楼101室', confirmed: true, timeUnparseable: false,
     dryRun: true, maxAttempts: 3,
   } });
@@ -493,22 +493,22 @@ test('accepts confirmed task metadata with leading-zero strings, batch status ac
   assert.equal(task.status, 'queued');
 
   const badBodies = [
-    { courseNumber: 12345, mode: 'watch' },
-    { courseNumber: 'A'.repeat(65), mode: 'watch' },
-    { courseNumber: 'BAD ID', mode: 'watch' },
-    { courseNumber: 'OK-1', teachingClassId: 12345, mode: 'watch' },
-    { courseNumber: 'OK-1', teachingClassId: 'B'.repeat(65), mode: 'watch' },
-    { courseNumber: 'OK-1', testTeachingClassId: 'BAD ID', mode: 'watch' },
-    { courseNumber: 'OK-1', term: 123, mode: 'watch' },
-    { courseNumber: 'OK-1', confirmed: 'yes', mode: 'watch' },
-    { courseNumber: 'OK-1', hasTest: '0', mode: 'watch' },
-    { courseNumber: 'OK-1', maxAttempts: 0, mode: 'watch' },
+    { courseNumber: 12345, mode: 'snip' },
+    { courseNumber: 'A'.repeat(65), mode: 'snip' },
+    { courseNumber: 'BAD ID', mode: 'snip' },
+    { courseNumber: 'OK-1', teachingClassId: 12345, mode: 'snip' },
+    { courseNumber: 'OK-1', teachingClassId: 'B'.repeat(65), mode: 'snip' },
+    { courseNumber: 'OK-1', testTeachingClassId: 'BAD ID', mode: 'snip' },
+    { courseNumber: 'OK-1', term: 123, mode: 'snip' },
+    { courseNumber: 'OK-1', confirmed: 'yes', mode: 'snip' },
+    { courseNumber: 'OK-1', hasTest: '0', mode: 'snip' },
+    { courseNumber: 'OK-1', maxAttempts: 0, mode: 'snip' },
   ];
   for (const body of badBodies) {
-    const rejected = await request('/api/courses', { method: 'POST', body: { mode: 'watch', ...body } });
+    const rejected = await request('/api/courses', { method: 'POST', body: { mode: 'snip', ...body } });
     assert.equal(rejected.status, 400, JSON.stringify(body));
   }
-  const boundary = await request('/api/courses', { method: 'POST', body: { courseNumber: 'A', teachingClassId: '000', mode: 'watch' } });
+  const boundary = await request('/api/courses', { method: 'POST', body: { courseNumber: 'A', teachingClassId: '000', mode: 'snip' } });
   assert.equal(boundary.status, 200);
   const boundaryTask = boundary.body.courses.find((c) => c.courseNumber === 'A');
   assert.equal(boundaryTask.teachingClassId, '000');
@@ -549,7 +549,7 @@ test('accepts confirmed task metadata with leading-zero strings, batch status ac
 test('preset round trip preserves lab and demo restrictions and excludes book settings', async () => {
   const created = await request('/api/profiles', { method: 'POST', body: { displayName: '预设测试', accountId: '008' } });
   const profileId = created.body.activeProfileId;
-  const target = { courseNumber: '001', courseName: '虚拟课程', teachingClassId: '002', teachingClassType: 'FANKC', mode: 'watch', credits: 2, dryRun: true, hasTest: true, needBook: '1', hasBook: true };
+  const target = { courseNumber: '001', courseName: '虚拟课程', teachingClassId: '002', teachingClassType: 'FANKC', mode: 'snip', credits: 2, dryRun: true, hasTest: true, needBook: '1', hasBook: true };
   const payload = { schemaVersion: 1, kind: 'selection-preset', name: '虚拟预设', term: 'T', batchCode: 'B', targets: [target] };
   const post = () => request('/api/presets/import', { method: 'POST', body: { profileId, payload, confirm: true } });
   assert.equal((await post()).status, 400);
@@ -557,10 +557,12 @@ test('preset round trip preserves lab and demo restrictions and excludes book se
   target.term = 'T2';
   assert.equal((await post()).status, 400, '跨学期目标不能被静默改写为预设学期');
   target.term = payload.term;
+  target.mode = 'watch';
   const saved = await post();
   assert.equal(saved.status, 200);
   const exported = await request('/api/presets/' + saved.body.presetId + '/export');
   const row = exported.body.preset.targets[0];
+  assert.equal(row.mode, 'snip');
   assert.equal(row.hasTest, true);
   assert.equal(row.testTeachingClassId, '003');
   assert.equal(row.dryRun, true);
@@ -571,7 +573,7 @@ test('preset round trip preserves lab and demo restrictions and excludes book se
 test('preset import keeps teacher and class time from legacy aliases and still rejects unknown credits', async () => {
   const created = await request('/api/profiles', { method: 'POST', body: { displayName: '预设别名字段', accountId: '0081' } });
   const profileId = created.body.activeProfileId;
-  const legacy = { order: 1, mode: 'watch', courseNumber: '901', courseName: '旧档课程', teachingClassId: '902', teachingClassType: 'TJKC', credits: 2, teacher: '旧版教师', place: '1-16周 星期三 第3-4节 番禺B202' };
+  const legacy = { order: 1, mode: 'snip', courseNumber: '901', courseName: '旧档课程', teachingClassId: '902', teachingClassType: 'TJKC', credits: 2, teacher: '旧版教师', place: '1-16周 星期三 第3-4节 番禺B202' };
   const payload = name => ({ schemaVersion: 1, kind: 'selection-preset', name, term: 'T', batchCode: 'B', targets: [legacy] });
   const preview = await request('/api/presets/import/preview', { method: 'POST', body: { profileId, payload: payload('旧档别名') } });
   assert.equal(preview.status, 200);
@@ -606,7 +608,7 @@ test('preset import keeps teacher and class time from legacy aliases and still r
 test('reconfirmation preserves the original task subset, checks stale IDs and consumes once', async () => {
   const created = await request('/api/profiles', { method: 'POST', body: { displayName: '预约测试', accountId: '007' } });
   const profileId = created.body.activeProfileId;
-  const tasks = ['A', 'B'].map(id => ({ courseNumber: id, teachingClassId: id, mode: 'watch', hasTest: true }));
+  const tasks = ['A', 'B'].map(id => ({ courseNumber: id, teachingClassId: id, mode: 'snip', hasTest: true }));
   const added = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks } });
   assert.equal(added.body.courses[0].hasTest, true);
   const taskIds = [added.body.courses[1].id];
@@ -850,8 +852,8 @@ test('course field closure round-trips campus/isMajor/times through context and 
     body: {
       profileId,
       tasks: [
-        { courseNumber: 'CF1001', teachingClassId: 'TCF-1', mode: 'watch', courseName: '字段课甲', ...fields },
-        { courseNumber: 'CF1002', teachingClassId: 'TCF-2', mode: 'watch', courseName: '字段课乙', isMajor: 0 },
+        { courseNumber: 'CF1001', teachingClassId: 'TCF-1', mode: 'snip', courseName: '字段课甲', ...fields },
+        { courseNumber: 'CF1002', teachingClassId: 'TCF-2', mode: 'snip', courseName: '字段课乙', isMajor: 0 },
       ],
     },
   });
@@ -862,7 +864,7 @@ test('course field closure round-trips campus/isMajor/times through context and 
     method: 'POST',
     body: {
       profileId,
-      tasks: [{ courseNumber: 'CF1001', teachingClassId: 'TCF-1', mode: 'watch', courseName: '字段课甲', ...fields, canSelect: true, isConflict: false, catalogComplete: true, alreadySelected: false }],
+      tasks: [{ courseNumber: 'CF1001', teachingClassId: 'TCF-1', mode: 'snip', courseName: '字段课甲', ...fields, canSelect: true, isConflict: false, catalogComplete: true, alreadySelected: false }],
     },
   });
   assert.equal(added.status, 200, JSON.stringify(added.body));
@@ -879,7 +881,7 @@ test('course field closure round-trips campus/isMajor/times through context and 
 test('course field closure rejects non-string campus on single add without side effects', async () => {
   const stateBefore = await request('/api/state');
   const count = stateBefore.body.courses.length;
-  const res = await request('/api/courses', { method: 'POST', body: { courseNumber: 'CF1002', teachingClassId: 'TCF-9', mode: 'watch', campus: 2 } });
+  const res = await request('/api/courses', { method: 'POST', body: { courseNumber: 'CF1002', teachingClassId: 'TCF-9', mode: 'snip', campus: 2 } });
   assert.equal(res.status, 400);
   assert.equal(service.agent.store.state.courses.length, count);
 });
@@ -924,8 +926,8 @@ async function setupClockAppointmentHarness(t, label) {
     body: {
       profileId,
       tasks: [
-        { courseNumber: 'BUG08A', teachingClassId: 'TC-BUG08-A', mode: 'watch', courseName: '预约保护甲' },
-        { courseNumber: 'BUG08B', teachingClassId: 'TC-BUG08-B', mode: 'watch', courseName: '预约保护乙' },
+        { courseNumber: 'BUG08A', teachingClassId: 'TC-BUG08-A', mode: 'snip', courseName: '预约保护甲' },
+        { courseNumber: 'BUG08B', teachingClassId: 'TC-BUG08-B', mode: 'snip', courseName: '预约保护乙' },
       ],
     },
   });
@@ -952,7 +954,7 @@ test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过�
   const { profileId, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '学分与备选');
   const scheduledAt = new Date(t0 + 60000).toISOString();
   const tasks = ['A', 'B', 'C', 'D', 'E'].map(id => ({
-    courseNumber: id, teachingClassId: 'TC-' + id, mode: 'garb', startAt: scheduledAt,
+    courseNumber: id, teachingClassId: 'TC-' + id, mode: 'grab', startAt: scheduledAt,
     term: id === 'E' ? 'T2' : 'T1', credit: 2,
   }));
   const added = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks } });
@@ -960,7 +962,7 @@ test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过�
   const [a, b, c, d, e] = tasks.map(task => added.body.courses.find(row => row.teachingClassId === task.teachingClassId).id);
   const group = (id, fallbackIds) => request('/api/courses/' + id, { method: 'PATCH', body: { profileId, fallbackIds } });
   const settings = extra => request('/api/settings', { method: 'PATCH', body: {
-    watchMinSeconds: 20, watchMaxSeconds: 30, profileId, creditTerm: 'T1', termCreditLimit: 20, termCredits: 15.25, ...extra,
+    snipMinSeconds: 20, snipMaxSeconds: 30, profileId, creditTerm: 'T1', termCreditLimit: 20, termCredits: 15.25, ...extra,
   } });
   for (const extra of [{ creditTerm: '' }, { termCreditLimit: 0 }, { termCredits: -1 }, { termCredits: 2.123 }]) {
     assert.equal((await settings(extra)).status, 400);
@@ -972,8 +974,8 @@ test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过�
   assert.equal((await group(b, [d])).status, 400);
   // 学期写法不同但同属一个学期：备选分组必须能建立（代码学期 vs 中文学期）
   const mixedTasks = [
-    { courseNumber: 'X1', teachingClassId: 'TC-X1', mode: 'garb', startAt: scheduledAt, term: '2026-2027-1', credit: 2 },
-    { courseNumber: 'X2', teachingClassId: 'TC-X2', mode: 'garb', startAt: scheduledAt, term: '2026-2027学年 第1学期', credit: 2 },
+    { courseNumber: 'X1', teachingClassId: 'TC-X1', mode: 'grab', startAt: scheduledAt, term: '2026-2027-1', credit: 2 },
+    { courseNumber: 'X2', teachingClassId: 'TC-X2', mode: 'grab', startAt: scheduledAt, term: '2026-2027学年 第1学期', credit: 2 },
   ];
   const mixed = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks: mixedTasks } });
   assert.equal(mixed.status, 200);
@@ -1024,6 +1026,26 @@ test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过�
   assert.ok(removed.body.courses.every(item => ![a, b, c, d, e].includes(item.id)));
 });
 
+test('旧模式预约快照可以核对，任务变更仍然失效', async t => {
+  const { profileId, subsetIds, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '旧模式预约');
+  const scheduledAt = new Date(t0 + 60000).toISOString();
+  const response = await request('/api/appointment', {
+    method: 'POST', body: { profileId, confirm: true, taskIds: subsetIds, scheduledAt, mode: 'watch' },
+  });
+  assert.equal(response.status, 200);
+  const { courses, settings, appointment } = service.store.state;
+  const { dryRun, portal } = settings;
+  const { nextCheckAt, ...task } = courses[0];
+  const tasks = [{ ...task, mode: 'watch' }];
+  appointment.snapshot = crypto.createHash('sha256').update(JSON.stringify({ tasks, dryRun, portal })).digest('hex');
+  assert.deepEqual((await request('/api/appointment')).body.problems, []);
+  assert.equal(courses[0].mode, 'snip');
+  courses[0].courseName += '变更';
+  assert.equal((await request('/api/appointment')).body.problems[0].code, 'snapshot_changed');
+  await clock.fireNextAt(t0 + 60000);
+  assert.equal(startCalls.length, 0);
+});
+
 test('预约不接受全部暂停的范围，自动确认设置变化时要求重新确认', async t => {
   const { profileId, subsetIds, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '预约执行条件');
   const scheduledAt = new Date(t0 + 60000).toISOString();
@@ -1036,7 +1058,7 @@ test('预约不接受全部暂停的范围，自动确认设置变化时要求�
   assert.equal((await change('resume')).status, 200);
   assert.equal((await schedule()).status, 200);
   const changed = await request('/api/settings', {
-    method: 'PATCH', body: { watchMinSeconds: 20, watchMaxSeconds: 30, autoConfirm: false },
+    method: 'PATCH', body: { snipMinSeconds: 20, snipMaxSeconds: 30, autoConfirm: false },
   });
   assert.equal(changed.status, 200);
   await clock.fireNextAt(t0 + 60000);
@@ -1187,7 +1209,7 @@ test('批量删除目录只删本档案明确传入的快照，校验失败整�
   assert.equal(new Set(files).size, 3);
   for (const name of files) assert.ok(fs.existsSync(path.join(dir, name)), '导入的三份目录都应落盘');
   const preset = { schemaVersion: 1, kind: 'selection-preset', name: '批删预设', term: 'T', batchCode: 'B', targets: [
-    { courseNumber: '001', courseName: '虚拟课程', teachingClassId: '002', teachingClassType: 'FANKC', mode: 'watch', credits: 2, dryRun: true, hasTest: false, term: 'T' },
+    { courseNumber: '001', courseName: '虚拟课程', teachingClassId: '002', teachingClassType: 'FANKC', mode: 'snip', credits: 2, dryRun: true, hasTest: false, term: 'T' },
   ] };
   assert.equal((await request('/api/presets/import', { method: 'POST', body: { profileId, payload: preset, confirm: true } })).status, 200);
 
@@ -1274,16 +1296,16 @@ test('批量删除目录只删本档案明确传入的快照，校验失败整�
 test('预约区分抢课与蹲课：模式必须有效、只限该模式任务，旧版混合预约保持兼容', async t => {
   const { profileId, allIds, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '预约模式');
   const at = new Date(t0 + 60_000).toISOString();
-  const rush = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks: [
-    { courseNumber: 'MODER1', teachingClassId: 'TC-MODER1', mode: 'rush', startAt: at },
-    { courseNumber: 'MODER2', teachingClassId: 'TC-MODER2', mode: 'rush', startAt: at },
+  const grab = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks: [
+    { courseNumber: 'MODER1', teachingClassId: 'TC-MODER1', mode: 'grab', startAt: at },
+    { courseNumber: 'MODER2', teachingClassId: 'TC-MODER2', mode: 'grab', startAt: at },
   ] } });
-  assert.equal(rush.status, 200, JSON.stringify(rush.body));
+  assert.equal(grab.status, 200, JSON.stringify(grab.body));
   // batch-add 返回的是整个任务列表，按教学班号取新增的抢课任务
-  const rushIds = ['TC-MODER1', 'TC-MODER2'].map(classId => rush.body.courses.find(item => item.teachingClassId === classId).id);
-  const watchIds = allIds;
-  assert.equal(rushIds.length, 2);
-  assert.equal(watchIds.length, 2);
+  const grabIds = ['TC-MODER1', 'TC-MODER2'].map(classId => grab.body.courses.find(item => item.teachingClassId === classId).id);
+  const snipIds = allIds;
+  assert.equal(grabIds.length, 2);
+  assert.equal(snipIds.length, 2);
   const post = body => request('/api/appointment', { method: 'POST', body: { profileId, confirm: true, scheduledAt: at, ...body } });
   const current = async () => (await request('/api/appointment')).body.appointment;
 
@@ -1294,59 +1316,59 @@ test('预约区分抢课与蹲课：模式必须有效、只限该模式任务�
   assert.equal(await current(), null, '非法模式不得静默退化成混合预约');
 
   // 2) 跨模式 taskIds 拒绝，且一份都不建
-  assert.equal((await post({ mode: 'rush', taskIds: [rushIds[0], watchIds[0]] })).status, 409);
+  assert.equal((await post({ mode: 'grab', taskIds: [grabIds[0], snipIds[0]] })).status, 409);
   assert.equal(await current(), null);
-  assert.equal((await post({ mode: 'watch', taskIds: [rushIds[0]] })).status, 409);
+  assert.equal((await post({ mode: 'snip', taskIds: [grabIds[0]] })).status, 409);
   assert.equal(await current(), null);
-  assert.equal((await post({ mode: 'rush', taskIds: ['not-a-task'] })).status, 409);
+  assert.equal((await post({ mode: 'grab', taskIds: ['not-a-task'] })).status, 409);
 
   // 3) 不传 ids 时只限定该模式；一次仅保留一份预约（后建覆盖）
-  const rushOnly = await post({ mode: 'rush' });
-  assert.equal(rushOnly.status, 200, JSON.stringify(rushOnly.body));
-  assert.deepEqual(rushOnly.body.appointment.taskIds, rushIds);
-  assert.equal(rushOnly.body.appointment.mode, 'rush');
-  const watchOnly = await post({ mode: 'snip' });
-  assert.equal(watchOnly.status, 200, JSON.stringify(watchOnly.body));
-  assert.deepEqual(watchOnly.body.appointment.taskIds, watchIds);
-  assert.equal(watchOnly.body.appointment.mode, 'watch', 'snip 存为 watch');
+  const grabOnly = await post({ mode: 'grab' });
+  assert.equal(grabOnly.status, 200, JSON.stringify(grabOnly.body));
+  assert.deepEqual(grabOnly.body.appointment.taskIds, grabIds);
+  assert.equal(grabOnly.body.appointment.mode, 'grab');
+  const snipOnly = await post({ mode: 'snip' });
+  assert.equal(snipOnly.status, 200, JSON.stringify(snipOnly.body));
+  assert.deepEqual(snipOnly.body.appointment.taskIds, snipIds);
+  assert.equal(snipOnly.body.appointment.mode, 'snip');
   const alias = await post({ mode: 'garb' });
   assert.equal(alias.status, 200);
-  assert.deepEqual(alias.body.appointment.taskIds, rushIds);
-  assert.equal(alias.body.appointment.mode, 'rush', 'garb 存为 rush');
+  assert.deepEqual(alias.body.appointment.taskIds, grabIds);
+  assert.equal(alias.body.appointment.mode, 'grab');
 
   // 4) 不传 mode：保持旧行为（可混合、可只选子集）
   const legacy = await post({});
   assert.equal(legacy.status, 200, JSON.stringify(legacy.body));
-  assert.deepEqual(legacy.body.appointment.taskIds.slice().sort(), [...rushIds, ...watchIds].sort());
+  assert.deepEqual(legacy.body.appointment.taskIds.slice().sort(), [...grabIds, ...snipIds].sort());
   assert.equal('mode' in legacy.body.appointment, false, '旧语义不写入 mode');
-  const legacySubset = await post({ taskIds: [watchIds[0]] });
+  const legacySubset = await post({ taskIds: [snipIds[0]] });
   assert.equal(legacySubset.status, 200);
-  assert.deepEqual(legacySubset.body.appointment.taskIds, [watchIds[0]]);
+  assert.deepEqual(legacySubset.body.appointment.taskIds, [snipIds[0]]);
 
   // 5) 触发时把模式一并交给引擎
-  assert.equal((await post({ mode: 'rush' })).status, 200);
+  assert.equal((await post({ mode: 'grab' })).status, 200);
   assert.equal(await clock.fireNextAt(t0 + 60_000), true);
-  assert.deepEqual(startCalls.at(-1), { taskIds: rushIds, mode: 'rush' });
+  assert.deepEqual(startCalls.at(-1), { taskIds: grabIds, mode: 'grab' });
 
   // 6) 过期重确认沿用原范围与模式，改模式被拒
   const at2 = new Date(t0 + 180_000).toISOString();
-  const watchLater = await request('/api/appointment', { method: 'POST', body: { profileId, confirm: true, scheduledAt: at2, mode: 'watch' } });
-  assert.equal(watchLater.status, 200, JSON.stringify(watchLater.body));
+  const snipLater = await request('/api/appointment', { method: 'POST', body: { profileId, confirm: true, scheduledAt: at2, mode: 'snip' } });
+  assert.equal(snipLater.status, 200, JSON.stringify(snipLater.body));
   assert.equal(await clock.fireNextAt(t0 + 180_000 + 2 * 3_600_000), true);
   const overdue = await current();
   assert.equal(overdue.status, 'expired-pending-confirm');
   const reconfirm = extra => request('/api/appointment/reconfirm', { method: 'POST', body: { profileId, confirm: true, appointmentId: overdue.id, runNow: true, ...extra } });
-  assert.equal((await reconfirm({ mode: 'rush' })).status, 409);
+  assert.equal((await reconfirm({ mode: 'grab' })).status, 409);
   const reconfirmed = await reconfirm({});
   assert.equal(reconfirmed.status, 200, JSON.stringify(reconfirmed.body));
-  assert.deepEqual(startCalls.at(-1), { taskIds: watchIds, mode: 'watch' });
+  assert.deepEqual(startCalls.at(-1), { taskIds: snipIds, mode: 'snip' });
 });
 
 test('reorder 与快速插入排序、预约失配告警、目录不一致告警都按契约工作', async () => {
   const created = await request('/api/profiles', { method: 'POST', body: { displayName: '排序与告警', accountId: '009933' } });
   assert.equal(created.status, 200);
   const profileId = created.body.activeProfileId;
-  const tasks = ['A', 'B', 'C'].map(id => ({ courseNumber: 'C' + id, teachingClassId: 'TC-' + id, mode: 'watch', courseName: '虚构' + id, batchCode: 'B1' }));
+  const tasks = ['A', 'B', 'C'].map(id => ({ courseNumber: 'C' + id, teachingClassId: 'TC-' + id, mode: 'snip', courseName: '虚构' + id, batchCode: 'B1' }));
   const added = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks } });
   assert.equal(added.status, 200, JSON.stringify(added.body));
   const ids = added.body.courses.map(c => c.id);

@@ -9,7 +9,7 @@ const {
   assessCourseResult,
   responseSignals,
   classifyError,
-  needsFinalRushPreheat,
+  needsFinalGrabPreheat,
   isCreditLimitMessage,
   isLoginGuideUrl,
   isCourseSearchResponse,
@@ -20,8 +20,8 @@ const {
 } = require('../src/course-agent');
 
 test('start taskIds limits the scheduler to the appointment scope', async () => {
-  const outside = { id: 'outside', mode: 'watch', status: 'queued', nextCheckAt: 0 };
-  const scheduled = { id: 'scheduled', mode: 'watch', status: 'queued', nextCheckAt: 0 };
+  const outside = { id: 'outside', mode: 'snip', status: 'queued', nextCheckAt: 0 };
+  const scheduled = { id: 'scheduled', mode: 'snip', status: 'queued', nextCheckAt: 0 };
   const store = {
     state: { settings: { dryRun: true }, courses: [outside, scheduled], completed: [] },
     snapshot: () => ({ settings: {}, courses: [outside, scheduled], completed: [] }),
@@ -30,9 +30,9 @@ test('start taskIds limits the scheduler to the appointment scope', async () => 
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
   agent.ensureBrowser = async () => {};
   agent.recoverLogin = async () => true;
-  agent.preheatRushAfterEntry = async () => {};
-  agent.maintainRushReadiness = async () => {};
-  agent.preheatRushCourses = async () => {};
+  agent.preheatGrabAfterEntry = async () => {};
+  agent.maintainGrabReadiness = async () => {};
+  agent.preheatGrabCourses = async () => {};
   const checked = [];
   agent.checkCourse = async course => {
     checked.push(course.id);
@@ -125,19 +125,19 @@ test('extracts nested school response code and message', () => {
   ]);
 });
 
-test('rush task uses bounded backoff after start time instead of zero-gap immediate retry', () => {
-  const store = { state: { settings: { watchMinSeconds: 20, watchMaxSeconds: 30, baseBackoffMs: 1000 } } };
+test('grab task uses bounded backoff after start time instead of zero-gap immediate retry', () => {
+  const store = { state: { settings: { snipMinSeconds: 20, snipMaxSeconds: 30, baseBackoffMs: 1000 } } };
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
-  const course = { mode: 'rush', startAt: new Date(Date.now() - 1_000).toISOString(), attempts: 1 };
+  const course = { mode: 'grab', startAt: new Date(Date.now() - 1_000).toISOString(), attempts: 1 };
   const before = Date.now();
   agent.scheduleNext(course, true);
   assert.ok(course.nextCheckAt >= before + 900, '退避间隔必须尊重 baseBackoffMs，禁止 0ms 狂刷');
 });
 
-test('full rush result uses bounded backoff and stops at attempt cap', async () => {
+test('full grab result uses bounded backoff and stops at attempt cap', async () => {
   const course = {
-    id: 'rush-full',
-    mode: 'rush',
+    id: 'grab-full',
+    mode: 'grab',
     courseNumber: '08060169',
     teachingClassId: '2627100562',
     startAt: new Date(Date.now() - 1_000).toISOString(),
@@ -146,7 +146,7 @@ test('full rush result uses bounded backoff and stops at attempt cap', async () 
     lastResult: { timing: {} },
   };
   const store = {
-    state: { settings: { autoConfirm: true, dryRun: false, maxAttempts: 3, baseBackoffMs: 1000, rushActionGapMs: 0 }, courses: [course], completed: [] },
+    state: { settings: { autoConfirm: true, dryRun: false, maxAttempts: 3, baseBackoffMs: 1000, grabActionGapMs: 0 }, courses: [course], completed: [] },
     profile: { accountId: 'TEST-ACCOUNT' },
     snapshot: () => ({ settings: {}, courses: [course], completed: [] }),
     save: () => {},
@@ -154,7 +154,7 @@ test('full rush result uses bounded backoff and stops at attempt cap', async () 
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
   agent.page = { isClosed: () => false, evaluate: async () => 'TEST-ACCOUNT' };
   agent.selectionGeneration = 1;
-  agent.rushWarmups.set(course.id, {
+  agent.grabWarmups.set(course.id, {
     page: agent.page,
     generation: 1,
     result: { courseName: '测试课程', teachingClassId: course.teachingClassId },
@@ -172,7 +172,7 @@ test('full rush result uses bounded backoff and stops at attempt cap', async () 
   };
 
   const before = Date.now();
-  await agent.checkRushCourse(course);
+  await agent.checkGrabCourse(course);
 
   assert.equal(store.state.courses.length, 1);
   assert.equal(course.status, 'full');
@@ -180,19 +180,19 @@ test('full rush result uses bounded backoff and stops at attempt cap', async () 
   assert.ok(course.nextCheckAt >= before + 900, '满额重试必须带退避而非立即重发');
 
   course.attempts = 2;
-  await agent.checkRushCourse(course);
+  await agent.checkGrabCourse(course);
   assert.equal(course.status, 'max-attempts');
   assert.equal(submitCalls, 2, '达到尝试上限后不再发起提交');
 });
 
-test('final rush preheat runs once inside the final window for the current session', () => {
+test('final grab preheat runs once inside the final window for the current session', () => {
   const now = Date.now();
   const page = { isClosed: () => false };
-  const course = { mode: 'rush', startAt: new Date(now + 20_000).toISOString() };
-  assert.equal(needsFinalRushPreheat(course, { page, generation: 2, phase: 'entry' }, now, page, 2), true);
-  assert.equal(needsFinalRushPreheat(course, { page, generation: 2, phase: 'final' }, now, page, 2), false);
-  assert.equal(needsFinalRushPreheat(course, { page, generation: 1, phase: 'final' }, now, page, 2), true);
-  assert.equal(needsFinalRushPreheat({ ...course, startAt: new Date(now + 60_000).toISOString() }, null, now, page, 2), false);
+  const course = { mode: 'grab', startAt: new Date(now + 20_000).toISOString() };
+  assert.equal(needsFinalGrabPreheat(course, { page, generation: 2, phase: 'entry' }, now, page, 2), true);
+  assert.equal(needsFinalGrabPreheat(course, { page, generation: 2, phase: 'final' }, now, page, 2), false);
+  assert.equal(needsFinalGrabPreheat(course, { page, generation: 1, phase: 'final' }, now, page, 2), true);
+  assert.equal(needsFinalGrabPreheat({ ...course, startAt: new Date(now + 60_000).toISOString() }, null, now, page, 2), false);
 });
 
 test('selection generation changes only after a real leave and re-entry', () => {
@@ -207,19 +207,19 @@ test('selection generation changes only after a real leave and re-entry', () => 
   assert.equal(agent.selectionGeneration, 2);
 });
 
-test('runtime-added rush task gets one entry-phase preheat in the current session', async () => {
+test('runtime-added grab task gets one entry-phase preheat in the current session', async () => {
   const store = { state: { settings: {}, courses: [] }, snapshot: () => ({ settings: {}, courses: [], completed: [] }), save: () => {} };
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
   agent.selectionGeneration = 3;
   const calls = [];
-  agent.preheatRushCourse = async (course, phase) => { calls.push([course.id, phase]); return true; };
-  const first = { id: 'first', mode: 'rush', courseNumber: 'A', teachingClassId: '1', startAt: new Date(Date.now() + 60_000).toISOString() };
-  const second = { id: 'second', mode: 'rush', courseNumber: 'B', teachingClassId: '2', startAt: new Date(Date.now() + 20_000).toISOString() };
+  agent.preheatGrabCourse = async (course, phase) => { calls.push([course.id, phase]); return true; };
+  const first = { id: 'first', mode: 'grab', courseNumber: 'A', teachingClassId: '1', startAt: new Date(Date.now() + 60_000).toISOString() };
+  const second = { id: 'second', mode: 'grab', courseNumber: 'B', teachingClassId: '2', startAt: new Date(Date.now() + 20_000).toISOString() };
   store.state.courses.push(first);
-  await agent.preheatRushAfterEntry([first]);
-  await agent.preheatRushAfterEntry([first]);
+  await agent.preheatGrabAfterEntry([first]);
+  await agent.preheatGrabAfterEntry([first]);
   store.state.courses.push(second);
-  await agent.preheatRushAfterEntry([first, second]);
+  await agent.preheatGrabAfterEntry([first, second]);
   assert.deepEqual(calls, [['first', 'entry'], ['second', 'final']]);
 });
 
@@ -259,7 +259,7 @@ test('uses only the undergraduate entry and profile directory', () => {
   assert.equal(agent.portalAdapter().id, 'standard');
 });
 
-test('watch mode reloads the page before reading fresh course data', async () => {
+test('snip mode reloads the page before reading fresh course data', async () => {
   const store = { state: { settings: { portal: 'standard' } }, snapshot: () => ({ settings: {}, courses: [], completed: [] }) };
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
   let reloads = 0;
@@ -267,13 +267,13 @@ test('watch mode reloads the page before reading fresh course data', async () =>
   agent.isSelectionApp = async () => true;
   agent.selectionReady = true;
   agent.selectionGeneration = 4;
-  agent.rushWarmups.set('rush-1', { generation: 4 });
-  agent.entryWarmupAttempts.set('rush-1', 4);
-  await agent.refreshWatchCourseData();
+  agent.grabWarmups.set('grab-1', { generation: 4 });
+  agent.entryWarmupAttempts.set('grab-1', 4);
+  await agent.refreshSnipCourseData();
   assert.equal(reloads, 1);
   assert.equal(agent.runtime.login, 'ok');
   assert.equal(agent.selectionGeneration, 5);
-  assert.equal(agent.rushWarmups.size, 0);
+  assert.equal(agent.grabWarmups.size, 0);
   assert.equal(agent.entryWarmupAttempts.size, 0);
 });
 
@@ -364,9 +364,9 @@ test('cleans tab restore files without touching profile cookies', () => {
   fs.rmSync(profileDir, { recursive: true, force: true });
 });
 
-test('preheated rush submits directly through the official page function result', async () => {
+test('preheated grab submits directly through the official page function result', async () => {
   const store = {
-    state: { settings: { autoConfirm: true, rushActionGapMs: 0, dryRun: false } },
+    state: { settings: { autoConfirm: true, grabActionGapMs: 0, dryRun: false } },
     snapshot: () => ({ settings: {}, courses: [], completed: [] }),
   };
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });

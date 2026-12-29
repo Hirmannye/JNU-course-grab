@@ -13,7 +13,7 @@ function makeClock(start = Date.UTC(2026, 11, 24, 4, 0, 0)) { // 2026-12-24 12:0
 function makeStore(courses = [], settings = {}, completed = []) {
   const state = {
     settings: {
-      portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0,
+      portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0,
       autoConfirm: true, autoPickExperiment: false, dryRun: true,
       maxAttempts: 8, baseBackoffMs: 1000, batchDeadlineAt: null,
       ...settings,
@@ -31,13 +31,13 @@ function makeStore(courses = [], settings = {}, completed = []) {
   };
 }
 
-function makeRushTask(id, overrides = {}) {
+function makeGrabTask(id, overrides = {}) {
   return {
     id,
     courseNumber: overrides.courseNumber || 'C10001',
     teachingClassId: overrides.teachingClassId || 'TC-101',
     testTeachingClassId: overrides.testTeachingClassId !== undefined ? overrides.testTeachingClassId : '',
-    mode: 'rush',
+    mode: 'grab',
     startAt: new Date(Date.UTC(2026, 11, 24, 4, 0, 0) - 60_000).toISOString(),
     status: 'queued',
     nextCheckAt: 0,
@@ -62,7 +62,7 @@ function setupAgent(courses, settings = {}) {
   agent.verifyTimeoutMs = 1000;
   agent.verifyPollMs = 200;
   for (const c of courses) {
-    agent.rushWarmups.set(c.id, {
+    agent.grabWarmups.set(c.id, {
       page: agent.page,
       generation: 1,
       result: { courseName: c.courseName || '合成课程', teachingClassId: c.teachingClassId, hasTest: !!c.hasTest },
@@ -93,7 +93,7 @@ test('waiting sessions are opt-in, rate limited, and report clock skew and lost 
 });
 
 test('cached enrollment alone cannot complete a task', async () => {
-  const course = makeRushTask('cached', { batchCode: 'B' });
+  const course = makeGrabTask('cached', { batchCode: 'B' });
   const { agent, store } = setupAgent([course], { dryRun: false });
   agent.knownSelectedRows = [{ batchCode: 'B', teachingClassId: course.teachingClassId }];
   agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [] });
@@ -103,7 +103,7 @@ test('cached enrollment alone cannot complete a task', async () => {
 });
 
 test('accepted task keeps verifying while the login differs from the profile（只提示不拦截，非阻塞去重）', async () => {
-  const course = makeRushTask('changed-login');
+  const course = makeGrabTask('changed-login');
   const { agent, store, events } = setupAgent([course], { dryRun: false });
   await agent.handlePostSubmitAttempt(course, { kind: 'manual', accepted: true, message: '身份变更' }, {}, store.state, agent.runSeq);
   assert.equal(course.status, 'pending-verification');
@@ -171,13 +171,13 @@ test('selected courses sync by batch, count credits once, and discard partial or
 });
 
 test('课表只合并本次核验成功的班级，完整同步覆盖，其他任务与档案独立', async () => {
-  const a = rushChoice('A', '五', { courseName: '虚构物流', testTeachingClassId: 'L1' });
-  const b = rushChoice('B', '一', { teachingPlace: '' });
+  const a = grabChoice('A', '五', { courseName: '虚构物流', testTeachingClassId: 'L1' });
+  const b = grabChoice('B', '一', { teachingPlace: '' });
   const { agent, store } = runChoices([a, b]);
   const selected = () => agent.publicState().selectedCourses;
   const exact = { ...bug02ExactRow(a), credit: 2.5, teachingPlace: '1-16周 星期五 第6-8节' };
   agent.courseResultProvider = async () => [exact];
-  await agent.verifyDisplayedSelection(a, agent.modeToken('rush'));
+  await agent.verifyDisplayedSelection(a, agent.modeToken('grab'));
   assert.equal(selected().length, 1);
   assert.equal(selected()[0].teachingPlace, exact.teachingPlace);
   assert.equal(selected()[0].term, a.term);
@@ -191,7 +191,7 @@ test('课表只合并本次核验成功的班级，完整同步覆盖，其他�
   assert.equal((await agent.syncSelectedCourses('B1')).ok, true);
   const again = { ...a, id: 'again' };
   store.state.courses.push(again);
-  await agent.verifyDisplayedSelection(again, agent.modeToken('rush'));
+  await agent.verifyDisplayedSelection(again, agent.modeToken('grab'));
   assert.equal(selected().length, 1, '与已同步同班合并');
   agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [] });
   await agent.syncSelectedCourses('B2');
@@ -209,7 +209,7 @@ test('课表只合并本次核验成功的班级，完整同步覆盖，其他�
 
 test('同批次的慢同步与慢核验按查询发起顺序合并课表', async () => {
   for (const verifyFirst of [true, false]) {
-    const a = rushChoice('A', '五');
+    const a = grabChoice('A', '五');
     const { agent } = runChoices([a]);
     let release;
     const started = new Promise(resolve => {
@@ -220,7 +220,7 @@ test('同批次的慢同步与慢核验按查询发起顺序合并课表', async
       };
     });
     const sync = () => agent.syncSelectedCourses('B1');
-    const verify = () => agent.verifyDisplayedSelection(a, agent.modeToken('rush'));
+    const verify = () => agent.verifyDisplayedSelection(a, agent.modeToken('grab'));
     const slow = verifyFirst ? verify() : sync();
     await started;
     await (verifyFirst ? sync() : verify());
@@ -236,9 +236,9 @@ test('missing browser and changed selection controls give actionable diagnostics
   agent.findBrowser = () => null;
   agent.page = null;
   await assert.rejects(agent.ensureBrowser(), { code: 'browser_missing' });
-  const course = makeRushTask('unknown-row', { mode: 'watch' });
+  const course = makeGrabTask('unknown-row', { mode: 'snip' });
   const env = setupAgent([course], { dryRun: false });
-  env.agent.refreshWatchCourseData = async () => {};
+  env.agent.refreshSnipCourseData = async () => {};
   env.agent.searchCourse = async () => ({ matches: [{ teachingClassId: course.teachingClassId, choiceExists: false }] });
   let clicks = 0;
   env.agent.attemptEnrollment = async () => { clicks++; };
@@ -249,15 +249,15 @@ test('missing browser and changed selection controls give actionable diagnostics
 });
 
 test('默认演练：抢课与蹲课均 0 次提交，不把模拟结果写进 completed', async () => {
-  const rush = makeRushTask('r1');
-  const watch = { ...makeRushTask('w1', { teachingClassId: 'TC-201', courseNumber: 'C20002' }), mode: 'watch', startAt: null };
-  const { agent, store } = setupAgent([rush, watch], { autoConfirm: true }); // 未传 dryRun 时默认演练
+  const grab = makeGrabTask('r1');
+  const snip = { ...makeGrabTask('w1', { teachingClassId: 'TC-201', courseNumber: 'C20002' }), mode: 'snip', startAt: null };
+  const { agent, store } = setupAgent([grab, snip], { autoConfirm: true }); // 未传 dryRun 时默认演练
 
-  let rushSubmits = 0, watchClicks = 0, evalCalls = 0;
-  agent.attemptPreheatedEnrollment = async () => { rushSubmits += 1; return { success: true }; };
-  agent.attemptEnrollment = async () => { watchClicks += 1; return { success: true }; };
+  let grabSubmits = 0, snipClicks = 0, evalCalls = 0;
+  agent.attemptPreheatedEnrollment = async () => { grabSubmits += 1; return { success: true }; };
+  agent.attemptEnrollment = async () => { snipClicks += 1; return { success: true }; };
   agent.page.evaluate = async () => { evalCalls += 1; return {}; };
-  agent.refreshWatchCourseData = async () => {};
+  agent.refreshSnipCourseData = async () => {};
   agent.searchCourse = async c => ({
     matches: [{
       courseNumber: c.courseNumber, courseName: '合成课程', teachingClassId: c.teachingClassId,
@@ -267,22 +267,22 @@ test('默认演练：抢课与蹲课均 0 次提交，不把模拟结果写进 c
     durationMs: 5, totalRows: 1, pagesScanned: 1,
   });
 
-  await agent.checkCourse(rush);
-  await agent.checkCourse(watch);
-  const lowLevel = await agent.attemptStandardFastEnrollment(rush, { result: { hasTest: false } });
+  await agent.checkCourse(grab);
+  await agent.checkCourse(snip);
+  const lowLevel = await agent.attemptStandardFastEnrollment(grab, { result: { hasTest: false } });
 
   assert.equal(lowLevel.dryRun, true);
-  assert.equal(rushSubmits, 0);
-  assert.equal(watchClicks, 0);
+  assert.equal(grabSubmits, 0);
+  assert.equal(snipClicks, 0);
   assert.equal(evalCalls, 0, '底层直选函数 evaluate 也不得在演练中被调用');
-  assert.equal(rush.status, 'dry-run-ok');
-  assert.equal(watch.status, 'dry-run-ok');
+  assert.equal(grab.status, 'dry-run-ok');
+  assert.equal(snip.status, 'dry-run-ok');
   assert.equal(store.state.completed.length, 0);
   assert.equal(store.state.courses.length, 2);
 });
 
 test('超时/断线结果不明：先查结果，未查到保留待核验且绝不自动重发，后续精确匹配只记一次成功', async () => {
-  const course = makeRushTask('r-timeout');
+  const course = makeGrabTask('r-timeout');
   const { agent, store } = setupAgent([course], { dryRun: false });
   let submits = 0;
   agent.attemptPreheatedEnrollment = async () => {
@@ -313,7 +313,7 @@ test('超时/断线结果不明：先查结果，未查到保留待核验且绝�
 });
 
 test('超时后核验窗口内迟到成功：自动核验通过，提交次数仍为 1', async () => {
-  const course = makeRushTask('r-late');
+  const course = makeGrabTask('r-late');
   const { agent, store, clock } = setupAgent([course], { dryRun: false });
   let submits = 0, queries = 0;
   agent.attemptPreheatedEnrollment = async () => { submits += 1; return { success: false, kind: 'ambiguous', code: 'NETWORK', message: '网络超时' }; };
@@ -330,7 +330,7 @@ test('超时后核验窗口内迟到成功：自动核验通过，提交次数�
 });
 
 test('精确匹配：结果中教学班相同但实验班不同、或批次不同均不视为成功', async () => {
-  const c1 = makeRushTask('c1', { teachingClassId: 'TC-9', testTeachingClassId: 'EX-1', batchCode: 'B1' });
+  const c1 = makeGrabTask('c1', { teachingClassId: 'TC-9', testTeachingClassId: 'EX-1', batchCode: 'B1' });
   const { agent: agent1, store: store1 } = setupAgent([c1], { dryRun: false });
   agent1.attemptPreheatedEnrollment = async () => ({ success: true, kind: 'accepted-confirmed', code: '1', message: '受理' });
   agent1.courseResultProvider = async () => ({ ok: true, rows: [{ teachingClassId: 'TC-9', testTeachingClassId: 'EX-OTHER', batchCode: 'B1' }] });
@@ -338,7 +338,7 @@ test('精确匹配：结果中教学班相同但实验班不同、或批次不�
   assert.equal(c1.status, 'pending-verification');
   assert.equal(store1.state.completed.length, 0);
 
-  const c2 = makeRushTask('c2', { teachingClassId: 'TC-9', testTeachingClassId: '', batchCode: 'B1' });
+  const c2 = makeGrabTask('c2', { teachingClassId: 'TC-9', testTeachingClassId: '', batchCode: 'B1' });
   const { agent: agent2, store: store2 } = setupAgent([c2], { dryRun: false });
   agent2.attemptPreheatedEnrollment = async () => ({ success: true, kind: 'accepted-confirmed', code: '1', message: '受理' });
   agent2.courseResultProvider = async () => ({ ok: true, rows: [{ teachingClassId: 'TC-9', testTeachingClassId: '', batchCode: 'B2' }] });
@@ -349,8 +349,8 @@ test('精确匹配：结果中教学班相同但实验班不同、或批次不�
 });
 
 test('重启恢复：提交途中检查中断的任务转为待核验只查结果，纯只读检查恢复排队', async () => {
-  const inFlight = makeRushTask('restart-inflight', { status: 'checking', submissionInFlight: true });
-  const readOnly = makeRushTask('restart-readonly', { status: 'checking', submissionInFlight: false, courseNumber: 'C200' });
+  const inFlight = makeGrabTask('restart-inflight', { status: 'checking', submissionInFlight: true });
+  const readOnly = makeGrabTask('restart-readonly', { status: 'checking', submissionInFlight: false, courseNumber: 'C200' });
   const { agent, store } = setupAgent([inFlight, readOnly], { dryRun: false });
   agent.recoverInterruptedChecks();
   assert.equal(inFlight.status, 'pending-verification');
@@ -366,14 +366,14 @@ test('重启恢复：提交途中检查中断的任务转为待核验只查结�
 });
 
 test('停止后在途提交迟到返回：记录待核验防盲重发，不调度新提交', async () => {
-  const course = makeRushTask('stop-late');
+  const course = makeGrabTask('stop-late');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-stop-test-'));
   const clock = makeClock();
   const store = makeStore([course], { dryRun: false });
   const agent = new CourseAgent({ store, profileDir: tmpDir, emit: () => {}, sleepFn: clock.sleep, nowFn: clock.now });
   agent.page = { isClosed: () => false, url: () => 'https://jwxk.jnu.edu.cn/mock', evaluate: async () => 'TEST-ACCOUNT' };
   agent.selectionGeneration = 1;
-  agent.rushWarmups.set(course.id, { page: agent.page, generation: 1, result: { teachingClassId: 'TC-101', hasTest: false } });
+  agent.grabWarmups.set(course.id, { page: agent.page, generation: 1, result: { teachingClassId: 'TC-101', hasTest: false } });
 
   let release;
   let submits = 0;
@@ -394,8 +394,8 @@ test('停止后在途提交迟到返回：记录待核验防盲重发，不调�
 });
 
 test('切换档案（store.state 被替换）后迟到回包只记原归属 lateResults，不污染新档案', async () => {
-  const courseA = makeRushTask('task-A');
-  const courseB = makeRushTask('task-B', { courseNumber: 'CB200', teachingClassId: 'TC-B' });
+  const courseA = makeGrabTask('task-A');
+  const courseB = makeGrabTask('task-B', { courseNumber: 'CB200', teachingClassId: 'TC-B' });
   const { agent, store, clock } = setupAgent([courseA], { dryRun: false });
   const stateA = store.state;
   let release;
@@ -420,7 +420,7 @@ test('切换档案（store.state 被替换）后迟到回包只记原归属 late
 });
 
 test('限流退避遵循服务端等待时间并受尝试上限与批次截止约束', async () => {
-  const course = makeRushTask('rate-limit', { maxAttempts: 3 });
+  const course = makeGrabTask('rate-limit', { maxAttempts: 3 });
   const { agent, clock } = setupAgent([course], { dryRun: false, maxAttempts: 3, baseBackoffMs: 500 });
   let submits = 0;
   agent.attemptPreheatedEnrollment = async () => {
@@ -446,7 +446,7 @@ test('限流退避遵循服务端等待时间并受尝试上限与批次截止�
 });
 
 test('批次截止时间已到：直接停止，0 次提交；永久拒绝只提交一次并终止自动重试', async () => {
-  const expired = makeRushTask('expired');
+  const expired = makeGrabTask('expired');
   const env1 = setupAgent([expired], { dryRun: false, batchDeadlineAt: '2026-12-24 10:00' });
   let s1 = 0;
   env1.agent.attemptPreheatedEnrollment = async () => { s1 += 1; return { success: false }; };
@@ -454,7 +454,7 @@ test('批次截止时间已到：直接停止，0 次提交；永久拒绝只提
   assert.equal(expired.status, 'deadline');
   assert.equal(s1, 0);
 
-  const perm = makeRushTask('perm');
+  const perm = makeGrabTask('perm');
   const env2 = setupAgent([perm], { dryRun: false });
   let s2 = 0;
   env2.agent.attemptPreheatedEnrollment = async () => {
@@ -469,8 +469,8 @@ test('批次截止时间已到：直接停止，0 次提交；永久拒绝只提
 });
 
 test('同课互斥（参考 x1nghao）：同一课程号两个不同班号只执行较早创建的一个', async () => {
-  const first = makeRushTask('first', { courseNumber: 'C-MUTEX', teachingClassId: 'TC-A', createdAt: '2026-01-01T00:00:00.000Z' });
-  const second = makeRushTask('second', { courseNumber: 'C-MUTEX', teachingClassId: 'TC-B', createdAt: '2026-01-01T00:01:00.000Z' });
+  const first = makeGrabTask('first', { courseNumber: 'C-MUTEX', teachingClassId: 'TC-A', createdAt: '2026-01-01T00:00:00.000Z' });
+  const second = makeGrabTask('second', { courseNumber: 'C-MUTEX', teachingClassId: 'TC-B', createdAt: '2026-01-01T00:01:00.000Z' });
   const { agent } = setupAgent([first, second], { dryRun: false });
   let submits = 0;
   agent.attemptPreheatedEnrollment = async () => { submits += 1; return { success: false, kind: 'permanent', message: '测试终止' }; };
@@ -481,9 +481,9 @@ test('同课互斥（参考 x1nghao）：同一课程号两个不同班号只执
 });
 
 test('同课三个班时，末行的待核验记录也阻止新提交', async () => {
-  const a = makeRushTask('a', { createdAt: '2025-01-01', teachingClassId: 'A' });
-  const b = makeRushTask('b', { createdAt: '2025-01-02', teachingClassId: 'B' });
-  const c = makeRushTask('c', { teachingClassId: 'C', status: 'paused', pendingVerification: {} });
+  const a = makeGrabTask('a', { createdAt: '2025-01-01', teachingClassId: 'A' });
+  const b = makeGrabTask('b', { createdAt: '2025-01-02', teachingClassId: 'B' });
+  const c = makeGrabTask('c', { teachingClassId: 'C', status: 'paused', pendingVerification: {} });
   const { agent } = setupAgent([a, b, c], { dryRun: false });
   assert.equal((await agent.preflightCourseExecution(a)).ok, false);
   assert.equal(a.status, 'manual');
@@ -491,7 +491,7 @@ test('同课三个班时，末行的待核验记录也阻止新提交', async ()
 });
 
 test('含实验班的课程未经本人指定 testTeachingClassId 时绝不自动选首个实验班', async () => {
-  const course = makeRushTask('need-test');
+  const course = makeGrabTask('need-test');
   const { agent } = setupAgent([course], { dryRun: false, autoPickExperiment: true });
   let locatorCalls = 0, submits = 0;
   agent.page.locator = () => { locatorCalls += 1; throw new Error('不应打开/点击页面'); };
@@ -506,11 +506,11 @@ test('含实验班的课程未经本人指定 testTeachingClassId 时绝不自�
 
   course.hasTest = true;
   course.place = '1-8周 周一 第2-3节';
-  await agent.checkRushCourse(course);
+  await agent.checkGrabCourse(course);
   assert.equal(course.status, 'manual');
-  course.mode = 'watch';
+  course.mode = 'snip';
   course.status = 'queued';
-  await agent.checkWatchCourse(course);
+  await agent.checkSnipCourse(course);
   assert.equal(course.status, 'manual');
   assert.equal(course.attempts, 0);
   assert.equal(submits, 0, '未确认实验班的抢课任务不能提交');
@@ -564,7 +564,7 @@ test('登录恢复流程仅用模拟页面对象验证：人工认证提示与�
 });
 
 test('BUG-13 日志脱敏：token/cookie/完整学号/邮箱不进入日志；提交途中的中断记录恢复为待核验且不重发', () => {
-  const course = makeRushTask('bug13-recover', { status: 'checking', submissionInFlight: true });
+  const course = makeGrabTask('bug13-recover', { status: 'checking', submissionInFlight: true });
   const { agent, store } = setupAgent([course], { dryRun: false });
   const events = [];
   agent.emit = (type, payload) => { if (type === 'log') events.push(payload); };
@@ -592,10 +592,10 @@ test('中文与代码学期待遇一致：备选放行、跨组备选互斥、�
   const cn = '2026-2027学年 第1学期';
   // 首选写代码学期，备选写中文学期，实际是同一学期；每组用全新对象，避免复用被上一段改过的任务
   const makeGroup = () => {
-    const a = rushChoice('A', '一', { fallbackIds: ['A1'], term: code });
-    const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1, term: cn });
-    const b = rushChoice('B', '四', { fallbackIds: ['B1'], term: cn });
-    const b1 = rushChoice('B1', '三', { fallbackFor: 'B', fallbackRank: 1, term: code, courseNumber: 'A1', teachingClassId: 'TC-A1' });
+    const a = grabChoice('A', '一', { fallbackIds: ['A1'], term: code });
+    const a1 = grabChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1, term: cn });
+    const b = grabChoice('B', '四', { fallbackIds: ['B1'], term: cn });
+    const b1 = grabChoice('B1', '三', { fallbackFor: 'B', fallbackRank: 1, term: code, courseNumber: 'A1', teachingClassId: 'TC-A1' });
     return { a, a1, b, b1 };
   };
 
@@ -603,7 +603,7 @@ test('中文与代码学期待遇一致：备选放行、跨组备选互斥、�
   const first = makeGroup();
   const { agent } = setupAgent([first.a, first.a1, first.b, first.b1], { dryRun: false });
   agent.running = true;
-  agent.runningModes.add('rush');
+  agent.runningModes.add('grab');
   agent.runTaskIds = new Set(['A', 'A1', 'B', 'B1']);
   first.a.capacityRejected = true;
   assert.equal(agent.fallbackReady(first.a1), true, '首选是代码学期、备选是中文学期时仍应放行');
@@ -617,14 +617,14 @@ test('中文与代码学期待遇一致：备选放行、跨组备选互斥、�
   const second = makeGroup();
   const selection = setupAgent([second.a, second.a1, second.b, second.b1], { dryRun: false });
   selection.agent.running = true;
-  selection.agent.runningModes.add('rush');
+  selection.agent.runningModes.add('grab');
   selection.agent.runTaskIds = new Set(['A', 'A1', 'B', 'B1']);
   selection.agent.knownSelectedRows = [{ term: code, batchCode: 'B1', courseNumber: 'A1' }];
   assert.equal(selection.agent.checkFallbackSchedule(second.a1), false, '已选行写代码学期时仍要拦下同学期备选');
   assert.equal(second.a1.fallbackConflict, true);
 });
-function rushChoice(id, day, extra = {}) {
-  return makeRushTask(id, {
+function grabChoice(id, day, extra = {}) {
+  return makeGrabTask(id, {
     courseNumber: id, teachingClassId: 'TC-' + id, batchCode: 'B1', term: 'T1', credit: 2,
     teachingPlace: '1-16周 星期' + day + ' 第1-2节', submitType: 'TJKC', ...extra,
   });
@@ -633,7 +633,7 @@ function rushChoice(id, day, extra = {}) {
 function runChoices(tasks, settings = {}) {
   const { agent, store } = setupAgent(tasks, { dryRun: false, ...settings });
   agent.running = true;
-  agent.runningModes.add('rush');
+  agent.runningModes.add('grab');
   agent.beep = agent.notify = () => {};
   const calls = [];
   const replies = new Map();
@@ -648,10 +648,10 @@ const capacityReply = { kind: 'full', code: '-1', message: '教学班人数已�
 
 test('冲突备选等首选 B：B 精确成功转 A2，B 满员才放行 A1，普通失败继续等待', async () => {
   for (const result of ['success', 'full', 'error']) {
-    const a = rushChoice('A', '一', { fallbackIds: ['A1', 'A2'] });
-    const b = rushChoice('B', '二');
-    const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
-    const a2 = rushChoice('A2', '三', { fallbackFor: 'A', fallbackRank: 2 });
+    const a = grabChoice('A', '一', { fallbackIds: ['A1', 'A2'] });
+    const b = grabChoice('B', '二');
+    const a1 = grabChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
+    const a2 = grabChoice('A2', '三', { fallbackFor: 'A', fallbackRank: 2 });
     const { agent, replies, calls } = runChoices([a, a1, a2, b]);
     replies.set('A', capacityReply);
     if (result === 'full') replies.set('B', capacityReply);
@@ -672,11 +672,11 @@ test('冲突备选等首选 B：B 精确成功转 A2，B 满员才放行 A1，�
 
 test('备选排队不抢占：本地等待、学校受理和退避期间，冲突组按结果继续', async () => {
   for (const outcome of ['pending', 'full', 'selected']) {
-    const a = rushChoice('A', '一', { fallbackIds: ['A1'] });
-    const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
-    const b = rushChoice('B', '三', { fallbackIds: ['B1', 'B2'] });
-    const b1 = rushChoice('B1', '二', { fallbackFor: 'B', fallbackRank: 1, order: 1 });
-    const b2 = rushChoice('B2', '四', { fallbackFor: 'B', fallbackRank: 2 });
+    const a = grabChoice('A', '一', { fallbackIds: ['A1'] });
+    const a1 = grabChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
+    const b = grabChoice('B', '三', { fallbackIds: ['B1', 'B2'] });
+    const b1 = grabChoice('B1', '二', { fallbackFor: 'B', fallbackRank: 1, order: 1 });
+    const b2 = grabChoice('B2', '四', { fallbackFor: 'B', fallbackRank: 2 });
     const { agent, replies, calls } = runChoices([a, b, b1, b2, a1]);
     replies.set('A', capacityReply);
     replies.set('B', capacityReply);
@@ -710,10 +710,10 @@ test('备选排队不抢占：本地等待、学校受理和退避期间，冲�
 });
 
 test('同课不同班的跨组备选同时到期按 order 入队，尚未开抢的任务不占位', () => {
-  const a = rushChoice('A', '一', { status: 'manual', capacityRejected: true, fallbackIds: ['A1'] });
-  const b = rushChoice('B', '二', { status: 'manual', capacityRejected: true, fallbackIds: ['B1'] });
-  const a1 = rushChoice('A1', '三', { fallbackFor: 'A', courseNumber: 'X', order: 2 });
-  const b1 = rushChoice('B1', '四', { fallbackFor: 'B', courseNumber: 'X', order: 1 });
+  const a = grabChoice('A', '一', { status: 'manual', capacityRejected: true, fallbackIds: ['A1'] });
+  const b = grabChoice('B', '二', { status: 'manual', capacityRejected: true, fallbackIds: ['B1'] });
+  const a1 = grabChoice('A1', '三', { fallbackFor: 'A', courseNumber: 'X', order: 2 });
+  const b1 = grabChoice('B1', '四', { fallbackFor: 'B', courseNumber: 'X', order: 1 });
   const { agent } = runChoices([a, b, a1, b1]);
   assert.deepEqual(agent.activeCourses(), [b1]);
   assert.equal(agent.hasSameCourseConflict(b1), undefined);
@@ -726,8 +726,8 @@ test('同课不同班的跨组备选同时到期按 order 入队，尚未开抢�
 
 test('恢复备选队列时退避任务优先，等待者不占时段，暂停后释放', () => {
   const tasks = ['A', 'B', 'C'].flatMap(id => [
-    rushChoice(id, '一', { status: 'manual', capacityRejected: true, fallbackIds: [id + '1'] }),
-    rushChoice(id + '1', '二', { fallbackFor: id, fallbackRank: 1 }),
+    grabChoice(id, '一', { status: 'manual', capacityRejected: true, fallbackIds: [id + '1'] }),
+    grabChoice(id + '1', '二', { fallbackFor: id, fallbackRank: 1 }),
   ]);
   const [, a1, , b1, , c1] = tasks;
   const { agent } = runChoices(tasks);
@@ -746,10 +746,10 @@ test('恢复备选队列时退避任务优先，等待者不占时段，暂停�
 
 test('备选遇到已选时间冲突跳到下一项，缺少完整时间则等待本人核对', async () => {
   for (const scenario of ['cached', 'selected-first', 'incomplete']) {
-    const a = rushChoice('A', '一', { fallbackIds: ['A1', 'A2'] });
-    const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
-    const a2 = rushChoice('A2', '三', { fallbackFor: 'A', fallbackRank: 2 });
-    const b = rushChoice('B', '二');
+    const a = grabChoice('A', '一', { fallbackIds: ['A1', 'A2'] });
+    const a1 = grabChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
+    const a2 = grabChoice('A2', '三', { fallbackFor: 'A', fallbackRank: 2 });
+    const b = grabChoice('B', '二');
     const tasks = [a, a1, a2];
     if (scenario === 'selected-first') tasks.unshift(b);
     const { agent, calls, replies } = runChoices(tasks);
@@ -767,18 +767,18 @@ test('备选遇到已选时间冲突跳到下一项，缺少完整时间则等�
 });
 
 test('模拟直选和队列的满员回包均能放行下一顺位，核验未完成时锁住整组', async t => {
-  const trace = require('../src/rush-trace');
+  const trace = require('../src/grab-trace');
   trace.__setNowForTests(() => trace.TRACE_DAY_START_MS + 36_000_000);
   t.after(() => trace.__resetForTests());
   for (const queued of [false, true]) {
-    const a = rushChoice('A', '一', { fallbackIds: ['A1'] });
-    const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
+    const a = grabChoice('A', '一', { fallbackIds: ['A1'] });
+    const a1 = grabChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
     const { agent, store } = setupAgent([a, a1], { dryRun: false });
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rush-full-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grab-full-'));
     store.runtimeDir = dir;
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     agent.running = true;
-    agent.runningModes.add('rush');
+    agent.runningModes.add('grab');
     agent.page.evaluate = async fn => {
       if (fn.toString().includes('volunteer.do')) return queued ? { code: '1' } : capacityReply;
       if (fn.toString().includes('studentstatus')) return capacityReply;
@@ -800,20 +800,20 @@ test('模拟直选和队列的满员回包均能放行下一顺位，核验未�
 });
 
 test('页面抢课分开记录首次受理和最终回执，演练及蹲课不写实战回执', async t => {
-  const trace = require('../src/rush-trace');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rush-page-'));
+  const trace = require('../src/grab-trace');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grab-page-'));
   trace.__setNowForTests(() => trace.TRACE_DAY_START_MS + 36_000_000);
   t.after(() => {
     trace.__resetForTests();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  const task = makeRushTask('page');
+  const task = makeGrabTask('page');
   const { agent, store } = setupAgent([task], { dryRun: false });
   store.runtimeDir = dir;
   agent.running = true;
-  agent.runningModes.add('rush');
-  agent.traceRush({ ...task, dryRun: true }, 'response', { msg: '演练' });
-  agent.traceRush({ ...task, mode: 'watch' }, 'response', { msg: '蹲课' });
+  agent.runningModes.add('grab');
+  agent.traceGrab({ ...task, dryRun: true }, 'response', { msg: '演练' });
+  agent.traceGrab({ ...task, mode: 'snip' }, 'response', { msg: '蹲课' });
   agent.page.evaluate = (fn, arg) => require('node:vm').runInNewContext('(' + fn + ')(arg)', {
     arg, setTimeout() {},
     window: {
@@ -833,17 +833,17 @@ test('页面抢课分开记录首次受理和最终回执，演练及蹲课不�
 test('只有明确容量拒绝才转备选，同课不同班按三个顺位逐项执行', async () => {
   for (const reply of [{ kind: 'full', code: '-1', message: '系统队列已满' },
     { kind: 'temporary', code: '500', message: '服务器异常' }, { kind: 'ambiguous', code: 'TIMEOUT', message: '超时' }]) {
-    const a = rushChoice('A', '一', { fallbackIds: ['A1'] });
-    const a1 = rushChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
+    const a = grabChoice('A', '一', { fallbackIds: ['A1'] });
+    const a1 = grabChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
     const { agent, calls, replies } = runChoices([a1, a]);
     agent.verifyCourseResult = async () => ({ verified: false });
     replies.set('A', reply);
     await agent.processDueCourses([a, a1]);
     assert.deepEqual(calls, ['A']);
-    assert.equal(await agent.preheatRushCourse(a1), false);
+    assert.equal(await agent.preheatGrabCourse(a1), false);
   }
-  const a = rushChoice('Z', '一', { fallbackIds: ['A1', 'A2', 'A3'] });
-  const choices = a.fallbackIds.map((id, i) => rushChoice(id, '二', { fallbackFor: 'Z', fallbackRank: i + 1, courseNumber: 'Z' }));
+  const a = grabChoice('Z', '一', { fallbackIds: ['A1', 'A2', 'A3'] });
+  const choices = a.fallbackIds.map((id, i) => grabChoice(id, '二', { fallbackFor: 'Z', fallbackRank: i + 1, courseNumber: 'Z' }));
   const { agent, replies, calls } = runChoices([a, ...choices]);
   for (const id of ['Z', 'A1', 'A2']) replies.set(id, capacityReply);
   await agent.processDueCourses([a, ...choices]);
@@ -851,20 +851,20 @@ test('只有明确容量拒绝才转备选，同课不同班按三个顺位逐�
 });
 
 test('学分预算精确到百分位，拦截学期错误、未知和超额项，满额只停止抢课', async () => {
-  const tasks = [rushChoice('A', '一', { credit: 0.11 }), rushChoice('B', '二', { credit: undefined }),
-    rushChoice('C', '三', { term: 'T2' }), rushChoice('D', '四', { credit: 0.1 }), rushChoice('E', '五')];
+  const tasks = [grabChoice('A', '一', { credit: 0.11 }), grabChoice('B', '二', { credit: undefined }),
+    grabChoice('C', '三', { term: 'T2' }), grabChoice('D', '四', { credit: 0.1 }), grabChoice('E', '五')];
   const { agent, store, calls } = runChoices(tasks, { creditTerm: 'T1', termCredits: 2.2, termCreditLimit: 2.3 });
-  agent.runningModes.add('watch');
+  agent.runningModes.add('snip');
   await agent.processDueCourses([...tasks]);
   assert.deepEqual(calls, ['D']);
   assert.equal(store.state.settings.termCredits, 2.3);
-  assert.deepEqual([...agent.runningModes], ['watch']);
+  assert.deepEqual([...agent.runningModes], ['snip']);
   assert.equal(agent.running, true);
   assert.deepEqual(tasks.slice(0, 3).map(item => item.status), ['manual', 'manual', 'manual']);
 });
 
 test('官网学期文字与目录代码对应同一学期，已完成课程不重复计分', () => {
-  const task = rushChoice('A', '一', { term: '2026-2027-2' });
+  const task = grabChoice('A', '一', { term: '2026-2027-2' });
   const { agent, store } = runChoices([task], { creditTerm: '2026-2027学年 第二学期', termCredits: 2, termCreditLimit: 5 });
   store.state.completed.push({ courseNumber: task.courseNumber, term: '2026-2027学年 第2学期' });
   assert.equal(agent.completeCourse(task, bug02ExactRow(task)), true);
@@ -872,9 +872,9 @@ test('官网学期文字与目录代码对应同一学期，已完成课程不�
 });
 
 test('待核验预留学分，迟到精确结果只计一次，已选基数不重复累加', async () => {
-  const a = rushChoice('A', '一');
-  const b = rushChoice('B', '二');
-  const c = rushChoice('C', '三');
+  const a = grabChoice('A', '一');
+  const b = grabChoice('B', '二');
+  const c = grabChoice('C', '三');
   const { agent, store, replies, calls } = runChoices([a, b, c], { creditTerm: 'T1', termCredits: 3, termCreditLimit: 5 });
   replies.set('A', { kind: 'already_selected', verifiedRow: bug02ExactRow(a) });
   replies.set('B', { kind: 'processing', accepted: true, queueFinished: true });
@@ -889,8 +889,8 @@ test('待核验预留学分，迟到精确结果只计一次，已选基数不�
 });
 
 test('重试耗尽后仍为迟到结果预留学分，停止后手动核验只计一次', async () => {
-  const a = rushChoice('A', '一', { maxAttempts: 1 });
-  const b = rushChoice('B', '二');
+  const a = grabChoice('A', '一', { maxAttempts: 1 });
+  const b = grabChoice('B', '二');
   const { agent, store, calls, replies } = runChoices([a, b], { creditTerm: 'T1', termCredits: 3, termCreditLimit: 5 });
   replies.set('A', { code: 'TIMEOUT', kind: 'temporary', verifiedMiss: true });
   await agent.processDueCourses([a, b]);
@@ -928,12 +928,12 @@ const bug02ExactRow = (course) => ({
 });
 
 test('A1 超时后 8 秒宽限和 2 秒退避，A2 已选后等待精确结果，日志可关联两次尝试', async t => {
-  const trace = require('../src/rush-trace');
-  const course = makeRushTask('trace-test', { batchCode: 'B1', submitType: 'XGXK', term: 'T1', credit: 2 });
+  const trace = require('../src/grab-trace');
+  const course = makeGrabTask('trace-test', { batchCode: 'B1', submitType: 'XGXK', term: 'T1', credit: 2 });
   const { agent, clock, store } = setupBug02FastSubmitAgent(course, { creditTerm: 'T1', termCredits: 0, termCreditLimit: 3 });
   const start = clock.now();
   trace.__setNowForTests(() => trace.TRACE_DAY_START_MS + 36_000_000 + clock.now() - start);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rush-check-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grab-check-'));
   store.runtimeDir = dir;
   t.after(() => {
     trace.__resetForTests();
@@ -949,7 +949,7 @@ test('A1 超时后 8 秒宽限和 2 秒退避，A2 已选后等待精确结果�
   };
   agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: clock.now() - start >= 12000 ? [bug02ExactRow(course)] : [] });
   agent.running = true;
-  agent.runningModes.add('rush');
+  agent.runningModes.add('grab');
   await agent.checkCourse(course);
   assert.deepEqual(sends, [0]);
   assert.equal(course.nextCheckAt, start + 11800);
@@ -971,7 +971,7 @@ test('A1 超时后 8 秒宽限和 2 秒退避，A2 已选后等待精确结果�
 
 test('已选和处理中遇到其他实验班，保留待核验且不再提交', async () => {
   for (const message of ['您已选修该课程', '正在处理请勿重复提交']) {
-    const course = makeRushTask('wrong-lab', { batchCode: 'B1', submitType: 'XGXK', testTeachingClassId: 'LAB1' });
+    const course = makeGrabTask('wrong-lab', { batchCode: 'B1', submitType: 'XGXK', testTeachingClassId: 'LAB1' });
     const { agent, store } = setupBug02FastSubmitAgent(course);
     agent.page.evaluate = async fn => fn.toString().includes('volunteer.do') ? { code: '-1', message } : 'TEST-ACCOUNT';
     agent.courseResultProvider = async () => [{ ...bug02ExactRow(course), testTeachingClassId: 'LAB2' }];
@@ -984,11 +984,11 @@ test('已选和处理中遇到其他实验班，保留待核验且不再提交',
 });
 
 test('抢课预热和蹲课看到页面已选时，错实验班或缺页只读复查，精确命中才完成', async () => {
-  for (const mode of ['rush', 'watch']) {
-    const course = makeRushTask('dom-' + mode, { mode, batchCode: 'B1', hasTest: true, testTeachingClassId: 'LAB1' });
+  for (const mode of ['grab', 'snip']) {
+    const course = makeGrabTask('dom-' + mode, { mode, batchCode: 'B1', hasTest: true, testTeachingClassId: 'LAB1' });
     const { agent, store } = setupAgent([course], { dryRun: false });
-    agent.rushWarmups.clear();
-    agent.refreshWatchCourseData = async () => {};
+    agent.grabWarmups.clear();
+    agent.refreshSnipCourseData = async () => {};
     agent.searchCourse = async () => ({ matches: [{ teachingClassId: course.teachingClassId, alreadySelected: true, hasTest: true }] });
     agent.attemptEnrollment = agent.attemptPreheatedEnrollment = async () => assert.fail('页面已选时不应提交');
     const exact = bug02ExactRow(course);
@@ -1012,11 +1012,11 @@ test('抢课预热和蹲课看到页面已选时，错实验班或缺页只读�
 });
 
 test('演练看到页面已选只提示，真实模式精确命中时保留已选学分基数', async () => {
-  for (const mode of ['rush', 'watch']) {
-    const course = makeRushTask('selected-' + mode, { mode, batchCode: 'B1', term: 'T1', credit: 2 });
+  for (const mode of ['grab', 'snip']) {
+    const course = makeGrabTask('selected-' + mode, { mode, batchCode: 'B1', term: 'T1', credit: 2 });
     const { agent, store } = setupAgent([course], { creditTerm: 'T1', termCredits: 3, termCreditLimit: 20 });
-    agent.rushWarmups.clear();
-    agent.refreshWatchCourseData = async () => {};
+    agent.grabWarmups.clear();
+    agent.refreshSnipCourseData = async () => {};
     agent.searchCourse = async () => ({ matches: [{ teachingClassId: course.teachingClassId, alreadySelected: true }] });
     agent.courseResultProvider = async () => [bug02ExactRow(course)];
     await agent.checkCourse(course);
@@ -1032,10 +1032,10 @@ test('演练看到页面已选只提示，真实模式精确命中时保留已�
 });
 
 test('蹲课点击后页面显示已选，其他批次不算成功，迟到结果只计一次学分', async () => {
-  const course = makeRushTask('watch-after-click', { mode: 'watch', batchCode: 'B1', term: 'T1', credit: 2 });
+  const course = makeGrabTask('snip-after-click', { mode: 'snip', batchCode: 'B1', term: 'T1', credit: 2 });
   const { agent, store } = setupAgent([course], { dryRun: false, creditTerm: 'T1', termCredits: 3, termCreditLimit: 20 });
   agent.notify = agent.beep = () => {};
-  agent.refreshWatchCourseData = async () => {};
+  agent.refreshSnipCourseData = async () => {};
   agent.searchCourse = async () => ({ matches: [{
     teachingClassId: course.teachingClassId, courseName: '合成课程', capacityText: '1/50', choiceVisible: true,
   }] });
@@ -1059,12 +1059,12 @@ test('蹲课点击后页面显示已选，其他批次不算成功，迟到结�
 
 test('同一账号多门课按序等待处理，快速回包也遵守最小间隔，0 仍串行', async () => {
   for (const gap of [0, 300]) {
-    const a = makeRushTask('a', { batchCode: 'B1', submitType: 'XGXK' });
-    const b = makeRushTask('b', { batchCode: 'B1', submitType: 'XGXK', courseNumber: 'C2', teachingClassId: 'TC2' });
-    const { agent, store, clock } = setupBug02FastSubmitAgent(a, { rushActionGapMs: gap });
+    const a = makeGrabTask('a', { batchCode: 'B1', submitType: 'XGXK' });
+    const b = makeGrabTask('b', { batchCode: 'B1', submitType: 'XGXK', courseNumber: 'C2', teachingClassId: 'TC2' });
+    const { agent, store, clock } = setupBug02FastSubmitAgent(a, { grabActionGapMs: gap });
     store.state.courses.push(b);
     agent.running = true;
-    agent.runningModes.add('rush');
+    agent.runningModes.add('grab');
     agent.notify = agent.beep = () => {};
     const sends = [];
     let release;
@@ -1089,12 +1089,12 @@ test('同一账号多门课按序等待处理，快速回包也遵守最小间�
 });
 
 test('同批次先完成的任务移出活动表后，不会再自动提交同课另一班', async () => {
-  const a = makeRushTask('a', { batchCode: 'B1', submitType: 'XGXK' });
-  const b = makeRushTask('b', { batchCode: 'B1', submitType: 'XGXK', teachingClassId: 'TC2' });
+  const a = makeGrabTask('a', { batchCode: 'B1', submitType: 'XGXK' });
+  const b = makeGrabTask('b', { batchCode: 'B1', submitType: 'XGXK', teachingClassId: 'TC2' });
   const { agent, store } = setupBug02FastSubmitAgent(a);
   store.state.courses.push(b);
   agent.running = true;
-  agent.runningModes.add('rush');
+  agent.runningModes.add('grab');
   agent.notify = agent.beep = () => {};
   agent.attemptPreheatedEnrollment = async () => ({ kind: 'accepted', verifiedRow: bug02ExactRow(a) });
   await agent.processDueCourses([a, b]);
@@ -1105,9 +1105,9 @@ test('同批次先完成的任务移出活动表后，不会再自动提交同�
 
 test('账号有未确认提交或本次提示已选时，只等本班结果，不采信可能串课的失败状态', async () => {
   for (const message of ['', '已选该门课程，请勿重复提交']) {
-    const b = makeRushTask('b', { batchCode: 'B1', submitType: 'XGXK' });
+    const b = makeGrabTask('b', { batchCode: 'B1', submitType: 'XGXK' });
     const { agent, store, clock } = setupBug02FastSubmitAgent(b);
-    if (!message) store.state.courses.push(makeRushTask('a', { courseNumber: 'OTHER', pendingVerification: {} }));
+    if (!message) store.state.courses.push(makeGrabTask('a', { courseNumber: 'OTHER', pendingVerification: {} }));
     agent.notify = agent.beep = () => {};
     let statusReads = 0;
     agent.page.evaluate = async fn => {
@@ -1129,7 +1129,7 @@ test('账号有未确认提交或本次提示已选时，只等本班结果，�
 
 test('补发前查询缺页、暂停或核对身份期间截止时，均不提交', async () => {
   for (const expected of ['pending-verification', 'paused', 'deadline']) {
-    const course = makeRushTask('retry', { batchCode: 'B1', submitType: 'XGXK', attempts: 1, verifyBeforeRetry: true });
+    const course = makeGrabTask('retry', { batchCode: 'B1', submitType: 'XGXK', attempts: 1, verifyBeforeRetry: true });
     const { agent, calls, clock } = setupBug02FastSubmitAgent(course);
     course.batchDeadlineAt = new Date(clock.now() + 1000).toISOString();
     agent.courseResultProvider = async () => {
@@ -1149,7 +1149,7 @@ test('补发前查询缺页、暂停或核对身份期间截止时，均不提�
 
 test('A1 在 5 秒后落库，或退避期间迟到，均跳过 A2', async () => {
   for (const delay of [5000, 9500]) {
-    const course = makeRushTask('late', { batchCode: 'B1', submitType: 'XGXK' });
+    const course = makeGrabTask('late', { batchCode: 'B1', submitType: 'XGXK' });
     const { agent, store, clock, calls } = setupBug02FastSubmitAgent(course);
     const start = clock.now();
     agent.notify = agent.beep = () => {};
@@ -1166,7 +1166,7 @@ test('A1 在 5 秒后落库，或退避期间迟到，均跳过 A2', async () =>
 
 test('队列状态限流后尊重等待时间，受理中的任务只读核验', async () => {
   for (const code of ['-1', '429']) {
-    const task = makeRushTask('limited', { batchCode: 'B1', submitType: 'XGXK' });
+    const task = makeGrabTask('limited', { batchCode: 'B1', submitType: 'XGXK' });
     const { agent, clock } = setupBug02FastSubmitAgent(task);
     let reads = 0;
     agent.page.evaluate = async fn => {
@@ -1180,14 +1180,14 @@ test('队列状态限流后尊重等待时间，受理中的任务只读核验',
     agent.courseResultProvider = async () => [];
     await agent.checkCourse(task);
     assert.equal(reads, 1);
-    assert.ok(agent.rushPausedUntil >= clock.now() + 45000);
-    assert.ok(task.nextCheckAt >= agent.rushPausedUntil);
+    assert.ok(agent.grabPausedUntil >= clock.now() + 45000);
+    assert.ok(task.nextCheckAt >= agent.grabPausedUntil);
     assert.equal(task.status, code === '429' ? 'pending-verification' : 'retry-wait');
   }
 });
 
 test('结果查询限流后暂停核验，同账号后续任务等待限流解除', async () => {
-  const task = makeRushTask('limited-results', { batchCode: 'B1', submitType: 'XGXK' });
+  const task = makeGrabTask('limited-results', { batchCode: 'B1', submitType: 'XGXK' });
   const { agent, clock, calls } = setupBug02FastSubmitAgent(task);
   let reads = 0;
   const evaluate = agent.page.evaluate;
@@ -1201,17 +1201,17 @@ test('结果查询限流后暂停核验，同账号后续任务等待限流解�
   assert.equal(reads, 1);
   assert.equal(calls.submit, 1);
   assert.equal(task.status, 'pending-verification');
-  assert.ok(agent.rushPausedUntil >= clock.now() + 45000);
-  assert.ok(task.nextCheckAt >= agent.rushPausedUntil);
+  assert.ok(agent.grabPausedUntil >= clock.now() + 45000);
+  assert.ok(task.nextCheckAt >= agent.grabPausedUntil);
 });
 
 test('调度中 A 收到限流后，B 也等待服务器指定间隔', async () => {
-  const a = makeRushTask('a', { batchCode: 'B1', submitType: 'XGXK' });
-  const b = makeRushTask('b', { batchCode: 'B1', submitType: 'XGXK', courseNumber: 'C2', teachingClassId: 'TC2' });
+  const a = makeGrabTask('a', { batchCode: 'B1', submitType: 'XGXK' });
+  const b = makeGrabTask('b', { batchCode: 'B1', submitType: 'XGXK', courseNumber: 'C2', teachingClassId: 'TC2' });
   const { agent, store, clock } = setupBug02FastSubmitAgent(a);
   store.state.courses.push(b);
   agent.running = true;
-  agent.runningModes.add('rush');
+  agent.runningModes.add('grab');
   agent.attemptPreheatedEnrollment = async () => ({ code: '429', kind: 'rate_limit', retryAfterMs: 3000 });
   const start = clock.now();
   await agent.processDueCourses([a, b]);
@@ -1220,8 +1220,8 @@ test('调度中 A 收到限流后，B 也等待服务器指定间隔', async () 
   assert.equal(b.nextCheckAt, start + 3000);
 });
 
-test('BUG-02 复现与修复：garb 提交超时但结果延迟落库，宽限内只读核验命中，绝不二次提交', async () => {
-  const course = makeRushTask('bug02-delay', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
+test('BUG-02 复现与修复：grab 提交超时但结果延迟落库，宽限内只读核验命中，绝不二次提交', async () => {
+  const course = makeGrabTask('bug02-delay', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
   const { agent, store, clock, calls } = setupBug02FastSubmitAgent(course);
   agent.noResponseGraceMs = 8_000;
   agent.noResponseGracePollMs = 1_000;
@@ -1246,7 +1246,7 @@ test('BUG-02 复现与修复：garb 提交超时但结果延迟落库，宽限�
 });
 
 test('BUG-02 完整查询明确未命中且在允许窗口内：按 retryAfterMs 间隔重试并受 maxAttempts 约束', async () => {
-  const course = makeRushTask('bug02-retry', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK', maxAttempts: 2 });
+  const course = makeGrabTask('bug02-retry', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK', maxAttempts: 2 });
   const { agent, store, clock, calls } = setupBug02FastSubmitAgent(course, { maxAttempts: 2, baseBackoffMs: 100, maxBackoffMs: 200 });
   agent.noResponseGraceMs = 2_000;
   agent.noResponseGracePollMs = 1_000;
@@ -1276,7 +1276,7 @@ test('BUG-02 核验失败或结果分页不完整不能当成未命中：转只�
     { ok: false, complete: false, rows: [{ teachingClassId: 'OTHER-TC', testTeachingClassId: '', batchCode: 'B1' }], incompleteReasons: ['第 2 页查询失败'] },
   ];
   for (let idx = 0; idx < responses.length; idx++) {
-    const course = makeRushTask(`bug02-fail-${idx}`, { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
+    const course = makeGrabTask(`bug02-fail-${idx}`, { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
     const { agent, store, clock, calls } = setupBug02FastSubmitAgent(course);
     agent.noResponseGraceMs = 3_000;
     agent.noResponseGracePollMs = 1_000;
@@ -1305,7 +1305,7 @@ test('BUG-02 核验失败或结果分页不完整不能当成未命中：转只�
 
 test('BUG-02 宽限期中停止或切换档案：立即中断只读宽限、不重发提交，切档只记原 lateResults', async () => {
   // 停止场景：使用真实 agent.stop() 清理运行状态
-  const courseStop = makeRushTask('bug02-stop', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
+  const courseStop = makeGrabTask('bug02-stop', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bug02-stop-'));
   try {
     const { agent, store, calls } = setupBug02FastSubmitAgent(courseStop);
@@ -1327,8 +1327,8 @@ test('BUG-02 宽限期中停止或切换档案：立即中断只读宽限、不�
   }
 
   // 切档场景：宽限第 2 次查询时替换 store.state 为新档案 B
-  const courseA = makeRushTask('bug02-profileA', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
-  const courseB = makeRushTask('bug02-profileB', { courseNumber: 'CB900', teachingClassId: 'TC-B900', status: 'queued' });
+  const courseA = makeGrabTask('bug02-profileA', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
+  const courseB = makeGrabTask('bug02-profileB', { courseNumber: 'CB900', teachingClassId: 'TC-B900', status: 'queued' });
   const { agent, store, calls } = setupBug02FastSubmitAgent(courseA);
   const stateA = store.state;
   let q = 0;
@@ -1351,9 +1351,9 @@ test('BUG-02 宽限期中停止或切换档案：立即中断只读宽限、不�
 });
 
 
-test('garb 等待提交间隔时截止、暂停或删除任务，均零提交且不消耗次数', async () => {
+test('grab 等待提交间隔时截止、暂停或删除任务，均零提交且不消耗次数', async () => {
   for (const action of ['deadline', 'paused', 'deleted']) {
-    const course = makeRushTask('waiting', { submitType: 'XGXK', batchCode: 'B1', endTime: '2026-12-24 12:00:01' });
+    const course = makeGrabTask('waiting', { submitType: 'XGXK', batchCode: 'B1', endTime: '2026-12-24 12:00:01' });
     const { agent, store, clock, calls } = setupBug02FastSubmitAgent(course);
     agent.throttle = async () => {
       if (action === 'deadline') clock.set(clock.now() + 1000);
@@ -1368,13 +1368,13 @@ test('garb 等待提交间隔时截止、暂停或删除任务，均零提交且
   }
 });
 
-test('garb 目录批次与设置取较早截止时间，到点零提交', async () => {
+test('grab 目录批次与设置取较早截止时间，到点零提交', async () => {
   for (const [endTime, batchDeadlineAt] of [
     ['2026-12-24 12:00', null],
     ['2026-12-24T04:00:00Z', '2026-12-24 13:00'],
     ['2026-12-24 13:00', '2026-12-24 12:00'],
   ]) {
-    const course = makeRushTask('catalog-end', { batchCode: 'B1', submitType: 'XGXK', endTime });
+    const course = makeGrabTask('catalog-end', { batchCode: 'B1', submitType: 'XGXK', endTime });
     const { agent, calls } = setupBug02FastSubmitAgent(course, { batchDeadlineAt });
     await agent.checkCourse(course);
     assert.equal(calls.submit, 0);
@@ -1383,7 +1383,7 @@ test('garb 目录批次与设置取较早截止时间，到点零提交', async 
 });
 
 test('BUG-02 批次截止时间：宽限不越过截止时间，超时后过期未命中转 deadline 不再提交', async () => {
-  const course = makeRushTask('bug02-deadline', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
+  const course = makeGrabTask('bug02-deadline', { batchCode: 'B1', submitType: 'XGXK', teachingClassType: 'XGXK' });
   const { agent, clock, calls } = setupBug02FastSubmitAgent(course, { batchDeadlineAt: '2026-12-24 12:00:05' });
   agent.noResponseGraceMs = 8_000; // 请求 8s 宽限，但批次仅剩 5s 必须截断到截止时间
   const deadline = clock.now() + 5_000;
@@ -1403,11 +1403,11 @@ test('BUG-02 批次截止时间：宽限不越过截止时间，超时后过期�
 });
 
 test('选课前学号不一致只发去重脱敏 SSE 日志、继续发送，匹配后可再提示', async () => {
-  const task = makeRushTask('ID-MISMATCH', { courseNumber: 'IM1', teachingClassId: 'TC-IM1', batchCode: 'B1', term: 'T1', credit: 2 });
+  const task = makeGrabTask('ID-MISMATCH', { courseNumber: 'IM1', teachingClassId: 'TC-IM1', batchCode: 'B1', term: 'T1', credit: 2 });
   const { agent, store, events } = setupAgent([task], { dryRun: false });
   store.activeProfileId = 'p1';
   agent.running = true;
-  agent.runningModes.add('rush');
+  agent.runningModes.add('grab');
   agent.page.evaluate = async () => '2024999999';
   store.profile.accountId = '2024101762';
   store.state.profile = { accountId: '2024101762' };
@@ -1454,7 +1454,7 @@ test('选课前学号不一致只发去重脱敏 SSE 日志、继续发送，匹
   assert.equal(await agent.checkIdentityBeforeAction(task), true);
   assert.equal(identityWarns().length, 5, '切换档案后重新提示');
   // 选课前已提示后，提交后阶段仍可独立提示（阶段去重）
-  const after = makeRushTask('ID-AFTER', { courseNumber: 'IM2', teachingClassId: 'TC-IM2', batchCode: 'B1', term: 'T1', credit: 2 });
+  const after = makeGrabTask('ID-AFTER', { courseNumber: 'IM2', teachingClassId: 'TC-IM2', batchCode: 'B1', term: 'T1', credit: 2 });
   store.state.courses.push(after);
   await agent.handlePostSubmitAttempt(after, { kind: 'manual', accepted: true, message: '已受理' }, {}, store.state, agent.runSeq);
   agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [] });

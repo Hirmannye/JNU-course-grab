@@ -42,8 +42,8 @@ test('HTTP 限流的学校原文只送回执，提交和队列仍按 Retry-After
   installPage(async () => new Response(JSON.stringify({ code: '0', msg }), { status: 429, headers: { 'Retry-After': '45' } }));
   const { agent } = makeAgent(fakePage({ submit: () => EnrollApi.submitVolunteerInPage({}) }).page);
   const receipts = [];
-  agent.traceRush = (_, event, details) => { if (event === 'response') receipts.push(details.msg); };
-  const result = await agent.attemptStandardFastEnrollment(rushCourse());
+  agent.traceGrab = (_, event, details) => { if (event === 'response') receipts.push(details.msg); };
+  const result = await agent.attemptStandardFastEnrollment(grabCourse());
   assert.equal(result.kind, 'rate_limit');
   assert.equal(result.retryAfterMs, 45000);
   assert.deepEqual(receipts, [msg]);
@@ -123,7 +123,7 @@ test('readStudentStatusInPage posts studentCode and maps code/msg or auth loss',
 
 function makeAgent(page, settings = {}, emit = () => {}) {
   const store = {
-    state: { courses: [], completed: [], settings: { dryRun: false, autoConfirm: true, rushActionGapMs: 0, maxAttempts: 8, ...settings } },
+    state: { courses: [], completed: [], settings: { dryRun: false, autoConfirm: true, grabActionGapMs: 0, maxAttempts: 8, ...settings } },
     profile: { accountId: 'TEST-ACCOUNT' },
     save() {},
     snapshot: () => ({ settings: {}, courses: [], completed: [] }),
@@ -153,9 +153,9 @@ function fakePage(handlers = {}) {
   };
   return { page, calls };
 }
-const rushCourse = (extra = {}) => ({
+const grabCourse = (extra = {}) => ({
   id: 'r1', courseNumber: '01009075', courseName: '日语I', teachingClassId: '000123', testTeachingClassId: '',
-  batchCode: 'B1', teachingClassType: 'XGXK', queryType: 'XGXK', submitType: 'XGXK', mode: 'rush', ...extra,
+  batchCode: 'B1', teachingClassType: 'XGXK', queryType: 'XGXK', submitType: 'XGXK', mode: 'grab', ...extra,
 });
 
 test('fast enrollment uses direct volunteer.do for typed tasks, confirms via studentstatus + courseResult, and keeps dry-run at 0', async () => {
@@ -165,7 +165,7 @@ test('fast enrollment uses direct volunteer.do for typed tasks, confirms via stu
     results: { ok: true, rows: [{ courseNumber: '01009075', teachingClassId: '000123', testTeachingClassId: '', batchCode: 'B1', courseName: '日语I' }] },
   });
   const { agent } = makeAgent(page);
-  const result = await agent.attemptStandardFastEnrollment(rushCourse(), { result: { hasTest: false } });
+  const result = await agent.attemptStandardFastEnrollment(grabCourse(), { result: { hasTest: false } });
   assert.equal(result.success, true, JSON.stringify(result));
   assert.equal(result.kind, 'accepted-confirmed');
   assert.equal(result.exactSelected, true);
@@ -178,7 +178,7 @@ test('fast enrollment uses direct volunteer.do for typed tasks, confirms via stu
   assert.ok(calls.status.length >= 1);
   assert.ok(calls.results.length >= 1);
   const dry = makeAgent(fakePage({}).page, { dryRun: true });
-  const dryResult = await dry.agent.attemptStandardFastEnrollment(rushCourse(), { result: { hasTest: false } });
+  const dryResult = await dry.agent.attemptStandardFastEnrollment(grabCourse(), { result: { hasTest: false } });
   assert.equal(dryResult.dryRun, true);
   assert.equal(dryResult.kind, 'dry-run');
 });
@@ -186,7 +186,7 @@ test('fast enrollment uses direct volunteer.do for typed tasks, confirms via stu
 test('fast enrollment sends explicit testTeachingClassId, retries only on definitive queue failure, and maps not-open/permanent failures', async () => {
   const ok = fakePage({ submit: { stage: 'submit', code: '1' }, status: { ok: true, code: '-1', message: '队列处理失败，请重试' } });
   const { agent } = makeAgent(ok.page);
-  const withTest = rushCourse({ hasTest: true, testTeachingClassId: '0099', submitType: 'TJKC', teachingClassType: 'TJKC' });
+  const withTest = grabCourse({ hasTest: true, testTeachingClassId: '0099', submitType: 'TJKC', teachingClassType: 'TJKC' });
   const queued = await agent.attemptStandardFastEnrollment(withTest, { result: { hasTest: true } });
   assert.equal(queued.success, false);
   assert.equal(queued.accepted, false);
@@ -194,13 +194,13 @@ test('fast enrollment sends explicit testTeachingClassId, retries only on defini
   assert.equal(queued.code, '-1');
   assert.equal(ok.calls.submit[0].testTeachingClassId, '0099');
   assert.equal(ok.calls.submit[0].teachingClassType, 'TJKC');
-  const manual = await agent.attemptStandardFastEnrollment(rushCourse({ hasTest: true, testTeachingClassId: '' }), { result: { hasTest: true } });
+  const manual = await agent.attemptStandardFastEnrollment(grabCourse({ hasTest: true, testTeachingClassId: '' }), { result: { hasTest: true } });
   assert.equal(manual.manual, true);
   assert.equal(ok.calls.submit.length, 1, 'missing test class must not submit');
   for (const message of ['当前时间不在选课开放时间范围内', '当前未在选课开放时间', '非选课时间，暂时不能提交']) {
     const notOpen = fakePage({ submit: { stage: 'submit', code: '0', message } });
     const { agent } = makeAgent(notOpen.page);
-    const result = await agent.attemptStandardFastEnrollment(rushCourse(), { result: { hasTest: false } });
+    const result = await agent.attemptStandardFastEnrollment(grabCourse(), { result: { hasTest: false } });
     assert.equal(result.success, false);
     assert.equal(result.kind, 'not_open');
     assert.equal(result.accepted, false);
@@ -209,7 +209,7 @@ test('fast enrollment sends explicit testTeachingClassId, retries only on defini
   }
   const permanent = fakePage({ submit: { stage: 'submit', code: '0', message: '课程不可选：存在冲突' } });
   const p = makeAgent(permanent.page);
-  const rPerm = await p.agent.attemptStandardFastEnrollment(rushCourse(), { result: { hasTest: false } });
+  const rPerm = await p.agent.attemptStandardFastEnrollment(grabCourse(), { result: { hasTest: false } });
   assert.equal(rPerm.kind, 'permanent');
 });
 
@@ -217,8 +217,8 @@ test('fast enrollment verifies once then retries on no-response, rotates type on
   const timeout = fakePage({ submit: { stage: 'submit', code: 'TIMEOUT', message: '请求超时：选课服务器无响应' }, results: { ok: true, rows: [] } });
   const t = makeAgent(timeout.page);
   t.agent.noResponseGraceMs = 0;
-  t.store.state.courses.push(rushCourse());
-  const rTimeout = await t.agent.attemptStandardFastEnrollment(rushCourse(), { result: { hasTest: false } });
+  t.store.state.courses.push(grabCourse());
+  const rTimeout = await t.agent.attemptStandardFastEnrollment(grabCourse(), { result: { hasTest: false } });
   assert.equal(rTimeout.success, false);
   assert.equal(rTimeout.uncertain, false);
   assert.equal(rTimeout.kind, 'temporary');
@@ -228,38 +228,38 @@ test('fast enrollment verifies once then retries on no-response, rotates type on
   assert.equal(timeout.calls.results.length, 1);
   const dropButAccepted = fakePage({ submit: { stage: 'submit', code: 'NETWORK', message: '网络错误' }, results: { ok: true, rows: [{ teachingClassId: '000123', testTeachingClassId: '', batchCode: 'B1', courseNumber: '01009075', courseName: '日语I' }] } });
   const da = makeAgent(dropButAccepted.page);
-  da.store.state.courses.push(rushCourse());
-  const rDrop = await da.agent.attemptStandardFastEnrollment(rushCourse(), { result: { hasTest: false } });
+  da.store.state.courses.push(grabCourse());
+  const rDrop = await da.agent.attemptStandardFastEnrollment(grabCourse(), { result: { hasTest: false } });
   assert.equal(rDrop.success, true);
   assert.equal(rDrop.kind, 'accepted-confirmed');
   const mismatch = fakePage({ submit: { stage: 'submit', code: '0', message: '课程类型不匹配' } });
   const mm = makeAgent(mismatch.page);
-  const mismatchCourse = rushCourse({ submitType: 'FANKC', queryType: 'FANKC', teachingClassType: 'FANKC' });
+  const mismatchCourse = grabCourse({ submitType: 'FANKC', queryType: 'FANKC', teachingClassType: 'FANKC' });
   const rMismatch = await mm.agent.attemptStandardFastEnrollment(mismatchCourse, { result: { hasTest: false } });
   assert.equal(rMismatch.kind, 'temporary');
   assert.equal(mismatchCourse.submitType, 'QXKC');
   assert.match(rMismatch.message, /已换课型 QXKC/);
   const asyncMismatch = fakePage({ submit: { stage: 'submit', code: '1' }, status: { ok: true, code: '-1', message: '类型不匹配' } });
   const am = makeAgent(asyncMismatch.page);
-  const asyncCourse = rushCourse({ submitType: 'TJKC', queryType: 'TJKC', teachingClassType: 'TJKC' });
+  const asyncCourse = grabCourse({ submitType: 'TJKC', queryType: 'TJKC', teachingClassType: 'TJKC' });
   const rAsync = await am.agent.attemptStandardFastEnrollment(asyncCourse, { result: { hasTest: false } });
   assert.equal(rAsync.kind, 'temporary');
   assert.equal(asyncCourse.submitType, 'QXKC');
   const doneNoResult = fakePage({ submit: { stage: 'submit', code: '1' }, status: { ok: true, code: '1', message: '处理完成' }, results: { ok: true, rows: [] } });
   const d = makeAgent(doneNoResult.page);
-  const rDone = await d.agent.attemptStandardFastEnrollment(rushCourse(), { result: { hasTest: false } });
+  const rDone = await d.agent.attemptStandardFastEnrollment(grabCourse(), { result: { hasTest: false } });
   assert.equal(rDone.kind, 'accepted');
   assert.equal(rDone.accepted, true);
   assert.equal(doneNoResult.calls.results.length, 1);
   const legacy = fakePage({ other: { stage: 'confirm', code: '1', message: '成功' } });
   const l = makeAgent(legacy.page);
-  const rLegacy = await l.agent.attemptStandardFastEnrollment(rushCourse({ submitType: '', queryType: '', teachingClassType: '' }), { result: { hasTest: false } });
+  const rLegacy = await l.agent.attemptStandardFastEnrollment(grabCourse({ submitType: '', queryType: '', teachingClassType: '' }), { result: { hasTest: false } });
   assert.equal(rLegacy.success, true);
   assert.equal(rLegacy.kind, 'accepted-confirmed');
   assert.equal(legacy.calls.submit.length, 0);
   const auth = fakePage({ submit: { stage: 'submit', code: '302', auth: true, message: '登录状态失效' } });
   const au = makeAgent(auth.page);
-  const rAuth = await au.agent.attemptStandardFastEnrollment(rushCourse(), { result: { hasTest: false } });
+  const rAuth = await au.agent.attemptStandardFastEnrollment(grabCourse(), { result: { hasTest: false } });
   assert.equal(rAuth.kind, 'auth');
 });
 
@@ -279,12 +279,12 @@ test('accepted requests stay verification-only; a missing response retries only 
     agent.notify = agent.beep = () => {};
     agent.verifyTimeoutMs = 0;
     agent.noResponseGraceMs = 0;
-    const task = rushCourse({ ...exact, hasTest: true, status: 'queued' });
+    const task = grabCourse({ ...exact, hasTest: true, status: 'queued' });
     store.state.courses.push(task);
-    await agent.checkRushCourse(task);
+    await agent.checkGrabCourse(task);
     assert.equal(store.state.completed[0]?.status || task.status, expected);
     assert.ok(calls.results.length >= 1);
-    if (expected === 'pending-verification') await agent.checkRushCourse(task);
+    if (expected === 'pending-verification') await agent.checkGrabCourse(task);
     else assert.equal(calls.results.length, 1);
     assert.equal(calls.submit.length, 1);
   }
@@ -296,8 +296,8 @@ test('finished queue entries yield to another due task while their exact result 
   let now = 1000;
   agent.now = () => now;
   agent.sleep = async ms => { now += ms; };
-  const first = rushCourse();
-  const second = rushCourse({ id: 'r2', courseNumber: 'OTHER', teachingClassId: '000456' });
+  const first = grabCourse();
+  const second = grabCourse({ id: 'r2', courseNumber: 'OTHER', teachingClassId: '000456' });
   store.state.courses.push(first, second);
   await agent.checkCourse(first);
   assert.equal(first.status, 'pending-verification');
@@ -317,7 +317,7 @@ test('opaque redirects require a read-only result probe before declaring login e
     const { page, calls } = fakePage({ submit: { code: 'REDIRECT' }, results });
     const { agent, store } = makeAgent(page);
     agent.noResponseGraceMs = 0;
-    const task = rushCourse();
+    const task = grabCourse();
     store.state.courses.push(task);
     const outcome = await agent.attemptStandardFastEnrollment(task);
     assert.equal(calls.results.length, 1);
@@ -330,10 +330,10 @@ test('live batch, campus, major and time changes prevent stale submissions', asy
   for (const batch of [{ code: 'B2' }, { campus: '4' }, { isMajor: '0' }, { endTime: '2025-01-01 00:00' }]) {
     const { page, calls } = fakePage({ submit: { code: '0' } });
     const { agent, store } = makeAgent(page);
-    const task = rushCourse({ campus: '2', isMajor: '1', endTime: '2030-12-25 12:00' });
+    const task = grabCourse({ campus: '2', isMajor: '1', endTime: '2030-12-25 12:00' });
     store.state.courses.push(task);
     agent.readCatalogContext = async () => ({ ok: true, context: { batches: [{ code: 'B1', ...batch }] } });
-    await agent.checkRushCourse(task);
+    await agent.checkGrabCourse(task);
     assert.equal(calls.submit.length, 0);
     assert.equal(task.status, 'manual');
     assert.equal(task.campus, '2');
@@ -344,22 +344,22 @@ test('live batch, campus, major and time changes prevent stale submissions', asy
 test('typed demo tasks stay read-only with a visible dry run result even when global dry run is off', async () => {
   const { page, calls } = fakePage();
   const { agent, store } = makeAgent(page);
-  const task = rushCourse({ dryRun: true, submitType: 'FANKC', status: 'queued' });
+  const task = grabCourse({ dryRun: true, submitType: 'FANKC', status: 'queued' });
   store.state.courses.push(task);
-  await agent.checkRushCourse(task);
+  await agent.checkGrabCourse(task);
   assert.equal(task.status, 'dry-run-ok');
   assert.equal(calls.submit.length, 0);
   assert.equal(store.state.completed.length, 0);
 });
 
-test('direct rush with type context submits without requiring DOM preheat warmup', async () => {
+test('direct grab with type context submits without requiring DOM preheat warmup', async () => {
   const { page, calls } = fakePage({ submit: { stage: 'submit', code: '1' }, status: { ok: true, code: '1', message: '成功' }, results: { ok: true, rows: [{ teachingClassId: '000123', testTeachingClassId: '', batchCode: 'B1', courseNumber: '01009075', courseName: '日语I' }] } });
-  const store = { state: { settings: { dryRun: false, autoConfirm: true, rushActionGapMs: 0, maxAttempts: 8 }, courses: [] }, profile: { accountId: 'TEST-ACCOUNT' }, snapshot: () => ({ settings: {}, courses: [], completed: [] }), save() {} };
+  const store = { state: { settings: { dryRun: false, autoConfirm: true, grabActionGapMs: 0, maxAttempts: 8 }, courses: [] }, profile: { accountId: 'TEST-ACCOUNT' }, snapshot: () => ({ settings: {}, courses: [], completed: [] }), save() {} };
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
   agent.sleep = async () => {};
   agent.page = page;
   agent.running = true;
-  const course = rushCourse({ id: 'r-direct', mode: 'rush', startAt: new Date(Date.now() - 1000).toISOString(), status: 'queued' });
+  const course = grabCourse({ id: 'r-direct', mode: 'grab', startAt: new Date(Date.now() - 1000).toISOString(), status: 'queued' });
   store.state.courses.push(course);
   agent.preflightCourseExecution = async () => ({ ok: true });
   agent.persistAndEmit = () => {};
@@ -367,8 +367,8 @@ test('direct rush with type context submits without requiring DOM preheat warmup
   let captured = null;
   agent.handlePostSubmitAttempt = async (c, attempt, fallback) => { captured = { attempt, fallback }; };
   let preheatCalled = false;
-  agent.preheatRushCourse = async () => { preheatCalled = true; return false; };
-  await agent.checkRushCourse(course);
+  agent.preheatGrabCourse = async () => { preheatCalled = true; return false; };
+  await agent.checkGrabCourse(course);
   assert.equal(preheatCalled, false);
   assert.ok(captured);
   assert.equal(calls.submit.length, 1);
@@ -444,7 +444,7 @@ test('enroll-api in-page functions run self-contained inside real Edge page.eval
     await page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' });
     await t.test('snip 遇到班号变化或重复按钮时转人工且零点击', async () => {
       const { agent } = makeAgent(page);
-      const course = { mode: 'watch', courseNumber: 'C1', teachingClassId: 'TC1' };
+      const course = { mode: 'snip', courseNumber: 'C1', teachingClassId: 'TC1' };
       await page.setContent('<div class="cv-row"><span class="cv-school-number-col">C1</span><span class="cv-school-jxbid-col">TC2</span><button class="cv-choice" onclick="window.clicked = true">选课</button></div>');
       const result = { ...course, choice: page.locator('.cv-choice').first() };
       assert.equal((await agent.attemptStandardEnrollment(course, result)).kind, 'manual');
@@ -458,7 +458,7 @@ test('enroll-api in-page functions run self-contained inside real Edge page.eval
     });
     await t.test('snip 保留开放时间提示，仅页面提示时仍先核验', async () => {
       const { agent } = makeAgent(page);
-      const course = { mode: 'watch', courseNumber: 'C1', teachingClassId: 'TC1' };
+      const course = { mode: 'snip', courseNumber: 'C1', teachingClassId: 'TC1' };
       await page.setContent(`<div class="cv-row"><span class="cv-school-number-col">C1</span>
         <span class="cv-school-jxbid-col">TC1</span><button class="cv-choice" onclick="document.querySelector('.bh-tip').hidden = false">选择</button>
         </div><div class="bh-tip" hidden>当前未在选课开放时间</div>`);
@@ -471,7 +471,7 @@ test('enroll-api in-page functions run self-contained inside real Edge page.eval
     });
     await t.test('snip 仅勾选唯一精确匹配的实验班号', async () => {
       const { agent } = makeAgent(page);
-      const course = { mode: 'watch', teachingClassId: 'ABC', testTeachingClassId: '001' };
+      const course = { mode: 'snip', teachingClassId: 'ABC', testTeachingClassId: '001' };
       const token = agent.modeToken('snip');
       await page.setContent(`<table class="syk-table">
         <tr><td><input type="radio" name="lab" value="1001"></td><td>1001</td></tr>
@@ -586,7 +586,7 @@ test('repeated or unreadable result rows cannot establish a complete miss', asyn
     { totalCount: 1, dataList: [{}] },
   ]) {
     installPage(async () => jsonResponse({ code: '1', ...result }));
-    const response = await agent.queryCourseResults(rushCourse());
+    const response = await agent.queryCourseResults(grabCourse());
     assert.equal(response.complete, false);
     assert.equal(response.ok, false);
     assert.ok(response.incompleteReasons.length);
@@ -613,7 +613,7 @@ test('queryCourseResults 保留教学地点与学期，供课表解析使用', a
   assert.equal(byId['TC-B'].teachingPlace, '2-16周 星期二 第5节 虚设205', 'place 作为教学地点别名保留');
   assert.equal(byId['TC-B'].term, undefined, '缺失的学期不编造字段');
   assert.equal(byId['TC-C'].teachingPlace, '');
-  assert.equal(agent.findExactResultRow(rushCourse({ teachingClassId: 'TC-A', testTeachingClassId: '' }), res.rows).teachingClassId, 'TC-A');
+  assert.equal(agent.findExactResultRow(grabCourse({ teachingClassId: 'TC-A', testTeachingClassId: '' }), res.rows).teachingClassId, 'TC-A');
 });
 
 test('queryCourseResults treats manual redirect/html first page as read-only failure without throwing', async () => {
@@ -677,7 +677,7 @@ test('学号核对只发去重脱敏提示日志，不拦截发送也不写任�
   }
   const warns = env => env.events.filter(e => e.type === 'log' && e.payload.data && e.payload.data.identityWarning === true);
   const warnPayload = env => JSON.stringify(warns(env).map(e => ({ message: e.payload.message, data: e.payload.data })));
-  const course = id => ({ id, courseNumber: 'C1', teachingClassId: 'T1', mode: 'watch', status: 'queued' });
+  const course = id => ({ id, courseNumber: 'C1', teachingClassId: 'T1', mode: 'snip', status: 'queued' });
 
   let env = makeEnv(null, null, '20260001');
   let c = course('default-workspace');
@@ -760,7 +760,7 @@ test('身份不一致时继续状态轮询并精确核验，只提示一次且�
     studentCode: () => 'OTHER-STUDENT',
   });
   const { agent } = makeAgent(page.page, { dryRun: false }, (type, payload) => events.push({ type, payload }));
-  const course = rushCourse();
+  const course = grabCourse();
   const res = await agent.attemptStandardFastEnrollment(course, {});
   assert.equal(res.success, true, JSON.stringify(res));
   assert.equal(res.kind, 'accepted-confirmed');

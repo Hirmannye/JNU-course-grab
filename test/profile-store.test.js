@@ -44,9 +44,9 @@ function validProfile(overrides = {}) {
 
 test('keeps legacy state.json as default workspace and recovers old tasks and completions', () => {
   const { directory, filePath, store } = tempStore({
-    settings: { portal: 'graduate', watchMinSeconds: 25, watchMaxSeconds: 35, rushActionGapMs: 0 },
-    courses: [{ id: 'legacy-1', courseNumber: 'AAA111', mode: 'watch', status: 'queued' }],
-    completed: [{ id: 'old-done', courseNumber: 'DONE001', mode: 'watch', status: 'selected', selectedAt: '2026-01-02T03:04:05.000Z', result: { courseName: '旧版完成课' } }],
+    settings: { portal: 'graduate', snipMinSeconds: 25, snipMaxSeconds: 35, grabActionGapMs: 0 },
+    courses: [{ id: 'legacy-1', courseNumber: 'AAA111', mode: 'snip', status: 'queued' }],
+    completed: [{ id: 'old-done', courseNumber: 'DONE001', mode: 'snip', status: 'selected', selectedAt: '2026-01-02T03:04:05.000Z', result: { courseName: '旧版完成课' } }],
   });
   try {
     assert.equal(store.activeProfileId, null);
@@ -64,7 +64,7 @@ test('keeps legacy state.json as default workspace and recovers old tasks and co
 test('creates profiles and keeps tasks, completions and pending verifications separated per profile', () => {
   const { directory, filePath } = tempStore({
     settings: { portal: 'standard' },
-    courses: [{ id: 'legacy-1', courseNumber: 'LEG001', mode: 'watch', status: 'queued' }],
+    courses: [{ id: 'legacy-1', courseNumber: 'LEG001', mode: 'snip', status: 'queued' }],
     completed: [],
   });
   try {
@@ -89,15 +89,15 @@ test('creates profiles and keeps tasks, completions and pending verifications se
     store.activateProfile(alpha.profileId);
     const reloadedAlpha = store.profile;
     assert.equal(reloadedAlpha.pendingVerifications.length, 1);
-    store.state.courses.push({ id: 'task-a', courseNumber: 'AAA201', mode: 'watch', status: 'queued' });
-    store.state.completed.push({ id: 'done-a', courseNumber: 'AAA201', mode: 'watch', status: 'selected', selectedAt: '2026-12-24T00:00:00.000Z' });
+    store.state.courses.push({ id: 'task-a', courseNumber: 'AAA201', mode: 'snip', status: 'queued' });
+    store.state.completed.push({ id: 'done-a', courseNumber: 'AAA201', mode: 'snip', status: 'selected', selectedAt: '2026-12-24T00:00:00.000Z' });
     store.save();
 
     store.activateProfile(beta.profileId);
     assert.deepEqual(store.state.courses, []);
     assert.deepEqual(store.state.completed, []);
-    store.state.courses.push({ id: 'task-b', courseNumber: 'BBB202', mode: 'watch', status: 'queued' });
-    store.state.completed.push({ id: 'done-b', courseNumber: 'BBB202', mode: 'watch', status: 'selected', selectedAt: '2026-12-24T01:00:00.000Z' });
+    store.state.courses.push({ id: 'task-b', courseNumber: 'BBB202', mode: 'snip', status: 'queued' });
+    store.state.completed.push({ id: 'done-b', courseNumber: 'BBB202', mode: 'snip', status: 'selected', selectedAt: '2026-12-24T01:00:00.000Z' });
     store.save();
 
     assert.throws(() => store.updateAccountId(alpha.profileId, alpha.accountId, '0007'), { statusCode: 409 });
@@ -137,10 +137,10 @@ test('restores checking tasks conservatively as paused with needsVerification an
   const { directory, filePath, store } = tempStore({
     settings: { portal: 'standard' },
     courses: [
-      { id: 'c1', courseNumber: 'AAA100', mode: 'watch', status: 'checking', nextCheckAt: 123, lastResult: { message: '提交中' }, customField: 'kept' },
-      { id: 'c2', courseNumber: 'BBB100', mode: 'rush', status: 'queued', startAt: future, nextCheckAt: 0 },
-      { id: 'c3', courseNumber: 'CCC100', mode: 'watch', status: 'paused', needsVerification: true, nextCheckAt: 999 },
-      { id: 'c4', courseNumber: 'DDD100', mode: 'watch', status: 'retry-wait', nextCheckAt: Date.now() + 300_000 },
+      { id: 'c1', courseNumber: 'AAA100', mode: 'snip', status: 'checking', nextCheckAt: 123, lastResult: { message: '提交中' }, customField: 'kept' },
+      { id: 'c2', courseNumber: 'BBB100', mode: 'grab', status: 'queued', startAt: future, nextCheckAt: 0 },
+      { id: 'c3', courseNumber: 'CCC100', mode: 'snip', status: 'paused', needsVerification: true, nextCheckAt: 999 },
+      { id: 'c4', courseNumber: 'DDD100', mode: 'snip', status: 'retry-wait', nextCheckAt: Date.now() + 300_000 },
     ],
     completed: [],
   });
@@ -306,13 +306,13 @@ test('queryCompleted filters by text, mode, status, date range and pagination', 
   const { directory, filePath, store } = tempStore();
   try {
     store.state.completed = [
-      { id: 'a', courseNumber: 'AAA101', mode: 'watch', status: 'selected', selectedAt: '2026-12-01T10:00:00.000Z', result: { courseName: '示例课程甲', teacher: '样例教师甲', alreadySelected: false } },
-      { id: 'b', courseNumber: 'BBB202', mode: 'rush', status: 'selected', selectedAt: '2026-12-02T10:00:00.000Z', result: { courseName: '示例课程乙', teacher: '样例教师乙', alreadySelected: true } },
-      { id: 'c', courseNumber: 'CCC303', mode: 'watch', status: 'selected', selectedAt: '2026-12-03T10:00:00.000Z', result: { courseName: '示例课程丙', teacher: '样例教师丙', alreadySelected: false } },
+      { id: 'a', courseNumber: 'AAA101', mode: 'snip', status: 'selected', selectedAt: '2026-12-01T10:00:00.000Z', result: { courseName: '示例课程甲', teacher: '样例教师甲', alreadySelected: false } },
+      { id: 'b', courseNumber: 'BBB202', mode: 'grab', status: 'selected', selectedAt: '2026-12-02T10:00:00.000Z', result: { courseName: '示例课程乙', teacher: '样例教师乙', alreadySelected: true } },
+      { id: 'c', courseNumber: 'CCC303', mode: 'snip', status: 'selected', selectedAt: '2026-12-03T10:00:00.000Z', result: { courseName: '示例课程丙', teacher: '样例教师丙', alreadySelected: false } },
     ];
     assert.equal(store.queryCompleted({}).total, 3);
     assert.deepEqual(store.queryCompleted({ q: '教师乙' }).items.map((i) => i.id), ['b']);
-    assert.deepEqual(store.queryCompleted({ mode: 'watch' }).items.map((i) => i.id), ['a', 'c']);
+    assert.deepEqual(store.queryCompleted({ mode: 'snip' }).items.map((i) => i.id), ['a', 'c']);
     assert.deepEqual(store.queryCompleted({ status: 'selected' }).items.map((i) => i.id), ['a', 'c']);
     assert.deepEqual(store.queryCompleted({ status: 'alreadySelected' }).items.map((i) => i.id), ['b']);
     assert.deepEqual(store.queryCompleted({ fromMs: Date.parse('2026-12-02T00:00:00.000Z'), toMs: Date.parse('2026-12-02T23:59:59.999Z') }).items.map((i) => i.id), ['b']);
@@ -324,29 +324,29 @@ test('queryCompleted filters by text, mode, status, date range and pagination', 
   }
 });
 
-test('profile workspace stores watch/rush tasks in separate mode files and reloads aggregated courses', () => {
+test('profile workspace stores snip/grab tasks in separate mode files and reloads aggregated courses', () => {
   const { directory, filePath } = tempStore();
   try {
     const store = new Store(filePath);
     const alpha = store.createProfile({ displayName: '模式档案', accountId: '0020241999' });
     store.activateProfile(alpha.profileId);
     store.state.courses = [
-      { id: 'profile-watch', courseNumber: 'PW100', mode: 'watch', status: 'queued' },
-      { id: 'profile-rush', courseNumber: 'PR100', mode: 'rush', startAt: new Date(Date.now() + 3600000).toISOString(), status: 'scheduled' },
+      { id: 'profile-snip', courseNumber: 'PW100', mode: 'snip', status: 'queued' },
+      { id: 'profile-grab', courseNumber: 'PR100', mode: 'grab', startAt: new Date(Date.now() + 3600000).toISOString(), status: 'scheduled' },
     ];
     store.save();
     const workspace = path.join(directory, 'profiles', alpha.profileId);
-    const watchFile = path.join(workspace, 'watch-tasks.json');
-    const rushFile = path.join(workspace, 'rush-tasks.json');
-    assert.ok(fs.existsSync(watchFile));
-    assert.ok(fs.existsSync(rushFile));
-    assert.deepEqual(JSON.parse(fs.readFileSync(watchFile, 'utf8')).map(c => c.id), ['profile-watch']);
-    assert.deepEqual(JSON.parse(fs.readFileSync(rushFile, 'utf8')).map(c => c.id), ['profile-rush']);
+    const snipFile = path.join(workspace, 'snip-tasks.json');
+    const grabFile = path.join(workspace, 'grab-tasks.json');
+    assert.ok(fs.existsSync(snipFile));
+    assert.ok(fs.existsSync(grabFile));
+    assert.deepEqual(JSON.parse(fs.readFileSync(snipFile, 'utf8')).map(c => c.id), ['profile-snip']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(grabFile, 'utf8')).map(c => c.id), ['profile-grab']);
     assert.equal(JSON.parse(fs.readFileSync(path.join(workspace, 'state.json'), 'utf8')).courses, undefined);
 
     const reopened = new Store(filePath);
     assert.equal(reopened.activeProfileId, alpha.profileId);
-    assert.deepEqual(reopened.state.courses.map(c => c.id), ['profile-watch', 'profile-rush']);
+    assert.deepEqual(reopened.state.courses.map(c => c.id), ['profile-snip', 'profile-grab']);
     reopened.activateProfile('default');
     assert.deepEqual(reopened.state.courses, []);
   } finally {

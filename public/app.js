@@ -354,9 +354,9 @@
       return out;
     }
 
-    function commonRushStart(courses) {
-      const rush = courses.filter(course => Rules.taskModeName(course.mode) === 'garb');
-      return rush.length && rush.every(course => course.startAt === rush[0].startAt) ? rush[0].startAt : null;
+    function commonGrabStart(courses) {
+      const grab = courses.filter(course => Rules.taskModeName(course.mode) === 'grab');
+      return grab.length && grab.every(course => course.startAt === grab[0].startAt) ? grab[0].startAt : null;
     }
 
     // 仅本次手动新增的草稿行可填写。标记随排序、合并保留，保存和导出时自动丢弃。
@@ -394,7 +394,7 @@
       const groups = Rules.targetGroups(items);
       const groupOf = new Map();
       groups.forEach(group => group.forEach(item => groupOf.set(item, group)));
-      const rush = item => Rules.taskModeName(basketMode || item.mode) === 'garb';
+      const grab = item => Rules.taskModeName(basketMode || item.mode) === 'grab';
       const refresh = () => {
         items.splice(0, items.length, ...Rules.flattenTargetGroups(groups));
         render();
@@ -442,7 +442,7 @@
         const grouped = group.length > 1;
         if (rank) row.classList.add('plan-fallback');
         const role = el('span', { className: 'plan-role' });
-        if (rush(item) && items.length > 1) {
+        if (grab(item) && items.length > 1) {
           if (!rank && grouped) role.textContent = '首选 · ' + (group.length - 1) + ' 个备选';
           else {
             const select = el('select', { attrs: { 'aria-label': (item.courseName || item.courseNumber) + ' 班 ' + item.teachingClassId + ' 的首选或备选归属' } });
@@ -450,7 +450,7 @@
             groups.forEach((candidate, i) => {
               const parent = candidate[0];
               const current = rank && candidate === group;
-              if (parent === item || !rush(parent) || (!current && candidate.length >= 4)) return;
+              if (parent === item || !grab(parent) || (!current && candidate.length >= 4)) return;
               const label = (current ? '备选 ' + rank + ' → ' : '备选 → ') + (parent.courseName || parent.courseNumber) + ' · ' + parent.teachingClassId + (parent.testTeachingClassId ? ' / ' + parent.testTeachingClassId : '');
               select.append(option(String(i), label, current));
             });
@@ -717,10 +717,10 @@
             } catch (e) { this.toast(e.message, true); }
           });
         };
-        bindModeButton('startWatchButton', '/api/start', 'snip', '已开始蹲课（snip）任务');
-        bindModeButton('startRushButton', '/api/start', 'garb', '已开始定时抢课（garb）任务');
-        bindModeButton('stopWatchButton', '/api/stop', 'snip', '已停止蹲课任务；抢课任务不受影响');
-        bindModeButton('stopRushButton', '/api/stop', 'garb', '已停止抢课任务；蹲课任务不受影响');
+        bindModeButton('startSnipButton', '/api/start', 'snip', '已开始蹲课（snip）任务');
+        bindModeButton('startGrabButton', '/api/start', 'grab', '已开始定时抢课（grab）任务');
+        bindModeButton('stopSnipButton', '/api/stop', 'snip', '已停止蹲课任务；抢课任务不受影响');
+        bindModeButton('stopGrabButton', '/api/stop', 'grab', '已停止抢课任务；蹲课任务不受影响');
 
         const setDrawer = collapsed => {
           $('sideDrawer').classList.toggle('collapsed', collapsed);
@@ -900,8 +900,8 @@
         const s = (this.state && this.state.settings) || {};
         const body = {
           portal: s.portal || 'standard',
-          watchMinSeconds: Number(s.watchMinSeconds) || 20,
-          watchMaxSeconds: Number(s.watchMaxSeconds) || 30,
+          snipMinSeconds: Number(s.snipMinSeconds) || 20,
+          snipMaxSeconds: Number(s.snipMaxSeconds) || 30,
           autoConfirm: extra.autoConfirm !== undefined ? extra.autoConfirm : s.autoConfirm !== false,
           autoPickExperiment: s.autoPickExperiment === true,
           ...extra,
@@ -921,9 +921,9 @@
       async toggleTaskMode(id) {
         const course = ((this.state && Array.isArray(this.state.courses)) ? this.state.courses : []).find(item => item.id === id);
         if (!course) { this.toast('任务不存在或已被移除', true); return; }
-        const nextMode = Rules.taskModeName(course.mode) === 'garb' ? 'snip' : 'garb';
+        const nextMode = Rules.taskModeName(course.mode) === 'grab' ? 'snip' : 'grab';
         const body = { mode: nextMode };
-        if (nextMode === 'garb') {
+        if (nextMode === 'grab') {
           if (!course.teachingClassId) { this.toast('请先选定具体教学班', true); return; }
           const now = Date.now();
           const startMs = [course.startAt, course.beginTime].map(parseSchoolTimeMs).find(ms => ms > now);
@@ -932,7 +932,7 @@
         }
         const next = await api(`/api/courses/${encodeURIComponent(id)}/mode`, 'PATCH', body);
         this.renderState(next);
-        this.toast(nextMode === 'garb' ? '已切换为定时抢课，开抢时间为 ' + formatDateTime(body.startAt) : '已切换为蹲课');
+        this.toast(nextMode === 'grab' ? '已切换为定时抢课，开抢时间为 ' + formatDateTime(body.startAt) : '已切换为蹲课');
       },
 
       renderState(next) {
@@ -975,20 +975,20 @@
         const runtime = next.runtime || {};
         const settings = next.settings || {};
 
-        const runningModes = Array.isArray(runtime.runningModes) ? runtime.runningModes : (runtime.running ? ['watch', 'rush'] : []);
-        const snipRunning = runtime.snipRunning ?? (runtime.watchRunning === true || runtime.modes?.watch?.running === true || runningModes.includes('watch'));
-        const garbRunning = runtime.garbRunning ?? (runtime.rushRunning === true || runtime.modes?.rush?.running === true || runningModes.includes('rush'));
+        const runningModes = Array.isArray(runtime.runningModes) ? runtime.runningModes : (runtime.running ? ['snip', 'grab'] : []);
+        const snipRunning = runtime.snipRunning ?? (runtime.modes?.snip?.running === true || runningModes.includes('snip'));
+        const grabRunning = runtime.grabRunning ?? (runtime.modes?.grab?.running === true || runningModes.includes('grab'));
         const idleStatus = runtime.loginOnly ? (runtime.login === 'ok' ? '待命' : '等待登入') : '已停止';
-        $('runtimeStatus').textContent = snipRunning && garbRunning ? '运行中（蹲课+抢课）' : (snipRunning ? '蹲课运行中' : (garbRunning ? '抢课运行中' : idleStatus));
+        $('runtimeStatus').textContent = snipRunning && grabRunning ? '运行中（蹲课+抢课）' : (snipRunning ? '蹲课运行中' : (grabRunning ? '抢课运行中' : idleStatus));
         $('loginStatus').textContent = ({ ok: '正常', manual: '需人工', recovering: '恢复中', denied: '未授权', unknown: '未知' })[runtime.login] || runtime.login || '未知';
         this._handleCatalogAutoRefresh(runtime);
         $('startButton').disabled = !!(runtime.running || runtime.loginOnly);
         $('stopButton').disabled = !runtime.running && !runtime.loginOnly && runtime.browser !== 'open';
         const setModeButtonDisabled = (id, disabled) => { const button = $(id); if (button) button.disabled = disabled; };
-        setModeButtonDisabled('startWatchButton', snipRunning);
-        setModeButtonDisabled('stopWatchButton', !snipRunning);
-        setModeButtonDisabled('startRushButton', garbRunning);
-        setModeButtonDisabled('stopRushButton', !garbRunning);
+        setModeButtonDisabled('startSnipButton', snipRunning);
+        setModeButtonDisabled('stopSnipButton', !snipRunning);
+        setModeButtonDisabled('startGrabButton', grabRunning);
+        setModeButtonDisabled('stopGrabButton', !grabRunning);
 
         const chip = $('termCreditChip');
         const reached = settings.creditTerm && settings.termCredits >= settings.termCreditLimit;
@@ -1202,12 +1202,12 @@
           tr.appendChild(classTd);
 
           const modeTd = el('td');
-          const modeName = c.mode === 'rush' ? '定时抢课' : '蹲课';
+          const modeName = c.mode === 'grab' ? '定时抢课' : '蹲课';
           modeTd.appendChild(el('span', { className: 'cell-main', text: modeName + (c.dryRun || c.confirmed === false ? ' · 仅演练' : '') }));
           const details = [c.term, c.batchCode && '批次 ' + c.batchCode, c.startAt && formatDateTime(c.startAt)];
           modeTd.appendChild(el('span', { className: 'cell-sub', text: details.filter(Boolean).join(' · ') || '当前批次' }));
           modeTd.appendChild(el('button', {
-            className: 'btn tiny', type: 'button', text: c.mode === 'rush' ? '改为蹲课' : '改为抢课',
+            className: 'btn tiny', type: 'button', text: c.mode === 'grab' ? '改为蹲课' : '改为抢课',
             disabled: grouped || c.verifyBeforeRetry || c.submissionInFlight || ['checking', 'verifying'].includes(c.status),
             title: '切换到定时抢课前确认开抢时间',
             attrs: { 'data-action': 'toggle-mode', 'data-id': c.id },
@@ -1243,7 +1243,7 @@
             const isPaused = c.status === 'paused' || c.status === 'manual';
             actions.appendChild(el('button', { className: 'btn tiny', type: 'button', text: isPaused ? '恢复' : '停用', attrs: { 'data-action': isPaused ? 'resume' : 'pause', 'data-id': c.id } }));
           }
-          if (c.mode === 'rush' && !c.fallbackFor) {
+          if (c.mode === 'grab' && !c.fallbackFor) {
             actions.appendChild(el('button', { className: 'btn tiny', type: 'button', text: '备选', disabled: this.state.runtime?.running || pending, attrs: { 'data-action': 'fallback', 'data-id': c.id } }));
           }
           actions.appendChild(el('button', { className: 'btn tiny danger-soft', type: 'button', text: '删除', disabled: grouped, title: grouped ? '请先解除备选分组' : '仅从本地任务表删除', attrs: { 'data-action': 'delete', 'data-id': c.id } }));
@@ -1266,7 +1266,7 @@
         $('batchPauseButton').disabled = n === 0;
         $('batchResumeButton').disabled = n === 0;
         $('selectedToPresetButton').disabled = n === 0;
-        $('watchPreviewButton').disabled = n === 0;
+        $('snipPreviewButton').disabled = n === 0;
         const hasGroups = this.state?.courses?.some(c => c.fallbackIds?.length);
         $('expandAllFallbacksButton').disabled = !hasGroups;
         $('collapseAllFallbacksButton').disabled = !hasGroups;
@@ -2025,7 +2025,7 @@
         });
         const modeSelect = el('select');
         modeSelect.appendChild(option('snip', '蹲课 snip（低频轮询）', true));
-        modeSelect.appendChild(option('garb', '定时抢课 garb（需设定开抢时间）', false));
+        modeSelect.appendChild(option('grab', '定时抢课 grab（需设定开抢时间）', false));
         const startInput = el('input', { type: 'datetime-local' });
         startInput.value = defaultStartTime();
         const termInput = el('input', { type: 'text', placeholder: '学期 term（如 2026-2027-2）' });
@@ -2102,7 +2102,7 @@
           if (!chosen.length) { this.toast('请至少在一门课的候选列表中选定一个教学班', true); return; }
           const mode = modeSelect.value;
           const startAtVal = new Date(Rules.parseBeijingTime(startInput.value));
-          if (mode === 'garb' && (!startAtVal || Number.isNaN(startAtVal.getTime()))) {
+          if (mode === 'grab' && (!startAtVal || Number.isNaN(startAtVal.getTime()))) {
             this.toast('定时抢课模式需要填写有效的开抢时间', true);
             return;
           }
@@ -2122,7 +2122,7 @@
             isConflict: cand.isConflict,
             timeOk: cand.timeOk,
             mode,
-            startAt: mode === 'garb' ? startAtVal.toISOString() : null,
+            startAt: mode === 'grab' ? startAtVal.toISOString() : null,
             term: normalizeTerm(cand.term) || term,
             batchCode: batchCode || cand.batchCode,
             confirmed: true,
@@ -2165,7 +2165,7 @@
         const { courses, activeProfileId: profileId } = this.state;
         const primary = courses.find(c => c.id === id);
         if (!primary) return;
-        const available = courses.filter(c => c.id !== id && normalizeTerm(c.term) === normalizeTerm(primary.term) && c.mode === 'rush' &&
+        const available = courses.filter(c => c.id !== id && normalizeTerm(c.term) === normalizeTerm(primary.term) && c.mode === 'grab' &&
           !c.fallbackIds?.length && (!c.fallbackFor || c.fallbackFor === id));
         const grid = el('div', { className: 'fallback-config-box' });
         const slots = [1, 2, 3].map(rank => {
@@ -2209,7 +2209,7 @@
           batchCode: el('input', { placeholder: '批次 batchCode（可选）' }),
         };
         fields.mode.appendChild(option('snip', '蹲课 snip', true));
-        fields.mode.appendChild(option('garb', '定时抢课 garb', false));
+        fields.mode.appendChild(option('grab', '定时抢课 grab', false));
         fields.startAt.value = defaultStartTime();
         const labelText = { courseNumber: '课程号', teachingClassId: '教学班号（非课程号）', testTeachingClassId: '所需实验班号（本人指定）', place: '上课时间地点（可选）', credit: '课程学分（启用学分上限时必填）', mode: '模式', startAt: '开抢时间（北京时间）', term: '学期 term', batchCode: '批次 batchCode' };
         const grid = el('div', { className: 'form-grid' });
@@ -2232,7 +2232,7 @@
           if (!fields.credit.reportValidity()) return;
           if (fields.credit.value) body.credit = fields.credit.valueAsNumber;
           for (const k of ['term', 'batchCode']) if (fields[k].value.trim()) body[k] = fields[k].value.trim();
-          if (body.mode === 'garb') {
+          if (body.mode === 'grab') {
             const dt = new Date(Rules.parseBeijingTime(fields.startAt.value));
             if (Number.isNaN(dt.getTime())) { this.toast('请设置有效开抢时间', true); return; }
             body.startAt = dt.toISOString();
@@ -2260,10 +2260,10 @@
 
       openSettingsModal() {
         const s = (this.state && this.state.settings) || {};
-        const minS = el('input', { type: 'number', value: s.watchMinSeconds || 20 });
-        const maxS = el('input', { type: 'number', value: s.watchMaxSeconds || 30 });
+        const minS = el('input', { type: 'number', value: s.snipMinSeconds || 20 });
+        const maxS = el('input', { type: 'number', value: s.snipMaxSeconds || 30 });
         const gap = el('input', {
-          type: 'number', id: 'rushActionGapMs', value: s.rushActionGapMs ?? Rules.DEFAULT_RUSH_ACTION_GAP_MS,
+          type: 'number', id: 'grabActionGapMs', value: s.grabActionGapMs ?? Rules.DEFAULT_GRAB_ACTION_GAP_MS,
           attrs: { min: 0, step: 'any', required: '' },
         });
         const autoConfirm = el('input', { type: 'checkbox', checked: s.autoConfirm !== false });
@@ -2275,7 +2275,7 @@
           el('div', { className: 'form-field' }, [el('label', { text: '蹲课最短间隔（秒）' }), minS]),
           el('div', { className: 'form-field' }, [el('label', { text: '蹲课最长间隔（秒）' }), maxS]),
           el('div', { className: 'form-field' }, [
-            el('label', { text: `抢课动作间隔（ms，默认 ${Rules.DEFAULT_RUSH_ACTION_GAP_MS}）`, attrs: { for: gap.id } }), gap,
+            el('label', { text: `抢课动作间隔（ms，默认 ${Rules.DEFAULT_GRAB_ACTION_GAP_MS}）`, attrs: { for: gap.id } }), gap,
           ]),
           el('div', { className: 'form-field' }, [el('label', { className: 'check-label' }, [dryRun, el('span', { text: ' 默认演练（0 提交）' })]), el('label', { className: 'check-label' }, [autoConfirm, el('span', { text: ' 自动点击确认弹窗' })])]),
           el('label', { className: 'check-label' }, [keepAlive, el('span', { text: ' 等待任务时每分钟只读检查登录状态' })]),
@@ -2289,9 +2289,9 @@
           const wantDry = dryRun.checked;
           if (!wantDry && !confirmFn('关闭演练将允许真实提交，请确认已核对账号与目标。继续？')) return;
           const next = await this.patchSettings({
-            watchMinSeconds: Number(minS.value),
-            watchMaxSeconds: Number(maxS.value),
-            rushActionGapMs: Number(gap.value),
+            snipMinSeconds: Number(minS.value),
+            snipMaxSeconds: Number(maxS.value),
+            grabActionGapMs: Number(gap.value),
             autoConfirm: autoConfirm.checked,
             keepAlive: keepAlive.checked,
             ignoreBatchOpenTime: ignoreBatchOpenTime.checked,
@@ -2388,10 +2388,10 @@
         $('openCatalogsButton').addEventListener('click', () => this.openCatalogBrowserModal());
         $('academicProgressButton').addEventListener('click', () => this.openAcademicDetails());
         $('selectedToPresetButton').addEventListener('click', () => this.addSelectedTasksToPreset());
-        $('watchPreviewButton').addEventListener('click', () => this.previewWatchRotation());
+        $('snipPreviewButton').addEventListener('click', () => this.previewSnipRotation());
         $('openPresetsButton').addEventListener('click', () => this.openPresetManagerModal());
-        $('openAppointmentButton').addEventListener('click', () => this.openAppointmentModal({ mode: 'garb' }));
-        $('openWatchAppointmentButton').addEventListener('click', () => this.openAppointmentModal({ mode: 'snip' }));
+        $('openAppointmentButton').addEventListener('click', () => this.openAppointmentModal({ mode: 'grab' }));
+        $('openSnipAppointmentButton').addEventListener('click', () => this.openAppointmentModal({ mode: 'snip' }));
         $('appointmentBadge').addEventListener('click', () => this.openAppointmentModal());
       },
 
@@ -3878,8 +3878,8 @@
           if (!group || !backups.length) return this.toast('请重新选择首选与备选教学班', true);
           if (group.length + backups.length > 4) return this.toast('此首选还能添加 ' + (4 - group.length) + ' 个备选，请减少勾选', true);
           if (termMismatch([...this.catalogBasket, ...backups], this._basketTermValue)) return this.toast('请选同一学期的备选', true);
-          if (this._basketMode !== 'garb' && !confirmFn('备选仅用于定时抢课。将整个目标篮切换为抢课并添加备选？')) return;
-          this._basketMode = 'garb';
+          if (this._basketMode !== 'grab' && !confirmFn('备选仅用于定时抢课。将整个目标篮切换为抢课并添加备选？')) return;
+          this._basketMode = 'grab';
           group.push(...backups);
           this.catalogBasket = Rules.flattenTargetGroups(groups);
           if (backups.some(item => !item.catalogComplete)) this._basketIncompleteConfirm = false;
@@ -3971,10 +3971,10 @@
         const modeSel = el('select', { id: 'basketModeSelect' });
         const prevMode = this._basketMode || 'snip';
         modeSel.appendChild(option('snip', '蹲课 snip', prevMode === 'snip'));
-        modeSel.appendChild(option('garb', '定时抢课 garb', prevMode === 'garb'));
+        modeSel.appendChild(option('grab', '定时抢课 grab', prevMode === 'grab'));
         modeSel.addEventListener('change', () => {
-          if (modeSel.value !== 'garb' && this.catalogBasket.some(t => t.fallbackForOrder)) {
-            modeSel.value = 'garb';
+          if (modeSel.value !== 'grab' && this.catalogBasket.some(t => t.fallbackForOrder)) {
+            modeSel.value = 'grab';
             return this.toast('请先把备选改为独立首选，再切换蹲课', true);
           }
           this._basketMode = modeSel.value;
@@ -4135,7 +4135,7 @@
           return null;
         }
         const startIso = beijingInputToIso(startInputValue);
-        if (mode === 'garb' && !startIso) { this.toast('抢课模式需要填写有效的开抢北京时间', true); return null; }
+        if (mode === 'grab' && !startIso) { this.toast('抢课模式需要填写有效的开抢北京时间', true); return null; }
         const pf = Rules.preflightPlanTargets(this.catalogBasket, {
           mode, maxBlockers: 1,
           selectedCourses: this.getSelectedCoursesFor(this.catalogBasket),
@@ -4164,7 +4164,7 @@
             task.catalogComplete = false;
             task.catalogConfirmed = true;
           }
-          if (mode === 'garb') task.startAt = startIso;
+          if (mode === 'grab') task.startAt = startIso;
           return task;
         });
       },
@@ -4265,7 +4265,7 @@
         box.replaceChildren(...(nodes.length ? nodes : [el('p', { className: 'muted', text: '暂无已保存预设，可点上方“新建”创建。' })]));
       },
 
-      previewWatchRotation() {
+      previewSnipRotation() {
         const tasks = new Map(this.state.courses.map(task => [task.id, task]));
         const candidates = Array.from(this.selectedIds, id => tasks.get(id));
         if (!candidates.length || termMismatch(candidates) || candidates.some(item =>
@@ -4275,12 +4275,12 @@
         const term = normalizeTerm(candidates[0].term);
         const selected = this.getSelectedCoursesFor(candidates).filter(item => normalizeTerm(item.term) === term);
         const label = item => [item.courseName || item.courseNumber, item.teachingClassId, item.testTeachingClassId, item.batchCode].filter(Boolean).join(' / ');
-        const original = el('select', { id: 'watchOriginal', attrs: { 'aria-label': '本学期已选的原课' } });
+        const original = el('select', { id: 'snipOriginal', attrs: { 'aria-label': '本学期已选的原课' } });
         original.append(option('', '无原课'), ...selected.map((item, index) => option(String(index), label(item))));
         const status = el('p', { attrs: { role: 'status' } });
-        const list = el('ol', { id: 'watchPriority' });
+        const list = el('ol', { id: 'snipPriority' });
         const render = anchor => {
-          const plan = Rules.planWatchRotation({ candidates, selected, anchor });
+          const plan = Rules.planSnipRotation({ candidates, selected, anchor });
           status.textContent = '当前课程：' + (plan.anchor ? label(plan.anchor.rank < 0 ? anchor : plan.anchor) : '无') +
             (plan.stop ? '。已达到第一志愿。' : '。按勾选顺序继续蹲课：');
           list.replaceChildren(...plan.queue.map(item => {
@@ -4296,7 +4296,7 @@
         reset();
         this.openModal('模拟蹲课顺序', [
           el('p', { className: 'banner-note', text: '先勾选的课优先。点击「模拟选中」后，列表只保留比它更想上的课。模拟仅在本地进行，实际蹲课任务仍各自运行。' }),
-          el('label', { text: term + ' 已选原课（可选）', attrs: { for: 'watchOriginal' } }), original, status, list,
+          el('label', { text: term + ' 已选原课（可选）', attrs: { for: 'snipOriginal' } }), original, status, list,
         ], [restart]);
         original.focus();
       },
@@ -4313,7 +4313,7 @@
         const draft = this.newPresetDraftObject(targets);
         draft.term = normalizeTerm(targets.find(t => normalizeTerm(t.term))?.term);
         draft.batchCode = targets.find(t => t.batchCode)?.batchCode || '';
-        draft.startAt = commonRushStart(courses);
+        draft.startAt = commonGrabStart(courses);
         return this.openPresetMergeModal(targets, draft);
       },
 
@@ -4396,7 +4396,7 @@
           const merged = Rules.mergePresetTargets(draft.targets, taskTargets(courses));
           if (merged.error) return this.toast(merged.error, true);
           if (!draft.targets.length && !startInput.value) {
-            draft.startAt = commonRushStart(courses);
+            draft.startAt = commonGrabStart(courses);
             draft._startLocal = isoToBeijingInput(draft.startAt, true);
             startInput.value = draft._startLocal;
           }
@@ -4577,15 +4577,15 @@
           const modeBtn = el('button', {
             className: 'btn tiny mode-toggle ' + initialMode,
             type: 'button',
-            text: initialMode === 'garb' ? '抢课 garb' : '蹲课 snip',
-            title: '单击切换：蹲课 snip ↔ 抢课 garb',
-            attrs: { 'data-preset-mode': String(idx), 'aria-pressed': initialMode === 'garb' ? 'true' : 'false' },
+            text: initialMode === 'grab' ? '抢课 grab' : '蹲课 snip',
+            title: '单击切换：蹲课 snip ↔ 抢课 grab',
+            attrs: { 'data-preset-mode': String(idx), 'aria-pressed': initialMode === 'grab' ? 'true' : 'false' },
           });
           modeBtn.addEventListener('click', () => {
-            const next = initialMode === 'snip' ? 'garb' : 'snip';
+            const next = initialMode === 'snip' ? 'grab' : 'snip';
             t.mode = next;
             this.renderPresetTargetsTable();
-            this.toast('第 ' + (idx + 1) + ' 个目标已切换为' + (next === 'garb' ? '抢课 garb（需设定开抢时间）' : '蹲课 snip'));
+            this.toast('第 ' + (idx + 1) + ' 个目标已切换为' + (next === 'grab' ? '抢课 grab（需设定开抢时间）' : '蹲课 snip'));
           });
           tr.appendChild(el('td', {}, [modeBtn]));
 
@@ -4878,7 +4878,7 @@
         const contexts = this.presetBatchContexts(preset);
         ordered.forEach((t, i) => {
           const startIso = this.resolvePresetTargetStartIso(preset, t, contexts);
-          if (t.mode === 'garb' && !startIso) {
+          if (t.mode === 'grab' && !startIso) {
             missingTime.push(`${i + 1}. ${t.courseName || t.courseNumber}（班号 ${t.teachingClassId}）`);
           }
           const batchCode = t.batchCode || preset.batchCode;
@@ -4907,7 +4907,7 @@
           }
           // 完整同步后按最新已选清单预检，旧预设可能仍标记退选前的班级。
           if (this.state?.syncedSelectionBatches?.includes(batchCode)) delete task.alreadySelected;
-          if (t.mode === 'garb' && startIso) task.startAt = startIso;
+          if (t.mode === 'grab' && startIso) task.startAt = startIso;
           tasks.push(task);
         });
         if (missingTime.length) {
@@ -4985,7 +4985,7 @@
 
       apptStartIso(a) { return a ? (a.startAt || a.scheduledAt || '') : ''; },
       appointmentModeLabel(mode) {
-        return { rush: '抢课', watch: '蹲课' }[Rules.storedTaskMode(mode)] || '';
+        return { grab: '抢课', snip: '蹲课' }[Rules.storedTaskMode(mode)] || '';
       },
       isApptPending(a) { return !!a && ['expired-pending-confirm', 'pending-confirm'].includes(a.status); },
 
@@ -5128,8 +5128,8 @@
             const origIds = Array.isArray(a.taskIds) ? a.taskIds : [];
             const curCourses = this.state?.courses || [];
             const survivingAll = origIds.filter(id => curCourses.some(t => t.id === id));
-            const wantMode = Rules.storedTaskMode(a.mode) || Rules.storedTaskMode(curCourses.find(t => t.id === survivingAll[0])?.mode) || 'rush';
-            this.selectedIds = new Set(survivingAll.filter(id => Rules.storedTaskMode(curCourses.find(t => t.id === id)?.mode || 'watch') === wantMode));
+            const wantMode = Rules.storedTaskMode(a.mode) || Rules.storedTaskMode(curCourses.find(t => t.id === survivingAll[0])?.mode) || 'grab';
+            this.selectedIds = new Set(survivingAll.filter(id => Rules.storedTaskMode(curCourses.find(t => t.id === id)?.mode || 'snip') === wantMode));
             this.renderTaskTable();
             this.openAppointmentModal({ mode: wantMode, rebuild: true, rebuildOrigIds: origIds }).catch(e => this.toast(e.message || '打开重建预约失败', true));
           });
@@ -5229,7 +5229,7 @@
           const missingCount = origIds.filter(id => !curCourses.some(t => t.id === id)).length;
           const rebuildNotice = el('div', { className: 'banner-note warn', id: 'apptRebuildNotice' });
           const listBox = el('div', { id: 'apptRebuildTaskList', className: 'appt-rebuild-list' });
-          const candidates = curCourses.filter(t => Rules.storedTaskMode(t.mode || 'watch') === mode);
+          const candidates = curCourses.filter(t => Rules.storedTaskMode(t.mode || 'snip') === mode);
           const syncRebuild = () => {
             const selected = Array.from(this.selectedIds);
             const req = candidates.filter(t => selected.includes(t.id)).map(t => t.id);

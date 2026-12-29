@@ -79,7 +79,7 @@ function sanitizeGraduatePageDiagnostic(raw = {}) {
 }
 
 function graduateUnsupportedError(capability) {
-  const error = new Error(capability === 'rush'
+  const error = new Error(capability === 'grab'
     ? '研究生系统抢课流程尚未完成真实页面适配'
     : '研究生系统课程搜索尚未完成真实页面适配');
   error.code = 'graduate_unadapted';
@@ -127,14 +127,14 @@ function graduateUnsupportedError(capability) {
       return {
         id: 'graduate',
         verified: false,
-        capabilities: { detectSelectionPage: true, enterSelection: true, searchCourse: true, watch: true, rush: true, fastEnrollment: true },
+        capabilities: { detectSelectionPage: true, enterSelection: true, searchCourse: true, snip: true, grab: true, fastEnrollment: true },
         // yjsxk 与 jwxk 使用相似的 xsxkapp 路径，先复用已验证流程做尽力兼容；
         // adapter 仍保持独立，未来拿到真实诊断后可逐项替换，不影响 standard。
         detectSelectionPage: page => this.adoptStandardSelectionPage(page),
         enterSelectionIfNeeded: () => this.enterStandardSelectionIfNeeded(),
         searchCourse: course => this.searchStandardCourse(course),
         attemptEnrollment: (course, result) => this.attemptStandardEnrollment(course, result),
-        preheatRush: (course, phase) => this.preheatStandardRushCourse(course, phase),
+        preheatGrab: (course, phase) => this.preheatStandardGrabCourse(course, phase),
         attemptFastEnrollment: (course, warmup) => this.attemptStandardFastEnrollment(course, warmup),
       };
     }
@@ -379,9 +379,9 @@ function normalizePortalId(portal) {
 ```js
   const requestedPortal = String(request.body.portal || 'standard');
   const portal = requestedPortal === 'freshman' ? 'graduate' : requestedPortal;
-  const watchMinSeconds = Number(request.body.watchMinSeconds);
-  const watchMaxSeconds = Number(request.body.watchMaxSeconds);
-  const rushActionGapMs = Math.max(0, Number(request.body.rushActionGapMs) || 0);
+  const snipMinSeconds = Number(request.body.snipMinSeconds);
+  const snipMaxSeconds = Number(request.body.snipMaxSeconds);
+  const grabActionGapMs = Math.max(0, Number(request.body.grabActionGapMs) || 0);
   if (!['standard', 'graduate'].includes(portal)) {
     return response.status(400).json({ error: '请选择有效的选课系统入口' });
   }
@@ -507,17 +507,17 @@ test('recognizes JNU CAS host as a real manual authentication page', async () =>
 });
 
 test('graduate adapter reuses the compatible course flow without changing standard configuration', async () => {
-  const course = { id: 'g1', courseNumber: '081200mb16', teachingClassId: '20271Y2139', mode: 'rush' };
+  const course = { id: 'g1', courseNumber: '081200mb16', teachingClassId: '20271Y2139', mode: 'grab' };
   const store = { state: { settings: { portal: 'graduate' }, courses: [course], completed: [] }, snapshot: () => ({ settings: {}, courses: [course], completed: [] }), save: () => {} };
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
   const calls = [];
   agent.searchStandardCourse = async () => { calls.push('search'); return { matches: [] }; };
-  agent.preheatStandardRushCourse = async () => { calls.push('preheat'); return true; };
+  agent.preheatStandardGrabCourse = async () => { calls.push('preheat'); return true; };
   agent.attemptStandardFastEnrollment = async () => { calls.push('fast'); return { success: false }; };
   assert.equal(agent.portalAdapter().verified, false);
-  assert.equal(agent.portalAdapter().capabilities.rush, true);
+  assert.equal(agent.portalAdapter().capabilities.grab, true);
   await agent.searchCourse(course);
-  await agent.preheatRushCourse(course);
+  await agent.preheatGrabCourse(course);
   await agent.attemptPreheatedEnrollment(course, {});
   assert.deepEqual(calls, ['search', 'preheat', 'fast']);
 });
@@ -595,7 +595,7 @@ test('graduate network observer keeps only bounded same-domain metadata', () => 
     const graduateSettings = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Connection: 'close' },
-      body: JSON.stringify({ portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 }),
+      body: JSON.stringify({ portal: 'graduate', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0 }),
     });
     assert.equal(graduateSettings.status, 200);
     assert.equal((await graduateSettings.json()).settings.portal, 'graduate');
@@ -604,7 +604,7 @@ test('graduate network observer keeps only bounded same-domain metadata', () => 
     const portalChangeWhileRunning = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Connection: 'close' },
-      body: JSON.stringify({ portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 }),
+      body: JSON.stringify({ portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0 }),
     });
     assert.equal(portalChangeWhileRunning.status, 409);
     assert.match((await portalChangeWhileRunning.json()).error, /先停止任务/);
@@ -644,7 +644,7 @@ test('migrates the legacy freshman portal to graduate', () => {
 ### `test/profiles-api.test.js` L102–102 · 旧工作区设置
 
 ```js
-    settings: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 },
+    settings: { portal: 'graduate', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0 },
 ```
 
 ### `test/profiles-api.test.js` L122–122 · 恢复入口断言
@@ -658,28 +658,28 @@ test('migrates the legacy freshman portal to graduate', () => {
 ```js
   const unconfirmedRealSubmission = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: false },
+    body: { portal: 'graduate', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, dryRun: false },
   });
   assert.equal(unconfirmedRealSubmission.status, 409);
   const patched = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: false, realSubmissionConfirmed: true },
+    body: { portal: 'graduate', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, dryRun: false, realSubmissionConfirmed: true },
   });
   assert.equal(patched.status, 200);
   assert.equal(patched.body.settings.dryRun, false);  const patchedAgain = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 },
+    body: { portal: 'graduate', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0 },
   });
   assert.equal(patchedAgain.status, 200);
   assert.equal(patchedAgain.body.settings.dryRun, false);
   const backToDryRun = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: true },
+    body: { portal: 'graduate', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, dryRun: true },
   });
   assert.equal(backToDryRun.body.settings.dryRun, true);
   const extended = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, maxAttempts: 5, baseBackoffMs: 250, batchDeadlineAt: '2026-12-31T00:00:00.000Z' },
+    body: { portal: 'graduate', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, maxAttempts: 5, baseBackoffMs: 250, batchDeadlineAt: '2026-12-31T00:00:00.000Z' },
   });
   assert.equal(extended.status, 200);
   assert.equal(extended.body.settings.maxAttempts, 5);
@@ -687,13 +687,13 @@ test('migrates the legacy freshman portal to graduate', () => {
   assert.equal(extended.body.settings.batchDeadlineAt, '2026-12-31T00:00:00.000Z');
   const clearedDeadline = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, batchDeadlineAt: null },
+    body: { portal: 'graduate', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, batchDeadlineAt: null },
   });
   assert.equal(clearedDeadline.body.settings.batchDeadlineAt, null);
   for (const bad of [{ dryRun: 'yes' }, { maxAttempts: 0 }, { baseBackoffMs: -1 }, { batchDeadlineAt: 'not-a-date' }]) {
     const rejected = await request('/api/settings', {
       method: 'PATCH',
-      body: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, ...bad },
+      body: { portal: 'graduate', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, ...bad },
     });
     assert.equal(rejected.status, 400, JSON.stringify(bad));
 ```
@@ -701,7 +701,7 @@ test('migrates the legacy freshman portal to graduate', () => {
 ### `test/profile-store.test.js` L47–47 · 旧档案设置
 
 ```js
-    settings: { portal: 'graduate', watchMinSeconds: 25, watchMaxSeconds: 35, rushActionGapMs: 0 },
+    settings: { portal: 'graduate', snipMinSeconds: 25, snipMaxSeconds: 35, grabActionGapMs: 0 },
 ```
 
 ### `test/profile-store.test.js` L54–54 · 档案入口断言

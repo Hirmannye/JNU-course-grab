@@ -2,6 +2,13 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const R = require('../public/lib/course-rules');
 
+test('模式别名仅在输入端兼容，统一输出 snip 和 grab', () => {
+  for (const [input, expected] of [['snip', 'snip'], ['watch', 'snip'], ['grab', 'grab'], ['rush', 'grab'], ['garb', 'grab'], ['other', null]]) {
+    assert.equal(R.storedTaskMode(input), expected);
+    assert.equal(R.taskModeName(input), expected);
+  }
+});
+
 test('五字段 course-list 与 credit-plan 校验规则一致', () => {
   assert.equal(R.validateCourseList({ schemaVersion: 1, kind: 'course-list', courses: [
     { name: '示例课程', credits: 2, category: 'A', group: '', status: '待修' },
@@ -470,8 +477,8 @@ test('quickPickCategory：同课号只选一个班、跳过冲突/已满/不可�
 });
 
 test('备选只延后与抢课目标的互斥判断，合并同一首选保留顺位和跨组边界', () => {
-  const a = { courseNumber: 'A', teachingClassId: 'A', mode: 'rush', teachingPlace: '1-8周 周一 第1-2节' };
-  const b = { courseNumber: 'B', teachingClassId: 'B', mode: 'garb', teachingPlace: '1-8周 周三 第1-2节' };
+  const a = { courseNumber: 'A', teachingClassId: 'A', mode: 'grab', teachingPlace: '1-8周 周一 第1-2节' };
+  const b = { courseNumber: 'B', teachingClassId: 'B', mode: 'grab', teachingPlace: '1-8周 周三 第1-2节' };
   const a1 = { ...a, teachingClassId: 'A1', fallbackForOrder: 1, teachingPlace: b.teachingPlace };
   const a2 = { ...a, teachingClassId: 'A2', fallbackForOrder: 1 };
   const preflight = (child, other = b, selectedCourses = []) => R.preflightPlanTargets([a, child, other], { selectedCourses });
@@ -637,7 +644,7 @@ test('scheduleRelation 区分 conflict/clear/unknown，兼容 teachingPlace 与 
   assert.equal(R.scheduleRelation({ meetings: [m1] }, { meetings: [{ day: 0, weeks: [], periods: [] }] }), 'unknown');
 });
 
-test('planWatchRotation 锚点只认明确 anchor 或候选中已选的最优项', () => {
+test('planSnipRotation 锚点只认明确 anchor 或候选中已选的最优项', () => {
   const candidates = [
     { teachingClassId: 'B', courseNumber: 'B1', testTeachingClassId: 'L1', batchCode: 'BATCH-1' },
     { teachingClassId: 'C', courseNumber: 'C1', testTeachingClassId: '', batchCode: 'BATCH-1' },
@@ -646,66 +653,66 @@ test('planWatchRotation 锚点只认明确 anchor 或候选中已选的最优项
   const ids = (result) => result.queue.map((item) => item.id);
 
   // 没有已选、没有 anchor：按候选原顺序全量轮换。
-  const none = R.planWatchRotation({ candidates });
+  const none = R.planSnipRotation({ candidates });
   assert.equal(none.ok, true);
   assert.equal(none.anchor, null);
   assert.equal(none.stop, false);
   assert.deepEqual(ids(none), ['B', 'C', 'D']);
 
   // 已选 D（在候选里）：只剩 B、C。
-  const atD = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'D' }] });
+  const atD = R.planSnipRotation({ candidates, selected: [{ teachingClassId: 'D' }] });
   assert.deepEqual(ids(atD), ['B', 'C']);
   assert.equal(atD.anchor.id, 'D');
   assert.equal(atD.anchor.rank, 2);
   assert.equal(atD.stop, false);
 
   // 同时已选 C、D：锚点取更优的 C，只剩 B。
-  const atCD = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'C' }, { teachingClassId: 'D' }] });
+  const atCD = R.planSnipRotation({ candidates, selected: [{ teachingClassId: 'C' }, { teachingClassId: 'D' }] });
   assert.deepEqual(ids(atCD), ['B']);
   assert.equal(atCD.anchor.id, 'C');
 
   // 已选 [A, D]：A 不在候选表，不能拿 selected[0] 当锚点，否则 D 会被重复蹲。
-  const atAD = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'A' }, { teachingClassId: 'D' }] });
+  const atAD = R.planSnipRotation({ candidates, selected: [{ teachingClassId: 'A' }, { teachingClassId: 'D' }] });
   assert.deepEqual(ids(atAD), ['B', 'C']);
   assert.equal(atAD.anchor.id, 'D');
 
   // 已选只有不参与的 A：不产生锚点，按候选顺序全量轮换。
-  const onlyA = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'A' }] });
+  const onlyA = R.planSnipRotation({ candidates, selected: [{ teachingClassId: 'A' }] });
   assert.equal(onlyA.anchor, null);
   assert.deepEqual(ids(onlyA), ['B', 'C', 'D']);
 
   // 明确 anchor 优先于已选。
-  const explicitB = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'D' }], anchor: { teachingClassId: 'B' } });
+  const explicitB = R.planSnipRotation({ candidates, selected: [{ teachingClassId: 'D' }], anchor: { teachingClassId: 'B' } });
   assert.deepEqual(ids(explicitB), []);
   assert.equal(explicitB.stop, true);
   assert.match(explicitB.reason, /无需再替换/);
 
   // 明确 anchor 不在候选表且没有任何已选可定位：视为外部当前目标，全部候选可尝试。
-  const explicitA = R.planWatchRotation({ candidates, anchor: { teachingClassId: 'A' } });
+  const explicitA = R.planSnipRotation({ candidates, anchor: { teachingClassId: 'A' } });
   assert.deepEqual(ids(explicitA), ['B', 'C', 'D']);
   assert.equal(explicitA.anchor.rank, -1);
 
   // 明确 anchor=A 与已选 D 同时存在：A 定位不到，应让位给已选更优项 D，只看 B、C。
-  const aWithD = R.planWatchRotation({ candidates, anchor: { teachingClassId: 'A' }, selected: [{ teachingClassId: 'D' }] });
+  const aWithD = R.planSnipRotation({ candidates, anchor: { teachingClassId: 'A' }, selected: [{ teachingClassId: 'D' }] });
   assert.deepEqual(ids(aWithD), ['B', 'C']);
   assert.equal(aWithD.anchor.id, 'D');
 
   // 学期不同是不同目标，不能因为班号相同就当成同一门。
-  const terms = R.planWatchRotation({
+  const terms = R.planSnipRotation({
     candidates: [{ teachingClassId: 'B', term: '2026-2027-1' }, { teachingClassId: 'B', term: '2026-2027-2' }],
     selected: [{ teachingClassId: 'B', term: '2026-2027-2' }],
   });
   assert.deepEqual(terms.queue.map((c) => c.term), ['2026-2027-1']);
   assert.equal(terms.anchor.term, '2026-2027-2');
 
-  const ambiguous = R.planWatchRotation({
+  const ambiguous = R.planSnipRotation({
     candidates: [{ teachingClassId: 'B', testTeachingClassId: 'L1' }, { teachingClassId: 'B', testTeachingClassId: 'L2' }],
     selected: [{ teachingClassId: 'B' }],
   });
   assert.equal(ambiguous.anchor, null);
   assert.equal(ambiguous.queue.length, 2);
   // 指定实验班后才能定位到同班号的候选。
-  const idOnly = R.planWatchRotation({
+  const idOnly = R.planSnipRotation({
     candidates: [{ teachingClassId: 'B', testTeachingClassId: 'L1' }, { teachingClassId: 'B', testTeachingClassId: 'L2' }],
     selected: [{ teachingClassId: 'B', testTeachingClassId: 'L2' }],
   });
@@ -717,7 +724,7 @@ test('planWatchRotation 锚点只认明确 anchor 或候选中已选的最优项
   assert.equal(none.queue[1].testTeachingClassId, '');
 
   // 同班号但实验班/批次不同算不同目标，完全相同的才去重。
-  const withTest = R.planWatchRotation({ candidates: [
+  const withTest = R.planSnipRotation({ candidates: [
     { teachingClassId: 'B', testTeachingClassId: 'L1', batchCode: 'X' },
     { teachingClassId: 'B', testTeachingClassId: 'L2', batchCode: 'X' },
     { teachingClassId: 'B', testTeachingClassId: 'L1', batchCode: 'X' },
@@ -727,7 +734,7 @@ test('planWatchRotation 锚点只认明确 anchor 或候选中已选的最优项
   assert.deepEqual(withTest.queue.map((c) => c.testTeachingClassId + '@' + c.batchCode), ['L1@X', 'L2@X', 'L1@Y']);
 
   // 已选带实验班时按三元组匹配锚点。
-  const testAnchor = R.planWatchRotation({
+  const testAnchor = R.planSnipRotation({
     candidates: [
       { teachingClassId: 'B', testTeachingClassId: 'L1' },
       { teachingClassId: 'B', testTeachingClassId: 'L2' },
@@ -738,9 +745,9 @@ test('planWatchRotation 锚点只认明确 anchor 或候选中已选的最优项
   assert.deepEqual(testAnchor.queue.map((c) => c.id + '/' + c.testTeachingClassId), ['B/L1']);
 
   // 空候选、非法项都不抛错。
-  assert.deepEqual(ids(R.planWatchRotation({ candidates: [] })), []);
-  assert.equal(R.planWatchRotation({ candidates: [] }).stop, true);
-  assert.equal(R.planWatchRotation({}).ok, true);
+  assert.deepEqual(ids(R.planSnipRotation({ candidates: [] })), []);
+  assert.equal(R.planSnipRotation({ candidates: [] }).stop, true);
+  assert.equal(R.planSnipRotation({}).ok, true);
 });
 
 test('classifyFailure 在 ambiguous/auth/credit_limit/rate_limit 之后把满员一律归 full', () => {
@@ -805,8 +812,8 @@ test('buildAcademicPlan 只计首选（含独立任务）不计备选、按课�
       { courseNumber: '0002', courseName: '课乙', credits: 2.5, status: '未通过' },
     ] },
   ];
-  const p1 = { courseNumber: '0001', teachingClassId: 'TC1', credits: 2, mode: 'garb', order: 1 };
-  const f1 = { courseNumber: '0001', teachingClassId: 'TC1B', credits: 2, mode: 'garb', order: 2, fallbackForOrder: 1 };
+  const p1 = { courseNumber: '0001', teachingClassId: 'TC1', credits: 2, mode: 'grab', order: 1 };
+  const f1 = { courseNumber: '0001', teachingClassId: 'TC1B', credits: 2, mode: 'grab', order: 2, fallbackForOrder: 1 };
   const p2 = { courseNumber: '0002', teachingClassId: 'TC2', credits: 2.5, mode: 'snip', order: 3 };
   const dup = { courseNumber: '0001', teachingClassId: 'TC1-DUP', credits: 2, mode: 'snip', order: 4 };
   const outOfPool = { courseNumber: '9999', courseName: '池外课', credits: 3, mode: 'snip', order: 5 };

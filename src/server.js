@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
-const { Store, parseRushActionGap, validCreditSettings } = require('./store');
+const { Store, LEGACY_MODES, normalizeSettingNames, parseGrabActionGap, validCreditSettings } = require('./store');
 const { storedTaskMode, TERMINAL_TASK_STATUSES, fallbackPlanError, targetGroups, sameTerm } = require('../public/lib/course-rules');
 const { CourseAgent } = require('./course-agent');
 const profileModel = require('./profile');
@@ -144,7 +144,7 @@ function applyResume(course) {
   delete course.capacityRejected;
   delete course.fallbackConflict;
   delete course.groupCompleted;
-  const startMs = course.mode === 'rush' && course.startAt ? new Date(course.startAt).getTime() : NaN;
+  const startMs = course.mode === 'grab' && course.startAt ? new Date(course.startAt).getTime() : NaN;
   if (Number.isFinite(startMs) && startMs > Date.now()) {
     course.status = 'scheduled';
     course.nextCheckAt = startMs;
@@ -232,16 +232,16 @@ function parseModeInput(request) {
     : (request.body && request.body.mode);
   if (raw === undefined || raw === null || raw === '') return null;
   const mode = storedTaskMode(raw);
-  requireValue(mode, 'mode 必须是 snip 或 garb');
+  requireValue(mode, 'mode 必须是 snip 或 grab');
   return mode;
 }
 
 function applyCourseMode(course, body) {
   const mode = storedTaskMode(body.mode);
-  requireValue(mode, 'mode 必须是 snip 或 garb');
+  requireValue(mode, 'mode 必须是 snip 或 grab');
   delete course.capacityRejected;
   delete course.groupCompleted;
-  if (mode === 'rush') {
+  if (mode === 'grab') {
     if (!String(course.teachingClassId || '').trim()) {
       throw Object.assign(new Error('切换为抢课必须已有具体教学班号'), { statusCode: 400 });
     }
@@ -251,14 +251,14 @@ function applyCourseMode(course, body) {
       throw Object.assign(new Error('切换为抢课必须提供有效的 startAt'), { statusCode: 400 });
     }
     const startMs = start.getTime();
-    course.mode = 'rush';
+    course.mode = 'grab';
     course.startAt = start.toISOString();
     if (course.status !== 'paused' && !course.pendingVerification && course.status !== 'pending-verification') {
       course.status = startMs > Date.now() ? 'scheduled' : 'queued';
       course.nextCheckAt = startMs;
     }
   } else {
-    course.mode = 'watch';
+    course.mode = 'snip';
     course.startAt = null;
     if (course.status !== 'paused' && !course.pendingVerification && course.status !== 'pending-verification') {
       course.status = 'queued';
@@ -304,17 +304,17 @@ function buildTask(body) {
     throw Object.assign(new Error('任务模式必须是蹲课或抢课'), { statusCode: 400 });
   }
   const startAtInput = String(body.startAt || '').trim();
-  const startAt = mode === 'rush' && startAtInput ? new Date(startAtInput) : null;
+  const startAt = mode === 'grab' && startAtInput ? new Date(startAtInput) : null;
   if (!COURSE_ID_RE.test(courseNumber)) {
     throw Object.assign(new Error('课程号应为 1–64 位字母、数字、下划线或短横线'), { statusCode: 400 });
   }
   if (teachingClassId && !COURSE_ID_RE.test(teachingClassId)) {
     throw Object.assign(new Error('教学班号格式不正确（1–64 位字母、数字、下划线或短横线）'), { statusCode: 400 });
   }
-  if (mode === 'rush' && !teachingClassId) {
+  if (mode === 'grab' && !teachingClassId) {
     throw Object.assign(new Error('抢课任务必须同时填写课程号和教学班号'), { statusCode: 400 });
   }
-  if (mode === 'rush' && (!startAt || Number.isNaN(startAt.getTime()))) {
+  if (mode === 'grab' && (!startAt || Number.isNaN(startAt.getTime()))) {
     throw Object.assign(new Error('抢课任务必须设置有效的启动时间'), { statusCode: 400 });
   }
   if (body.testTeachingClassId !== undefined && typeof body.testTeachingClassId !== 'string') {
@@ -343,7 +343,7 @@ function buildTask(body) {
       throw Object.assign(new Error('maxAttempts 必须是 1–100 的整数'), { statusCode: 400 });
     }
   }
-  const scheduled = mode === 'rush' && startAt.getTime() > Date.now();
+  const scheduled = mode === 'grab' && startAt.getTime() > Date.now();
   const task = {
     id: crypto.randomUUID(),
     courseNumber,
@@ -472,12 +472,12 @@ function restoreCourse(course, backup) {
 
 function assignFallbacks(primary, ids, courses) {
   requireValue(!agent.schedulerBusy, '请先停止任务再调整备选', 409);
-  requireValue(primary.mode === 'rush' && !primary.fallbackFor, '只能为首选抢课任务设置备选');
+  requireValue(primary.mode === 'grab' && !primary.fallbackFor, '只能为首选抢课任务设置备选');
   requireValue(Array.isArray(ids) && ids.length <= 3 && new Set(ids).size === ids.length && !ids.includes(primary.id), '最多选择三个不同的备选，不能选择首选自身');
   if (ids.length) requireValue(primary.term?.trim() && primary.term.trim() !== '未识别学期', '请先确认任务学期');
   for (const id of ids) {
     const target = courses.find(item => item.id === id);
-    requireValue(target && target.mode === 'rush' && (target.term === primary.term || sameTerm(target.term, primary.term)), '请选同一学期的抢课任务');
+    requireValue(target && target.mode === 'grab' && (target.term === primary.term || sameTerm(target.term, primary.term)), '请选同一学期的抢课任务');
     requireValue(!target.fallbackIds?.length && (!target.fallbackFor || target.fallbackFor === primary.id), '备选不能嵌套或跨组复用');
   }
   const members = courses.filter(item => item === primary || item.fallbackFor === primary.id || ids.includes(item.id));
@@ -609,20 +609,20 @@ app.post('/api/courses/:id/clear-pending', async (request, response, next) => {
 });
 
 app.patch('/api/settings', (request, response) => {
-  const portal = request.body.portal ?? 'standard';
-  const watchMinSeconds = Number(request.body.watchMinSeconds);
-  const watchMaxSeconds = Number(request.body.watchMaxSeconds);
+  const body = normalizeSettingNames(request.body);
+  const portal = body.portal ?? 'standard';
+  const snipMinSeconds = Number(body.snipMinSeconds);
+  const snipMaxSeconds = Number(body.snipMaxSeconds);
   if (portal !== 'standard') {
     return response.status(400).json({ error: '当前仅支持本科生选课系统' });
   }
-  if (!Number.isFinite(watchMinSeconds) || watchMinSeconds < 15 || watchMinSeconds > 180) {
+  if (!Number.isFinite(snipMinSeconds) || snipMinSeconds < 15 || snipMinSeconds > 180) {
     return response.status(400).json({ error: '蹲课最短间隔必须为 15–180 秒' });
   }
-  if (!Number.isFinite(watchMaxSeconds) || watchMaxSeconds < watchMinSeconds || watchMaxSeconds > 180) {
+  if (!Number.isFinite(snipMaxSeconds) || snipMaxSeconds < snipMinSeconds || snipMaxSeconds > 180) {
     return response.status(400).json({ error: '蹲课最长间隔必须不小于最短间隔，且不超过 180 秒' });
   }
   const previousSettings = store.state.settings;
-  const body = request.body && typeof request.body === 'object' ? request.body : {};
   const requestedDryRun = body.dryRun === undefined ? previousSettings.dryRun !== false : body.dryRun;
   if (body.autoConfirm !== undefined && typeof body.autoConfirm !== 'boolean') {
     return response.status(400).json({ error: 'autoConfirm 必须是布尔值' });
@@ -636,8 +636,8 @@ app.patch('/api/settings', (request, response) => {
   const nextSettings = {
     ...previousSettings,
     portal,
-    watchMinSeconds,
-    watchMaxSeconds,
+    snipMinSeconds,
+    snipMaxSeconds,
     autoConfirm: body.autoConfirm ?? previousSettings.autoConfirm,
     autoPickExperiment: body.autoPickExperiment === true,
     dryRun: requestedDryRun,
@@ -654,12 +654,12 @@ app.patch('/api/settings', (request, response) => {
       nextSettings.termCredits = body.termCredits;
     }
   }
-  if (body.rushActionGapMs !== undefined) {
-    const gap = parseRushActionGap(body.rushActionGapMs);
+  if (body.grabActionGapMs !== undefined) {
+    const gap = parseGrabActionGap(body.grabActionGapMs);
     if (gap === null) {
       return response.status(400).json({ error: '抢课动作间隔必须是非负数字' });
     }
-    nextSettings.rushActionGapMs = gap;
+    nextSettings.grabActionGapMs = gap;
   }
   if (body.keepAlive !== undefined) {
     if (typeof body.keepAlive !== 'boolean') return response.status(400).json({ error: 'keepAlive 必须是布尔值' });
@@ -880,7 +880,7 @@ app.get('/api/completed', (request, response) => {
   const statusRaw = first(query.status);
   const allModes = modeRaw === undefined || modeRaw === '' || modeRaw === 'all';
   const mode = allModes ? undefined : storedTaskMode(modeRaw);
-  requireValue(allModes || mode, 'mode 必须为 snip / garb / all');
+  requireValue(allModes || mode, 'mode 必须为 snip / grab / all');
   const status = statusRaw === undefined || statusRaw === '' || statusRaw === 'all' ? undefined : String(statusRaw);
   if (status && !['selected', 'alreadySelected'].includes(status)) return response.status(400).json({ error: 'status 必须为 selected / alreadySelected / all' });
   const from = parseTimeBound(first(query.from), false);
@@ -1109,12 +1109,22 @@ function saveAppointment(value) {
   broadcast('state', agent.publicState());
 }
 
-function appointmentSnapshot(taskIds) {
+function appointmentSnapshot(taskIds, legacy = false) {
   // nextCheckAt is recalculated on startup, even when the task itself is unchanged.
   const tasks = store.state.courses.filter(task => taskIds.includes(task.id)).map(({ nextCheckAt, ...task }) => task);
+  // Older snapshots include the original mode spelling in the hashed JSON.
+  if (legacy) {
+    for (const task of tasks) {
+      if (Object.hasOwn(LEGACY_MODES, task.mode)) task.mode = LEGACY_MODES[task.mode];
+    }
+  }
   const { dryRun, portal, creditTerm, termCreditLimit, termCredits } = store.state.settings;
   const credits = creditTerm ? { creditTerm, termCreditLimit, termCredits } : undefined;
   return crypto.createHash('sha256').update(JSON.stringify({ tasks, dryRun, portal, credits })).digest('hex');
+}
+
+function matchesSnapshot(ids, snapshot) {
+  return snapshot === appointmentSnapshot(ids) || snapshot === appointmentSnapshot(ids, true);
 }
 
 function hasRunnableTarget(taskIds) {
@@ -1129,7 +1139,7 @@ function appointmentMatches(appointment) {
   const current = new Set(store.state.courses.map(task => task.id));
   return ids.every(id => current.has(id)) && hasRunnableTarget(ids) &&
     (appointment.autoConfirm === undefined || appointment.autoConfirm === store.state.settings.autoConfirm) &&
-    appointment.snapshot === appointmentSnapshot(ids);
+    matchesSnapshot(ids, appointment.snapshot);
 }
 
 async function fireAppointment(appointment) {
@@ -1218,7 +1228,7 @@ function appointmentProblems(appointment) {
   if (appointment.dryRun !== undefined && appointment.dryRun !== s.dryRun) problems.push({ code: "dry_run_changed", message: "演练开关与预约时不一致，到点不会执行，请重新预约" });
   if (appointment.portal !== undefined && appointment.portal !== s.portal) problems.push({ code: "portal_changed", message: "入口设置与预约时不一致，到点不会执行，请重新预约" });
   if (appointment.autoConfirm !== undefined && appointment.autoConfirm !== s.autoConfirm) problems.push({ code: "auto_confirm_changed", message: "自动确认设置与预约时不一致，到点不会执行，请重新预约" });
-  if (!missing.length && appointment.snapshot && appointment.snapshot !== appointmentSnapshot(ids)) problems.push({ code: "snapshot_changed", message: "预约绑定的任务已变化（增删/改班/改顺序/改模式/改学分都可能触发），到点不会执行，请重新预约" });
+  if (!missing.length && appointment.snapshot && !matchesSnapshot(ids, appointment.snapshot)) problems.push({ code: "snapshot_changed", message: "预约绑定的任务已变化（增删/改班/改顺序/改模式/改学分都可能触发），到点不会执行，请重新预约" });
   return problems;
 }
 
@@ -1230,7 +1240,7 @@ async function createAppointment(req, res, isReconfirm = false) {
   requireValue(confirm === true, '请确认预约');
   // 旧预约和预设可省略模式，按绑定的任务启动。
   const bodyMode = storedTaskMode(req.body.mode);
-  requireValue(req.body.mode === undefined || bodyMode, '预约模式必须是抢课(rush/garb)或蹲课(watch/snip)');
+  requireValue(req.body.mode === undefined || bodyMode, '预约模式必须是抢课(grab)或蹲课(snip)');
   const previous = store.state.appointment;
   if (req.body.appointmentId !== undefined || req.body.runNow === true) {
     requireValue(previous && previous.id === req.body.appointmentId, '预约已变化，请重新打开', 409);
@@ -1247,8 +1257,8 @@ async function createAppointment(req, res, isReconfirm = false) {
   requireValue(!agent.schedulerBusy, '请先停止运行中的任务', 409);
   const { dryRun, portal, autoConfirm } = store.state.settings;
   const mode = isReconfirm ? previous.mode : bodyMode;
-  const modeLabel = mode === 'rush' ? '抢课' : '蹲课';
-  let taskIds = store.state.courses.filter(task => !mode || storedTaskMode(task.mode || 'watch') === mode).map(task => task.id);
+  const modeLabel = mode === 'grab' ? '抢课' : '蹲课';
+  let taskIds = store.state.courses.filter(task => !mode || storedTaskMode(task.mode || 'snip') === mode).map(task => task.id);
   if (mode && !isReconfirm) requireValue(taskIds.length > 0, '当前没有可预约的' + modeLabel + '任务', 409);
   const requestedTaskIds = isReconfirm ? previous.taskIds : req.body.taskIds;
   if (requestedTaskIds !== undefined) {
@@ -1309,7 +1319,7 @@ async function postStop(request, response, next) {
 async function postModeOnly(operation, request, response, next) {
   try {
     const mode = parseModeInput(request);
-    if (!mode) return response.status(400).json({ error: 'mode 必须是 snip 或 garb' });
+    if (!mode) return response.status(400).json({ error: 'mode 必须是 snip 或 grab' });
     await operation({ mode });
     sendState(response);
   } catch (error) {

@@ -22,14 +22,15 @@ const crypto = require('node:crypto');
 // 北京时间 2026-12-29 00:00:00 == UTC 2026-12-28T16:00:00Z
 const TRACE_DAY_START_MS = Date.UTC(2026, 11, 28, 16, 0, 0, 0);
 const TRACE_DAY_END_MS = TRACE_DAY_START_MS + 24 * 60 * 60 * 1000;
-const TRACE_FILE_NAME = 'rush-20261229.log';
-const RECEIPT_FILE_NAME = 'rush-20261229-receipts.log';
+const TRACE_FILE_NAME = 'grab-20261229.log';
+const RECEIPT_FILE_NAME = 'grab-20261229-receipts.log';
 const RECEIPT_MAX_BYTES = 8 * 1024 * 1024;
 
 /** 单文件体积上限；超过后永久停写，已有日志原样保留。 */
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
 /** 单行字节上限；超限时先丢可选字段，仍超限则整条不写。 */
 const MAX_LINE_BYTES = 512;
+// 兼容常量：历史日志任务别名的稳定输入，必须保留原字符串，避免与本日已有日志连接断裂。
 // 同一任务在程序重启后仍使用同一别名。
 const TASK_SALT = 'jnu-rush-trace-20261229';
 const NUL = String.fromCharCode(0);
@@ -159,7 +160,7 @@ function appendRecord(file, line, limit) {
   }
 }
 
-function traceRush(runtimeDir, course, event, details = {}) {
+function traceGrab(runtimeDir, course, event, details = {}) {
   try {
     if (typeof runtimeDir !== 'string' || !runtimeDir.trim()) return { written: false, reason: 'invalid-runtime-dir' };
     if (!ALLOWED_EVENTS.has(event)) return { written: false, reason: 'event-not-allowed' };
@@ -184,7 +185,7 @@ function traceRush(runtimeDir, course, event, details = {}) {
 }
 
 module.exports = {
-  traceRush,
+  traceGrab,
   TRACE_FILE_NAME,
   RECEIPT_FILE_NAME,
   TRACE_DAY_START_MS,

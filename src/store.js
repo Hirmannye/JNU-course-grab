@@ -1,13 +1,15 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const profileModel = require('./profile');
-const { storedTaskMode, DEFAULT_RUSH_ACTION_GAP_MS } = require('../public/lib/course-rules');
+const { storedTaskMode, DEFAULT_GRAB_ACTION_GAP_MS } = require('../public/lib/course-rules');
+
+const LEGACY_MODES = Object.freeze({ snip: 'watch', grab: 'rush' });
 
 const DEFAULT_SETTINGS = Object.freeze({
   portal: 'standard',
-  watchMinSeconds: 20,
-  watchMaxSeconds: 30,
-  rushActionGapMs: DEFAULT_RUSH_ACTION_GAP_MS,
+  snipMinSeconds: 20,
+  snipMaxSeconds: 30,
+  grabActionGapMs: DEFAULT_GRAB_ACTION_GAP_MS,
   autoConfirm: true,
   autoPickExperiment: false,
   dryRun: true,
@@ -33,7 +35,7 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-function parseRushActionGap(value) {
+function parseGrabActionGap(value) {
   const gap = typeof value === 'string' && value.trim() ? Number(value) : value;
   return Number.isFinite(gap) && gap >= 0 ? gap : null;
 }
@@ -49,15 +51,30 @@ function validCreditSettings({ creditTerm, termCreditLimit, termCredits }) {
     validCredits(termCreditLimit) && termCreditLimit > 0 && validCredits(termCredits);
 }
 
+function normalizeSettingNames(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
+  const settings = { ...input };
+  for (const [legacy, current] of [
+    ['watchMinSeconds', 'snipMinSeconds'],
+    ['watchMaxSeconds', 'snipMaxSeconds'],
+    ['rushActionGapMs', 'grabActionGapMs'],
+  ]) {
+    if (settings[current] === undefined && Object.hasOwn(settings, legacy)) settings[current] = settings[legacy];
+    delete settings[legacy];
+  }
+  delete settings.rushRoundSeconds;
+  return settings;
+}
+
 function normalizeSettings(savedSettings) {
-  const source = savedSettings && typeof savedSettings === 'object' && !Array.isArray(savedSettings) ? savedSettings : {};
+  const source = normalizeSettingNames(savedSettings);
   const settings = { ...DEFAULT_SETTINGS, ...source };
   settings.portal = DEFAULT_SETTINGS.portal;
-  const min = Number(source.watchMinSeconds);
-  const max = Number(source.watchMaxSeconds);
-  settings.watchMinSeconds = Number.isFinite(min) && min > 0 ? min : DEFAULT_SETTINGS.watchMinSeconds;
-  settings.watchMaxSeconds = Number.isFinite(max) && max >= settings.watchMinSeconds ? max : DEFAULT_SETTINGS.watchMaxSeconds;
-  settings.rushActionGapMs = parseRushActionGap(source.rushActionGapMs) ?? DEFAULT_RUSH_ACTION_GAP_MS;
+  const min = Number(source.snipMinSeconds);
+  const max = Number(source.snipMaxSeconds);
+  settings.snipMinSeconds = Number.isFinite(min) && min > 0 ? min : DEFAULT_SETTINGS.snipMinSeconds;
+  settings.snipMaxSeconds = Number.isFinite(max) && max >= settings.snipMinSeconds ? max : DEFAULT_SETTINGS.snipMaxSeconds;
+  settings.grabActionGapMs = parseGrabActionGap(source.grabActionGapMs) ?? DEFAULT_GRAB_ACTION_GAP_MS;
   settings.autoConfirm = typeof source.autoConfirm === 'boolean' ? source.autoConfirm : DEFAULT_SETTINGS.autoConfirm;
   settings.autoPickExperiment = typeof source.autoPickExperiment === 'boolean' ? source.autoPickExperiment : DEFAULT_SETTINGS.autoPickExperiment;
   settings.dryRun = typeof source.dryRun === 'boolean' ? source.dryRun : DEFAULT_SETTINGS.dryRun;
@@ -78,11 +95,15 @@ function normalizeSettings(savedSettings) {
   return settings;
 }
 
+function normalizeRecordMode(record) {
+  const mode = storedTaskMode(record?.mode);
+  return mode && mode !== record.mode ? { ...record, mode } : record;
+}
+
 function normalizeCourseForLoad(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const course = { ...raw };
-  if (course.mode) course.mode = storedTaskMode(course.mode) || course.mode;
-  const startMs = course.mode === 'rush' && course.startAt ? new Date(course.startAt).getTime() : NaN;
+  const course = { ...normalizeRecordMode(raw) };
+  const startMs = course.mode === 'grab' && course.startAt ? new Date(course.startAt).getTime() : NaN;
   if (course.status === 'checking' || course.status === 'verifying' || course.submissionInFlight === true) {
     // A crash/restart during a check may have happened after a submission was sent.
     // Park it conservatively; it must be verified before any resubmission.
@@ -121,6 +142,7 @@ function normalizeState(saved) {
     if (!['settings', 'courses', 'completed'].includes(key)) state[key] = source[key];
   }
   state.settings = normalizeSettings(source.settings);
+  if (state.appointment) state.appointment = normalizeRecordMode(state.appointment);
   if (source.settings?.portal && source.settings.portal !== state.settings.portal) {
     state.settings.dryRun = true;
     if (state.appointment?.status === 'scheduled') {
@@ -132,7 +154,7 @@ function normalizeState(saved) {
     }
   }
   state.courses = (Array.isArray(source.courses) ? source.courses : []).map(normalizeCourseForLoad).filter(Boolean);
-  state.completed = Array.isArray(source.completed) ? source.completed.slice(0, 100) : [];
+  state.completed = Array.isArray(source.completed) ? source.completed.slice(0, 100).map(normalizeRecordMode) : [];
   return state;
 }
 
@@ -241,7 +263,7 @@ class Store {
   }
 
   _modeTasksPath(profileId, mode) {
-    if (!['watch', 'rush'].includes(mode)) throw new Error('mode 必须是 watch 或 rush');
+    if (!['snip', 'grab'].includes(mode)) throw new Error('mode 必须是 snip 或 grab');
     return path.join(this._workspaceDir(profileId), mode + '-tasks.json');
   }
 
@@ -250,12 +272,16 @@ class Store {
     return path.join(this.profilesDir, profileId, 'profile.json');
   }
 
-  _loadModeTasks(filePath, mode) {
+  _loadModeTasks(filePath, mode, allowLegacy = true) {
     let raw;
     try {
       raw = fs.readFileSync(filePath, 'utf8');
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
+      if (allowLegacy) {
+        const legacyPath = path.join(path.dirname(filePath), LEGACY_MODES[mode] + '-tasks.json');
+        return this._loadModeTasks(legacyPath, mode, false);
+      }
       return { exists: false, tasks: [] };
     }
     try {
@@ -288,14 +314,14 @@ class Store {
       state = normalizeState(null);
     }
     const legacy = Array.isArray(state.courses) ? state.courses : [];
-    const watch = this._loadModeTasks(this._modeTasksPath(profileId, 'watch'), 'watch');
-    const rush = this._loadModeTasks(this._modeTasksPath(profileId, 'rush'), 'rush');
-    if (watch.exists || rush.exists) {
-      const legacyWatch = legacy.filter(course => (course.mode === 'rush' ? 'rush' : 'watch') === 'watch');
-      const legacyRush = legacy.filter(course => course.mode === 'rush');
+    const snip = this._loadModeTasks(this._modeTasksPath(profileId, 'snip'), 'snip');
+    const grab = this._loadModeTasks(this._modeTasksPath(profileId, 'grab'), 'grab');
+    if (snip.exists || grab.exists) {
+      const legacySnip = legacy.filter(course => course.mode !== 'grab');
+      const legacyGrab = legacy.filter(course => course.mode === 'grab');
       state.courses = [
-        ...(watch.exists ? watch.tasks : legacyWatch),
-        ...(rush.exists ? rush.tasks : legacyRush),
+        ...(snip.exists ? snip.tasks : legacySnip),
+        ...(grab.exists ? grab.tasks : legacyGrab),
       ];
     }
     return state;
@@ -387,13 +413,13 @@ class Store {
 
   save() {
     const profileId = this.activeProfileId;
-    const tasks = Array.isArray(this.state.courses) ? this.state.courses : [];
-    const watchTasks = tasks.filter(course => (course.mode === 'rush' ? 'rush' : 'watch') === 'watch');
-    const rushTasks = tasks.filter(course => course.mode === 'rush');
+    const tasks = Array.isArray(this.state.courses) ? this.state.courses.map(normalizeRecordMode) : [];
+    const snipTasks = tasks.filter(course => course.mode !== 'grab');
+    const grabTasks = tasks.filter(course => course.mode === 'grab');
     const { courses: _courses, ...baseState } = this.state;
     this._writeAtomically([
-      { path: this._modeTasksPath(profileId, 'watch'), text: `${JSON.stringify(watchTasks, null, 2)}\n` },
-      { path: this._modeTasksPath(profileId, 'rush'), text: `${JSON.stringify(rushTasks, null, 2)}\n` },
+      { path: this._modeTasksPath(profileId, 'snip'), text: `${JSON.stringify(snipTasks, null, 2)}\n` },
+      { path: this._modeTasksPath(profileId, 'grab'), text: `${JSON.stringify(grabTasks, null, 2)}\n` },
       { path: this._workspacePath(profileId), text: `${JSON.stringify(baseState, null, 2)}\n` },
     ]);
   }
@@ -661,9 +687,11 @@ module.exports = {
   DEFAULT_SETTINGS,
   normalizeState,
   normalizeSettings,
+  normalizeSettingNames,
+  LEGACY_MODES,
   validCreditSettings,
   validCredits,
-  parseRushActionGap,
+  parseGrabActionGap,
   normalizeCourseForLoad,
   mergePendingVerifications,
   summarizeProfile,

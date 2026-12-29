@@ -17,7 +17,7 @@
 - 课程目录：登录后只读读取当前学期/批次/校区/课型的教学班列表；按页并发读取、完整性校验、秒级时间戳保存快照；支持导入预览确认、导出、删除与跨快照勾选。
 - 选课预设：把选中的具体教学班（含明确实验班）按顺序保存为预设；支持新建、编辑排序、另存、删除、导入预览确认、导出，并应用到任务表。
 - 应用内单日预约：为当前档案绑定一部分任务与执行设置，在未来某一北京时间点自动启动引擎一次；支持取消、改约、过期后人工确认。
-- 蹲课（`snip`）和定时抢课（`garb`）可以独立启停、同时运行，共用一个受控浏览器和串行调度器。活动任务表支持逐行切换模式、批量暂停、恢复和删除，按 `order` 调度到期任务，同课互斥。点击「活动任务」或「已完成历史」可独立折叠和展开表格。勾选活动任务后，点「结束蹲课」右侧的「加入预设」，可新建预设或并入同学期的已有预设，核对后点「保存」。
+- 蹲课（`snip`）和定时抢课（`grab`）可以独立启停、同时运行，共用一个受控浏览器和串行调度器。活动任务表支持逐行切换模式、批量暂停、恢复和删除，按 `order` 调度到期任务，同课互斥。点击「活动任务」或「已完成历史」可独立折叠和展开表格。勾选活动任务后，点「结束蹲课」右侧的「加入预设」，可新建预设或并入同学期的已有预设，核对后点「保存」。
 - 已完成历史：按关键字、模式、结果类型、时间区间筛选，分页返回；可导出或清空。
 - 诊断与日志：浏览器、登录、页面、课程返回的脱敏诊断；可展开日志、复制不含凭据的诊断信息。
 - 启动/分发方式：最终用户运行 `JNU-course-grab-Setup-<版本>-x64.exe` 安装（创建「暨大选课工作台」桌面快捷方式，安装目录内主程序 `JNU-course-grab.exe`）；开发时可用 `npm start` 打开 Electron 窗口或 `npm run build:win` 打包。`start-web.vbs`/`stop-web.vbs`/`start-web.cmd` 仅为本地开发辅助，已列入 `.gitignore`，不随仓库/发行包发布。
@@ -93,7 +93,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 4. **筛选与勾选**。批次清单的「全选」可勾选或取消全部快照。「全部删除」确认后会清空当前档案列表中包括未勾选项在内的全部快照，并清除临时快照，已有任务和预设保留。
    - 多份快照中课程名、教师、上课时间地点、学分、学期、校区、主辅修和实验班信息一致的课程合并显示。默认显示较新的记录，优先保留已勾选的班级。不同批次、课型或编号可在批次列切换来源，同一快照内的平行班分别保留。
    - 勾「只看清单课程」按清单课程名和学分匹配，可再按课程号、班号、课程名或教师搜索。含实验班时须选定具体实验班。
-5. **加入目标篮 → 预设或任务**。在「课程目录与选班」标题旁选择将批次清单放在左侧或上方，点击「批次清单」可折叠或展开。勾选跨快照的教学班加入右侧目标篮，可拖动排序或上下移动，设置默认模式（snip/garb）、开抢时间与学期。可直接加入任务表、生成选课预设，或点「并入已有预设」追加到同学期的预设。合并会跳过重复班级，沿用已有预设的开抢时间，点「保存」后生效。要改名，在「选课预设」左侧选中预设，修改右侧顶部的「预设名称」并保存。
+5. **加入目标篮 → 预设或任务**。在「课程目录与选班」标题旁选择将批次清单放在左侧或上方，点击「批次清单」可折叠或展开。勾选跨快照的教学班加入右侧目标篮，可拖动排序或上下移动，设置默认模式（snip/grab）、开抢时间与学期。可直接加入任务表、生成选课预设，或点「并入已有预设」追加到同学期的预设。合并会跳过重复班级，沿用已有预设的开抢时间，点「保存」后生效。要改名，在「选课预设」左侧选中预设，修改右侧顶部的「预设名称」并保存。
 6. **选课预设**：编辑/命名/排序/另存/删除；可导入预览确认或导出 JSON。预设记录 `term`、`batchCode`、可选 `startAt`、`campus`、`isMajor`（字符串）、`beginTime/endTime/serverTime`（带时区 ISO 或北京时间字符串，缺失为空串）与有序 `targets`（含 `order`、mode、课程号、教学班号、实验班号、课型上下文及同名字段）。预设 `startAt` 留空时按目标批次 `beginTime` 计算开抢时间（重启后仍生效）；应用预设到任务表时保留上述字段、默认演练与待核验记录，并对已选、不可选和时间冲突做预检。
 7. **预约**。正式抢课请先关闭默认演练并开启自动确认。主页预约绑定勾选的活动任务，未勾选则绑定全部，至少须有一个可执行任务。请提前登入对应账号，保持电脑唤醒、工作台运行、引擎空闲。预约到点启动一次引擎，任务按预约和自身开抢时间中较晚的时间开始尝试。更改任务或执行设置后请核对并重新预约。
 8. **运行任务**。在活动任务栏分别预约、开始或结束抢课和蹲课。勾选范围用于预约、加入预设、模拟蹲课顺序和批量操作。右上角「登入」只打开选课系统。登入后结束最后一个模式会回到待命，仍可读取课程目录和查询学分。「停止全部」会结束两种模式并关闭受控浏览器。默认演练只做检查，提交次数为零。
@@ -126,7 +126,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 - 演练模式下只读取/预检，**0 次提交**，不点击确认按钮；只有关闭演练且本人确认后才会点击。
 - 若返回的容量、可选标记、按钮状态相互矛盾，标记「返回结果无法可靠识别」并停止本轮自动点击。
 
-### 2. 定时抢课（garb）：页面内直连 HTTP 请求
+### 2. 定时抢课（grab）：页面内直连 HTTP 请求
 
 - 有课型上下文（`teachingClassType` / `queryType` / `submitType`，来自目录选班或预设）的任务，**不模拟点击**：在已登录的受控页面内用 `page.evaluate(fetch)` 直接向学校接口发请求（`src/enroll-api.js`）。
 - 提交：`POST /xsxkapp/sys/xsxkapp/elective/volunteer.do`，表单 `addParam = JSON.stringify({ data: { operationType: "1", studentCode, electiveBatchCode, teachingClassId, isMajor, campus, teachingClassType, ... } })`（其中 `isMajor` 取任务 `isMajor` 字符串、空时默认 `"1"`；`campus` 优先取任务 `campus`、空时回退页面当前校区）。可选 `testTeachingClassID`（仅任务有明确实验班号时）；教材字段 `needBook` 默认不采集、不发送。
@@ -154,8 +154,8 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 - 抢课任务需要指定教学班号与启动时间（`startAt`）。同一账号按 `order` 串行处理到期任务，同批次同课程号互斥。默认两次提交至少间隔 300 毫秒，设为 0 也按序等待。同账号的抢课任务共享限流等待时间。
 - 队列已处理但结果尚未出现时，任务转待核验，调度器继续检查其他课程。账号队列状态缺少班号，若前一次提交的处理状态仍不明，后续受理只按目标班核验，避免串课。
 - 北京时间 2026-12-29 当天，桌面版在 `%APPDATA%\JNU-course\grab\runtime` 本地记录实际抢课，次日自动停写。两个文件按任务别名、尝试次数和事件序号关联。
-  - `rush-20261229.log` 记录提交、核验、重试、明确满员后评估备选、冲突跳过和完成时间，上限 2 MiB。客户端超时无法判断学校是否收到请求。
-  - `rush-20261229-receipts.log` 独立保存提交、页面确认、队列和迟到回执，含阶段、返回码、分类和耗时。文件上限 8 MiB，写满时工作台提示并停止追加。每行一条 JSON，`msg` 保存学校 `msg` 或 `message` 的业务原文，保留换行、连续空格、课号、流水号和超过 500 字的内容。可识别的凭据、链接、学号和邮箱会替换为 `[redacted]`。网页正文和本地异常省略文案。回执仅供本机复盘，队列状态属于账号，选中结果仍需按班号核验。
+  - `grab-20261229.log` 记录提交、核验、重试、明确满员后评估备选、冲突跳过和完成时间，上限 2 MiB。客户端超时无法判断学校是否收到请求。
+  - `grab-20261229-receipts.log` 独立保存提交、页面确认、队列和迟到回执，含阶段、返回码、分类和耗时。文件上限 8 MiB，写满时工作台提示并停止追加。每行一条 JSON，`msg` 保存学校 `msg` 或 `message` 的业务原文，保留换行、连续空格、课号、流水号和超过 500 字的内容。可识别的凭据、链接、学号和邮箱会替换为 `[redacted]`。网页正文和本地异常省略文案。回执仅供本机复盘，队列状态属于账号，选中结果仍需按班号核验。
 
 > 说明：通识/全校与方案内课程直发均以学校当前实测为准；**方案内课程直发与实验班直发字段尚需实站验证**；未验证场景可先用蹲课页面点击流程。
 
@@ -180,7 +180,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 | 计划课程清单 | `course-list` v1（也接受 `credit-plan` v1） | 114 输出的五字段课程（名称/学分/类别/组/状态） | 导入到当前档案 `courses`；跨工具交换放 `%APPDATA%\JNU-course\exchange` |
 | 获取到的课程列表 | `course-catalog` v1 | 学期/批次/校区/课型 + 教学班行 + 完整性 | `%APPDATA%\JNU-course\grab\runtime\profiles\<profileId>\catalogs\` |
 | 选课预设 | `selection-preset` v1 / v2 | 名称/term/batchCode/startAt/有序 targets | `%APPDATA%\JNU-course\grab\runtime\profiles\<profileId>\presets\<presetId>.json` |
-| 任务（按模式分开） | 当前工作区模式文件 | watch/rush 任务数组（API/引擎仍聚合为 `courses`） | `<runtime>\watch-tasks.json`、`<runtime>\rush-tasks.json`（个人档案在其 `profiles\<profileId>\` 下） |
+| 任务（按模式分开） | 当前工作区模式文件 | snip/grab 任务数组（API/引擎仍聚合为 `courses`） | `<runtime>\snip-tasks.json`、`<runtime>\grab-tasks.json`（个人档案在其 `profiles\<profileId>\` 下） |
 | 完成/预约/设置 | 当前工作区 state | `completed`、`appointment`、`settings` 等（不再重复保存课程任务） | `<runtime>\state.json` 或 `<runtime>\profiles\<profileId>\state.json`；旧 state.json 中的 `courses` 仍可读取并迁移 |
 | 浏览器数据 | Chromium profile | Cookie/登录状态 | `<runtime>\browser-profile*\`（按门户区分） |
 
@@ -200,9 +200,9 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 
 ## 设置与默认值
 
-- 默认演练 `dryRun: true`、`autoConfirm: true`、`autoPickExperiment: false`；蹲课间隔 `watchMinSeconds: 20` / `watchMaxSeconds: 30`（允许 15–180）；`rushActionGapMs: 300`（毫秒，取 [jnu-course-grabber 的最小提交间隔](https://github.com/x1nghao/jnu-course-grabber/blob/82f61d8e6f668954c28ec0617727dad114aec288/jnu-course-grabber.user.js#L47-L48)，可设为 0，旧档案沿用已保存值）；`maxAttempts: 8`（任务或设置可配 1–100）；`baseBackoffMs: 1000`；`batchDeadlineAt: null`。
-- `PATCH /api/settings` 仅接受本科入口 `portal=standard`，可改 `watchMinSeconds`、`watchMaxSeconds`、`rushActionGapMs`、`autoConfirm`、`autoPickExperiment`、`dryRun`、`maxAttempts`、`baseBackoffMs`、`batchDeadlineAt`。
-- 任务字段：`courseNumber`、`teachingClassId`（字符串 1–64 位，保留前导零）、`testTeachingClassId`、`mode`（请求用 snip/garb，v1 返回 watch/rush）、`startAt`、`term`、`batchCode`、`courseName`、`teacher`、`place`、`teachingClassType/queryType/submitType/typeCode`、`confirmed`、`dryRun`、`maxAttempts`、`order`、`presetId` 等。
+- 默认演练 `dryRun: true`、`autoConfirm: true`、`autoPickExperiment: false`；蹲课间隔 `snipMinSeconds: 20` / `snipMaxSeconds: 30`（允许 15–180）；`grabActionGapMs: 300`（毫秒，取 [jnu-course-grabber 的最小提交间隔](https://github.com/x1nghao/jnu-course-grabber/blob/82f61d8e6f668954c28ec0617727dad114aec288/jnu-course-grabber.user.js#L47-L48)，可设为 0，旧档案沿用已保存值）；`maxAttempts: 8`（任务或设置可配 1–100）；`baseBackoffMs: 1000`；`batchDeadlineAt: null`。
+- `PATCH /api/settings` 仅接受本科入口 `portal=standard`，可改 `snipMinSeconds`、`snipMaxSeconds`、`grabActionGapMs`、`autoConfirm`、`autoPickExperiment`、`dryRun`、`maxAttempts`、`baseBackoffMs`、`batchDeadlineAt`。
+- 任务字段：`courseNumber`、`teachingClassId`（字符串 1–64 位，保留前导零）、`testTeachingClassId`、`mode`（`snip` 或 `grab`）、`startAt`、`term`、`batchCode`、`courseName`、`teacher`、`place`、`teachingClassType/queryType/submitType/typeCode`、`confirmed`、`dryRun`、`maxAttempts`、`order`、`presetId` 等。
 
 ## 任务状态与核验
 
@@ -229,19 +229,19 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 
 - 保留原有 7 个本地路由与 SSE：`GET /api/state`、`GET /api/events`、`POST /api/courses`、`DELETE /api/courses/:id`、`PATCH /api/settings`、`POST /api/start`、`POST /api/stop`。
 - `POST /api/login` 打开受控浏览器，等待本人登录。此时 `runtime.loginOnly` 为 `true`，`runtime.running` 为 `false`，`runtime.runningModes` 为空。已设置的预约仍会按时启动绑定的任务。
-- 分模式运行用 `POST /api/start` 和 `POST /api/stop`，在 JSON 请求体传 `{"mode":"snip"}`（蹲课）或 `{"mode":"garb"}`（抢课），也支持查询参数 `?mode=`。省略模式会同时启停两种模式。`/api/start-mode`、`/api/stop-mode` 要求指定模式。
-- HTTP 和 SSE 通过 `runtime.snipRunning` 和 `runtime.garbRunning` 返回运行状态。启停、添加、切换、历史筛选和预设导入兼容 `watch`（snip）和 `rush`（garb）。任务与预设的 v1 返回值、`runtime.runningModes`、任务文件沿用旧格式。任务文件损坏时会提示文件路径并停止加载，修复原文件后再打开。
+- 分模式运行用 `POST /api/start` 和 `POST /api/stop`，在 JSON 请求体传 `{"mode":"snip"}`（蹲课）或 `{"mode":"grab"}`（抢课），也支持查询参数 `?mode=`。省略模式会同时启停两种模式。`/api/start-mode`、`/api/stop-mode` 要求指定模式。
+- HTTP 和 SSE 通过 `runtime.snipRunning` 和 `runtime.grabRunning` 返回运行状态。任务、预设、预约和 `runtime.runningModes` 统一使用 `snip` 和 `grab`。旧请求和旧数据中的 `watch` 按 `snip` 读取，`rush` 和 `garb` 按 `grab` 读取。每种模式优先读取新任务文件，缺失时读取对应的旧文件。保存时只写新文件，旧文件留存。任务文件损坏时会提示文件路径并停止加载，修复原文件后再打开。
 - 停止某一模式后，已发出的请求可能仍在学校处理。结果未确认的任务会保留为待核验，重启后先查选课结果。
 - 档案：`GET/POST /api/profiles`、`POST /api/profiles/import/preview|import`、`POST /api/profiles/:profileId/activate`（`default` 回旧默认工作区）、`GET /api/profiles/:profileId/export`（完整备份）、`PATCH /api/profiles/:profileId/account-id`（`{ previousAccountId, accountId }`）、`PATCH /api/profiles/:profileId/info`（`{ previousDisplayName, previousSchool, previousAccountId, displayName, school, accountId }` 三旧值并发保护原子更新）、`POST /api/profiles/:profileId/course-list/preview|apply`。
 - 目录包括 `GET /api/catalogs`、`GET /api/catalogs/:catalogId`、`GET /api/catalogs/:catalogId/export`、`DELETE /api/catalogs/:catalogId`、`POST /api/catalogs/batch-delete`（传当前档案 `profileId`、确认过的 `catalogIds` 和 `confirm: true`）、`POST /api/catalogs/import/preview|import`、`POST /api/catalogs/read`（登录后传入当前档案 `profileId` 和所选批次 `batchCode`，课程或教学班批次不符时拒绝保存）、`POST /api/catalogs/context`。
 - 预设：`GET /api/presets`、`POST /api/presets`、`PUT /api/presets/:id`、`DELETE /api/presets/:id`、`POST /api/presets/import/preview|import`、`GET /api/presets/:id/export`。
-- 任务：`POST /api/courses/batch-add`、`POST /api/courses/batch-delete`、`POST /api/courses/batch-status`（pause/resume）、`POST /api/courses/batch`、`PATCH /api/courses/:id {paused}` 或 `{mode:'snip'|'garb', startAt?}`（`PATCH /api/courses/:id/mode` 同义）、`POST /api/courses/:id/verify`、`POST /api/courses/:id/clear-pending`。切换到 `garb` 需要具体教学班号和有效的 `startAt`。工作台按顺序取未来的任务时间、批次开始时间，两者均不可用时提议 5 分钟后开抢。弹窗显示北京时间，确认后生效。检查、提交或核验期间暂缓切换。切换保留原班号、批次、校区、课型、演练及暂停和待核验状态。
+- 任务：`POST /api/courses/batch-add`、`POST /api/courses/batch-delete`、`POST /api/courses/batch-status`（pause/resume）、`POST /api/courses/batch`、`PATCH /api/courses/:id {paused}` 或 `{mode:'snip'|'grab', startAt?}`（`PATCH /api/courses/:id/mode` 同义）、`POST /api/courses/:id/verify`、`POST /api/courses/:id/clear-pending`。切换到 `grab` 需要具体教学班号和有效的 `startAt`。工作台按顺序取未来的任务时间、批次开始时间，两者均不可用时提议 5 分钟后开抢。弹窗显示北京时间，确认后生效。检查、提交或核验期间暂缓切换。切换保留原班号、批次、校区、课型、演练及暂停和待核验状态。
 - 历史：`GET /api/completed?q=&mode=&status=&from=&to=&limit=&offset=`、`DELETE /api/completed`。
 - `GET /api/academic-progress?profileId=…` 只读当前档案的本地学业进度。缺少有效存档时返回 `{ progress: null }`。
 - `POST /api/academic-progress` 传当前档案 `profileId` 和 `preferSaved: true`，优先返回存档及原保存时间。缺少有效存档时查询学校明细并保存。成功响应的 `source` 为 `local` 或 `school`。主动刷新时只传 `profileId` 和 `includeDetails: true`。仅传 `profileId` 时查询学校概要。写盘失败时返回本次数据和 `saveError`，原存档仍可读取。
 - 学分设置随 `PATCH /api/settings` 一起提交 `profileId`、`creditTerm`、`termCredits`、`termCreditLimit`。清空时学期传空字符串，两个学分值传 `null`。
 - 批量添加任务时，`POST /api/courses/batch-add` 接收与预设相同的 `fallbackForOrder`，引用本次请求内的首选。调整已有抢课分组用 `PATCH /api/courses/:id` 单独提交 `{profileId, fallbackIds}`，路径指定首选任务，数组按优先级列出备选任务 ID。空数组解除分组。组内有未决提交时先核验。
-- 预约使用 `GET/POST /api/appointment`、`POST /api/appointment/reconfirm`、`POST /api/appointment/cancel` 或 `DELETE /api/appointment`。创建时用 `mode` 限定抢课 `rush` 或蹲课 `watch`，兼容 `garb` 和 `snip`。混合预设可省略模式。过期重确认沿用原任务范围和模式。
+- 预约使用 `GET/POST /api/appointment`、`POST /api/appointment/reconfirm`、`POST /api/appointment/cancel` 或 `DELETE /api/appointment`。创建时用 `mode` 限定抢课 `grab` 或蹲课 `snip`。混合预设可省略模式。过期重确认沿用原任务范围和模式。
 - 所有接口只监听 `127.0.0.1`；`/api/state` 与 SSE `state` 事件包含 `activeProfileId`、`profile`（脱敏）、`profiles`、`catalogs`、`presets`、`appointment`、`pendingVerifications`、`selectedCourses`、`knownSelectedRows` 等；响应的 `logs` 保留最近日志。
 
 ## 开发验证

@@ -49,7 +49,7 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
   const origStop = service.agent.stop.bind(service.agent);
   service.agent.start = async ({ mode } = {}) => {
     if (mode) service.agent.runningModes.add(mode);
-    else { service.agent.runningModes.add('watch'); service.agent.runningModes.add('rush'); }
+    else { service.agent.runningModes.add('snip'); service.agent.runningModes.add('grab'); }
     service.agent.running = true;
     service.agent.runtime.running = true;
     service.agent.updateRuntime({ running: true, ...service.agent.runningModesPatch(), message: '模拟运行中（测试桩，未开浏览器）' });
@@ -78,13 +78,13 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
       await api(base, '/api/courses', 'POST', {
         courseNumber: `CN10${String(i).padStart(3, '0')}`,
         teachingClassId: `TC-${100 + i}`,
-        mode: 'watch',
+        mode: 'snip',
       });
     }
     service.agent.store.state.completed = [
-      { id: 'done-1', courseNumber: 'CN10001', teachingClassId: 'TC-A', mode: 'watch', status: 'selected', selectedAt: new Date().toISOString(), result: { courseName: '已完成课一', teacher: '教师甲', alreadySelected: false } },
-      { id: 'done-2', courseNumber: 'CN10002', teachingClassId: 'TC-B', mode: 'rush', status: 'selected', selectedAt: new Date().toISOString(), result: { courseName: '已完成课二', teacher: '教师乙', alreadySelected: true } },
-      { id: 'done-3', courseNumber: 'CN10003', teachingClassId: 'TC-C', mode: 'watch', status: 'selected', selectedAt: new Date().toISOString(), result: { courseName: '已完成课三', teacher: '教师丙', alreadySelected: false } },
+      { id: 'done-1', courseNumber: 'CN10001', teachingClassId: 'TC-A', mode: 'snip', status: 'selected', selectedAt: new Date().toISOString(), result: { courseName: '已完成课一', teacher: '教师甲', alreadySelected: false } },
+      { id: 'done-2', courseNumber: 'CN10002', teachingClassId: 'TC-B', mode: 'grab', status: 'selected', selectedAt: new Date().toISOString(), result: { courseName: '已完成课二', teacher: '教师乙', alreadySelected: true } },
+      { id: 'done-3', courseNumber: 'CN10003', teachingClassId: 'TC-C', mode: 'snip', status: 'selected', selectedAt: new Date().toISOString(), result: { courseName: '已完成课三', teacher: '教师丙', alreadySelected: false } },
     ];
     service.agent.store.save();
 
@@ -101,7 +101,7 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     assert.equal(await page.textContent('#settingsButton'), '时间间隔设置');
     await page.click('#settingsButton');
     assert.equal(await page.textContent('#modalTitle'), '时间间隔设置');
-    const gap = page.locator('#rushActionGapMs');
+    const gap = page.locator('#grabActionGapMs');
     assert.equal(await gap.inputValue(), '300');
     assert.equal(await gap.getAttribute('min'), '0');
     await gap.fill('0');
@@ -177,7 +177,7 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     await page.fill('#catKeywordInput', '');
     assert.equal(await page.locator('[data-cat-row]:checked').count(), 1);
     await page.click('#addCheckedCatalogRowsButton');
-    const [demoTask] = await page.evaluate(() => window.jnuWorkbench.buildBasketTasks('watch', '', ''));
+    const [demoTask] = await page.evaluate(() => window.jnuWorkbench.buildBasketTasks('snip', '', ''));
     assert.equal(demoTask.dryRun, true);
     assert.equal(demoTask.submitType, 'TJKC');
     for (const [width, height] of [[1280, 860], [2821, 1486], [980, 680]]) {
@@ -275,7 +275,7 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     await basketRows.nth(10).getByText('上移').click();
     assert.ok(await list.evaluate(el => el.scrollTop > 0));
     assert.match(await page.textContent('#catalogBasketBox .banner-note.bad'), /仅显示前 5 项/);
-    assert.equal(await page.evaluate(() => window.jnuWorkbench.buildBasketTasks('watch', '', '')), null);
+    assert.equal(await page.evaluate(() => window.jnuWorkbench.buildBasketTasks('snip', '', '')), null);
     await page.click('#modalCloseButton');
 
     // 最小窗口 980×680 下也不出现整页纵向滚动
@@ -321,7 +321,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state);
 
     // 1) 批量管理：加 4 个任务 -> 全选 -> 批量停用 -> 批量恢复 -> 勾选 2 个批量删除
-    for (let i = 0; i < 4; i++) await api(base, '/api/courses', 'POST', { courseNumber: `B1000${i}`, teachingClassId: `BT-${i}`, mode: 'watch' });
+    for (let i = 0; i < 4; i++) await api(base, '/api/courses', 'POST', { courseNumber: `B1000${i}`, teachingClassId: `BT-${i}`, mode: 'snip' });
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 4);
     await page.check('#selectAllCheckbox');
     assert.equal(await page.textContent('#selectedCountLabel'), '4');
@@ -444,8 +444,8 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.equal(service.agent.checkCourse.mock.callCount(), 0);
     assert.equal(await page.isDisabled('#startButton'), true);
     assert.equal(await page.isDisabled('#stopButton'), false);
-    assert.equal(await page.isDisabled('#startRushButton'), false);
-    assert.equal(await page.isDisabled('#startWatchButton'), false);
+    assert.equal(await page.isDisabled('#startGrabButton'), false);
+    assert.equal(await page.isDisabled('#startSnipButton'), false);
     const batches = await api(base, '/api/catalogs/context', 'POST', { profileId: st.activeProfileId });
     assert.equal(batches.context.batches.length, 1);
 
@@ -456,18 +456,18 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
       '预约蹲课', '开始蹲课', '结束蹲课',
       '加入预设', '模拟蹲课顺序', '全部折叠备选', '全部展开备选',
     ]);
-    await page.click('#startWatchButton');
-    await page.waitForFunction(() => window.jnuWorkbench.state.runtime.watchRunning === true && window.jnuWorkbench.state.runtime.rushRunning === false);
-    assert.equal(await page.locator('#stopWatchButton').isDisabled(), false);
-    assert.equal(await page.locator('#startRushButton').isDisabled(), false);
-    assert.equal(await page.locator('#stopRushButton').isDisabled(), true);
-    await page.click('#startRushButton');
-    await page.waitForFunction(() => window.jnuWorkbench.state.runtime.watchRunning && window.jnuWorkbench.state.runtime.rushRunning);
-    await page.click('#stopWatchButton');
-    await page.waitForFunction(() => !window.jnuWorkbench.state.runtime.watchRunning && window.jnuWorkbench.state.runtime.rushRunning);
-    assert.equal(await page.locator('#stopWatchButton').isDisabled(), true);
-    assert.equal(await page.locator('#stopRushButton').isDisabled(), false);
-    await page.click('#stopRushButton');
+    await page.click('#startSnipButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.runtime.snipRunning === true && window.jnuWorkbench.state.runtime.grabRunning === false);
+    assert.equal(await page.locator('#stopSnipButton').isDisabled(), false);
+    assert.equal(await page.locator('#startGrabButton').isDisabled(), false);
+    assert.equal(await page.locator('#stopGrabButton').isDisabled(), true);
+    await page.click('#startGrabButton');
+    await page.waitForFunction(() => window.jnuWorkbench.state.runtime.snipRunning && window.jnuWorkbench.state.runtime.grabRunning);
+    await page.click('#stopSnipButton');
+    await page.waitForFunction(() => !window.jnuWorkbench.state.runtime.snipRunning && window.jnuWorkbench.state.runtime.grabRunning);
+    assert.equal(await page.locator('#stopSnipButton').isDisabled(), true);
+    assert.equal(await page.locator('#stopGrabButton').isDisabled(), false);
+    await page.click('#stopGrabButton');
     await page.waitForFunction(() => !window.jnuWorkbench.state.runtime.running);
     assert.equal(await page.textContent('#runtimeStatus'), '待命');
     await page.click('#stopButton');
@@ -485,20 +485,20 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await switchButton.click();
     assert.match(question, /北京时间/);
     assert.ok(question.includes(beforeSwitch.teachingClassId));
-    assert.equal(service.store.state.courses.find(c => c.id === beforeSwitch.id).mode, 'watch');
+    assert.equal(service.store.state.courses.find(c => c.id === beforeSwitch.id).mode, 'snip');
     page.on('dialog', dialog => dialog.accept());
     const switchRequest = page.waitForRequest(req => req.url().endsWith('/mode') && req.method() === 'PATCH');
     await switchButton.click();
-    assert.equal((await switchRequest).postDataJSON().mode, 'garb');
+    assert.equal((await switchRequest).postDataJSON().mode, 'grab');
     await page.waitForFunction(id => {
       const c = window.jnuWorkbench.state.courses.find(x => x.id === id);
-      return c && c.mode === 'rush' && !!c.startAt;
+      return c && c.mode === 'grab' && !!c.startAt;
     }, beforeSwitch.id);
     const switched = await page.evaluate(id => {
       const c = window.jnuWorkbench.state.courses.find(x => x.id === id);
       return { mode: c.mode, startAt: c.startAt, courseNumber: c.courseNumber, teachingClassId: c.teachingClassId, batchCode: c.batchCode };
     }, beforeSwitch.id);
-    assert.equal(switched.mode, 'rush');
+    assert.equal(switched.mode, 'grab');
     assert.ok(Number.isFinite(Date.parse(switched.startAt)));
     assert.equal(switched.courseNumber, beforeSwitch.courseNumber);
     assert.equal(switched.teachingClassId, beforeSwitch.teachingClassId);
@@ -506,7 +506,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await page.click(`[data-action="toggle-mode"][data-id="${beforeSwitch.id}"]`);
     await page.waitForFunction(id => {
       const c = window.jnuWorkbench.state.courses.find(x => x.id === id);
-      return c && c.mode === 'watch' && !c.startAt;
+      return c && c.mode === 'snip' && !c.startAt;
     }, beforeSwitch.id);
 
     const firstDir = service.agent.activeProfileDir();
@@ -549,7 +549,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await page.check('input[value="001"]');
     await page.selectOption('.test-select', 'LAB1');
     await page.check('input[value="002"]');
-    await page.locator('#candidateMatchArea select').first().selectOption('garb');
+    await page.locator('#candidateMatchArea select').first().selectOption('grab');
     await page.fill('#candidateMatchArea input[type="datetime-local"]', '2032-01-05T09:15');
     await page.getByRole('button', { name: /把本人选中的教学班/ }).click();
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 1);
@@ -593,7 +593,7 @@ test('待核验任务在工作台显示核验与清标记入口，点击核验�
 
   const task = {
     id: 'pending-ui-1', courseNumber: 'PEND01', teachingClassId: 'TC-PEND-1', testTeachingClassId: '',
-    mode: 'rush', startAt: new Date(Date.now() - 60_000).toISOString(), status: 'pending-verification',
+    mode: 'grab', startAt: new Date(Date.now() - 60_000).toISOString(), status: 'pending-verification',
     createdAt: new Date().toISOString(), nextCheckAt: Date.now() + 60_000,
     pendingVerification: { reason: '超时未确认', updatedAt: new Date().toISOString(), teachingClassId: 'TC-PEND-1', testTeachingClassId: '' },
     attempts: 1, lastResult: { message: '待核验：未查到精确选课结果' },
@@ -652,7 +652,7 @@ test('首选备选内联展开折叠：默认展开、单组与全部切换、�
   assert.ok(profileId);
   const term = '2026-2027学年 第1学期';
   const startAt = new Date(Date.now() + 3600_000).toISOString();
-  const mk = (courseNumber, teachingClassId, mode = 'rush') => api(base, '/api/courses', 'POST', {
+  const mk = (courseNumber, teachingClassId, mode = 'grab') => api(base, '/api/courses', 'POST', {
     courseNumber, teachingClassId, mode, term, startAt, dryRun: true,
   }).then(s => s.courses.find(c => c.teachingClassId === teachingClassId));
   const p1 = await mk('FBA001', 'T101');
@@ -660,7 +660,7 @@ test('首选备选内联展开折叠：默认展开、单组与全部切换、�
   const f1b = await mk('FBA003', 'T103');
   const p2 = await mk('FBA004', 'T104');
   const f2a = await mk('FBA005', 'T105');
-  const u1 = await mk('U1001', 'U1', 'watch');
+  const u1 = await mk('U1001', 'U1', 'snip');
   await api(base, `/api/courses/${p1.id}`, 'PATCH', { profileId, fallbackIds: [f1a.id, f1b.id] });
   await api(base, `/api/courses/${p2.id}`, 'PATCH', { profileId, fallbackIds: [f2a.id] });
 
@@ -790,17 +790,17 @@ test('整组删除：全选含首选与 3 个备选可批量删除，部分组�
   const profileId = service.agent.store.activeProfileId;
   const term = '2026-2027学年 第1学期';
   const startAt = new Date(Date.now() + 3600_000).toISOString();
-  const mk = (courseNumber, teachingClassId, mode = 'rush') => api(base, '/api/courses', 'POST', {
+  const mk = (courseNumber, teachingClassId, mode = 'grab') => api(base, '/api/courses', 'POST', {
     courseNumber, teachingClassId, mode, term, startAt, dryRun: true,
   }).then(s => s.courses.find(c => c.teachingClassId === teachingClassId));
   const p1 = await mk('GRP001', 'G101');
   const f1 = await mk('GRP002', 'G102');
   const f2 = await mk('GRP003', 'G103');
   const f3 = await mk('GRP004', 'G104');
-  const plain = await mk('PLN001', 'P101', 'watch');
+  const plain = await mk('PLN001', 'P101', 'snip');
   const p2 = await mk('GRP005', 'G105');
   const f4 = await mk('GRP006', 'G106');
-  const plain2 = await mk('PLN002', 'P102', 'watch');
+  const plain2 = await mk('PLN002', 'P102', 'snip');
   await api(base, `/api/courses/${p1.id}`, 'PATCH', { profileId, fallbackIds: [f1.id, f2.id, f3.id] });
   await api(base, `/api/courses/${p2.id}`, 'PATCH', { profileId, fallbackIds: [f4.id] });
 
@@ -882,7 +882,7 @@ test('P7 折叠组删除确认：确认连带隐藏备选、取消不删、待�
   service.agent.store.save();
   const term = '2026-2027-1';
   const startAt = new Date(Date.now() + 3600_000).toISOString();
-  const mk = (courseNumber, teachingClassId, name, mode = 'rush') => api(base, '/api/courses', 'POST', {
+  const mk = (courseNumber, teachingClassId, name, mode = 'grab') => api(base, '/api/courses', 'POST', {
     courseNumber, courseName: name, teachingClassId, mode, term, startAt, dryRun: true,
   }).then(s => s.courses.find(c => c.teachingClassId === teachingClassId));
   const pA = await mk('PA001', 'PA101', '甲组首选虚构');
@@ -890,7 +890,7 @@ test('P7 折叠组删除确认：确认连带隐藏备选、取消不删、待�
   const fa2 = await mk('PA003', 'PA103', '甲组备选二虚构');
   const pB = await mk('PB001', 'PB101', '乙组首选虚构');
   const fb1 = await mk('PB002', 'PB102', '乙组备选唯一虚构');
-  const ind = await mk('IND01', 'IN101', '独立蹲课虚构', 'watch');
+  const ind = await mk('IND01', 'IN101', '独立蹲课虚构', 'snip');
   await api(base, `/api/courses/${pA.id}`, 'PATCH', { profileId, fallbackIds: [fa1.id, fa2.id] });
   await api(base, `/api/courses/${pB.id}`, 'PATCH', { profileId, fallbackIds: [fb1.id] });
 
@@ -973,7 +973,7 @@ test('活动与已完成表显示教师/学分/上课时间，新建档案学号
   const profileId = service.agent.store.activeProfileId || created.profileId;
   const added = await api(base, '/api/courses/batch-add', 'POST', {
     profileId,
-    tasks: [{ courseNumber: 'SHOW01', courseName: '虚构教师学分课', teachingClassId: 'SH101', mode: 'watch', dryRun: true, teacher: '测试教师甲', credit: 2.5, place: '1-8周 星期一 第3节-第4节 测试楼201' }],
+    tasks: [{ courseNumber: 'SHOW01', courseName: '虚构教师学分课', teachingClassId: 'SH101', mode: 'snip', dryRun: true, teacher: '测试教师甲', credit: 2.5, place: '1-8周 星期一 第3节-第4节 测试楼201' }],
   });
   assert.ok(added.courses.length >= 1);
   const st = service.agent.store.state;
@@ -1049,18 +1049,18 @@ test('预约失效 problems 红色徽标与弹窗横幅，重建预约剔除已�
   const added = await api(base, '/api/courses/batch-add', 'POST', {
     profileId,
     tasks: ['AP001', 'AP002', 'AP003'].map((cn, i) => ({
-      courseNumber: cn, courseName: '预约课' + (i + 1), teachingClassId: 'AP10' + i, mode: 'rush', startAt, dryRun: true, teachingClassType: 'FANKC',
+      courseNumber: cn, courseName: '预约课' + (i + 1), teachingClassId: 'AP10' + i, mode: 'grab', startAt, dryRun: true, teachingClassType: 'FANKC',
     })),
   });
   const ids = added.courses.map(c => c.id);
   const futureIso = new Date(Date.now() + 3 * 3600_000).toISOString();
-  await api(base, '/api/appointment', 'POST', { profileId, scheduledAt: futureIso, confirm: true, taskIds: ids, mode: 'rush' });
+  await api(base, '/api/appointment', 'POST', { profileId, scheduledAt: futureIso, confirm: true, taskIds: ids, mode: 'grab' });
   assert.deepEqual((await (await fetch(base + '/api/appointment')).json()).problems, []);
 
   await api(base, '/api/courses/batch-delete', 'POST', { ids: [ids[2]] });
   const extraAdd = await api(base, '/api/courses/batch-add', 'POST', {
     profileId,
-    tasks: [{ courseNumber: 'AP004', courseName: '预约课额外', teachingClassId: 'AP109', mode: 'rush', startAt, dryRun: true, teachingClassType: 'FANKC' }],
+    tasks: [{ courseNumber: 'AP004', courseName: '预约课额外', teachingClassId: 'AP109', mode: 'grab', startAt, dryRun: true, teachingClassType: 'FANKC' }],
   });
   const extraId = extraAdd.courses.find(c => c.teachingClassId === 'AP109').id;
   const apBefore = await (await fetch(base + '/api/appointment')).json();
@@ -1151,9 +1151,9 @@ test('目录差异提示、活动任务排序（上下移/单条序号/拖拽）
   const added = await api(base, '/api/courses/batch-add', 'POST', {
     profileId,
     tasks: [
-      { courseNumber: 'OLD001', courseName: '旧课名', teachingClassId: 'TC100', mode: 'watch', dryRun: true, batchCode: 'B-CAT1', teachingClassType: 'FANKC', term: '2026-2027-2', credit: 2 },
-      { courseNumber: 'C200', courseName: '排序课B', teachingClassId: 'TC200', mode: 'watch', dryRun: true, batchCode: 'B-CAT1', teachingClassType: 'FANKC', term: '2026-2027-2', credit: 2 },
-      { courseNumber: 'C300', courseName: '排序课C', teachingClassId: 'TC300', mode: 'watch', dryRun: true, batchCode: 'B-CAT1', teachingClassType: 'FANKC', term: '2026-2027-2', credit: 2 },
+      { courseNumber: 'OLD001', courseName: '旧课名', teachingClassId: 'TC100', mode: 'snip', dryRun: true, batchCode: 'B-CAT1', teachingClassType: 'FANKC', term: '2026-2027-2', credit: 2 },
+      { courseNumber: 'C200', courseName: '排序课B', teachingClassId: 'TC200', mode: 'snip', dryRun: true, batchCode: 'B-CAT1', teachingClassType: 'FANKC', term: '2026-2027-2', credit: 2 },
+      { courseNumber: 'C300', courseName: '排序课C', teachingClassId: 'TC300', mode: 'snip', dryRun: true, batchCode: 'B-CAT1', teachingClassType: 'FANKC', term: '2026-2027-2', credit: 2 },
     ],
   });
   const [t1, t2] = added.courses.map(c => c.id);
@@ -1248,7 +1248,7 @@ test('筛选隐藏部分组时整组排序映射回全量槽位，隐藏组相�
   const startAt = new Date(Date.now() + 3600_000).toISOString();
   const mk = (cn, name, tc) => api(base, '/api/courses/batch-add', 'POST', {
     profileId,
-    tasks: [{ courseNumber: cn, courseName: name, teachingClassId: tc, mode: 'rush', startAt, dryRun: true, teachingClassType: 'FANKC', term: '2026-2027-2' }],
+    tasks: [{ courseNumber: cn, courseName: name, teachingClassId: tc, mode: 'grab', startAt, dryRun: true, teachingClassType: 'FANKC', term: '2026-2027-2' }],
   }).then(s => s.courses.find(c => c.teachingClassId === tc));
   const pa = await mk('PA01', '普通课甲', 'PA101');
   const fa = await mk('FA01', '备选甲', 'FA101');

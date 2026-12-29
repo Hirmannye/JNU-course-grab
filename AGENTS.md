@@ -32,7 +32,7 @@ Windows 本地应用。网页和 Electron 共用一套 JavaScript 工作台与 E
 
 - 所有 Agent 设计接口、路由、字段、函数和变量时，优先使用准确、自然、易读的英语。先查现有调用方、README 和测试，同一概念沿用同一术语。上下文明确时用简短关键词，避免逐字长译、拼音、自造缩写或含义不明的代号。
 - 动作用动词，数据用名词，布尔值表达可判断的状态。区分时间点与时长，时长注明单位，例如 `startAt`、`retryAfterMs`。学校接口的原始字段名按协议保留，在适配层映射。
-- 项目指定的模式名为蹲课 `snip`、抢课 `garb`。工作台和新调用使用这两个拼写，运行状态用 `snipRunning`、`garbRunning`。v1 响应和存储沿用 `watch`、`rush`，统一通过 `public/lib/course-rules.js` 的 `storedTaskMode` 和 `taskModeName` 转换。改动时验证新旧请求、任务文件和预设往返。
+- 蹲课统一使用 `snip`，抢课统一使用 `grab`。对象、接口、运行状态、任务文件及预设均使用这两个拼写。旧模式仅在读取时通过 `public/lib/course-rules.js` 的 `storedTaskMode` 归一化。改动时验证新旧请求、任务文件和预设往返。
 
 ## 必须保留的行为
 
