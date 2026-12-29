@@ -41,10 +41,10 @@
   function normalizeTerm(value) {
     const text = typeof value === 'string' ? value.trim() : (typeof value === 'number' && Number.isFinite(value) ? String(value) : '');
     if (!text || text === '未识别学期') return '';
-    const cn = /^(\d{4}-\d{4})\s*学年\s*第?\s*(一|二|[0-9]+)\s*学期$/.exec(text);
+    const cn = /^(\d{4})年?\s*-\s*(\d{4})\s*(?:学年|年)\s*第?\s*(一|二|[0-9]+)\s*学期$/.exec(text);
     if (cn) {
-      const idx = cn[2] === '一' ? '1' : (cn[2] === '二' ? '2' : String(Number(cn[2])));
-      return cn[1] + '-' + idx;
+      const idx = cn[3] === '一' ? '1' : (cn[3] === '二' ? '2' : String(Number(cn[3])));
+      return cn[1] + '-' + cn[2] + '-' + idx;
     }
     const code = /^(\d{4}-\d{4})-0*([1-9]\d*)$/.exec(text);
     return code ? code[1] + '-' + code[2] : text;
@@ -625,10 +625,15 @@
       .replace(/^(?:处理|选课)失败[：:,，]/, '')
       .replace(/[。！!]+$/, '')
       .replace(/[,，；;](?:请选择其他课程|无法继续选课|请另选其他教学班)$/, '');
+    if (/^(?:该|本|此|所选|您所选的?)?(?:课程|教学班|班级|课堂)?(?:超过|超出)(?:课|课程|教学班|班级|课堂)容量$/.test(text)) return true;
     const reason = text.replace(/^(?:该|本|此|所选|您所选的?)?(?:选课|课程|教学班|班级|课堂|班)/, '');
     if (/^(?:人数|容量|名额|余量|空位|座位)(?:已|已经|都|均)?(?:满员?|满额|用尽|用完|耗尽|达到上限|到达上限)$/.test(reason)) return true;
     if (/^(?:没有|无)(?:剩余)?(?:余量|名额|空位|容量)$|^(?:余量|名额|空位)(?:不足|为0|为零)$/.test(reason)) return true;
     return /^(?:已|已经)(?:满员|满额)$/.test(reason) || (reason !== text && /^(?:已|已经)?满$/.test(reason));
+  }
+
+  function isQueueBusyMessage(message) {
+    return /上次提交.{0,20}(?:还没有|尚未|没有|未)处理完/.test(sstr(message).replace(/\s+/g, ' '));
   }
 
   // ---------- 提交/核验/退避分类 ----------
@@ -644,7 +649,8 @@
     if (/未开放|(?:不|未)在选课(?:开放)?时间|非选课时间|时间未到/.test(m)) return 'not_open';
     if (/不可选|冲突|不符合|无权限|受限|参数错误|非法|不能选|不允许|资格|专业受限/.test(m)) return 'permanent';
     if (/已经?选(?:择|修|中|过)?(?:了)?(?:该|此|本|这)(?:门|个)?(?:课程|课|教学班)|已选过|课程已选|重复选课|不可重复选择|^(?:您)?已经?选(?:择|修|中)?[！!。]?$/.test(m)) return 'already_selected';
-    if (/排队中|正在排队|处理中|正在处理|请勿重复提交|等待处理/.test(m)) return 'processing';
+    if (isQueueBusyMessage(m) || /排队中|正在排队|处理中|正在处理|请勿重复提交|等待处理/.test(m)) return 'processing';
+    if (o.event === 'status' && c === '0') return 'processing';
     if (/稍后重试/.test(m)) return 'rate_limit';
     return 'temporary';
   }
@@ -1136,6 +1142,25 @@
     return { targets, added, duplicates, unchanged: added.length === 0 };
   }
 
+  function selectedPresetTargets(targets, selectedOrders) {
+    const picked = [];
+    const primaryOrders = new Map();
+    for (const [index, target] of targets.entries()) {
+      if (!selectedOrders.has(index + 1)) continue;
+      const copy = { ...target, order: picked.length + 1 };
+      if (target.fallbackForOrder === undefined) {
+        primaryOrders.set(index + 1, copy.order);
+      } else {
+        copy.fallbackForOrder = primaryOrders.get(target.fallbackForOrder);
+        if (!copy.fallbackForOrder) {
+          throw new Error('第 ' + (index + 1) + ' 项备选缺少对应首选，请同时勾选其首选');
+        }
+      }
+      picked.push(copy);
+    }
+    return picked;
+  }
+
   function hasAnyPending(pendingList, course) {
     return (pendingList || []).some((p) =>
       sstr(p.batchCode) === sstr(course.batchCode) &&
@@ -1464,7 +1489,9 @@
     buildGapBoard,
     quickPickCategory,
     mergePresetTargets,
+    selectedPresetTargets,
     isCapacityRejection,
+    isQueueBusyMessage,
     scheduleRelation,
     planSnipRotation,
     buildAcademicPlan,

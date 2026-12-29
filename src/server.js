@@ -97,10 +97,10 @@ function sendResultError(response, result) {
 }
 
 async function ensureStoppedForSwitch() {
-  if (agent.runtime.running || agent.loopPromise || agent.context || agent.page) {
+  if (agent.runtime.running || agent.loopPromise || agent.launchingBrowser || agent.context || agent.page) {
     await agent.stop();
   }
-  if (agent.runtime.running || agent.loopPromise || agent.context || agent.page) {
+  if (agent.runtime.running || agent.loopPromise || agent.launchingBrowser || agent.context || agent.page) {
     const error = new Error('旧任务尚未停止，无法切换档案');
     error.statusCode = 409;
     throw error;
@@ -725,6 +725,7 @@ function validatedAccountId(value = '') {
 app.patch('/api/profiles/:profileId/account-id', (request, response) => {
   const { accountId, previousAccountId } = request.body || {};
   store.updateAccountId(request.params.profileId, previousAccountId, validatedAccountId(accountId));
+  if (previousAccountId !== store.profile.accountId) agent.closeAcademicLogin().catch(() => {});
   broadcast('state', agent.publicState());
   sendState(response);
 });
@@ -740,6 +741,7 @@ app.patch('/api/profiles/:profileId/info', (request, response) => {
     school: body.school,
     accountId,
   });
+  if (body.previousAccountId !== accountId) agent.closeAcademicLogin().catch(() => {});
   broadcast('state', agent.publicState());
   sendState(response);
 });
@@ -961,6 +963,21 @@ function readSavedAcademicProgress(profileId) {
     const savedAt = typeof raw.savedAt === 'string' && Number.isFinite(Date.parse(raw.savedAt)) ? raw.savedAt : null;
     return { progress: raw.progress, savedAt };
   } catch (_) { return null; }
+}
+
+for (const [route, query] of [
+  ['/api/academic-login', () => agent.openAcademicLogin()],
+  ['/api/grade-history', () => agent.readGradeHistory()],
+]) {
+  app.post(route, async (request, response, next) => {
+    try {
+      const profile = store.profile;
+      requireValue(profile && request.body?.profileId === store.activeProfileId, '请核对当前档案', 409);
+      const result = await query();
+      requireValue(profile === store.profile, '档案或学号已变化，请重新查询', 409);
+      response.set('Cache-Control', 'no-store').status(result.ok ? 200 : 409).json(result);
+    } catch (error) { next(error); }
+  });
 }
 
 let academicRefreshSeq = 0;
@@ -1370,7 +1387,7 @@ function startServer(port = PORT) {
       server = candidate;
       restoreAppointment();
       console.log(`暨大选课工作台: http://127.0.0.1:${actualPort}`);
-      console.log('仅监听本机。点击“登入”进入选课系统，在活动任务栏开始抢课或蹲课。');
+      console.log('仅监听本机。点击“登录选课系统”进入选课系统，在活动任务栏开始抢课或蹲课。');
       resolve({ server, port: actualPort, agent, store, shutdown });
     });
   });

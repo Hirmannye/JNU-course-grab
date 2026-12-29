@@ -44,7 +44,6 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     const plan = preset.value === 'draft' ? draft : state.presets?.find(p => p.presetId === preset.value);
     return {
       selected: state.selectedCourses || state.knownSelectedRows || [],
-      basket: workbench.catalogBasket.map(row => ({ ...row, term: row.term || workbench._basketTermValue })),
       tasks: state.courses || [],
       preset: (plan?.targets || []).map(row => ({ ...row, term: row.term || plan.term, batchCode: row.batchCode || plan.batchCode })),
     };
@@ -61,7 +60,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     preset.disabled = !preset.options.length;
     if (preset.disabled) preset.add(new Option('暂无预设', ''));
     const groups = sources();
-    const hasRows = groups.selected.length || groups.basket.length || groups.tasks.length;
+    const hasRows = groups.selected.length || groups.tasks.length;
     for (const input of filters) {
       input.disabled = input.value === 'preset' && preset.disabled;
       input.checked = source ? input.value === source : input.value !== 'preset' || (!hasRows && !preset.disabled);
@@ -125,7 +124,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     const rows = [];
     for (const input of filters) {
       if (!input.checked) continue;
-      for (const row of groups[input.value]) {
+      for (const row of groups[input.value] || []) {
         rows.push({
           source: input.parentElement.textContent.trim(), term: window.CourseRules.normalizeTerm(row.term), batchCode: row.batchCode,
           courseNumber: row.courseNumber, teachingClassId: row.teachingClassId, testTeachingClassId: row.testTeachingClassId,
@@ -191,7 +190,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     }
     const messages = [];
     if (failures) messages.push(failures + ' 份目录读取失败');
-    if (filters[0].checked && !groups.selected.length) messages.push('可在课程目录中同步已选');
+    if (filters[0].checked && !groups.selected.length) messages.push('可在目录中点击“查询本批次已选课”');
     if (terms.length > 1) messages.push('共 ' + terms.length + ' 个学期，分开显示');
     if (!courses.length) messages.push('请勾选有课程的来源');
     status.textContent = messages.join(' · ');

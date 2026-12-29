@@ -168,7 +168,8 @@ function createLibrary(store) {
 
   function state() {
     if (owner !== store.activeProfileId) refresh();
-    return { catalogs, presets };
+    const catalogPresetId = presets.find(item => item.presetId === store.state.catalogPresetId)?.presetId || '';
+    return { catalogs, presets, catalogPresetId };
   }
 
   function register(app, changed) {
@@ -180,6 +181,18 @@ function createLibrary(store) {
     });
     app.get('/api/catalogs', (req, res) => res.json({ items: catalogs }));
     app.get('/api/presets', (req, res) => res.json({ items: presets }));
+    app.put('/api/presets/selection/current', (req, res) => {
+      const { presetId } = req.body;
+      if (presetId !== '') findPreset(presetId);
+      const previous = store.state.catalogPresetId;
+      store.state.catalogPresetId = presetId;
+      try { store.save(); }
+      catch (error) {
+        store.state.catalogPresetId = previous;
+        throw error;
+      }
+      res.json({ catalogPresetId: presetId });
+    });
 
     function locateCatalog(id) {
       const entry = catalogs.find(item => item.catalogId === id);
@@ -266,9 +279,12 @@ function createLibrary(store) {
       }
       if (req.path.endsWith('/import')) requireValue(req.body.confirm === true, '请确认导入预设');
       const previous = req.method === 'PUT' ? findPreset(req.params.id) : null;
+      if (previous && req.body.expectedUpdatedAt !== undefined) {
+        requireValue(previous.updatedAt === req.body.expectedUpdatedAt, '预设已更新，请重新打开后核对', 409);
+      }
       if (previous && preset.presetId) requireValue(preset.presetId === previous.presetId, '预设 ID 不匹配', 409);
       preset.presetId = previous?.presetId || randomUUID();
-      preset.updatedAt = new Date().toISOString();
+      preset.updatedAt = new Date(Math.max(Date.now(), previous ? Date.parse(previous.updatedAt) + 1 : 0)).toISOString();
       preset.createdAt = previous?.createdAt || preset.updatedAt;
       store._writeAtomic(path.join(folder('presets'), preset.presetId + '.json'), JSON.stringify(preset));
       presets = [preset, ...presets.filter(item => item.presetId !== preset.presetId)];

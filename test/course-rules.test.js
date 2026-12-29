@@ -497,7 +497,7 @@ test('备选只延后与抢课目标的互斥判断，合并同一首选保留�
   assert.equal(base.length, 3);
 });
 
-test('mergePresetTargets：目标篮并入已有预设时按班号去重、保留原顺序、新增追加在后', () => {
+test('mergePresetTargets：目录投入已有预设时按班号去重、保留原顺序、新增追加在后', () => {
   const existing = [
     { courseNumber: 'C1', teachingClassId: 'T1', testTeachingClassId: '', courseName: '甲' },
     { courseNumber: 'C2', teachingClassId: 'T2', testTeachingClassId: 'EX2', courseName: '乙' },
@@ -520,6 +520,49 @@ test('mergePresetTargets：目标篮并入已有预设时按班号去重、保�
   assert.deepEqual(R.mergePresetTargets([], [], {}).targets, []);
 });
 
+test('selectedPresetTargets：勾选子集保持原顺序、连续重排 order、重映射 fallbackForOrder 且不改原预设', () => {
+  const targets = [
+    { order: 1, courseNumber: 'C1', teachingClassId: 'T1', courseName: '甲', mode: 'grab', meta: { keep: 1 } },
+    { order: 2, courseNumber: 'C1', teachingClassId: 'T1A', courseName: '甲备选一', mode: 'grab', fallbackForOrder: 1 },
+    { order: 3, courseNumber: 'C1', teachingClassId: 'T1B', courseName: '甲备选二', mode: 'grab', fallbackForOrder: 1 },
+    { order: 4, courseNumber: 'C2', teachingClassId: 'T2', courseName: '乙', mode: 'grab' },
+    { order: 5, courseNumber: 'C2', teachingClassId: 'T2A', courseName: '乙备选', mode: 'grab', fallbackForOrder: 4 },
+  ];
+  const snapshot = JSON.parse(JSON.stringify(targets));
+  assert.deepEqual(R.selectedPresetTargets(targets, new Set()), [], '空集合返回 []');
+  const picked = R.selectedPresetTargets(targets, new Set([5, 2, 4, 1]));
+  assert.deepEqual(picked.map((t) => t.teachingClassId), ['T1', 'T1A', 'T2', 'T2A'], '按原预设顺序输出，不受 Set 插入顺序影响');
+  assert.deepEqual(picked.map((t) => t.order), [1, 2, 3, 4], 'order 连续重排');
+  assert.equal(picked[1].fallbackForOrder, 1, '同组首选未移动时备选仍指向 1');
+  assert.equal(picked[3].fallbackForOrder, 3, '第二组首选由 4 重排为 3，备选随之重映射为 3');
+  assert.notEqual(picked[0], targets[0], '返回浅拷贝对象');
+  assert.equal(picked[0].meta, targets[0].meta, '浅拷贝共享嵌套引用');
+  assert.equal('fallbackForOrder' in picked[0], false, '首选不带备选引用');
+  assert.deepEqual(targets, snapshot, '不得修改原预设');
+
+  const onlyPrimary = R.selectedPresetTargets(targets, new Set([4]));
+  assert.deepEqual(onlyPrimary.map((t) => [t.teachingClassId, t.order]), [['T2', 1]], '只选首选时仅返回首选');
+  const group2 = R.selectedPresetTargets(targets, new Set([5, 4]));
+  assert.deepEqual(group2.map((t) => [t.teachingClassId, t.order, t.fallbackForOrder]), [['T2', 1, undefined], ['T2A', 2, 1]], '只选第二组也重新映射');
+  assert.deepEqual(targets, snapshot, '多次调用后原预设仍不变');
+});
+
+test('selectedPresetTargets：孤立备选报简洁中文错误，不暗加首选也不升为首选', () => {
+  const targets = [
+    { order: 1, courseNumber: 'C1', teachingClassId: 'T1', courseName: '甲' },
+    { order: 2, courseNumber: 'C1', teachingClassId: 'T1A', courseName: '甲备选', fallbackForOrder: 1 },
+    { order: 3, courseNumber: 'C2', teachingClassId: 'T2', courseName: '乙' },
+  ];
+  const snapshot = JSON.parse(JSON.stringify(targets));
+  assert.throws(() => R.selectedPresetTargets(targets, new Set([2])), (err) => {
+    assert.match(err.message, /^第 2 项备选缺少对应首选，请同时勾选其首选$/);
+    return true;
+  });
+  assert.throws(() => R.selectedPresetTargets(targets, new Set([2, 3])), /备选缺少对应首选/, '选了其它首选也不能掩盖孤立备选');
+  assert.deepEqual(targets, snapshot, '抛错路径也不得修改原预设');
+  assert.equal(typeof R.selectedPresetTargets, 'function');
+});
+
 // ---------- 0.1.3 抢课补位/蹲课替换/排课关系 ----------
 
 test('isCapacityRejection 只认课程或教学班人数容量满员，其余一律不算', () => {
@@ -535,6 +578,8 @@ test('isCapacityRejection 只认课程或教学班人数容量满员，其余一
     '课程人数已达到上限',
     '该班没有余量',
     '人数已满，无法继续选课',
+    '该课程超过课容量',
+    '超过课容量',
     // 与 test/enroll-api.test.js 的模拟回执一致。
     '处理失败：课程已满',
     '课程已满',
@@ -567,6 +612,9 @@ test('isCapacityRejection 只认课程或教学班人数容量满员，其余一
     '人数已满或网络异常',
     '人数已满或参数错误',
     '并不是课程人数已满',
+    '该课程未超过课容量',
+    '系统队列超过容量',
+    '超过课容量或网络异常',
     '时间冲突或人数已满',
     '课程人数已满，登录失败',
     '不符合条件，课程已满',
@@ -1176,6 +1224,7 @@ test('academicRecordCourses 非法结构抛简明中文错误且不泄露个人�
 test('a24 学期归一：中文与代码同一学期等价且目录行学期不误拒', () => {
   assert.equal(typeof R.normalizeTerm, 'function', '导出统一学期归一函数');
   assert.equal(R.normalizeTerm('2026-2027学年 第2学期'), '2026-2027-2');
+  assert.equal(R.normalizeTerm('2026年-2027年第二学期'), '2026-2027-2');
   assert.equal(R.normalizeTerm('2026-2027学年第二学期'), '2026-2027-2');
   assert.equal(R.normalizeTerm('2026-2027学年第1学期'), '2026-2027-1');
   assert.equal(R.normalizeTerm('2026-2027-2'), '2026-2027-2');

@@ -96,7 +96,8 @@ async function readStudentStatusInPage(args) {
     }
     if (res.ok === false) return { ok: false, code: 'NETWORK', message: '队列查询返回 HTTP ' + res.status, receiptMessage };
     if (obj === undefined) return { ok: false, code: 'BAD_JSON', message: '接口返回非 JSON' };
-    return { ok: true, code: sstr(obj?.code), message: sstr(receiptMessage) };
+    const code = sstr(obj?.code);
+    return { ok: true, code, message: sstr(receiptMessage), queueState: code === '0' ? 'pending' : (code === '1' ? 'finished' : (code === '-1' ? 'failed' : 'unknown')) };
   } catch (e) {
     return { ok: false, code: e && e.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK', message: (e && e.message) || '状态查询失败' };
   } finally { clearTimeout(timer); }

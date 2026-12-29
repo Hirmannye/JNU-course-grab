@@ -109,7 +109,7 @@ test('目录批次修复①：同一窗口两批连续读取保存，保存/刷�
 
     assert.equal(await page.locator('#liveCatalogBatchSelect option:not([value=""])').count(), 2);
     const afterOpenCatalogs = await httpJson(base, '/api/catalogs');
-    assert.equal(afterOpenCatalogs.body.items.length, 0, '打开弹窗加载批次列表本身不得隐式保存目录快照');
+    assert.equal(afterOpenCatalogs.body.items.length, 0, '打开目录页加载批次列表本身不得隐式保存目录快照');
 
     await page.selectOption('#liveCatalogBatchSelect', 'B-MAIN');
     await page.selectOption('#liveCatalogTypeSelect', 'FANKC');
@@ -248,7 +248,7 @@ test('目录批次修复②：context 报错保留原来源且 contextOk 置0、
   }
 });
 
-test('目录批次修复③：登录完成自动补读、并发串行不重叠、关窗/切档迟到 context 不覆盖', async t => {
+test('目录批次修复③：登录完成自动补读、并发串行不重叠、离页/切档迟到 context 不覆盖', async t => {
   const service = await startServer(0);
   const st = { ctxCalls: 0, readCalls: [] };
   installMockReaders(service, st);
@@ -296,10 +296,10 @@ test('目录批次修复③：登录完成自动补读、并发串行不重叠�
     const beforeCtxCode = await page.evaluate(() => window.jnuWorkbench.liveCatalogContext?.batches?.[0]?.code || '');
     await page.evaluate(() => { window.jnuWorkbench.loadCatalogLiveContext({ reason: 'manual', preserveSelection: true }); });
     await page.waitForTimeout(80);
-    await page.click('#modalCloseButton');
+    await page.click('[aria-controls="tasksPage"]');
     await page.waitForTimeout(700);
-    assert.equal(await page.locator('#modalBackdrop').evaluate(n => n.classList.contains('hidden')), true);
-    assert.equal(await page.evaluate(() => window.jnuWorkbench.liveCatalogContext?.batches?.[0]?.code || ''), beforeCtxCode, '关窗后迟到 context 不覆盖缓存');
+    assert.equal(await page.isHidden('#catalogPage'), true);
+    assert.equal(await page.evaluate(() => window.jnuWorkbench.liveCatalogContext?.batches?.[0]?.code || ''), beforeCtxCode, '离页后迟到 context 不覆盖缓存');
 
     // 切档迟到保护：延迟请求返回前切到新档案，旧档案结果不写入新档案上下文
     await page.click('#openCatalogsButton');
@@ -326,13 +326,13 @@ test('目录批次修复③：登录完成自动补读、并发串行不重叠�
   }
 });
 
-test('目录批次修复④：关闭重开后迟到的 read 不改新弹窗选择也不触发新弹窗批次刷新', async t => {
+test('目录批次修复④：关闭重开后迟到的 read 不改新页面选择也不触发新页面批次刷新', async t => {
   const service = await startServer(0);
   const st = { ctxCalls: 0, readCalls: [], readDelayMs: 650, tag: 'OLD' };
   installMockReaders(service, st);
   let browser = null;
   try {
-    const launched = await bootPage(t, service, '009906', '关窗重开迟到读测试');
+    const launched = await bootPage(t, service, '009906', '离页重开迟到读测试');
     if (!launched) { await service.shutdown(); return; }
     browser = launched.browser;
     const { page } = launched;
@@ -344,22 +344,22 @@ test('目录批次修复④：关闭重开后迟到的 read 不改新弹窗选�
     await page.click('#openCatalogsButton');
     await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
 
-    // 选第二批发起慢速 read，未返回前关窗并立即重开新目录弹窗
+    // 选第二批发起慢速 read，未返回前离开并立即重开目录页
     await page.selectOption('#liveCatalogBatchSelect', 'B-MAIN');
     await page.evaluate(() => {
       window.pendingRead = window.jnuWorkbench.readCatalogFromSchool();
     });
     await page.waitForTimeout(100);
     assert.equal(st.readCalls.length, 1, '慢速 read 已发出');
-    await page.click('#modalCloseButton');
+    await page.click('[aria-controls="tasksPage"]');
     await page.click('#openCatalogsButton');
     await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
-    await page.selectOption('#liveCatalogBatchSelect', 'B-PRE'); // 用户在新弹窗手动选定第一批
+    await page.selectOption('#liveCatalogBatchSelect', 'B-PRE'); // 用户在新页面手动选定第一批
 
     const selectedBefore = await page.evaluate(() => window.jnuWorkbench.selectedCatalogIds);
     const ctxCallsBeforeLateFinish = st.ctxCalls;
 
-    // 等待旧 read 完成（已落盘属正常，但不能写新弹窗也不能触发新弹窗的 after-save 刷新）
+    // 等待旧 read 完成（已落盘属正常，但不能写新页面也不能触发新页面的 after-save 刷新）
     await page.evaluate(() => window.pendingRead);
     assert.deepEqual(await page.evaluate(() => window.jnuWorkbench.selectedCatalogIds), selectedBefore);
     const afterLate = await page.evaluate(() => ({
@@ -369,10 +369,10 @@ test('目录批次修复④：关闭重开后迟到的 read 不改新弹窗选�
       noticeText: document.getElementById('liveCatalogNotice').textContent,
       readBusy: window.jnuWorkbench._catalogReadInFlight,
     }));
-    assert.equal(afterLate.batchVal, 'B-PRE', '新弹窗用户所选批次未被迟到 read 覆盖');
-    assert.equal(st.ctxCalls, ctxCallsBeforeLateFinish, '迟到 read 完成后未对新弹窗触发 after-save 批次刷新');
-    assert.notEqual(afterLate.noticeSource === 'read' && afterLate.noticeText.includes('B-MAIN') && afterLate.noticeText.includes('已保存'), true, '新弹窗行内提示未被旧弹窗的保存成功文案覆盖');
-    assert.equal(afterLate.readBusy, false, '读取锁已释放，新弹窗仍可正常读取');
+    assert.equal(afterLate.batchVal, 'B-PRE', '新页面用户所选批次未被迟到 read 覆盖');
+    assert.equal(st.ctxCalls, ctxCallsBeforeLateFinish, '迟到 read 完成后未对新页面触发 after-save 批次刷新');
+    assert.notEqual(afterLate.noticeSource === 'read' && afterLate.noticeText.includes('B-MAIN') && afterLate.noticeText.includes('已保存'), true, '新页面行内提示未被旧页面的保存成功文案覆盖');
+    assert.equal(afterLate.readBusy, false, '读取锁已释放，新页面仍可正常读取');
   } finally {
     if (browser) await browser.close().catch(() => {});
     service.agent.runtime.running = false;

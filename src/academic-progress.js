@@ -1,12 +1,34 @@
 'use strict';
 
-const academicEntry = 'https://jw.jnu.edu.cn/jwapp/sys/xywccx/*default/index.do';
+const { readGradeHistory } = require('./grade-history');
 const academicPages = new WeakSet();
+const academicHome = 'https://jw.jnu.edu.cn/';
+const academicEntry = 'https://jw.jnu.edu.cn/jwapp/sys/xywccx/*default/index.do';
+const gradesEntry = 'https://jw.jnu.edu.cn/jwapp/sys/cjcx/*default/index.do';
 
-function isAcademicPage(page) {
-  if (page.isClosed() || !URL.canParse(page.url())) return false;
-  const url = new URL(page.url());
-  return url.origin + url.pathname === academicEntry;
+async function openAcademicPage(context, entry, hash) {
+  const existing = context.pages().reverse().find(page => {
+    if (page.isClosed() || !URL.canParse(page.url())) return false;
+    const url = new URL(page.url());
+    return url.origin + url.pathname === entry;
+  });
+  if (existing) {
+    academicPages.add(existing);
+    return existing;
+  }
+  const page = await context.newPage();
+  academicPages.add(page);
+  await page.goto(entry + hash, { waitUntil: 'domcontentloaded', timeout: 15000 });
+  return page;
+}
+
+async function readGrades(context, studentCode) {
+  try {
+    const page = await openAcademicPage(context, gradesEntry, '#/cjcx');
+    return await readGradeHistory(page, studentCode);
+  } catch {
+    return { ok: false, error: '成绩查询页未就绪，请在教务系统登录后重试' };
+  }
 }
 
 // 入口卡片与详情共用地址。旧版可直接读取，多个培养方案由本人选择。
@@ -200,14 +222,7 @@ async function queryProgress({ studentCode, entry, includeDetails }) {
 
 async function readAcademicProgress(context, studentCode, includeDetails = false) {
   try {
-    let page = context.pages().reverse().find(isAcademicPage);
-    if (!page) {
-      page = await context.newPage();
-      academicPages.add(page);
-      await page.goto(academicEntry + '#/xywccx', { waitUntil: 'domcontentloaded', timeout: 15000 });
-    } else {
-      academicPages.add(page);
-    }
+    let page = await openAcademicPage(context, academicEntry, '#/xywccx');
     const params = { entry: academicEntry, studentCode, includeDetails: includeDetails === true };
     const waitForEntry = waitUntil => page.waitForFunction(academicPageState,
       { ...params, openDetails: true, waitUntil }, { timeout: 18000 });
@@ -238,4 +253,4 @@ async function readAcademicProgress(context, studentCode, includeDetails = false
   }
 }
 
-module.exports = { readAcademicProgress, academicPages };
+module.exports = { readAcademicProgress, readGrades, academicPages, academicHome };

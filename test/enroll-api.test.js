@@ -522,7 +522,7 @@ test('enroll-api in-page functions run self-contained inside real Edge page.eval
     assert.equal(loginFollows, 0, 'redirect:manual 不得跟随 302 到登录页');
 
     const r4 = await page.evaluate(EnrollApi.readStudentStatusInPage, { timeoutMs: 3000 });
-    assert.deepEqual(r4, { ok: true, code: '-1', message: '处理失败：课程已满' });
+    assert.deepEqual(r4, { ok: true, code: '-1', message: '处理失败：课程已满', queueState: 'failed' });
     const statusCall = received.find(x => x.kind === 'status');
     assert.ok(statusCall);
     assert.equal(new URLSearchParams(statusCall.body).get('studentCode'), '00999999');

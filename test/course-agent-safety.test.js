@@ -87,9 +87,14 @@ test('waiting sessions are opt-in, rate limited, and report clock skew and lost 
   assert.equal(reads, 1);
   assert.equal(agent.runtime.diagnostic.code, 'clock_skew');
   clock.set(clock.now() + 60_000);
+  agent.running = false;
+  agent.keepBrowserOpen = true;
+  let resumed = false;
+  agent.resumeLoop = () => { resumed = true; };
   agent.page.evaluate = async () => ({ ok: false, auth: true });
   await agent.checkIdleSession();
   assert.equal(agent.runtime.login, 'manual');
+  assert.equal(resumed, true);
 });
 
 test('cached enrollment alone cannot complete a task', async () => {

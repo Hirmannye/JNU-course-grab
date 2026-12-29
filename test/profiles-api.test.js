@@ -12,6 +12,7 @@ class FakeCourseAgent {
     this.store = store;
     this.emit = emit;
     this.runtime = { running: false, message: 'idle' };
+    this.academicCloseCount = 0;
   }
   publicState() { return { ...this.store.snapshot(), runtime: { ...this.runtime } }; }
   log(level, message) { this.emit('log', { level, message }); }
@@ -25,6 +26,9 @@ class FakeCourseAgent {
     this.runtime.running = false;
     this.runtime.message = 'stopped';
     this.emit('state', this.publicState());
+  }
+  async closeAcademicLogin() {
+    this.academicCloseCount += 1;
   }
   async verifyTaskNow(id) {
     this.lastVerify = id;
@@ -561,6 +565,16 @@ test('preset round trip preserves lab and demo restrictions and excludes book se
   const saved = await post();
   assert.equal(saved.status, 200);
   const exported = await request('/api/presets/' + saved.body.presetId + '/export');
+  const presetId = saved.body.presetId;
+  const select = id => request('/api/presets/selection/current', { method: 'PUT', body: { profileId, presetId: id } });
+  assert.equal((await select(presetId)).status, 200);
+  assert.equal((await select('missing')).status, 404);
+  assert.equal((await request('/api/state')).body.catalogPresetId, presetId);
+  const update = () => request('/api/presets/' + presetId, { method: 'PUT', body: { profileId, payload, expectedUpdatedAt: exported.body.preset.updatedAt } });
+  assert.equal((await update()).status, 200);
+  assert.equal((await update()).status, 409);
+  assert.equal((await select('')).status, 200);
+  assert.equal((await request('/api/state')).body.catalogPresetId, '');
   const row = exported.body.preset.targets[0];
   assert.equal(row.mode, 'snip');
   assert.equal(row.hasTest, true);
@@ -1427,6 +1441,7 @@ test('PATCH /api/profiles/:id/info 原子更新昵称/学校/学号并做三旧�
   });
   service.store.profile = cur;
 
+  const closedBefore = service.agent.academicCloseCount;
   const baseBody = { previousDisplayName: cur.displayName, previousSchool: cur.school, previousAccountId: cur.accountId };
   const ok = await request('/api/profiles/' + pid + '/info', {
     method: 'PATCH',
@@ -1435,6 +1450,7 @@ test('PATCH /api/profiles/:id/info 原子更新昵称/学校/学号并做三旧�
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
   assert.equal(ok.body.profile.displayName, '改后昵称');
   assert.equal(ok.body.profile.accountId, '00667788');
+  assert.equal(service.agent.academicCloseCount, closedBefore + 1, '修改学号后关闭旧教务页面');
   const disk = service.store.getProfile(pid);
   assert.equal(disk.displayName, '改后昵称');
   assert.equal(disk.school, 'JNU');
@@ -1454,6 +1470,7 @@ test('PATCH /api/profiles/:id/info 原子更新昵称/学校/学号并做三旧�
     assert.equal(conflict.status, 409, '旧值不符必须 409: ' + JSON.stringify(stale));
   }
   assert.equal(service.store.getProfile(pid).accountId, '00667788', '409 后原文件未改');
+  assert.equal(service.agent.academicCloseCount, closedBefore + 1, '冲突请求保留当前教务页面');
 
   const otherPatch = await request('/api/profiles/' + pidOther + '/info', {
     method: 'PATCH',

@@ -7,8 +7,10 @@
   <title>暨大选课工作台</title>
   <link rel="icon" type="image/png" href="/icon.png">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/catalog-page.css">
   <link rel="stylesheet" href="/timetable.css">
   <script src="/lib/course-rules.js" defer></script>
+  <script src="/lib/workspace.js" defer></script>
   <script src="/lib/planner-preview.js" defer></script>
   <script src="/lib/credit-engine.js" defer></script>
   <script src="/lib/timetable.js" defer></script>
@@ -17,241 +19,303 @@
 </head>
 <body>
   <div class="app-shell" id="appShell">
-    <header class="topbar">
-      <div class="brand-group">
+    <aside class="sidebar" aria-label="侧边导航栏">
+      <div class="sidebar-brand brand-group">
         <img class="brand-mark" src="/icon.png" alt="暨大选课工作台图标">
         <div class="brand-text">
           <strong>暨大选课工作台</strong>
-          <small>JNU-course-grab 内核 · 仅本机运行</small>
+          <small>JNU-course-grab · 本机运行</small>
         </div>
       </div>
-      <div class="status-chips" aria-label="运行与档案状态">
-        <span class="chip"><small>引擎</small><strong id="runtimeStatus">已停止</strong></span>
-        <span class="chip"><small>登录</small><strong id="loginStatus">未知</strong></span>
-        <span class="chip dry-chip" id="dryRunBadge" title="默认演练模式：只读核对与查询，0 次选课提交">演练 0 提交</span>
-        <span class="chip term-credit-chip hidden" id="termCreditChip"></span>
-        <button type="button" class="chip appt-chip" id="appointmentBadge" title="应用内单次预约：点击查看、取消或过期重确认">无预约</button>
+      <div class="sidebar-toggle-row">
+        <button type="button" class="sidebar-toggle-btn" id="toggleSidebarButton" aria-expanded="true" aria-controls="workspaceNav" title="收起侧栏" aria-label="收起侧栏">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+          <span class="nav-text">收起侧栏</span>
+        </button>
       </div>
-      <div class="top-actions">
-        <button type="button" class="btn primary" id="startButton" title="打开选课系统，抢课和蹲课由活动任务栏控制">登入</button>
-        <button type="button" class="btn danger" id="stopButton" title="停止抢课和蹲课并关闭受控浏览器" disabled>停止全部</button>
-        <button type="button" class="btn primary-soft" id="openCreditsButton" title="读取并核对本学期已选学分与学分上限">读取学分</button>
-        <button type="button" class="btn" id="settingsButton">时间间隔设置</button>
-        <button type="button" class="btn ghost" id="toggleDrawerButton" aria-expanded="false" aria-controls="sideDrawer">展开日志/诊断</button>
-      </div>
-    </header>
+      <nav class="workspace-nav" aria-label="工作台页面" id="workspaceNav">
+        <button type="button" aria-controls="tasksPage" aria-current="page" title="抢课与蹲课" aria-label="抢课与蹲课">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>
+          <span class="nav-text">抢课与蹲课</span>
+        </button>
+        <button type="button" aria-controls="creditsPage" title="学分与学业完成" aria-label="学分与学业完成">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5v-16z"/><path d="M4 19h16"/></svg>
+          <span class="nav-text">学分与学业完成</span>
+        </button>
+        <button type="button" aria-controls="planningPage" title="未来学分与课程规划" aria-label="未来学分与课程规划">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 9h18M8 14h3M8 17h6"/></svg>
+          <span class="nav-text">未来学分与课程规划</span>
+        </button>
+        <button type="button" aria-controls="profilesPage" title="档案管理" aria-label="档案管理">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
+          <span class="nav-text">档案管理</span>
+        </button>
+        <button type="button" id="openCatalogsButton" aria-controls="catalogPage" title="目录与选班" aria-label="目录与选班">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span class="nav-text">目录与选班</span>
+        </button>
+      </nav>
+    </aside>
 
-    <nav class="workspace-nav" aria-label="工作台页面" id="workspaceNav">
-      <button type="button" aria-controls="tasksPage" aria-current="page">抢课与蹲课</button>
-      <button type="button" aria-controls="creditsPage">学分与学业完成</button>
-      <button type="button" aria-controls="planningPage">未来学分与课程规划</button>
-      <button type="button" aria-controls="profilesPage">档案管理</button>
-      <label class="inline-field profile-group" for="profileSelect"><span>当前档案</span>
-        <select id="profileSelect"></select>
-      </label>
-    </nav>
+    <div class="main-shell">
+      <header class="topbar">
+        <label class="inline-field profile-group" for="profileSelect"><span>当前档案</span>
+          <select id="profileSelect"></select>
+        </label>
+        <div class="status-chips" aria-label="运行与档案状态">
+          <span class="chip"><small>引擎</small><strong id="runtimeStatus">已停止</strong></span>
+          <span class="chip" title="仅反映选课系统（jwxk.jnu.edu.cn）的登录状态；读取成绩或学业完成情况请在学分页登录教务系统"><small>选课登录</small><strong id="loginStatus">未知</strong></span>
+          <button type="button" class="chip dry-chip" id="dryRunBadge" title="默认演练模式：只读核对与查询，0 次选课提交；点击切换演练开关">演练 0 提交</button>
+          <span class="chip term-credit-chip hidden" id="termCreditChip"></span>
+          <button type="button" class="chip appt-chip" id="appointmentBadge" title="应用内单次预约：点击查看、取消或过期重确认">无预约</button>
+        </div>
+        <div class="top-actions">
+          <button type="button" class="btn primary" id="startButton" title="打开选课系统网站，由本人在浏览器中人工登录；登录后由抢课与蹲课栏控制开始">登录选课系统</button>
+          <button type="button" class="btn warning" id="stopButton" title="停止抢课和蹲课引擎并关闭受控浏览器（不删除本地任务）" disabled>停止全部</button>
+          <button type="button" class="btn primary-soft" id="openCreditsButton" title="核对并编辑本学期已选学分与学分上限（有档案且空闲时会先从选课系统只读查询最新学分；保存仅写入本机当前档案）">核对学分</button>
+          <button type="button" class="btn" id="settingsButton" title="设置抢课与蹲课的查询间隔、重试间隔与自动确认参数">时间间隔设置</button>
+          <button type="button" class="btn" id="toggleDrawerButton" aria-expanded="false" aria-controls="sideDrawer" title="展开或收起右侧运行日志与脱敏诊断面板">展开日志/诊断</button>
+        </div>
+      </header>
 
-    <section class="toolbar" id="taskToolbar" aria-label="选课与批量操作工具栏">
-      <div class="toolbar-row">
-        <div class="group list-group">
-          <button type="button" class="btn primary-soft" id="importCourseListButton">导入清单 / 清单预览</button>
-          <input type="file" id="courseListFileInput" accept=".json,application/json" class="hidden">
-          <button type="button" class="btn primary" id="openCatalogsButton">课程目录与选班</button>
-          <button type="button" class="btn primary-soft" id="openPresetsButton">选课预设</button>
-          <button type="button" class="btn primary-soft" id="openTimetableButton">我的课表</button>
-          <label class="check-label" title="默认演练只读核对，不提交选课">
-            <input type="checkbox" id="dryRunCheckbox" checked> 默认演练
-          </label>
-        </div>
-      </div>
-      <div class="toolbar-row batch-row">
-        <div class="group batch-actions">
-          <button type="button" class="btn small danger-soft" id="batchDeleteButton" disabled>批量删除 <span id="selectedCountLabel">0</span></button>
-          <button type="button" class="btn small" id="batchPauseButton" disabled>停用选中</button>
-          <button type="button" class="btn small" id="batchResumeButton" disabled>恢复选中</button>
-          <button type="button" class="btn small" id="quickAddButton">手动添加教学班</button>
-        </div>
-        <div class="group filter-group">
-          <input type="search" id="taskSearchInput" placeholder="搜索课程号 / 班号 / 教师" aria-label="搜索活动任务">
-          <select id="taskStatusFilter" aria-label="按状态筛选任务">
-            <option value="all">全部状态</option>
-            <option value="running">进行中 / 等待</option>
-            <option value="pending">待核验</option>
-            <option value="full">已满 / 不可选</option>
-            <option value="stopped">暂停 / 终态</option>
-          </select>
-        </div>
-      </div>
-    </section>
+      <div class="work-area">
+        <main class="workbench">
+          <div id="workspacePanes" class="workspace-panes">
+            <section class="workspace-pane is-active" id="pane1" aria-label="页面 1">
+              <div class="pane-head">
+                <button type="button" class="pane-title" id="pane1Title" title="聚焦页面 1">抢课与蹲课</button>
+                <div class="pane-head-actions">
+                  <button type="button" class="btn tiny" id="splitViewButton" title="并排显示两页（双页视图）" aria-label="双页显示">双页</button>
+                </div>
+              </div>
+              <div class="task-column workspace-page" id="tasksPage">
+                <section class="toolbar" id="taskToolbar" aria-label="选课与批量操作工具栏">
+                  <div class="toolbar-row">
+                    <div class="group list-group">
+                      <button type="button" class="btn small primary-soft" id="importCourseListButton" title="导入课程清单文件，预览确认身份与目标教学班后加入任务表">导入清单</button>
+                      <input type="file" id="courseListFileInput" accept=".json,application/json" class="hidden">
+                      <button type="button" class="btn small primary-soft" id="openPresetsButton" title="管理选课预设：排序、导入导出、应用到任务表或按预设预约">选课预设</button>
+                      <button type="button" class="btn small primary-soft" id="openTimetableButton" title="查看周课表（学校已选、活动任务或选课预设），支持导出与打印">我的课表</button>
+                      <label class="check-label" title="默认演练只读核对，不提交选课">
+                        <input type="checkbox" id="dryRunCheckbox" checked> 默认演练
+                      </label>
+                    </div>
+                  </div>
+                  <div class="toolbar-row batch-row">
+                    <div class="group filter-group" id="taskFilterGroup">
+                      <input type="search" id="taskSearchInput" placeholder="搜索课程号 / 班号 / 教师" aria-label="搜索活动任务">
+                      <select id="taskStatusFilter" aria-label="按状态筛选任务">
+                        <option value="all">全部状态</option>
+                        <option value="running">进行中 / 等待</option>
+                        <option value="pending">待核验</option>
+                        <option value="full">已满 / 不可选</option>
+                        <option value="stopped">暂停 / 终态</option>
+                      </select>
 
-    <main class="workbench">
-      <div class="task-column" id="tasksPage">
-        <section class="panel task-panel" aria-labelledby="taskPanelTitle">
-          <div class="panel-head">
-            <div class="panel-title">
-              <h2 id="taskPanelTitle"><button type="button" class="link-btn" id="toggleTasksButton" aria-expanded="true" aria-controls="taskTableScroll">活动任务</button></h2>
-              <span class="count-badge" id="activeCountBadge">0</span>
-              <span class="hint-inline">课程号与班号分列；待核验任务只查结果不重发</span>
-            </div>
-            <label class="check-label compact-check"><input type="checkbox" id="selectAllCheckbox"> 全选</label>
+                    </div>
+                    <div class="group batch-actions">
+                      <button type="button" class="btn small danger" id="batchDeleteButton" title="从本地任务表删除勾选任务（仅删本机记录，不代表退选学校课程）" disabled>批量删除 <span id="selectedCountLabel">0</span></button>
+                      <button type="button" class="btn small warning" id="batchPauseButton" title="暂停勾选任务的自动执行（保留任务与顺序）" disabled>停用选中</button>
+                      <button type="button" class="btn small success" id="batchResumeButton" title="恢复勾选任务参与自动执行" disabled>恢复选中</button>
+                      <button type="button" class="btn small" id="quickAddButton" title="手动填写课程号与班号添加一条教学班任务">添加教学班</button>
+                    </div>
+                  </div>
+                </section>
+
+                <section class="panel task-panel" aria-labelledby="taskPanelTitle">
+                  <div class="panel-head">
+                    <div class="panel-title">
+                      <h2 id="taskPanelTitle"><button type="button" class="link-btn" id="toggleTasksButton" aria-expanded="true" aria-controls="taskTableScroll">活动任务</button></h2>
+                      <span class="count-badge" id="activeCountBadge">0</span>
+                      <span class="hint-inline" title="课程号与班号分列显示；待核验任务只查询结果，不重复提交选课">待核验只查不重发</span>
+                    </div>
+                  </div>
+                  <div class="btn-bar mode-run-bar" role="group" aria-label="分模式运行控制">
+                    <button type="button" class="btn small" id="openAppointmentButton" title="预约到点自动开始抢课（需提前登录并保持工作台运行）">预约抢课</button>
+                    <button type="button" class="btn small success" id="startGrabButton" title="立即开始执行抢课模式任务">开始抢课</button>
+                    <button type="button" class="btn small warning" id="stopGrabButton" title="停止抢课模式任务（不影响蹲课任务与本地记录）" disabled>结束抢课</button>
+                    <button type="button" class="btn small" id="openSnipAppointmentButton" title="预约到点自动开始蹲课（需提前登录并保持工作台运行）">预约蹲课</button>
+                    <button type="button" class="btn small success" id="startSnipButton" title="立即开始执行蹲课模式任务">开始蹲课</button>
+                    <button type="button" class="btn small warning" id="stopSnipButton" title="停止蹲课模式任务（不影响抢课任务与本地记录）" disabled>结束蹲课</button>
+                    <button type="button" class="btn small primary" id="selectedToPresetButton" title="将勾选的活动任务保存到新建或已有选课预设" disabled>加入预设</button>
+                    <button type="button" class="btn small" id="snipPreviewButton" title="按偏好依次勾选蹲课任务，模拟选中一门后还要等哪些课" disabled>模拟蹲课顺序</button>
+                    <button type="button" class="btn small" id="collapseAllFallbacksButton" title="折叠所有首选下的备选任务" disabled>全部折叠备选</button>
+                    <button type="button" class="btn small" id="expandAllFallbacksButton" title="展开所有首选下的备选任务" disabled>全部展开备选</button>
+                  </div>
+                  <div id="taskCatalogAlert" class="task-catalog-alert" hidden></div>
+                  <div class="table-scroll" id="taskTableScroll">
+                    <table class="data-table" aria-label="活动任务表">
+                      <thead>
+                        <tr>
+                          <th class="col-select-all" title="全选当前可见任务"><label class="th-check-label" title="全选当前可见任务"><input type="checkbox" id="selectAllCheckbox" aria-label="全选当前可见任务"></label></th>
+                          <th title="顺序号">顺序</th>
+                          <th>操作</th>
+                          <th>课程</th>
+                          <th>教师</th>
+                          <th>时间</th>
+                          <th>学分</th>
+                          <th>模式</th>
+                          <th>批次</th>
+                          <th>状态</th>
+                          <th>尝试</th>
+                          <th title="最近结果">最近结果</th>
+                          <th>下次时间</th>
+                          <th>课程号</th>
+                          <th>班号</th>
+                        </tr>
+                      </thead>
+                      <tbody id="courseRows"></tbody>
+                    </table>
+                    <div class="empty-state" id="emptyState">暂无活动任务。请从「目录与选班」选择教学班，或点击「添加教学班」。</div>
+                  </div>
+                </section>
+
+                <section class="panel history-panel" id="historyPanel" aria-labelledby="toggleHistoryButton">
+                  <div class="panel-head">
+                    <div class="panel-title">
+                      <button type="button" class="link-btn" id="toggleHistoryButton" aria-expanded="true" aria-controls="historyTableScroll">已完成历史</button>
+                      <span class="count-badge ok-badge" id="completedCountBadge">0</span>
+                    </div>
+                    <div class="panel-head-actions">
+                      <input type="search" id="completedSearchInput" class="compact-input" placeholder="筛选已完成" aria-label="筛选已完成历史">
+                      <button type="button" class="btn tiny" id="exportCompletedButton" title="导出已完成历史记录到本机文件">导出</button>
+                      <button type="button" class="btn tiny danger-soft" id="clearCompletedButton" title="清空本地已完成历史记录（不可恢复）">清空</button>
+                    </div>
+                  </div>
+                  <div class="table-scroll history-scroll" id="historyTableScroll">
+                    <table class="data-table compact-table" aria-label="已完成历史表">
+                      <thead>
+                        <tr><th>课程号</th><th>班号</th><th>课程</th><th>教师</th><th>时间</th><th>学分</th><th>结果类型</th><th>完成时间</th></tr>
+                      </thead>
+                      <tbody id="completedRows"></tbody>
+                    </table>
+                  </div>
+                </section>
+              </div>
+
+              <section class="workspace-page" id="creditsPage" aria-label="学分与学业完成" hidden>
+                <div class="workspace-block">
+                  <div class="workspace-actions">
+                    <h2>本学期抢课额度</h2>
+                    <span id="creditBudget"></span>
+                    <button type="button" class="btn" id="editBudgetButton" title="设置本学期学分上限并核对已选学分（有档案且空闲时会先从选课系统只读查询最新学分；保存仅写入本机当前档案）">设置学分上限</button>
+                  </div>
+                </div>
+                <div class="workspace-block">
+                  <div class="workspace-actions">
+                    <h2>学校学业记录</h2>
+                    <span title="先在打开的教务页面由本人手动登录学校统一认证，再选择下方查询项目">先人工登录教务，再查询</span>
+                    <button type="button" class="btn primary-soft" id="academicLoginButton" title="打开学校教务系统统一认证页（jw.jnu.edu.cn）由本人登录；与选课系统登录凭证在一定时间内互通">登录教务系统</button>
+                    <button type="button" class="btn primary" id="academicProgressButton" aria-haspopup="dialog" title="从教务系统读取学业完成情况并保存到当前档案">学业完成查询</button>
+                    <button type="button" class="btn primary" id="gradeHistoryButton" aria-haspopup="dialog" title="从教务系统读取全部学期的有效成绩，含重修与补考，仅供本次查看与核算">历次成绩查询</button>
+                  </div>
+                </div>
+                <div class="workspace-block">
+                  <div class="workspace-actions">
+                    <h2>学分核算</h2>
+                    <span id="auditHint" role="status" title="选择培养方案和历次成绩文件在本机核算学分，或直接打开已有核算结果文件">选择方案与成绩核算</span>
+                    <button type="button" class="btn primary-soft" id="programOpen" title="选择本地培养方案 JSON 文件用于学分核算">选择培养方案</button>
+                    <input type="file" id="programFile" accept=".json,application/json" aria-label="培养方案 JSON 文件" class="hidden">
+                    <button type="button" class="btn primary-soft" id="recordOpen" title="选择本地历次成绩 JSON 文件，按已选培养方案进行学分核算" hidden>选择成绩核算</button>
+                    <input type="file" id="recordFile" accept=".json,application/json" aria-label="历次成绩 JSON 文件" class="hidden">
+                    <button type="button" class="btn" id="auditOpen" title="打开本地已有的学分核算结果 JSON 文件进行预览">打开核算文件</button>
+                    <input type="file" id="auditFile" accept=".json,application/json" aria-label="学分核算 JSON 文件" class="hidden">
+                    <button type="button" class="btn" id="auditClear" title="清除当前核算预览，不影响已保存的个人档案" hidden>清除预览</button>
+                  </div>
+                  <div id="auditPreview"></div>
+                </div>
+              </section>
+
+              <section class="workspace-page" id="planningPage" aria-label="未来学分与课程规划" hidden>
+                <div class="workspace-block">
+                  <div class="workspace-actions">
+                    <h2>理想学习计划</h2>
+                    <span title="只读预览本地理想学习计划文件，不修改原文件，切换档案后自动清除">只读预览本机计划，切档清除</span>
+                    <button type="button" class="btn primary-soft" id="planOpen" title="选择本地理想学习计划 JSON 文件进行只读预览">打开计划文件</button>
+                    <input type="file" id="planFile" accept=".json,application/json" aria-label="理想学习计划 JSON 文件" class="hidden">
+                    <button type="button" class="btn" id="planClear" hidden>清除预览</button>
+                  </div>
+                  <div id="planPreview"></div>
+                </div>
+                <div class="workspace-block">
+                  <div class="workspace-actions">
+                    <h2>候选课程清单</h2>
+                    <span id="candidateCount"></span>
+                    <button type="button" class="btn primary-soft" id="planningImportButton" title="导入课程清单文件，预览确认后更新当前档案的候选课程">导入候选清单</button>
+                    <button type="button" class="btn primary" id="planningMatchButton" title="携带候选课程前往目录与选班页匹配教学班" disabled>匹配课程目录</button>
+                  </div>
+                  <div id="planningCourses"></div>
+                </div>
+              </section>
+
+              <section class="workspace-page" id="profilesPage" aria-label="档案管理" hidden>
+                <div class="workspace-block">
+                  <div class="workspace-actions">
+                    <h2>本机档案</h2>
+                    <span id="profileLabel">未启用个人档案（默认工作区）</span>
+                    <button type="button" class="btn primary" id="newProfileButton" title="新建空白个人档案（默认演练模式，保存到本机）">新建档案</button>
+                    <button type="button" class="btn" id="editAccountButton" aria-haspopup="dialog" title="修改当前档案的昵称、学校和学号" disabled>编辑档案信息</button>
+                    <button type="button" class="btn primary-soft" id="importProfileButton" title="导入个人档案 JSON 文件，预览确认后保存为本机档案">导入档案</button>
+                    <input type="file" id="profileFileInput" accept=".json,application/json" class="hidden">
+                    <button type="button" class="btn" id="exportProfileButton" title="导出完整备份（含本机学号与待核验记录，用于本机迁移恢复）">导出当前档案</button>
+                    <button type="button" class="btn" id="exportShareProfileButton" title="导出供他人导入自定义的分享副本（新标识、不含本机学号与待核验记录）" disabled>导出分享副本</button>
+                  </div>
+                  <div id="profileOverview"></div>
+                </div>
+              </section>
+
+              <section id="catalogPage" class="workspace-page" aria-label="目录与选班" hidden>
+                <div class="catalog-tools">
+                  <select id="catalogPresetSelect" aria-label="目标预设"><option value="">请选择预设</option></select>
+                  <button type="button" class="btn small primary-soft" id="catalogManagePresetsButton" title="管理选课预设并投入当前勾选的教学班">管理预设</button>
+                  <div class="catalog-position" role="radiogroup" aria-label="批次清单位置">
+                    <span title="选择课程批次清单栏显示在左侧或上方">批次清单</span>
+                    <label><input type="radio" name="catalogPosition" value="left">左侧</label>
+                    <label><input type="radio" name="catalogPosition" value="top">上方</label>
+                  </div>
+                  <button type="button" class="btn small" id="catalogMaximize" title="最大化目录与选班页面，再次点击还原">最大化</button>
+                </div>
+              </section>
+            </section>
+
+            <section class="workspace-pane" id="pane2" aria-label="页面 2" hidden>
+              <div class="pane-head">
+                <button type="button" class="pane-title" id="pane2Title" title="聚焦页面 2">双页 2</button>
+                <div class="pane-head-actions">
+                  <button type="button" class="btn tiny" id="closeSplitButton" title="关闭双页视图（单页显示）" aria-label="关闭双页">单页</button>
+                </div>
+              </div>
+            </section>
           </div>
-          <div class="btn-bar mode-run-bar" role="group" aria-label="分模式运行控制">
-            <button type="button" class="btn small primary-soft" id="openAppointmentButton">预约抢课</button>
-            <button type="button" class="btn small primary" id="startGrabButton">开始抢课</button>
-            <button type="button" class="btn small danger" id="stopGrabButton" disabled>结束抢课</button>
-            <button type="button" class="btn small primary-soft" id="openSnipAppointmentButton">预约蹲课</button>
-            <button type="button" class="btn small primary" id="startSnipButton">开始蹲课</button>
-            <button type="button" class="btn small danger" id="stopSnipButton" disabled>结束蹲课</button>
-            <button type="button" class="btn small primary-soft" id="selectedToPresetButton" title="将勾选的活动任务加入新建或已有预设" disabled>加入预设</button>
-            <button type="button" class="btn small" id="snipPreviewButton" title="按偏好依次勾选蹲课任务，模拟选中一门后还要等哪些课" disabled>模拟蹲课顺序</button>
-            <button type="button" class="btn small" id="collapseAllFallbacksButton" title="折叠所有首选下的备选任务" disabled>全部折叠备选</button>
-            <button type="button" class="btn small" id="expandAllFallbacksButton" title="展开所有首选下的备选任务" disabled>全部展开备选</button>
-          </div>
-          <div id="taskCatalogAlert" class="task-catalog-alert" hidden></div>
-          <div class="table-scroll" id="taskTableScroll">
-            <table class="data-table" aria-label="活动任务表">
-              <thead>
-                <tr>
-                  <th class="col-check">选</th>
-                  <th class="col-order">序</th>
-                  <th>课程号 / 教师 / 时间</th>
-                  <th>班号 / 实验班</th>
-                  <th>模式 / 批次</th>
-                  <th>状态</th>
-                  <th>尝试</th>
-                  <th class="col-wide">最近结果 / 耗时</th>
-                  <th>下次</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="courseRows"></tbody>
-            </table>
-            <div class="empty-state" id="emptyState">暂无活动任务。请从「课程目录与选班」选择目标，或点击「手动添加教学班」。</div>
-          </div>
-        </section>
+        </main>
 
-        <section class="panel history-panel" id="historyPanel" aria-labelledby="toggleHistoryButton">
-          <div class="panel-head">
-            <div class="panel-title">
-              <button type="button" class="link-btn" id="toggleHistoryButton" aria-expanded="true" aria-controls="historyTableScroll">已完成历史</button>
-              <span class="count-badge ok-badge" id="completedCountBadge">0</span>
-            </div>
+        <aside class="side-drawer collapsed" id="sideDrawer" aria-label="日志与诊断面板">
+          <div class="drawer-head">
+            <strong>诊断与实时日志</strong>
             <div class="panel-head-actions">
-              <input type="search" id="completedSearchInput" class="compact-input" placeholder="筛选已完成" aria-label="筛选已完成历史">
-              <button type="button" class="btn tiny" id="exportCompletedButton">导出</button>
-              <button type="button" class="btn tiny danger-soft" id="clearCompletedButton">清空</button>
+              <button type="button" class="btn tiny" id="copyDiagnosticButton" title="复制脱敏诊断 JSON">复制诊断</button>
+              <button type="button" class="btn tiny" id="collapseDrawerInnerButton">收起</button>
             </div>
           </div>
-          <div class="table-scroll history-scroll" id="historyTableScroll">
-            <table class="data-table compact-table" aria-label="已完成历史表">
-              <thead>
-                <tr><th>课程号</th><th>班号 / 实验班</th><th>课程 / 教师 / 时间学分</th><th>结果类型</th><th>完成时间</th></tr>
-              </thead>
-              <tbody id="completedRows"></tbody>
-            </table>
+          <div class="diagnostic-card" id="diagnosticPanel" data-level="info">
+            <div class="diag-meta"><span class="pill" id="diagnosticSource">本机程序</span><strong id="diagnosticTitle">等待登入</strong></div>
+            <p class="diag-detail" id="diagnosticDetail">尚未执行网站检测。</p>
+            <p class="diag-action"><strong>建议：</strong><span id="diagnosticAction">点击右上角“登录选课系统”，在浏览器中进入本科选课系统。</span></p>
+            <div class="health-row" aria-label="运行链路健康状态">
+              <div class="health-cell" id="healthBrowser"><small>浏览器</small><b>未启动</b></div>
+              <div class="health-cell" id="healthLogin"><small>登录</small><b>未知</b></div>
+              <div class="health-cell" id="healthPage"><small>选课页</small><b>未进入</b></div>
+              <div class="health-cell" id="healthCourse"><small>结果</small><b>未检查</b></div>
+            </div>
           </div>
-        </section>
+          <div class="logs-head">
+            <span>实时事件</span>
+            <button type="button" class="link-btn" id="clearLogsButton">清空显示</button>
+          </div>
+          <div class="logs-box" id="logs" aria-live="polite"></div>
+        </aside>
       </div>
-
-      <section class="workspace-page" id="creditsPage" aria-label="学分与学业完成" hidden>
-        <div class="workspace-block">
-          <div class="workspace-actions">
-            <h2>本学期抢课额度</h2>
-            <span id="creditBudget"></span>
-            <button type="button" class="btn" id="editBudgetButton">设置学分上限</button>
-          </div>
-        </div>
-        <div class="workspace-block">
-          <div class="workspace-actions">
-            <h2>学校学业记录</h2>
-            <span>登入本科选课系统后手动查询</span>
-            <button type="button" class="btn primary" id="academicProgressButton" aria-haspopup="dialog" title="读取学业详情并保存到当前档案">学业完成查询</button>
-          </div>
-        </div>
-        <div class="workspace-block">
-          <div class="workspace-actions">
-            <h2>学分核算</h2>
-            <span id="auditHint" role="status">选择培养方案和历次成绩，或打开已有核算结果</span>
-            <button type="button" class="btn primary" id="programOpen">选择培养方案</button>
-            <input type="file" id="programFile" accept=".json,application/json" aria-label="培养方案 JSON 文件" class="hidden">
-            <button type="button" class="btn primary" id="recordOpen" hidden>选择历次成绩并核算</button>
-            <input type="file" id="recordFile" accept=".json,application/json" aria-label="历次成绩 JSON 文件" class="hidden">
-            <button type="button" class="btn primary-soft" id="auditOpen">打开核算文件</button>
-            <input type="file" id="auditFile" accept=".json,application/json" aria-label="学分核算 JSON 文件" class="hidden">
-            <button type="button" class="btn" id="auditClear" hidden>清除预览</button>
-          </div>
-          <div id="auditPreview"></div>
-        </div>
-      </section>
-
-      <section class="workspace-page" id="planningPage" aria-label="未来学分与课程规划" hidden>
-        <div class="workspace-block">
-          <div class="workspace-actions">
-            <h2>理想学习计划</h2>
-            <span>只读预览 ideal-study-plan 文件，切换档案后清除</span>
-            <button type="button" class="btn primary-soft" id="planOpen">打开计划文件</button>
-            <input type="file" id="planFile" accept=".json,application/json" aria-label="理想学习计划 JSON 文件" class="hidden">
-            <button type="button" class="btn" id="planClear" hidden>清除预览</button>
-          </div>
-          <div id="planPreview"></div>
-        </div>
-        <div class="workspace-block">
-          <div class="workspace-actions">
-            <h2>当前档案的候选清单</h2>
-            <span id="candidateCount"></span>
-            <button type="button" class="btn" id="planningImportButton">导入候选清单</button>
-            <button type="button" class="btn primary" id="planningMatchButton" disabled>匹配课程目录</button>
-          </div>
-          <div id="planningCourses"></div>
-        </div>
-      </section>
-
-      <section class="workspace-page" id="profilesPage" aria-label="档案管理" hidden>
-        <div class="workspace-block">
-          <div class="workspace-actions">
-            <h2>本机档案</h2>
-            <span id="profileLabel">未启用个人档案（默认工作区）</span>
-            <button type="button" class="btn primary" id="newProfileButton">新建档案</button>
-            <button type="button" class="btn" id="editAccountButton" aria-haspopup="dialog" title="修改当前档案的昵称、学校和学号" disabled>编辑档案信息</button>
-            <button type="button" class="btn" id="importProfileButton">导入档案</button>
-            <input type="file" id="profileFileInput" accept=".json,application/json" class="hidden">
-            <button type="button" class="btn" id="exportProfileButton" title="导出完整备份（含本机学号与待核验记录，用于本机迁移恢复）">导出当前档案</button>
-            <button type="button" class="btn" id="exportShareProfileButton" title="导出供他人导入自定义的分享副本（新标识、不含本机学号与待核验记录）" disabled>导出分享副本</button>
-          </div>
-          <div id="profileOverview"></div>
-        </div>
-      </section>
-
-      <aside class="side-drawer collapsed" id="sideDrawer" aria-label="日志与诊断面板">
-        <div class="drawer-head">
-          <strong>诊断与实时日志</strong>
-          <div class="panel-head-actions">
-            <button type="button" class="btn tiny" id="copyDiagnosticButton">复制诊断</button>
-            <button type="button" class="btn tiny" id="collapseDrawerInnerButton">收起</button>
-          </div>
-        </div>
-        <div class="diagnostic-card" id="diagnosticPanel" data-level="info">
-          <div class="diag-meta"><span class="pill" id="diagnosticSource">本机程序</span><strong id="diagnosticTitle">等待登入</strong></div>
-          <p class="diag-detail" id="diagnosticDetail">尚未执行网站检测。</p>
-          <p class="diag-action"><strong>建议：</strong><span id="diagnosticAction">点击右上角“登入”，在浏览器中进入本科选课系统。</span></p>
-          <div class="health-row" aria-label="运行链路健康状态">
-            <div class="health-cell" id="healthBrowser"><small>浏览器</small><b>未启动</b></div>
-            <div class="health-cell" id="healthLogin"><small>登录</small><b>未知</b></div>
-            <div class="health-cell" id="healthPage"><small>选课页</small><b>未进入</b></div>
-            <div class="health-cell" id="healthCourse"><small>结果</small><b>未检查</b></div>
-          </div>
-          <details class="tech-details" id="technicalDiagnosticDetails">
-            <summary>技术详情（脱敏）</summary>
-            <pre id="diagnosticTechnical">暂无</pre>
-          </details>
-        </div>
-        <div class="logs-head">
-          <span>实时事件</span>
-          <button type="button" class="link-btn" id="clearLogsButton">清空显示</button>
-        </div>
-        <div class="logs-box" id="logs" aria-live="polite"></div>
-      </aside>
-    </main>
+    </div>
   </div>
 
   <!-- 通用模态框：内容全部由 JS 用安全 DOM 节点填充 -->
@@ -259,12 +323,6 @@
     <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
       <div class="modal-head">
         <h3 id="modalTitle">窗口</h3>
-        <div class="catalog-position" role="radiogroup" aria-label="批次清单位置">
-          <span>批次清单</span>
-          <label><input type="radio" name="catalogPosition" value="left">左侧</label>
-          <label><input type="radio" name="catalogPosition" value="top">上方</label>
-        </div>
-        <button type="button" class="link-btn" id="catalogMaximize">最大化</button>
         <button type="button" class="link-btn" id="modalCloseButton" aria-label="关闭窗口">关闭</button>
       </div>
       <div class="modal-body" id="modalBody"></div>
@@ -277,14 +335,13 @@
       <h2 id="timetableTitle">我的课表</h2>
       <select id="timetableTerm" aria-label="课表学期"></select>
       <select id="timetableWeek" aria-label="课表周次"></select>
-      <button class="btn" id="readTimetableCredits" type="button" title="从选课系统读取本学期学分，仅用于本次预览">读取学分</button>
+      <button class="btn primary-soft" id="readTimetableCredits" type="button" title="从选课系统网站只读查询本学期学分，仅用于本次课表预览，不保存档案">读取学分</button>
       <button class="btn primary-soft" id="exportTimetableButton" type="button">导出离线 HTML</button>
       <button class="btn primary" id="printTimetableButton" type="button">打印课表</button>
       <button class="btn" id="closeTimetableButton" type="button" autofocus>关闭课表</button>
     </header>
     <div class="schedule-filters">
       <label><input type="checkbox" value="selected">学校已选</label>
-      <label><input type="checkbox" value="basket">目标篮</label>
       <label><input type="checkbox" value="tasks">活动任务</label>
       <label><input type="checkbox" value="preset">选课预设</label>
       <select id="timetablePreset" aria-label="课表预设"></select>

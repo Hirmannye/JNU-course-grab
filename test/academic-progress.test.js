@@ -31,14 +31,26 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
   const { activeProfileId: profileId } = await profile.json();
   const query = () => post('/api/academic-progress', { profileId });
   assert.equal((await query()).status, 409);
+  assert.equal((await post('/api/grade-history', { profileId })).status, 409);
+  assert.equal((await post('/api/academic-login', { profileId: 'other' })).status, 409);
   const context = await browser.newContext();
+  const launch = t.mock.method(chromium, 'launchPersistentContext', async () => context);
+  t.mock.method(agent, 'findBrowser', () => ({ executablePath, label: 'Edge' }));
   const calls = [];
   let plans = [{ PYFADM: 'P1', BYNJDM: '2030' }];
+  let expired = false;
   await context.route('**/*', route => {
     const request = route.request();
     const url = new URL(request.url());
     if (url.hostname === 'jwxk.jnu.edu.cn') return route.fulfill({ contentType: 'text/html', body: '<div id="cvSchoolCourse"></div>' });
     if (url.hostname !== 'jw.jnu.edu.cn') return route.abort();
+    if (url.pathname === '/') return route.fulfill({ status: expired ? 401 : 200, contentType: 'text/html', body: '教务登录' });
+    if (url.pathname.includes('/cjcx/')) return route.fulfill({ contentType: 'text/html; charset=utf-8', body:
+      `<div>学号：009955</div>
+       <label>学期范围<select id="termRange"><option>最近两学期</option><option>全部</option></select></label>
+       <table><thead><tr><th>学年学期</th><th>课程号</th><th>课程名</th><th>学分</th><th>总成绩</th></tr></thead>
+       <tbody><tr><td>2025-2026学年 第2学期</td><td>0001</td><td>虚构课程</td><td>2</td><td>78</td></tr></tbody></table>
+       <div class="pagination">第 1/1 页 共 1 条<select aria-label="每页行数"><option>10</option><option>50</option></select></div>` });
     if (url.searchParams.has('details')) return route.fulfill({ contentType: 'text/html', body:
       `<script>
         window.CURRENT_PYFACX_USERID = '009955';
@@ -93,15 +105,33 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
     const entry = data[action];
     return route.fulfill({ json: { datas: { [action]: Array.isArray(entry) ? { rows: entry } : entry } } });
   });
-  const school = await context.newPage();
+  assert.equal((await post('/api/academic-login', { profileId })).status, 200);
+  assert.deepEqual(context.pages().map(page => page.url()), ['https://jw.jnu.edu.cn/']);
+  assert.equal(agent.page, null);
+  assert.equal(agent.running, false);
+  agent.store.state.settings.keepAlive = true;
+  expired = true;
+  await agent.checkIdleSession();
+  assert.equal(agent.runtime.login, 'manual');
+  expired = false;
+  assert.equal((await post('/api/academic-login', { profileId })).status, 200);
+  const result = await (await query()).json();
+  assert.equal(result.ok, true, '先从教务首页登录即可读取学业进度');
+  const academic = context.pages()[1];
+  const address = new URL(academic.url());
+  assert.equal(address.origin + address.pathname + address.hash, 'https://jw.jnu.edu.cn/jwapp/sys/xywccx/*default/index.do#/xywccx');
+  t.mock.method(agent, 'recoverLogin', async () => {
+    agent.updateRuntime({ login: 'ok' });
+    return true;
+  });
+  const opened = context.waitForEvent('page', { timeout: 3000 });
+  await agent.login();
+  const school = await opened;
+  await school.waitForURL('https://jwxk.jnu.edu.cn/');
+  assert.equal(launch.mock.callCount(), 1);
   await school.goto('https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/index.html');
-  agent.running = true;
-  agent.context = context;
-  agent.page = school;
   const readCredits = () => post('/api/term-credits', { profileId });
   assert.equal((await readCredits()).status, 409);
-  assert.equal((await query()).status, 409);
-  assert.equal(context.pages().length, 1);
   await school.evaluate(() => sessionStorage.setItem('studentInfo', JSON.stringify({ code: '009955' })));
   const schoolTerm = '2026-2027学年 第2学期';
   const header = async text => {
@@ -131,7 +161,6 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
   assert.equal((await header('本学期最高选课学分：22.555')).ok, false);
   assert.equal((await post('/api/term-credits', { profileId: 'other' })).status, 409);
   assert.equal(agent.store.state.settings.termCreditLimit, null);
-  const result = await (await query()).json();
   assert.deepEqual(result, { ok: true, progress: {
     requiredCredits: 160, earnedCredits: 81.5, currentCredits: 12, calculatedAt: '2026-12-20 12:00:00',
     currentTerm: 'now', selectionTerm: 'next',
@@ -172,8 +201,7 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
   const creditCalls = calls.filter(call => call[0] === 'cxfakzyxxfgj').map(call => String(call[2] ?? ''));
   assert.equal(new Set(creditCalls).size, creditCalls.length, '每个节点只查一次已选学分，不重复请求');
   await agent.keepOnlyPage(school);
-  assert.equal(context.pages().length, 2);
-  const academic = context.pages()[1];
+  assert.equal(context.pages().length, 3);
   assert.equal(await academic.evaluate(() => !!window.recalculated), false);
   await academic.route('**/cxfakzyxxfgj.do', route => {
     if (new URLSearchParams(route.request().postData()).has('KZH')) return route.abort();
@@ -213,8 +241,8 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
   calls.length = 0;
   assert.deepEqual(await (await query()).json(), result);
   assert.equal(calls[0][0], 'cxscfa', '新标签页打开前不能从原卡片读取');
-  assert.equal(context.pages().length, 3);
-  await context.pages()[2].close();
+  assert.equal(context.pages().length, 4);
+  await context.pages()[3].close();
   await academic.evaluate(() => document.querySelector('button:last-child').remove());
   plans.push({ PYFADM: 'P2' });
   assert.match((await (await query()).json()).error, /多个培养方案/);
@@ -231,9 +259,19 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
   assert.equal((await query()).status, 409);
   assert.equal(await academic.evaluate(() => !!window.clicked), false);
   assert.equal(calls.length, 0);
-  assert.equal(context.pages().length, 2);
+  assert.equal(context.pages().length, 3);
+  const grades = await post('/api/grade-history', { profileId });
+  assert.equal(grades.headers.get('cache-control'), 'no-store');
+  const history = await grades.json();
+  assert.equal(history.ok, true, history.error);
+  assert.deepEqual(history.attempts.map(row => [row.courseCode, row.passed]), [['0001', true]]);
+  assert.equal(agent.page, school);
   assert.equal(school.isClosed(), false);
   assert.equal((await post('/api/academic-progress', { profileId: 'other' })).status, 409);
+  await post('/api/profiles', { displayName: '另一虚构档案', accountId: '009956' });
+  assert.equal(academic.isClosed(), true);
+  assert.equal(school.isClosed(), true);
+  assert.equal(agent.context, null);
 });
 
 test('学业进度存档：只写本人档案、原子替换，损坏与保存失败都保留旧数据', async () => {

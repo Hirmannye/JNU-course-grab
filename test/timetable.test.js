@@ -15,7 +15,7 @@ function sampleCourses() {
       courseNumber: '01001', teachingClassId: 'TC-101', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B1',
       courseName: '数据结构(虚构)', teacherName: '教师甲', credits: 2.5, teachingPlace: '1-8周 星期一 第1-3节 A101',
       meetings: [{ day: 1, weeks: [1,2,3,4,5,6,7,8], periods: [1,2,3], room: 'A101' }, { day: 1, weeks: [1,2,3,4,5,6,7,8], periods: [7], room: 'A102' }],
-      sources: ['目录快照', '目标篮'],
+      sources: ['目录快照'],
     },
     {
       courseNumber: '01001', teachingClassId: 'TC-102', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B1',
@@ -466,7 +466,7 @@ test('timetable-panel 学期中英文混合时仍按单学期分组、补时间�
   <button id="readTimetableCredits" type="button">读取学分</button><button id="exportTimetableButton" type="button">导出</button>
   <button id="printTimetableButton" type="button">打印</button><button id="closeTimetableButton" type="button">关闭</button></header>
   <div class="schedule-filters">
-    <label><input type="checkbox" value="selected">已选</label><label><input type="checkbox" value="basket">篮</label>
+    <label><input type="checkbox" value="selected">已选</label>
     <label><input type="checkbox" value="tasks">任务</label><label><input type="checkbox" value="preset">预设</label>
     <select id="timetablePreset"></select><input type="checkbox" id="timetablePrimaryOnly">
     <span id="timetableStatus"></span></div>
@@ -514,7 +514,6 @@ test('timetable-panel 学期中英文混合时仍按单学期分组、补时间�
           courses: [{ courseNumber: 'CB002', courseName: '代码学期课', teachingClassId: 'TC-B', term: codeTerm, batchCode: 'B1', credit: 1.5, teachingPlace: '1-16周 星期三 第3节-第4节 虚构B202' }],
           catalogs: [{ catalogId: 'cat-sim', term: codeTerm, batchCode: 'B1', complete: true }],
         },
-        catalogBasket: [],
         loadedCatalogs: new Map([['cat-sim', catalog]]),
         readTermCredits: async () => ({ creditTerm: codeTerm }),
       };
@@ -551,7 +550,7 @@ test('timetable-panel 学期中英文混合时仍按单学期分组、补时间�
       const state = { selectedCourses: [a], completed: [{ ...a, status: 'selected' }],
         settings: { creditTerm: a.term, termCredits: 4, termCreditLimit: 5 },
         presets: [{ presetId: 'plan', name: '周五', targets: [b] }] };
-      const panel = window.createTimetablePanel({ state, catalogBasket: [] }, {});
+      const panel = window.createTimetablePanel({ state }, {});
       panel.open('selected');
       const preset = document.querySelector('input[value="preset"]');
       preset.checked = true;
