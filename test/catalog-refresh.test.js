@@ -289,36 +289,47 @@ test('目录批次修复③：登录完成自动补读、并发串行不重叠�
     ]));
     assert.equal(maxConcurrentCtx, 1, `串行链保证最大并发上下文请求为 1，实际 ${maxConcurrentCtx}`);
 
-    st.onContext = async () => {
-      await new Promise(r => setTimeout(r, 450));
-      return { ok: true, context: { batches: [{ code: 'LATE-CLOSED', name: '迟到不应写入', typeCode: '01', campus: '2', campusName: '迟到校区', isMajor: '1' }], campus: '2', campusName: '迟到校区', currentBatchCode: 'LATE-CLOSED', hintType: 'TJKC' } };
-    };
-    const beforeCtxCode = await page.evaluate(() => window.jnuWorkbench.liveCatalogContext?.batches?.[0]?.code || '');
-    await page.evaluate(() => { window.jnuWorkbench.loadCatalogLiveContext({ reason: 'manual', preserveSelection: true }); });
-    await page.waitForTimeout(80);
-    await page.click('[aria-controls="tasksPage"]');
-    await page.waitForTimeout(700);
-    assert.equal(await page.isHidden('#catalogPage'), true);
-    assert.equal(await page.evaluate(() => window.jnuWorkbench.liveCatalogContext?.batches?.[0]?.code || ''), beforeCtxCode, '离页后迟到 context 不覆盖缓存');
+    // 等服务端成功响应后再离页或切档，让旧结果在页面变化后送达。
+    st.onContext = null;
+    async function holdContext() {
+      st.batchList = [{ ...BATCHES_FULL[0], code: 'LATE-CLOSED' }];
+      let capture;
+      const pending = new Promise(resolve => { capture = resolve; });
+      await page.route('**/api/catalogs/context', capture, { times: 1 });
+      const request = page.waitForRequest('**/api/catalogs/context');
+      await page.evaluate(() => {
+        window.pendingContext = window.jnuWorkbench.loadCatalogLiveContext({ reason: 'manual' });
+      });
+      await request;
+      const route = await pending;
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      assert.equal((await response.json()).context.currentBatchCode, 'LATE-CLOSED');
+      return async () => {
+        await route.fulfill({ response });
+        const result = await page.evaluate(() => window.pendingContext);
+        assert.equal(result.skipped, true, '迟到的成功响应应被跳过');
+      };
+    }
 
-    // 切档迟到保护：延迟请求返回前切到新档案，旧档案结果不写入新档案上下文
+    const releaseAfterLeave = await holdContext();
+    await page.click('[aria-controls="tasksPage"]');
+    await releaseAfterLeave();
+    assert.equal(await page.isHidden('#catalogPage'), true);
+    assert.equal(await page.evaluate(() => window.jnuWorkbench.liveCatalogContext.currentBatchCode), 'B-PRE', '离页后迟到 context 不覆盖缓存');
+
+    st.batchList = BATCHES_FULL;
     await page.click('#openCatalogsButton');
-    await page.waitForSelector('#refreshCatalogBatchButton');
+    await page.waitForSelector('#liveCatalogBatchSelect[data-context-ok="1"]');
+    const releaseAfterSwitch = await holdContext();
+    st.batchList = [BATCHES_FULL[1]];
     const newProfile = await httpJson(base, '/api/profiles', 'POST', { displayName: '切档后新档案', accountId: '009904' });
     const newPid = newProfile.body.profile.profileId;
-    await page.evaluate(pid => {
-      window.jnuWorkbench.renderState({ ...window.jnuWorkbench.state, activeProfileId: pid });
-      window.jnuWorkbench.loadCatalogLiveContext({ reason: 'manual', preserveSelection: false });
-    }, newPid);
-    await page.waitForTimeout(80);
-    const thirdProfile = await httpJson(base, '/api/profiles', 'POST', { displayName: '再次切换档案', accountId: '009905' });
-    await page.waitForTimeout(650);
-    const afterSwitch = await page.evaluate(() => ({
-      activeId: window.jnuWorkbench.state?.activeProfileId,
-      lateInCtx: (window.jnuWorkbench.liveCatalogContext?.batches || []).some(b => b.code === 'LATE-CLOSED'),
-    }));
-    assert.equal(afterSwitch.activeId, thirdProfile.body.profile.profileId);
-    assert.equal(afterSwitch.lateInCtx, false, '切档后旧档案迟到的批次上下文不得写入当前上下文');
+    await page.waitForFunction(id => window.jnuWorkbench.state.activeProfileId === id, newPid);
+    await releaseAfterSwitch();
+    await page.waitForSelector('#liveCatalogBatchSelect[data-context-ok="1"]');
+    assert.deepEqual(await page.evaluate(() => window.jnuWorkbench.liveCatalogContext.batches.map(b => b.code)), ['B-MAIN']);
+    assert.equal(await page.inputValue('#liveCatalogBatchSelect'), 'B-MAIN', '切档后只显示新档案自动读取的批次');
   } finally {
     if (browser) await browser.close().catch(() => {});
     service.agent.runtime.running = false;
