@@ -10,7 +10,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const PAGE_IDS = ['tasksPage', 'creditsPage', 'planningPage', 'profilesPage', 'catalogPage'];
+  const PAGE_IDS = ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'tasksPage', 'presetsPage', 'timetablePage'];
   const controllers = new WeakMap();
   const sidebarBindings = new WeakSet();
 
@@ -60,8 +60,9 @@
     if (!workspacePanes || !pane1 || !pane2 || !nav) return;
 
     if (controllers.has(workspacePanes)) {
-      controllers.get(workspacePanes).setChangeHandler(onChange);
-      return;
+      const existing = controllers.get(workspacePanes);
+      existing.setChangeHandler(onChange);
+      return existing;
     }
 
     const pages = new Map();
@@ -86,14 +87,16 @@
       tasksPage.insertBefore(taskToolbar, tasksPage.firstChild);
     }
 
-    let initialPageId = null;
-    for (const button of navButtons) {
-      if (button.getAttribute('aria-current') === 'page') {
-        const id = button.getAttribute('aria-controls');
-        if (pages.has(id)) { initialPageId = id; break; }
+    // 初始页固定为选课台，避免新导航把默认落点改到档案页。
+    let initialPageId = pages.has('tasksPage') ? 'tasksPage' : null;
+    if (!initialPageId) {
+      for (const button of navButtons) {
+        if (button.getAttribute('aria-current') === 'page') {
+          const id = button.getAttribute('aria-controls');
+          if (pages.has(id)) { initialPageId = id; break; }
+        }
       }
     }
-    if (!initialPageId && pages.has('tasksPage')) initialPageId = 'tasksPage';
     if (!initialPageId) initialPageId = pageOrder[0];
 
     const state = {
@@ -101,16 +104,183 @@
       activePane: 1,
       pane1PageId: initialPageId,
       pane2PageId: null,
+      splitRatio: 0.5,
     };
     let changeHandler = typeof onChange === 'function' ? onChange : null;
     const setChangeHandler = value => { changeHandler = typeof value === 'function' ? value : null; };
     const emitChange = () => { if (changeHandler) changeHandler(); };
     const activePageId = () => state.split && state.activePane === 2 ? state.pane2PageId : state.pane1PageId;
 
+    function snapshot() {
+      return {
+        split: state.split,
+        activePane: state.activePane,
+        pane1PageId: state.pane1PageId,
+        pane2PageId: state.pane2PageId,
+        activePageId: activePageId(),
+        pageIds: pageOrder.slice(),
+      };
+    }
+
+    function isPageVisible(pageId) {
+      return pages.has(pageId) && (pageId === state.pane1PageId || (state.split && pageId === state.pane2PageId));
+    }
+
+    function focusExisting(pageId) {
+      if (state.split && pageId === state.pane2PageId) {
+        setActivePane(2);
+        return true;
+      }
+      if (pageId === state.pane1PageId) {
+        setActivePane(1);
+        return true;
+      }
+      return false;
+    }
+
+    function assignPane(paneNumber, pageId) {
+      if (paneNumber === 2 && !state.split) {
+        if (pageId === state.pane1PageId) {
+          const fallback = pageOrder.find(id => id !== pageId);
+          if (!fallback) return false;
+          state.pane1PageId = fallback;
+        }
+        state.split = true;
+        state.pane2PageId = pageId;
+        state.activePane = 2;
+        return true;
+      }
+      if (paneNumber === 1) {
+        if (state.split && pageId === state.pane2PageId) state.pane2PageId = state.pane1PageId;
+        state.pane1PageId = pageId;
+        state.activePane = 1;
+        return true;
+      }
+      if (!state.split) {
+        state.split = true;
+      }
+      if (pageId === state.pane1PageId) state.pane1PageId = state.pane2PageId;
+      state.pane2PageId = pageId;
+      state.activePane = 2;
+      return true;
+    }
+
+    function openPage(pageId, opts = {}) {
+      if (!pages.has(pageId)) return false;
+      if (focusExisting(pageId)) return true;
+      const pane = opts.pane === 1 || opts.pane === 2 ? opts.pane : (state.split ? state.activePane : 1);
+      if (!assignPane(pane, pageId)) return false;
+      render();
+      emitChange();
+      return true;
+    }
+
+    function openAdjacentPage(pageId, opts = {}) {
+      if (!pages.has(pageId)) return false;
+      const side = opts.side === 'left' ? 'left' : 'right';
+      if (!state.split) return state.pane1PageId ? openPair(state.pane1PageId, pageId) : openPage(pageId);
+      if (side === 'right') {
+        if (state.pane2PageId === pageId) return focusExisting(pageId) || true;
+        if (state.pane1PageId === pageId) {
+          state.pane1PageId = state.pane2PageId;
+          state.pane2PageId = pageId;
+        } else {
+          state.pane2PageId = pageId;
+        }
+        state.activePane = 2;
+      } else {
+        if (state.pane1PageId === pageId) return focusExisting(pageId) || true;
+        if (state.pane2PageId === pageId) state.pane2PageId = state.pane1PageId;
+        state.pane1PageId = pageId;
+        state.activePane = 1;
+      }
+      render();
+      emitChange();
+      return true;
+    }
+
+    function openPair(leftPageId, rightPageId) {
+      if (!state.pane1PageId && pages.has(rightPageId)) return openPage(rightPageId);
+      if (!pages.has(leftPageId) || !pages.has(rightPageId) || leftPageId === rightPageId) return false;
+      if (state.split && state.pane1PageId === leftPageId && state.pane2PageId === rightPageId) {
+        setActivePane(1);
+        return true;
+      }
+      state.split = true;
+      state.pane1PageId = leftPageId;
+      state.pane2PageId = rightPageId;
+      state.activePane = 1;
+      render();
+      emitChange();
+      return true;
+    }
+
+    function swapPanes() {
+      if (!state.split) return false;
+      const active = activePageId();
+      const left = state.pane1PageId;
+      state.pane1PageId = state.pane2PageId;
+      state.pane2PageId = left;
+      state.activePane = active === state.pane1PageId ? 1 : (active === state.pane2PageId ? 2 : state.activePane);
+      render();
+      emitChange();
+      return true;
+    }
+
     const pane1Title = pane1.querySelector('.pane-title');
     const pane2Title = pane2.querySelector('.pane-title');
+    const paneCloseButtons = [];
+    for (const [paneNumber, pane] of [[1, pane1], [2, pane2]]) {
+      let closeBtn = pane.querySelector('.pane-close-button');
+      if (!closeBtn) {
+        closeBtn = doc.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'pane-close-button';
+        closeBtn.setAttribute('aria-label', '关闭页面 ' + paneNumber);
+        closeBtn.setAttribute('title', '关闭页面');
+        closeBtn.setAttribute('data-pane-close', String(paneNumber));
+        closeBtn.textContent = '×';
+        const head = pane.querySelector('.pane-head') || pane;
+        head.append(closeBtn);
+      }
+      closeBtn.addEventListener('click', event => { event.stopPropagation(); closePane(paneNumber); });
+      paneCloseButtons.push(closeBtn);
+    }
     const splitButton = pane1.querySelector('#splitViewButton') || doc.getElementById('splitViewButton');
     const closeButton = pane2.querySelector('#closeSplitButton') || doc.getElementById('closeSplitButton');
+    const swapButton = doc.getElementById('swapPanesButton');
+    let splitter = workspacePanes.querySelector('.workspace-splitter');
+    if (!splitter) {
+      splitter = doc.createElement('div');
+      splitter.className = 'workspace-splitter';
+      splitter.setAttribute('role', 'separator');
+      splitter.setAttribute('aria-orientation', 'vertical');
+      splitter.setAttribute('aria-label', '调整双页宽度');
+      splitter.setAttribute('aria-valuemin', '20');
+      splitter.setAttribute('aria-valuemax', '80');
+      splitter.tabIndex = 0;
+      splitter.hidden = true;
+      workspacePanes.insertBefore(splitter, pane2);
+    }
+
+    const SPLIT_MIN = 0.2;
+    const SPLIT_MAX = 0.8;
+    let drag = null;
+
+    function setSplitRatio(value) {
+      const clamped = Math.max(SPLIT_MIN, Math.min(SPLIT_MAX, Number.isFinite(value) ? value : 0.5));
+      state.splitRatio = clamped;
+      workspacePanes.style.setProperty('--split-ratio', String(clamped));
+      splitter.setAttribute('aria-valuenow', String(Math.round(clamped * 100)));
+    }
+
+    function finishDrag(event) {
+      if (!drag || (event && event.pointerId !== drag.pointerId)) return;
+      const { pointerId } = drag;
+      drag = null;
+      doc.body.classList.remove('workspace-resizing');
+      if (splitter.hasPointerCapture(pointerId)) splitter.releasePointerCapture(pointerId);
+    }
 
     function setPaneTitle(titleNode, pageId) {
       if (!titleNode) return;
@@ -119,8 +289,18 @@
 
     function render() {
       workspacePanes.classList.toggle('is-split', state.split);
-      if (splitButton) splitButton.hidden = state.split;
-      pane1.hidden = false;
+      workspacePanes.classList.toggle('is-empty', !state.pane1PageId && !(state.split && state.pane2PageId));
+      if (splitter) {
+        splitter.hidden = !state.split;
+        setSplitRatio(state.splitRatio);
+      }
+      if (splitButton) splitButton.hidden = state.split || !state.pane1PageId;
+      if (closeButton) closeButton.hidden = !state.split;
+      if (swapButton) swapButton.hidden = !state.split;
+      if (paneCloseButtons[0]) paneCloseButtons[0].hidden = !state.pane1PageId;
+      if (paneCloseButtons[1]) paneCloseButtons[1].hidden = !(state.split && state.pane2PageId);
+      if (!state.split) finishDrag();
+      pane1.hidden = !state.pane1PageId;
       pane2.hidden = !state.split;
       for (const id of pageOrder) {
         const page = pages.get(id);
@@ -138,6 +318,32 @@
       }
       setPaneTitle(pane1Title, state.pane1PageId);
       setPaneTitle(pane2Title, state.split ? state.pane2PageId : null);
+    }
+
+    function closePane(paneNumber) {
+      if (paneNumber === 1) {
+        if (state.split) {
+          const remaining = state.pane2PageId;
+          state.split = false;
+          state.pane2PageId = null;
+          state.pane1PageId = remaining;
+          state.activePane = 1;
+        } else if (state.pane1PageId) {
+          state.pane1PageId = null;
+        } else {
+          return false;
+        }
+      } else {
+        if (!state.split) return false;
+        const remaining = state.pane1PageId;
+        state.split = false;
+        state.pane2PageId = null;
+        state.pane1PageId = remaining;
+        state.activePane = 1;
+      }
+      render();
+      emitChange();
+      return true;
     }
 
     function restorePageOrder() {
@@ -193,6 +399,8 @@
       emitChange();
     });
 
+    if (swapButton) swapButton.addEventListener('click', () => swapPanes());
+
     if (splitButton) {
       splitButton.addEventListener('click', () => {
         if (state.split) return;
@@ -224,8 +432,46 @@
       });
     }
 
-    controllers.set(workspacePanes, { setChangeHandler });
+    splitter.addEventListener('pointerdown', event => {
+      if (!state.split || drag || event.button !== 0) return;
+      event.preventDefault();
+      drag = { pointerId: event.pointerId, original: state.splitRatio };
+      splitter.focus({ preventScroll: true });
+      doc.body.classList.add('workspace-resizing');
+      try { splitter.setPointerCapture(event.pointerId); } catch (_) {}
+    });
+    splitter.addEventListener('pointermove', event => {
+      if (event.pointerId !== drag?.pointerId) return;
+      const rect = workspacePanes.getBoundingClientRect();
+      // Quilt DOM renderer 按分隔条中心计算比例，扣除分隔条占用的宽度。
+      const gap = splitter.offsetWidth;
+      setSplitRatio((event.clientX - rect.left - gap / 2) / Math.max(1, rect.width - gap));
+    });
+    splitter.addEventListener('pointerup', finishDrag);
+    splitter.addEventListener('pointercancel', finishDrag);
+    splitter.addEventListener('lostpointercapture', finishDrag);
+    splitter.addEventListener('keydown', event => {
+      if (!state.split) return;
+      if (event.key === 'Escape' && drag) {
+        setSplitRatio(drag.original);
+        finishDrag();
+        return;
+      }
+      let next = state.splitRatio;
+      if (event.key === 'ArrowLeft') next -= event.shiftKey ? 0.05 : 0.02;
+      else if (event.key === 'ArrowRight') next += event.shiftKey ? 0.05 : 0.02;
+      else if (event.key === 'Home') next = SPLIT_MIN;
+      else if (event.key === 'End') next = SPLIT_MAX;
+      else return;
+      event.preventDefault();
+      setSplitRatio(next);
+    });
+    splitter.addEventListener('dblclick', () => { if (state.split) setSplitRatio(0.5); });
+
+    const controller = { openPage, openAdjacentPage, openPair, swapPanes, getState: snapshot, isPageVisible, setChangeHandler };
+    controllers.set(workspacePanes, controller);
     render();
+    return controller;
   }
 
   return bindWorkspacePanes;

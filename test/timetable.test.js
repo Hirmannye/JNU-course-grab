@@ -449,6 +449,239 @@ test('timetable 浏览器集成：严格 CSP 外部 JS/CSS 渲染、零内联样
   }
 });
 
+
+test('workspace 双页 API 与独立课表页：七页顺序、相邻页、退出重入不重复挂载', { timeout: 60_000 }, async t => {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge'); return; }
+  const rootDir = path.join(__dirname, '..');
+  const files = {
+    '/lib/workspace.js': path.join(rootDir, 'public/lib/workspace.js'),
+    '/course-rules.js': path.join(rootDir, 'public/lib/course-rules.js'),
+    '/lib/timetable.js': path.join(rootDir, 'public/lib/timetable.js'),
+    '/timetable-panel.js': path.join(rootDir, 'public/lib/timetable-panel.js'),
+    '/timetable.css': path.join(rootDir, 'public/timetable.css'),
+    '/style.css': path.join(rootDir, 'public/style.css'),
+  };
+  const pageButtons = ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'tasksPage', 'presetsPage', 'timetablePage']
+    .map((id, i) => `<button type="button" aria-controls="${id}"${i === 4 ? ' aria-current="page"' : ''}><span class="nav-text">${id}</span></button>`).join('');
+  const pages = ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'tasksPage', 'presetsPage', 'timetablePage']
+    .map(id => `<section class="workspace-page" id="${id}" hidden>${id}</section>`).join('');
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/timetable.css"></head><body>
+  <div id="appShell"><button id="toggleSidebarButton" aria-controls="workspaceNav"></button><div class="sidebar-pane-actions"><button id="splitViewButton"></button><button id="closeSplitButton" hidden></button><button id="swapPanesButton" hidden></button></div><nav id="workspaceNav">${pageButtons}</nav>
+  <div id="workspacePanes"><section id="pane1"><button class="pane-title" id="pane1Title"></button>${pages.replace('<section class="workspace-page" id="timetablePage" hidden>timetablePage</section>', `<section class="workspace-page" id="timetablePage" hidden><header class="schedule-head"><h2 id="timetableTitle">我的课表</h2><select id="timetableTerm"></select><select id="timetableWeek"></select><button id="readTimetableCredits"></button><button id="exportTimetableButton"></button><button id="printTimetableButton"></button><button id="closeTimetableButton"></button></header><div class="schedule-filters"><label><input type="checkbox" value="selected">本期已选</label><label><input type="checkbox" value="tasks">活动已选</label><label><input type="checkbox" id="timetablePrimaryOnly">只看首选</label><label><input type="checkbox" value="preset">选课预设</label><select id="timetablePreset"></select><label><input type="checkbox" value="past">过往学期</label><span id="timetableStatus"></span></div><div class="schedule-scroll"><h2 id="timetablePrintTitle"></h2><div class="timetable-view" id="timetableView"></div><div id="timetableUnscheduled" class="timetable-unscheduled"></div></div></section></section>`)}
+  <section id="pane2" hidden><button class="pane-title" id="pane2Title"></button></section></div></div>
+  <script src="/lib/workspace.js"></script><script src="/course-rules.js"></script><script src="/lib/timetable.js"></script><script src="/timetable-panel.js"></script></body></html>`;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/' || req.url.startsWith('/?')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(html); return; }
+    if (req.url === '/favicon.ico') { res.writeHead(204); res.end(); return; }
+    if (files[req.url]) { res.writeHead(200, { 'Content-Type': req.url.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8' }); res.end(fs.readFileSync(files[req.url])); return; }
+    res.writeHead(404); res.end('not found');
+  });
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try { await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); }); break; }
+    catch (e) { if (!e || e.code !== 'EADDRINUSE') throw e; }
+  }
+  let browser = null;
+  try {
+    browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+    await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: 'load' });
+    const api = await page.evaluate(() => {
+      const changes = [];
+      window.workspace = window.bindWorkspacePanes(() => changes.push('change'));
+      const initial = window.workspace.getState();
+      const buttonsSingle = { split: !document.getElementById('splitViewButton').hidden, close: !document.getElementById('closeSplitButton').hidden, swap: !document.getElementById('swapPanesButton').hidden };
+      window.workspace.openPage('profilesPage');
+      const afterProfile = window.workspace.getState();
+      window.workspace.openAdjacentPage('presetsPage');
+      const afterAdjacent = window.workspace.getState();
+      window.workspace.openPair('catalogPage', 'presetsPage');
+      const afterPair = window.workspace.getState();
+      const buttonsPair = { split: !document.getElementById('splitViewButton').hidden, close: !document.getElementById('closeSplitButton').hidden, swap: !document.getElementById('swapPanesButton').hidden };
+      const swapped = window.workspace.swapPanes();
+      const afterSwap = window.workspace.getState();
+      const buttonsSplit = { split: !document.getElementById('splitViewButton').hidden, close: !document.getElementById('closeSplitButton').hidden, swap: !document.getElementById('swapPanesButton').hidden };
+      window.workspace.swapPanes();
+      const afterSwapBack = window.workspace.getState();
+      window.workspace.openPage('timetablePage', { pane: 2 });
+      const beforeOpen = window.workspace.getState();
+      const course = { courseNumber: 'C100', courseName: '虚构课表课', teachingClassId: 'T100', term: '2026-2027-2', batchCode: 'B1', credit: 2, teachingPlace: '1-8周 星期一 第1节-第2节 A101' };
+      const workbench = {
+        workspace: window.workspace,
+        state: { activeProfileId: 'p-sim', presets: [], settings: { creditTerm: '2026-2027-2', termCredits: 2, termCreditLimit: 22 }, selectedCourses: [course], timetableSelectedCourses: [course], pastTermCourses: [], courses: [], catalogs: [] },
+        loadedCatalogs: new Map(),
+        readTermCredits: async () => ({ creditTerm: '2026-2027-2' }),
+        pastTermCourses: [],
+      };
+      window.__pastWorkbench = workbench;
+      window.__pastLoadCount = 0;
+      workbench.loadPastTermCourses = async () => {
+        window.__pastLoadCount += 1;
+        workbench.pastTermCourses = [{ term: '2025-2026-1', courseNumber: 'P100', courseName: '过往待排课', credits: 2, teachingClassId: '', teachingPlace: '', scheduleMissing: true }];
+      };
+      window.__panel = window.createTimetablePanel(workbench, { api: async () => ({ catalog: {} }), downloadFn: async () => {} });
+      window.__panel.open('selected');
+      return { changes, initial, afterProfile, afterAdjacent, afterPair, buttonsSingle, buttonsPair, swapped, afterSwap, buttonsSplit, afterSwapBack, beforeOpen };
+    });
+    assert.deepEqual(api.initial.pageIds, ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'tasksPage', 'presetsPage', 'timetablePage']);
+    assert.equal(api.initial.pane1PageId, 'tasksPage', '初始页保持选课台');
+    assert.equal(api.afterProfile.pane1PageId, 'profilesPage');
+    assert.deepEqual([api.afterAdjacent.split, api.afterAdjacent.pane1PageId, api.afterAdjacent.pane2PageId], [true, 'profilesPage', 'presetsPage']);
+    assert.deepEqual([api.afterPair.pane1PageId, api.afterPair.pane2PageId], ['catalogPage', 'presetsPage']);
+    assert.deepEqual(api.buttonsSingle, { split: true, close: false, swap: false }, '单页只显示双页按钮');
+    assert.deepEqual(api.buttonsPair, { split: false, close: true, swap: true }, '双页显示单页与交换按钮');
+    assert.equal(api.swapped, true);
+    assert.deepEqual([api.afterSwap.pane1PageId, api.afterSwap.pane2PageId], ['presetsPage', 'catalogPage'], '交换左右页');
+    assert.equal(api.afterSwap.activePageId, 'catalogPage', '交换后焦点页面保持');
+    assert.deepEqual([api.afterSwapBack.pane1PageId, api.afterSwapBack.pane2PageId], ['catalogPage', 'presetsPage'], '再次交换恢复');
+    assert.equal(api.afterSwapBack.activePageId, 'catalogPage');
+    assert.deepEqual([api.beforeOpen.pane1PageId, api.beforeOpen.pane2PageId], ['catalogPage', 'timetablePage']);
+    await page.waitForFunction(() => !document.getElementById('timetablePage').hidden && document.querySelectorAll('#timetableView .tt-block').length === 1, null, { timeout: 8000 });
+    const opened = await page.evaluate(() => ({ visible: !document.getElementById('timetablePage').hidden, blocks: document.querySelectorAll('#timetableView .tt-block').length, roots: document.querySelectorAll('#timetableView .tt-root').length, active: document.querySelector('#workspaceNav [aria-current]')?.getAttribute('aria-controls') }));
+    assert.deepEqual(opened, { visible: true, blocks: 1, roots: 1, active: 'timetablePage' });
+    const defaultFilters = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#timetablePage .schedule-filters input[value]')].map(input => [input.value, input.checked])));
+    assert.deepEqual(defaultFilters, { selected: true, tasks: false, preset: false, past: false }, '默认只勾本期已选');
+    await page.check('#timetablePage input[value="past"]');
+    await page.waitForFunction(() => document.querySelectorAll('#timetableUnscheduled li').length === 1);
+    assert.match(await page.innerText('#timetableUnscheduled'), /过往待排课.*班号待核对.*上课时间待核对/);
+    assert.equal(await page.evaluate(() => window.__pastLoadCount), 1, '首次勾选过往学期读取一次');
+    await page.uncheck('#timetablePage input[value="past"]');
+    await page.evaluate(() => { window.__pastWorkbench.pastTermCourses = []; });
+    await page.check('#timetablePage input[value="past"]');
+    await page.waitForFunction(() => window.__pastLoadCount === 2 && document.querySelectorAll('#timetableUnscheduled li').length === 1, null, { timeout: 8000 });
+    assert.equal(await page.evaluate(() => window.__pastLoadCount), 2, '重勾过往学期可再次读取');
+    assert.match(await page.innerText('#timetableUnscheduled'), /未排课/);
+    await page.evaluate(() => { document.getElementById('catalogPage').dataset.keep = 'yes'; });
+    const splitStart = await page.evaluate(() => {
+      const left = document.getElementById('pane1').getBoundingClientRect().width;
+      const right = document.getElementById('pane2').getBoundingClientRect().width;
+      const splitter = document.querySelector('.workspace-splitter');
+      return { left, right, hidden: splitter.hidden, ratio: Number(splitter.getAttribute('aria-valuenow')) };
+    });
+    assert.equal(splitStart.hidden, false, '双页显示分隔线');
+    assert.equal(splitStart.ratio, 50, '初始比例 50%');
+    assert.ok(Math.abs(splitStart.left - splitStart.right) < 1, '扣除分隔条后均分可用宽度');
+    const splitterBox = await page.locator('.workspace-splitter').boundingBox();
+    await page.mouse.move(splitterBox.x + splitterBox.width / 2, splitterBox.y + splitterBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(splitterBox.x + 160, splitterBox.y + splitterBox.height / 2, { steps: 5 });
+    await page.mouse.up();
+    const dragged = await page.evaluate(() => {
+      const left = document.getElementById('pane1').getBoundingClientRect().width;
+      const right = document.getElementById('pane2').getBoundingClientRect().width;
+      return { left, right, ratio: Number(document.querySelector('.workspace-splitter').getAttribute('aria-valuenow')) };
+    });
+    assert.ok(dragged.left > splitStart.left + 60, '左页拖宽 ' + JSON.stringify({ splitStart, dragged }));
+    assert.ok(dragged.right < splitStart.right - 60, '右页联动变窄');
+    assert.ok(dragged.ratio > 50 && dragged.ratio < 90, '拖动比例落在合法区间');
+    const splitterBox2 = await page.locator('.workspace-splitter').boundingBox();
+    await page.mouse.move(splitterBox2.x + 5, splitterBox2.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(100, splitterBox2.y + 10);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    assert.equal(await page.locator('.workspace-splitter').getAttribute('aria-valuenow'), String(dragged.ratio));
+    await page.mouse.move(splitterBox2.x + splitterBox2.width / 2, splitterBox2.y + splitterBox2.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(1270, splitterBox2.y + splitterBox2.height / 2, { steps: 5 });
+    await page.mouse.up();
+    assert.equal(await page.locator('.workspace-splitter').getAttribute('aria-valuenow'), '80', '拖动越界钳制到 80%');
+    await page.locator('.workspace-splitter').focus();
+    await page.keyboard.press('End');
+    assert.equal(await page.locator('.workspace-splitter').getAttribute('aria-valuenow'), '80', 'End 到最大比例');
+    await page.keyboard.press('Home');
+    assert.equal(await page.locator('.workspace-splitter').getAttribute('aria-valuenow'), '20', 'Home 到最小比例');
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await page.locator('.workspace-splitter').getAttribute('aria-valuenow'), '22', '方向键微调');
+    const beforeResize = await page.evaluate(() => {
+      const left = document.getElementById('pane1').getBoundingClientRect().width;
+      const right = document.getElementById('pane2').getBoundingClientRect().width;
+      return left / (left + right);
+    });
+    await page.setViewportSize({ width: 1000, height: 900 });
+    await page.waitForTimeout(120);
+    const afterResize = await page.evaluate(() => {
+      const left = document.getElementById('pane1').getBoundingClientRect().width;
+      const right = document.getElementById('pane2').getBoundingClientRect().width;
+      return left / (left + right);
+    });
+    assert.ok(Math.abs(afterResize - beforeResize) < 0.03, '窗口缩放保持比例');
+    await page.setViewportSize({ width: 1280, height: 860 });
+    assert.equal(await page.evaluate(() => document.getElementById('catalogPage').dataset.keep), 'yes', '拖动不移除页面 DOM');
+    await page.evaluate(() => window.__panel.close());
+    const splitClosed = await page.evaluate(() => ({
+      visible: !document.getElementById('timetablePage').hidden,
+      blocks: document.querySelectorAll('#timetableView .tt-block').length,
+      roots: document.querySelectorAll('#timetableView .tt-root').length,
+      active: document.querySelector('#workspaceNav [aria-current]')?.getAttribute('aria-controls'),
+    }));
+    assert.deepEqual(splitClosed, { visible: true, blocks: 1, roots: 1, active: 'catalogPage' }, '双页关闭只交焦点，保留课表与另一页');
+    await page.click('#closeSplitButton');
+    const collapsed = await page.evaluate(() => ({ ...window.workspace.getState(), visible: !document.getElementById('timetablePage').hidden }));
+    assert.equal(collapsed.split, false);
+    assert.equal(collapsed.visible, false);
+    await page.evaluate(() => window.__panel.open('selected'));
+    await page.waitForFunction(() => !document.getElementById('timetablePage').hidden && document.querySelectorAll('#timetableView .tt-block').length === 1, null, { timeout: 8000 });
+    await page.evaluate(() => window.__panel.close());
+    const singleClosed = await page.evaluate(() => ({ visible: !document.getElementById('timetablePage').hidden, active: document.querySelector('#workspaceNav [aria-current]')?.getAttribute('aria-controls') }));
+    assert.equal(singleClosed.visible, false, '单页关闭后隐藏');
+    assert.equal(singleClosed.active, 'catalogPage', '单页关闭返回上一页');
+    await page.evaluate(() => window.__panel.open('selected'));
+    await page.waitForFunction(() => !document.getElementById('timetablePage').hidden && document.querySelectorAll('#timetableView .tt-block').length === 1, null, { timeout: 8000 });
+    await page.evaluate(() => window.workspace.openPage('tasksPage'));
+    await page.waitForFunction(() => document.getElementById('timetablePage').hidden);
+    await page.evaluate(() => window.__panel.syncPage());
+    const hiddenSync = await page.evaluate(() => ({ visible: !document.getElementById('timetablePage').hidden, active: document.querySelector('#workspaceNav [aria-current]')?.getAttribute('aria-controls'), children: document.getElementById('timetableView').childElementCount }));
+    assert.deepEqual(hiddenSync, { visible: false, active: 'tasksPage', children: 0 }, 'syncPage 隐藏时只清理不导航');
+    await page.evaluate(() => window.__panel.open('selected'));
+    await page.waitForFunction(() => !document.getElementById('timetablePage').hidden && document.querySelectorAll('#timetableView .tt-block').length === 1, null, { timeout: 8000 });
+    await page.evaluate(() => window.__panel.reset());
+    const afterReset = await page.evaluate(() => ({ visible: !document.getElementById('timetablePage').hidden, active: document.querySelector('#workspaceNav [aria-current]')?.getAttribute('aria-controls'), children: document.getElementById('timetableView').childElementCount }));
+    assert.deepEqual(afterReset, { visible: true, active: 'timetablePage', children: 0 }, 'reset 只释放状态不导航');
+    await page.evaluate(() => window.__panel.syncPage());
+    await page.waitForFunction(() => document.querySelectorAll('#timetableView .tt-block').length === 1, null, { timeout: 8000 });
+    const afterSync = await page.evaluate(() => ({ visible: !document.getElementById('timetablePage').hidden, blocks: document.querySelectorAll('#timetableView .tt-block').length, roots: document.querySelectorAll('#timetableView .tt-root').length }));
+    assert.deepEqual(afterSync, { visible: true, blocks: 1, roots: 1 }, '已显示后 syncPage 只 refresh 且不重复挂载');
+    await page.evaluate(() => window.__panel.close());
+    await page.evaluate(() => window.__panel.open('selected'));
+    await page.waitForFunction(() => !document.getElementById('timetablePage').hidden && document.querySelectorAll('#timetableView .tt-block').length === 1, null, { timeout: 8000 });
+    const reopened = await page.evaluate(() => ({ blocks: document.querySelectorAll('#timetableView .tt-block').length, roots: document.querySelectorAll('#timetableView .tt-root').length }));
+    assert.deepEqual(reopened, { blocks: 1, roots: 1 }, '重入不重复挂载');
+    const closeFlow = await page.evaluate(() => {
+      const buttons = [...document.querySelectorAll('.pane-close-button')].map(btn => ({ className: btn.className, aria: btn.getAttribute('aria-label'), pane: btn.getAttribute('data-pane-close'), text: btn.textContent }));
+      window.workspace.openPair('catalogPage', 'presetsPage');
+      const split = window.workspace.getState();
+      document.querySelector('.pane-close-button[data-pane-close="2"]').click();
+      const oneClosed = window.workspace.getState();
+      document.querySelector('.pane-close-button[data-pane-close="1"]').click();
+      const allClosed = window.workspace.getState();
+      if (!document.getElementById('pane1').hidden) throw new Error('空窗口仍显示页头');
+      const emptyClass = document.getElementById('workspacePanes').classList.contains('is-empty');
+      const visiblePages = [...document.querySelectorAll('.workspace-page')].filter(p => !p.hidden).length;
+      document.querySelector('#workspaceNav button[aria-controls="tasksPage"]').click();
+      const restored = window.workspace.getState();
+      return { buttons, split, oneClosed, allClosed, emptyClass, visiblePages, restored };
+    });
+    assert.deepEqual(closeFlow.buttons.map(b => [b.className, b.aria, b.pane, b.text]), [
+      ['pane-close-button', '关闭页面 1', '1', '×'], ['pane-close-button', '关闭页面 2', '2', '×'],
+    ], '每页动态 × 按钮与 DOM 契约');
+    assert.deepEqual([closeFlow.split.pane1PageId, closeFlow.split.pane2PageId], ['catalogPage', 'presetsPage']);
+    assert.deepEqual([closeFlow.oneClosed.split, closeFlow.oneClosed.pane1PageId, closeFlow.oneClosed.pane2PageId], [false, 'catalogPage', null], '关闭一页后剩余单页');
+    assert.deepEqual([closeFlow.allClosed.pane1PageId, closeFlow.allClosed.pane2PageId, closeFlow.allClosed.activePageId], [null, null, null], '关闭全部为空窗口');
+    assert.equal(closeFlow.emptyClass, true, '空窗口 class is-empty');
+    assert.equal(closeFlow.visiblePages, 0);
+    assert.deepEqual([closeFlow.restored.split, closeFlow.restored.pane1PageId], [false, 'tasksPage'], '点击侧栏恢复单页');
+    assert.deepEqual(errors, [], '页面零未捕获异常');
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test('timetable-panel 学期中英文混合时仍按单学期分组、补时间与学分并正常选课显示（a24 复现）', { timeout: 60_000 }, async t => {
   const exe = findEdge();
   if (!exe) { t.skip('未找到本机 Edge'); return; }

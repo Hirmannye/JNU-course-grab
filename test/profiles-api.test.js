@@ -13,6 +13,7 @@ class FakeCourseAgent {
     this.emit = emit;
     this.runtime = { running: false, message: 'idle' };
     this.academicCloseCount = 0;
+    this.selectionSessions = new WeakMap();
   }
   publicState() { return { ...this.store.snapshot(), runtime: { ...this.runtime } }; }
   log(level, message) { this.emit('log', { level, message }); }
@@ -1464,6 +1465,7 @@ test('PATCH /api/profiles/:id/info 原子更新昵称/学校/学号并做三旧�
 
   const closedBefore = service.agent.academicCloseCount;
   const baseBody = { previousDisplayName: cur.displayName, previousSchool: cur.school, previousAccountId: cur.accountId };
+  service.agent.selectionSessions.set(service.store.state, {});
   const ok = await request('/api/profiles/' + pid + '/info', {
     method: 'PATCH',
     body: { ...baseBody, displayName: '改后昵称', school: 'JNU', accountId: '00667788' },
@@ -1472,6 +1474,7 @@ test('PATCH /api/profiles/:id/info 原子更新昵称/学校/学号并做三旧�
   assert.equal(ok.body.profile.displayName, '改后昵称');
   assert.equal(ok.body.profile.accountId, '00667788');
   assert.equal(service.agent.academicCloseCount, closedBefore + 1, '修改学号后关闭旧教务页面');
+  assert.equal(service.agent.selectionSessions.has(service.store.state), false, '修改学号后清理旧已选记录');
   const disk = service.store.getProfile(pid);
   assert.equal(disk.displayName, '改后昵称');
   assert.equal(disk.school, 'JNU');
@@ -1513,4 +1516,57 @@ test('PATCH /api/profiles/:id/info 原子更新昵称/学校/学号并做三旧�
   assert.equal(legacy.status, 200);
   assert.equal(service.store.getProfile(pid).accountId, '00778899');
   assert.equal(service.store.getProfile(pid).displayName, '改后昵称');
+});
+
+
+test('学分上限按规范学期分档保存、同学期覆盖并随档案隔离', async t => {
+  t.after(async () => {
+    try { await request('/api/profiles/activate', { method: 'POST', body: { profileId: 'default' } }); } catch (_) {}
+  });
+  const makeProfile = async (name, accountId) => {
+    const created = await request('/api/profiles', { method: 'POST', body: { displayName: name, accountId } });
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+    return created.body.activeProfileId;
+  };
+  const saveCredit = (profileId, creditTerm, termCreditLimit, termCredits) => request('/api/settings', {
+    method: 'PATCH',
+    body: { snipMinSeconds: 20, snipMaxSeconds: 30, profileId, creditTerm, termCreditLimit, termCredits },
+  });
+  const p1 = await makeProfile('学分上限甲', '009910');
+  assert.equal((await saveCredit(p1, '2026-2027学年 第2学期', 22, 3)).status, 200);
+  let state = await request('/api/state');
+  assert.deepEqual(state.body.settings.termCreditLimits, [{ term: '2026-2027-2', termCreditLimit: 22 }]);
+  assert.equal((await saveCredit(p1, '2026-2027学年 第一学期', 20, 0)).status, 200);
+  state = await request('/api/state');
+  assert.deepEqual(state.body.settings.termCreditLimits, [
+    { term: '2026-2027-2', termCreditLimit: 22 },
+    { term: '2026-2027-1', termCreditLimit: 20 },
+  ]);
+  assert.equal((await saveCredit(p1, '2026-2027学年 第2学期', 24.5, 4)).status, 200);
+  state = await request('/api/state');
+  assert.deepEqual(state.body.settings.termCreditLimits, [
+    { term: '2026-2027-2', termCreditLimit: 24.5 },
+    { term: '2026-2027-1', termCreditLimit: 20 },
+  ], '同学期重复核对应覆盖最高可选学分，不得出现重复学期');
+  assert.equal((await saveCredit(p1, '', null, null)).status, 200);
+  state = await request('/api/state');
+  assert.deepEqual(state.body.settings.termCreditLimits, [
+    { term: '2026-2027-2', termCreditLimit: 24.5 },
+    { term: '2026-2027-1', termCreditLimit: 20 },
+  ], '清空当前学分设置不得删除已保存的学期上限历史');
+  const p2 = await makeProfile('学分上限乙', '009911');
+  assert.equal((await saveCredit(p2, '2026-2027-2', 18.5, 1)).status, 200);
+  state = await request('/api/state');
+  assert.deepEqual(state.body.settings.termCreditLimits, [{ term: '2026-2027-2', termCreditLimit: 18.5 }], '新档案不继承其他档案历史');
+  assert.equal((await request('/api/profiles/activate', { method: 'POST', body: { profileId: p1 } })).status, 200);
+  state = await request('/api/state');
+  assert.deepEqual(state.body.settings.termCreditLimits, [
+    { term: '2026-2027-2', termCreditLimit: 24.5 },
+    { term: '2026-2027-1', termCreditLimit: 20 },
+  ], '切回原档案恢复自己的上限列表');
+  const reopened = new (require('../src/store').Store)(path.join(runtimeDir, 'state.json'));
+  assert.deepEqual(reopened.state.settings.termCreditLimits, [
+    { term: '2026-2027-2', termCreditLimit: 24.5 },
+    { term: '2026-2027-1', termCreditLimit: 20 },
+  ], '重新加载后仍保留分档上限');
 });

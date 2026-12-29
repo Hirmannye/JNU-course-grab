@@ -39,6 +39,7 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
   const calls = [];
   let plans = [{ PYFADM: 'P1', BYNJDM: '2030' }];
   let expired = false;
+  let omitSummaryTime = false;
   await context.route('**/*', route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -79,7 +80,7 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
     calls.push([action, params.XNXQDM, params.KZH]);
     const data = {
       cxxsscfa: plans,
-      cxscfa: [{ WCXF: '81.5', YQXF: '160', XM: '虚构姓名', CZSJ: '2026-12-20 12:00:00' }],
+      cxscfa: [{ WCXF: '81.5', YQXF: '160', XM: '虚构姓名', ...(omitSummaryTime ? {} : { CZSJ: '2026-12-20 12:00:00' }) }],
       cxscfakz: [
         { KZH: '01', FKZH: -1, KZM: '基础', YQXF: 50, WCXF: 0, XKXF: 88, KCXZDM_DISPLAY: ' ', KCXZ: ' 必修 ', KXKCS: '3' },
         { KZH: '02', FKZH: '01', KZM: '子类', WCXF: 15, KCXZDM_DISPLAY: '选修', KCXZ: '必修', KXKCS: '-1' },
@@ -124,10 +125,14 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
     agent.updateRuntime({ login: 'ok' });
     return true;
   });
-  const opened = context.waitForEvent('page', { timeout: 3000 });
+  await agent.academicHomePage.close();
+  const opened = context.waitForEvent('page', { timeout: 5000 });
   await agent.login();
   const school = await opened;
   await school.waitForURL('https://jwxk.jnu.edu.cn/');
+  const home = context.pages().find(page => page !== academic && page !== school) || await context.waitForEvent('page', { timeout: 5000 });
+  await home.waitForURL('https://jw.jnu.edu.cn/');
+  assert.equal(home.context(), school.context());
   assert.equal(launch.mock.callCount(), 1);
   await school.goto('https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/index.html');
   const readCredits = () => post('/api/term-credits', { profileId });
@@ -200,6 +205,19 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
   assert.ok(calls.some(call => call[0] === 'cxsxkqk' && call[1] === 'next' && call[2] === '01'), '明细按选课学期与节点号查询');
   const creditCalls = calls.filter(call => call[0] === 'cxfakzyxxfgj').map(call => String(call[2] ?? ''));
   assert.equal(new Set(creditCalls).size, creditCalls.length, '每个节点只查一次已选学分，不重复请求');
+  omitSummaryTime = true;
+  for (const pg of context.pages()) {
+    if (new URL(pg.url()).hostname === 'jw.jnu.edu.cn') await pg.evaluate(() => {
+      const d = document.createElement('div');
+      d.className = 'kc-test-calctime';
+      d.textContent = '本数据上次计算时间：2026-09-16 14:31:43';
+      document.body.appendChild(d);
+    });
+  }
+  const fallbackTime = await (await query()).json();
+  assert.equal(fallbackTime.ok, true, JSON.stringify(fallbackTime));
+  assert.equal(fallbackTime.progress.calculatedAt, '2026-09-16 14:31:43', 'summary 缺 CZSJ 时从页面“本数据上次计算时间”文本读取');
+  omitSummaryTime = false;
   await agent.keepOnlyPage(school);
   assert.equal(context.pages().length, 3);
   assert.equal(await academic.evaluate(() => !!window.recalculated), false);
@@ -414,7 +432,83 @@ test('学业进度存档：只写本人档案、原子替换，损坏与保存�
     finishOldAccount({ ok: true, progress });
     assert.equal(edit.status, 200);
     assert.equal((await inFlight).status, 409, '改号前发起的查询不能覆盖档案');
-    assert.deepEqual((await get('/api/academic-progress')).body.progress, latest);
+    assert.equal((await get('/api/academic-progress')).body.progress, null, '新学号不得读到旧学号的学业存档');
+    assert.deepEqual((await edit.json()).profiles.find(p => p.profileId === otherId).queryTimes, {});
+  } finally {
+    await service.shutdown();
+    fs.rmSync(runtime, { recursive: true, force: true });
+  }
+});
+
+test('学业存档按学号+档案绑定，学校计算时间只在更新时替换且同时间保留完整旧档', async () => {
+  const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-progress-calc-'));
+  process.env.JNU_RUNTIME_DIR = runtime;
+  for (const rel of ['../src/server', '../src/plan-library', '../src/store', '../src/profile', '../src/catalog-schema']) {
+    try { delete require.cache[require.resolve(rel)]; } catch (_) {}
+  }
+  const { startServer } = require('../src/server');
+  const service = await startServer(0);
+  const base = 'http://127.0.0.1:' + service.port;
+  const post = (route, body) => fetch(base + route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async r => ({ status: r.status, body: await r.json() }));
+  const get = route => fetch(base + route).then(async r => ({ status: r.status, body: await r.json() }));
+  try {
+    const createdProfile = await post('/api/profiles', { displayName: '存档甲', accountId: '009911' });
+    const profileId = createdProfile.body.activeProfileId;
+    const file = path.join(runtime, 'profiles', profileId, 'academic-progress.json');
+    let schoolReads = 0;
+    const richProgress = {
+      requiredCredits: 160, earnedCredits: 90, currentCredits: 10, calculatedAt: '2026-09-16 14:31:43',
+      nodes: [{ id: '1', parentId: null, name: '必修', requiredCredits: 40, earnedCredits: 30, currentCredits: 2, courses: [{ courseNumber: 'C1', courseName: '旧档完整明细课', credits: 2 }] }],
+    };
+    service.agent.readAcademicProgress = async () => { schoolReads++; return { ok: true, progress: richProgress }; };
+
+    const first = await post('/api/academic-progress', { profileId, preferSaved: true, includeDetails: true });
+    assert.equal(first.status, 200);
+    assert.equal(first.body.source, 'school');
+    assert.equal(schoolReads, 1);
+    const disk1 = fs.readFileSync(file, 'utf8');
+    assert.equal(JSON.parse(disk1).accountId, '009911');
+    const times = async () => (await get('/api/state')).body.profiles.find(p => p.profileId === profileId).queryTimes;
+    const academic = (await times()).academic;
+    assert.ok(Number.isFinite(Date.parse(academic)));
+    service.agent.readGradeHistory = async () => ({ ok: true, attempts: [] });
+    await post('/api/grade-history', { profileId });
+    const grades = (await times()).grades;
+    assert.ok(Number.isFinite(Date.parse(grades)));
+    service.agent.readGradeHistory = async () => ({ ok: false });
+    assert.equal((await post('/api/grade-history', { profileId })).status, 409);
+    assert.equal(JSON.parse(disk1).progress.calculatedAt, '2026-09-16 14:31:43');
+
+    const localOpen = await post('/api/academic-progress', { profileId, preferSaved: true, includeDetails: true });
+    assert.deepEqual(localOpen.body, { ok: true, source: 'local', progress: richProgress, savedAt: first.body.savedAt });
+    assert.deepEqual(await times(), { academic, grades }, '本地查看与失败重试保留原查询时间');
+    assert.equal(schoolReads, 1, '关闭重开走本地优先存档不重新查询学校');
+    const got = await get('/api/academic-progress?profileId=' + profileId);
+    assert.deepEqual(Object.keys(got.body).sort(), ['progress', 'savedAt'], 'GET 响应不额外泄露 accountId 字段');
+
+    service.agent.readAcademicProgress = async () => ({ ok: true, progress: { ...richProgress, nodes: [], earnedCredits: 99 } });
+    const sameTime = await post('/api/academic-progress', { profileId, includeDetails: true });
+    assert.equal(sameTime.status, 200);
+    assert.equal(sameTime.body.savedAt, first.body.savedAt);
+    assert.equal(fs.readFileSync(file, 'utf8'), disk1, '同计算时间不重写文件且保留明细完整旧档');
+
+    const newer = { ...richProgress, calculatedAt: '2026-09-20 10:00:00', earnedCredits: 95 };
+    service.agent.readAcademicProgress = async () => ({ ok: true, progress: newer });
+    const updated = await post('/api/academic-progress', { profileId, includeDetails: true });
+    assert.equal(updated.status, 200);
+    assert.notEqual(updated.body.savedAt, first.body.savedAt);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).progress.calculatedAt, '2026-09-20 10:00:00');
+    const disk2 = fs.readFileSync(file, 'utf8');
+
+    service.agent.readAcademicProgress = async () => ({ ok: true, progress: { ...richProgress, calculatedAt: undefined, earnedCredits: 12 } });
+    const noTime = await post('/api/academic-progress', { profileId, includeDetails: true });
+    assert.equal(noTime.status, 200);
+    assert.equal(fs.readFileSync(file, 'utf8'), disk2, '缺失计算时间不覆盖带时间存档');
+
+    assert.deepEqual((await get('/api/academic-progress?profileId=' + profileId)).body.progress.calculatedAt, '2026-09-20 10:00:00');
+    const legacy = { profileId, savedAt: new Date().toISOString(), progress: newer };
+    fs.writeFileSync(file, JSON.stringify(legacy));
+    assert.equal((await get('/api/academic-progress?profileId=' + profileId)).body.progress.calculatedAt, '2026-09-20 10:00:00', '无 accountId 的旧版存档兼容读取');
   } finally {
     await service.shutdown();
     fs.rmSync(runtime, { recursive: true, force: true });

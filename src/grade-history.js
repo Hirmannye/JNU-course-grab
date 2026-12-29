@@ -152,13 +152,16 @@ function choosePageSizeNative(selects) {
       const num = /^\d+$/.test(v) ? Number(v) : (m ? Number(m[1]) : NaN);
       return { ...o, num };
     });
+    // 优先 100（新页面），兼容仍只提供 50 的旧页面。
+    const hundred = opts.find(o => o.value === '100' || o.num === 100);
     const fifty = opts.find(o => o.value === '50' || o.num === 50);
-    if (!fifty) continue;
+    const target = hundred || fifty;
+    if (!target) continue;
     const numericOpts = opts.filter(o => Number.isInteger(o.num) && o.num >= 1);
     const looksSize = numericOpts.length >= 2 || s.inBottom || s.inPager || /每页|page|size|limit|row/i.test((s.id || '') + ' ' + (s.name || '') + ' ' + (s.label || '') + ' ' + (s.parentText || ''));
     if (!looksSize) continue;
     const score = (s.inPager ? 20 : 0) + (/每页/.test(s.parentText || '') ? 15 : 0) + (s.inBottom ? 10 : 0);
-    if (!best || score > best.score) best = { selector: s.selector, value: String(fifty.value), current: String(s.value), score };
+    if (!best || score > best.score) best = { selector: s.selector, value: String(target.value), current: String(s.value), size: target.num, score };
   }
   return best;
 }
@@ -182,14 +185,14 @@ function findOpenMenuOption(page, sizeTriggerSelector) {
         if (!isVis(el) || el.closest('table')) continue;
         if (Array.from(el.children).some(ch => clean(ch.innerText || ch.textContent) === clean(el.innerText || el.textContent))) continue;
         const txt = clean(el.innerText || el.textContent);
-        if (!/^50\s*(?:条|行|门)?\s*(?:\/\s*页)?$/.test(txt)) continue;
+        if (!/^(?:100|50)\s*(?:条|行|门)?\s*(?:\/\s*页)?$/.test(txt)) continue;
         if (seen.has(el)) continue;
         seen.add(el);
         items.push(el);
       }
     }
     if (!items.length) return null;
-    const el = items[0];
+    const el = items.find(item => /^100/.test(clean(item.innerText || item.textContent))) || items[0];
     // Assign a temporary unique index via CSS path
     const parts = [];
     let cur = el;
@@ -308,7 +311,7 @@ function snapshotGradePage() {
     if ((isVisible(inp) && /XH|xh|学号|studentCode/i.test(hint)) || /^(XH|xh|XHDM|xhDM|studentCode|USERID)$/.test((inp.id || inp.name || '').trim())) codes.add(val);
   }
   const metaParams = (window.pageMeta && window.pageMeta.params) || {};
-  const metaStudent = clean(metaParams.XH || metaParams.USERID || '');
+  const metaStudent = clean(metaParams.XH || metaParams.USERID || window.CURRENT_PYFACX_USERID || window.CURRENT_USERID || '');
   if (/^\d{6,24}$/.test(metaStudent)) codes.add(metaStudent);
 
   const allSelects = Array.from(document.querySelectorAll('select'));
@@ -443,6 +446,17 @@ async function getSnap(page) {
   return page.evaluate(snapshotGradePage);
 }
 
+async function waitForIdentity(page, initial, timeoutMs = 3000) {
+  let snap = initial;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (snap && Array.isArray(snap.studentCodes) && snap.studentCodes.length) return snap;
+    await page.waitForTimeout(120);
+    try { snap = await getSnap(page); } catch (_) {}
+  }
+  return snap;
+}
+
 function snapRowSig(snap) {
   if (!snap || !snap.table) return '';
   return snap.table.rows.map(r => r.join(KEY_SEP)).join(PAGE_SEP);
@@ -537,6 +551,7 @@ async function readGradeHistory(page, studentCode) {
     // 最近两学期可能无成绩，先等待表格就绪再切全部。
     let snap = await waitForSettled(page, { requirePageOne: false, requireRows: false, allowSameData: true, timeoutMs: 12000 });
     if (!snap) return { ok: false, error: '成绩查询页首屏表格加载未稳定或超时' };
+    snap = await waitForIdentity(page, snap, 3000);
     let idCheck = verifyIdentity(snap);
     if (!idCheck.ok) return idCheck;
 
@@ -558,6 +573,7 @@ async function readGradeHistory(page, studentCode) {
     }
     snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, beforeDataSig: beforeActionSig, allowSameDataFallback: true, timeoutMs: 12000 });
     if (!snap) return { ok: false, error: '切换全部学期后成绩列表加载未完成' };
+    snap = await waitForIdentity(page, snap, 3000);
     idCheck = verifyIdentity(snap);
     if (!idCheck.ok) return idCheck;
 
@@ -567,24 +583,37 @@ async function readGradeHistory(page, studentCode) {
     idCheck = verifyIdentity(snap);
     if (!idCheck.ok) return idCheck;
 
-    // 每页 50：优先原生 select，再自定义下拉菜单
+    // 每页 100：优先原生 select，兼容只提供 50 的旧页面；再兼容自定义下拉菜单
     const sizeNative = choosePageSizeNative(snap.selects);
+    let desiredPageSizeText = sizeNative ? sizeNative.value : '';
     if (sizeNative) {
       if (sizeNative.current !== sizeNative.value) {
         await applyNativeSelect(page, sizeNative.selector, sizeNative.value);
         snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, allowSameData: true, timeoutMs: 10000 });
-        if (!snap) return { ok: false, error: '切换每页 50 行后成绩列表未稳定' };
+        if (!snap) return { ok: false, error: '切换每页 ' + sizeNative.value + ' 行后成绩列表未稳定' };
       }
     } else if (snap.sizeTriggers && snap.sizeTriggers.length) {
       const trig = snap.sizeTriggers[0];
-      if (String(trig.currentText) !== '50') {
+      const current = String(trig.currentText || '');
+      if (current !== '100') {
         await clickSelector(page, trig.selector);
         await page.waitForTimeout(180);
         const opt = await findOpenMenuOption(page, trig.selector);
-        if (!opt) return { ok: false, error: '每页行数下拉中未找到可用的 50 选项' };
-        await clickSelector(page, opt.selector);
-        snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, allowSameData: true, timeoutMs: 10000 });
-        if (!snap) return { ok: false, error: '选择每页 50 后成绩列表未稳定' };
+        if (opt) {
+          if (String(opt.text).trim() !== current) {
+            await clickSelector(page, opt.selector);
+            snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, allowSameData: true, timeoutMs: 10000 });
+            if (!snap) return { ok: false, error: '选择每页 ' + (String(opt.text).match(/^(\d+)/) || [])[1] + ' 后成绩列表未稳定' };
+          }
+          const match = /^(\d+)/.exec(String(opt.text));
+          desiredPageSizeText = match ? match[1] : current;
+        } else if (current === '50' || current === '100') {
+          desiredPageSizeText = current;
+        } else {
+          return { ok: false, error: '每页行数下拉中未找到可用的 100 或 50 选项' };
+        }
+      } else {
+        desiredPageSizeText = '100';
       }
     } else if (snap.pager.nextFound && !snap.pager.nextDisabled) {
       return { ok: false, error: '未找到每页行数选择控件，已中止以防分页不全' };
@@ -599,8 +628,10 @@ async function readGradeHistory(page, studentCode) {
     }
     if (sizeNative || snap.sizeTriggers.length) {
       const size = choosePageSizeNative(snap.selects);
-      if (size ? size.current !== size.value : snap.sizeTriggers[0]?.currentText !== '50') {
-        return { ok: false, error: '未能确认每页 50 行，请核对页数设置' };
+      const expected = size ? size.value : (desiredPageSizeText || snap.sizeTriggers[0]?.currentText);
+      const actual = size ? size.current : snap.sizeTriggers[0]?.currentText;
+      if (String(actual) !== String(expected)) {
+        return { ok: false, error: '未能确认每页 ' + expected + ' 行，请核对页数设置' };
       }
     }
     idCheck = verifyIdentity(snap);

@@ -1,17 +1,22 @@
 'use strict';
 
 function createTimetablePanel(workbench, { api, downloadFn }) {
+  const page = document.getElementById('timetablePage');
   const dialog = document.getElementById('timetableDialog');
+  const host = page || dialog;
+  const pageMode = Boolean(page);
+  if (!host) return { open() {}, close() {}, refresh() {} };
   const view = document.getElementById('timetableView');
   const status = document.getElementById('timetableStatus');
   const term = document.getElementById('timetableTerm');
   const week = document.getElementById('timetableWeek');
   const preset = document.getElementById('timetablePreset');
-  const filters = Array.from(dialog.querySelectorAll('.schedule-filters input[value]'));
+  const filters = Array.from(host.querySelectorAll('.schedule-filters input[value]'));
   const exportButton = document.getElementById('exportTimetableButton');
   const printButton = document.getElementById('printTimetableButton');
   const readButton = document.getElementById('readTimetableCredits');
   const primaryOnlyToggle = document.getElementById('timetablePrimaryOnly');
+  const unscheduled = document.getElementById('timetableUnscheduled');
   let schoolCredits = null;
   let savedCredits = '';
   let generation = 0;
@@ -20,14 +25,26 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   let visible = [];
   let lastRows = '';
   let exporting = false;
+  let active = false;
+  let returnPageId = 'tasksPage';
+  let returnPane = 1;
+  let opening = false;
+  let pastLoadAttempted = false;
 
   week.add(new Option('全部周次', '0'));
   for (let n = 1; n <= 30; n++) week.add(new Option('第 ' + n + ' 周', String(n)));
 
-  function close() {
-    generation++;
-    if (dialog.open) dialog.close();
+  function workspaceController() {
+    return workbench.workspace || workbench.workspaceController;
+  }
+
+  function isVisibleNow() {
+    return pageMode ? !!(page && page.isConnected && !page.hidden) : !!(dialog && dialog.open);
+  }
+
+  function clearState() {
     view.replaceChildren();
+    if (unscheduled) unscheduled.replaceChildren();
     preset.replaceChildren();
     term.replaceChildren();
     status.textContent = '';
@@ -37,19 +54,10 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     visible = [];
     courses = [];
     lastRows = '';
+    active = false;
   }
 
-  function sources() {
-    const state = workbench.state || {};
-    const plan = preset.value === 'draft' ? draft : state.presets?.find(p => p.presetId === preset.value);
-    return {
-      selected: state.selectedCourses || state.knownSelectedRows || [],
-      tasks: state.courses || [],
-      preset: (plan?.targets || []).map(row => ({ ...row, term: row.term || plan.term, batchCode: row.batchCode || plan.batchCode })),
-    };
-  }
-
-  function open(source, currentDraft) {
+  function prepare(source, currentDraft) {
     draft = currentDraft;
     const plans = workbench.state?.presets || [];
     preset.replaceChildren(...plans.map(p => new Option(p.name, p.presetId)));
@@ -62,15 +70,139 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     const groups = sources();
     const hasRows = groups.selected.length || groups.tasks.length;
     for (const input of filters) {
-      input.disabled = input.value === 'preset' && preset.disabled;
-      input.checked = source ? input.value === source : input.value !== 'preset' || (!hasRows && !preset.disabled);
+      input.disabled = (input.value === 'preset' && preset.disabled) || (input.value === 'past' && !groups.past.length && typeof workbench.loadPastTermCourses !== 'function');
+      input.checked = source ? input.value === source : input.value === 'selected';
     }
     week.value = '0';
     primaryOnlyToggle.checked = true;
     term.replaceChildren();
-    dialog.showModal();
-    dialog.querySelector('.schedule-scroll').scrollTop = 0;
+  }
+
+  function close() {
+    generation++;
+    if (pageMode) {
+      const controller = workspaceController();
+      const state = controller && typeof controller.getState === 'function' ? controller.getState() : null;
+      if (state && state.split && isVisibleNow()) {
+        // 从预设等页面预览进入时，关闭必须把原页面恢复到原 pane；否则只交焦点，保留独立课表。
+        if (returnPageId && returnPageId !== 'timetablePage' && returnPane && controller && typeof controller.openPage === 'function') {
+          active = false;
+          clearState();
+          controller.openPage(returnPageId, { pane: returnPane });
+          return;
+        }
+        const otherPage = state.pane1PageId === 'timetablePage' ? state.pane2PageId : state.pane1PageId;
+        const otherPane = state.pane1PageId === 'timetablePage' ? 2 : 1;
+        if (otherPage && otherPage !== 'timetablePage' && controller && typeof controller.openPage === 'function') {
+          controller.openPage(otherPage, { pane: otherPane });
+        }
+        return;
+      }
+      const target = returnPageId && returnPageId !== 'timetablePage' ? returnPageId : 'tasksPage';
+      const hasReturnPage = target !== 'timetablePage';
+      if (hasReturnPage && returnPane && controller && typeof controller.openPage === 'function') {
+        active = false;
+        clearState();
+        controller.openPage(target, { pane: returnPane });
+        return;
+      }
+      active = false;
+      clearState();
+      if (controller && typeof controller.openPage === 'function') controller.openPage(target);
+      else if (page) page.hidden = true;
+      return;
+    }
+    if (dialog && dialog.open) dialog.close();
+    clearState();
+  }
+
+  function sources() {
+    const state = workbench.state || {};
+    const plan = preset.value === 'draft' ? draft : state.presets?.find(p => p.presetId === preset.value);
+    return {
+      selected: Array.isArray(state.timetableSelectedCourses) ? state.timetableSelectedCourses : (state.selectedCourses || state.knownSelectedRows || []),
+      tasks: state.courses || [],
+      preset: (plan?.targets || []).map(row => ({ ...row, term: row.term || plan.term, batchCode: row.batchCode || plan.batchCode })),
+      past: (Array.isArray(state.pastTermCourses) && state.pastTermCourses.length ? state.pastTermCourses : (Array.isArray(workbench.pastTermCourses) ? workbench.pastTermCourses : (Array.isArray(state.pastTermCourses) ? state.pastTermCourses : []))),
+    };
+  }
+
+  function open(source, currentDraft) {
+    pastLoadAttempted = false;
+    if (pageMode) {
+      opening = true;
+      try {
+        const controller = workspaceController();
+        if (controller && typeof controller.getState === 'function' && typeof controller.openPage === 'function') {
+          const state = controller.getState();
+          if (source === 'preset') {
+            returnPageId = 'presetsPage';
+            returnPane = state.split
+              ? (state.pane2PageId === 'presetsPage' ? 2 : (state.pane1PageId === 'presetsPage' ? 1 : state.activePane))
+              : 1;
+          } else {
+            const visible = state.pane1PageId === 'timetablePage' || (state.split && state.pane2PageId === 'timetablePage');
+            if (!visible) {
+              const previous = state.split ? state.activePageId : state.pane1PageId;
+              if (previous && previous !== 'timetablePage') {
+                returnPageId = previous;
+                returnPane = state.split ? state.activePane : 1;
+              }
+            } else {
+              returnPageId = null;
+              returnPane = null;
+            }
+          }
+          controller.openPage('timetablePage');
+        } else if (page) {
+          page.hidden = false;
+        }
+        prepare(source, currentDraft);
+        active = true;
+        const scroller = host.querySelector('.schedule-scroll');
+        if (scroller) scroller.scrollTop = 0;
+        refresh();
+      } finally {
+        opening = false;
+      }
+      return;
+    }
+    prepare(source, currentDraft);
+    if (dialog) dialog.showModal();
+    const scroller = host.querySelector('.schedule-scroll');
+    if (scroller) scroller.scrollTop = 0;
+    active = true;
     refresh();
+  }
+
+  function syncPage() {
+    if (!pageMode) {
+      if (isVisibleNow()) refresh();
+      return;
+    }
+    if (!isVisibleNow()) {
+      if (active) {
+        generation++;
+        clearState();
+      }
+      return;
+    }
+    if (opening) return;
+    if (!active) {
+      prepare(undefined, null);
+      active = true;
+    }
+    refresh();
+  }
+
+  function reset() {
+    generation++;
+    active = false;
+    pastLoadAttempted = false;
+    returnPageId = 'tasksPage';
+    returnPane = 1;
+    if (!pageMode && dialog && dialog.open) dialog.close();
+    clearState();
   }
 
   function budget() {
@@ -115,9 +247,39 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     exportButton.disabled = !visible.length || exporting;
   }
 
+  function drawUnscheduled(rows) {
+    if (!unscheduled) return;
+    const missing = (Array.isArray(rows) ? rows : []).filter(row => !row.teachingClassId || row.scheduleMissing === true || !row.teachingPlace);
+    if (!missing.length) { unscheduled.replaceChildren(); return; }
+    const title = document.createElement('div');
+    title.className = 'timetable-unscheduled-title';
+    title.textContent = '未排课（缺班号或上课时间）';
+    const list = document.createElement('ul');
+    for (const row of missing) {
+      const item = document.createElement('li');
+      item.textContent = [
+        row.courseName || row.courseNumber || '未命名课程',
+        row.term || '学期待核对',
+        row.teachingClassId ? '班号 ' + row.teachingClassId : '班号待核对',
+        row.teachingPlace || '上课时间待核对',
+      ].join(' · ');
+      list.append(item);
+    }
+    unscheduled.replaceChildren(title, list);
+  }
+
   async function refresh(event) {
-    if (!dialog.open) return;
-    const groups = sources();
+    if (!isVisibleNow()) return;
+    const requestGeneration = generation;
+    let groups = sources();
+    const pastInput = filters.find(input => input.value === 'past');
+    if (pastInput && pastInput.checked && !groups.past.length && !pastLoadAttempted && typeof workbench.loadPastTermCourses === 'function') {
+      pastLoadAttempted = true;
+      try { await workbench.loadPastTermCourses(); } catch (_) {}
+      if (requestGeneration !== generation || !isVisibleNow()) return;
+      groups = sources();
+      lastRows = '';
+    }
     const showPreset = event?.target === preset || (event?.target?.value === 'preset' && event.target.checked);
     const selected = groups.selected
       .map(row => ({ term: window.CourseRules.normalizeTerm(row.term), batchCode: row.batchCode, courseNumber: row.courseNumber, teachingClassId: row.teachingClassId }));
@@ -131,6 +293,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
           courseName: row.courseName, credits: row.credits ?? row.credit, teacherName: row.teacherName || row.teacher,
           teachingPlace: row.teachingPlace || row.place,
           fallbackOnly: input.value !== 'selected' && !!(row.fallbackForOrder || row.fallbackFor),
+          scheduleMissing: row.scheduleMissing === true,
         });
       }
     }
@@ -195,10 +358,13 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     if (!courses.length) messages.push('请勾选有课程的来源');
     status.textContent = messages.join(' · ');
     draw();
+    drawUnscheduled(rows);
   }
 
+  const pastInput = filters.find(input => input.value === 'past');
+  if (pastInput) pastInput.addEventListener('change', () => { if (pastInput.checked) pastLoadAttempted = false; });
   document.getElementById('closeTimetableButton').addEventListener('click', close);
-  dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
+  if (dialog) dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
   for (const input of filters) input.addEventListener('change', refresh);
   term.addEventListener('change', () => {
     status.textContent = '';
@@ -207,7 +373,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   week.addEventListener('change', draw);
   primaryOnlyToggle.addEventListener('change', draw);
   preset.addEventListener('change', event => {
-    dialog.querySelector('input[value="preset"]').checked = true;
+    host.querySelector('input[value="preset"]').checked = true;
     lastRows = '';
     refresh(event);
   });
@@ -225,7 +391,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
       exportButton.disabled = !visible.length;
     }
   });
-  return { open, close, refresh };
+  return { open, close, refresh, syncPage, reset };
 }
 
 async function offlineTimetable(courses, term, week, budget) {

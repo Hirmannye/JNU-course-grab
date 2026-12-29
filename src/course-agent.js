@@ -139,10 +139,14 @@ function taskOrderValue(course) {
   return Number.isInteger(n) && n >= 1 ? n : null;
 }
 
-function isCourseDueAt(course, nowMs = Date.now()) {
+function isCourseDueAt(course, nowMs = Date.now(), ignoreBatchOpenTime = false) {
   if (!course) return false;
   if (TERMINAL_TASK_STATUSES.has(course.status)) return false;
-  if (course.startAt && course.status !== 'dry-run-ok') {
+  const skipStart = ignoreBatchOpenTime && taskModeOf(course) === 'grab';
+  if (skipStart && !course.pendingVerification && !course.verifyBeforeRetry &&
+      (['scheduled', 'preheated'].includes(course.status) ||
+       (course.status === 'queued' && course.nextCheckAt === CourseRules.parseBeijingTime(course.beginTime)))) return true;
+  if (!skipStart && course.startAt && course.status !== 'dry-run-ok') {
     const startMs = new Date(course.startAt).getTime();
     if (Number.isFinite(startMs) && startMs > nowMs) return false; // 未到达执行时间
   }
@@ -151,10 +155,10 @@ function isCourseDueAt(course, nowMs = Date.now()) {
 
 // 先判断目标是否到达执行时间，再按用户指定 order 处理符合条件的目标（#125）。
 // 未带 order 的旧任务保持原 grab 优先与稳定数组顺序。
-function sortDueCourses(courses, nowMs = Date.now()) {
+function sortDueCourses(courses, nowMs = Date.now(), ignoreBatchOpenTime = false) {
   return (Array.isArray(courses) ? courses : [])
     .map((course, index) => ({ course, index }))
-    .filter(({ course }) => isCourseDueAt(course, nowMs))
+    .filter(({ course }) => isCourseDueAt(course, nowMs, ignoreBatchOpenTime))
     .sort((a, b) => {
       const ao = taskOrderValue(a.course);
       const bo = taskOrderValue(b.course);
@@ -263,7 +267,7 @@ const DIAGNOSTIC_CATALOG = {
   browser_missing: ['error', '浏览器', '未找到可用浏览器', '请安装 Edge、Chrome 或 Playwright Chromium 后重试。'],
   clock_skew: ['warn', '预约时间', '本机与学校时间偏差较大', '请核对电脑时间并检查预约时间。'],
   batch_changed: ['warn', '选课批次', '批次信息需要确认', '请重新读取目录，核对批次、校区与选课时间后重新创建任务。'],
-  idle: ['info', '本机程序', '等待登录', '点击右上角“登录选课系统”，在浏览器中进入本科选课系统。'],
+  idle: ['info', '本机程序', '等待登录', '点击右上角“登录”，在浏览器中完成学校统一认证。'],
   starting: ['info', '本机程序', '正在启动', '正在打开可见的受控浏览器。'],
   ready: ['ok', '运行正常', '选课系统已就绪', '可读取课程目录，或在活动任务栏启动抢课、蹲课。'],
   grab_preheated: ['ok', '抢课预热', '教学班已预热', '到达设定时间后将跳过搜索，直接调用学校页面的选课逻辑。'],
@@ -446,11 +450,16 @@ class CourseAgent {
     const { synced, verified } = this.selectionSession();
     const selectedCourses = knownSelectedRows.filter(row => !verified.has(selectionKey(row)));
     for (const { row } of verified.values()) selectedCourses.push({ ...row });
+    // 历史快照只用于课表，执行预检仍依赖当前会话。
+    const timetable = new Map(this.timetableRows(snapshot).map(row => [selectionKey(row), row]));
+    delete snapshot.timetableAccountId;
+    for (const row of selectedCourses) timetable.set(selectionKey(row), row);
     const activeModes = this.runningModesList();
     const running = activeModes.length > 0 || this.running || this.runtime.running;
     const runningState = this.runningModesPatch(activeModes.length || !running ? activeModes : ['snip', 'grab']);
     return {
       ...snapshot,
+      timetableSelectedCourses: [...timetable.values()],
       runtime: { ...this.runtime, running, loginOnly: this.keepBrowserOpen && !running, ...runningState },
       runningModes: runningState.runningModes,
       snipRunning: runningState.snipRunning,
@@ -620,12 +629,12 @@ class CourseAgent {
   }
 
   activeCourses() {
-    const active = this.runCourses().filter(item => !TERMINAL_TASK_STATUSES.has(item.status) && this.fallbackEligible(item));
+    const active = this.runCourses().filter(item => !TERMINAL_TASK_STATUSES.has(item.status) && this.fallbackEligible(item) && !this.replacementBlocked(item));
     const candidates = active.filter(item => item.fallbackFor && !item.pendingVerification && !this.isDryRun(item));
     // 恢复运行时保留退避中的备选，只有实际入队的任务才占用时段。
     const current = candidates.filter(item => this.fallbackQueue.has(item));
     const retries = candidates.filter(item => item.status === 'retry-wait' || item.status === 'full');
-    const due = sortDueCourses(candidates, this.now());
+    const due = sortDueCourses(candidates, this.now(), this.store.state.settings.ignoreBatchOpenTime);
     const queue = [];
     const waiting = new Set();
     for (const item of new Set([...current, ...retries, ...due])) {
@@ -848,7 +857,7 @@ class CourseAgent {
     this.updateRuntime({ running: false, ...this.runningModesPatch(), currentCourseId: null, message });
   }
 
-  async stop({ mode } = {}) {
+  async stop({ mode, logout = false } = {}) {
     const stopMode = this._normalizeRunMode(mode);
     if (stopMode) {
       const wasRunning = this.modeRunning(stopMode);
@@ -886,6 +895,10 @@ class CourseAgent {
     this.updateRuntime({ running: false, ...this.runningModesPatch(), currentCourseId: null, message: '正在停止' });
     this.stoppingBrowser = true;
     await this.launchingBrowser?.catch(() => {});
+    let logoutError;
+    if (logout && this.context) {
+      try { await this.context.clearCookies(); } catch (error) { logoutError = error; }
+    }
     await this.context?.close().catch(() => {});
     this.stoppingBrowser = false;
     this.academicHomePage = null;
@@ -894,6 +907,7 @@ class CourseAgent {
     this.page = null;
     if (this.loopPromise) await Promise.race([this.loopPromise, sleep(2_000)]).catch(() => {});
     this.updateRuntime({ running: false, ...this.runningModesPatch(), browser: 'closed', browserTabs: 0, login: 'unknown', page: 'unknown', message: '已停止', diagnostic: makeDiagnostic('idle') });
+    if (logoutError) throw new Error('已停止，未能清除受控浏览器的登录状态');
   }
 
   isDryRun(course) {
@@ -954,6 +968,7 @@ class CourseAgent {
   }
 
   async sessionIdentityMatchesProfile(stage) {
+    if (stage && this.store.state.settings.disableIdentityWarning) return false;
     const code = await this.getSessionStudentCode();
     const profile = this.activeProfileInfo();
     const profileId = profile?.profileId || this.store.activeProfileId;
@@ -1147,7 +1162,7 @@ class CourseAgent {
   }
 
   async catalogFrame() {
-    if (!this.browserActive) return { stage: 'task', error: '任务已停止，请点击右上角“登录选课系统”打开选课系统' };
+    if (!this.browserActive) return { stage: 'task', error: '任务已停止，请点击右上角“登录”打开选课系统' };
     const page = this.page;
     if (!page || page.isClosed?.()) return { stage: 'page', error: '受控浏览器未启动或页面已关闭，请重新登录' };
     if (!page.frames) return { frame: page };
@@ -1230,7 +1245,7 @@ class CourseAgent {
   async readAcademicRecord(read) {
     const context = this.context;
     const accountId = this.store.profile?.accountId;
-    if (!context || !accountId || this.openingAcademic) return { ok: false, error: '请先点击「登录教务系统」并在浏览器中完成人工登录' };
+    if (!context || !accountId || this.openingAcademic) return { ok: false, error: '请先点击「登录」并在浏览器中完成学校统一认证' };
     const result = await read(context, accountId);
     if (context !== this.context || accountId !== this.store.profile?.accountId) {
       return { ok: false, error: '教务窗口或档案已变化，请重新查询' };
@@ -1280,12 +1295,18 @@ class CourseAgent {
     });
   }
 
+  timetableRows(state) {
+    return state.timetableAccountId === this.activeProfileInfo()?.accountId && Array.isArray(state.timetableSelectedCourses)
+      ? state.timetableSelectedCourses : [];
+  }
+
   async syncSelectedCourses(batchCode) {
     const state = this.store.state;
     const run = this.runSeq;
-    const isCurrent = () => this.browserActive && run === this.runSeq && this.store.state === state;
+    const profile = this.activeProfileInfo();
+    const isCurrent = () => this.browserActive && run === this.runSeq && this.store.state === state && this.activeProfileInfo() === profile;
     if (!isCurrent() || !await this.sessionIdentityMatchesProfile() || !isCurrent()) {
-      return { ok: false, error: '请点击“登录选课系统”并使用当前档案对应的账号' };
+      return { ok: false, error: '请点击“登录”并使用当前档案对应的账号' };
     }
     const order = ++this.selectionReadSeq;
     const result = await this.queryCourseResults({ batchCode });
@@ -1296,6 +1317,18 @@ class CourseAgent {
     const { synced, verified } = this.selectionSession();
     if (synced.get(batchCode) > order) return { ok: false, error: '该批次已有更新的同步结果' };
     const rows = result.rows.filter(row => row.batchCode === batchCode);
+    const previous = state.timetableSelectedCourses;
+    const previousAccount = state.timetableAccountId;
+    const newer = [...verified.values()].filter(entry => entry.row.batchCode === batchCode && entry.order > order);
+    const batch = new Map(rows.map(row => [selectionKey(row), row]));
+    for (const { row } of newer) batch.set(selectionKey(row), row);
+    state.timetableSelectedCourses = this.timetableRows(state).filter(row => row.batchCode !== batchCode).concat([...batch.values()]);
+    state.timetableAccountId = profile.accountId;
+    try { this.store.save(); } catch (error) {
+      state.timetableSelectedCourses = previous;
+      state.timetableAccountId = previousAccount;
+      throw error;
+    }
     synced.set(batchCode, order);
     for (const [key, entry] of verified) {
       if (entry.row.batchCode === batchCode && entry.order < order) verified.delete(key);
@@ -2338,7 +2371,7 @@ class CourseAgent {
     const settings = this.store.state.settings || {};
     if (this.modeOf(course) === 'grab') {
       const startAt = course.startAt ? new Date(course.startAt).getTime() : 0;
-      if (startAt > this.now()) {
+      if (!settings.ignoreBatchOpenTime && startAt > this.now()) {
         course.status = 'scheduled';
         course.nextCheckAt = startAt;
         return;
@@ -2384,15 +2417,148 @@ class CourseAgent {
       teachingPlace: result.teachingPlace || previous?.teachingPlace || course.teachingPlace || course.place,
     };
     verified.set(key, { order, row });
+    const state = this.store.state;
+    state.timetableSelectedCourses = this.timetableRows(state).filter(item => selectionKey(item) !== key).concat(row);
+    state.timetableAccountId = this.activeProfileInfo()?.accountId;
   }
 
-  completeCourse(course, result, alreadySelected = false, verifiedRow = result) {
+  replacementBlocked(course) {
+    if (!course.replacement || course.pendingVerification) return false;
+    return course.replacement.review || this.store.state.courses.some(other =>
+      other !== course && other.replacement?.group === course.replacement.group &&
+      (other.pendingVerification || other.submissionInFlight || other.verifyBeforeRetry));
+  }
+
+  holdReplacement(course, message) {
+    for (const item of this.store.state.courses) {
+      if (item.replacement?.group !== course.replacement.group) continue;
+      item.replacement.review = true;
+      item.submissionInFlight = false;
+      item.status = 'manual';
+      item.lastResult = { checkedAt: nowIso(), message };
+    }
+    this.store.save();
+    this.emit('state', this.publicState());
+  }
+
+  async replacementReady(course, token) {
+    const plan = course.replacement;
+    const current = () => this.running && this.modeRunning('snip') && this.modeTokenValid(token) &&
+      this.findStoredTask(course) === course && course.replacement === plan && course.mode === 'snip' &&
+      !this.isDryRun(course) && !TERMINAL_TASK_STATUSES.has(course.status) && this.store.state.settings.autoConfirm &&
+      plan?.accountId && plan.accountId === this.activeProfileInfo()?.accountId;
+    return current() && await this.sessionIdentityMatchesProfile() && current();
+  }
+
+  async replacementSelections(course, token) {
+    if (!await this.replacementReady(course, token)) return null;
+    const result = await this.syncSelectedCourses(course.batchCode);
+    if (!result.ok || !await this.replacementReady(course, token)) return null;
+    const rows = this.knownSelectedRows.filter(row => row.batchCode === course.batchCode);
+    const matches = target => rows.find(row => row.courseNumber === target.courseNumber &&
+      (!row.term || termMatches(row.term, course.term)) && CourseRules.isExactResultMatch(row, target));
+    const original = course.replacement.original;
+    const target = matches(course);
+    const source = original && matches(original);
+    if (rows.some(row => !row.teachingClassId ||
+      (row.teachingClassId === original?.teachingClassId && row !== source) ||
+      (row.teachingClassId === course.teachingClassId && row !== target))) return null;
+    return { original: source, target };
+  }
+
+  async withdrawOriginal(course, token) {
+    const original = course.replacement.original;
+    const page = this.page;
+    const entries = page.getByText(/^(已选课程|选课结果|我的已选课程)$/).filter({ visible: true });
+    if (await entries.count() === 1) await entries.click({ timeout: 2000 });
+    const row = page.locator('tr:visible, .cv-row:visible')
+      .filter({ has: page.getByText(original.courseNumber, { exact: true }) })
+      .filter({ has: page.getByText(original.teachingClassId, { exact: true }) });
+    const button = row.getByText(/^(退课|退选)$/).filter({ visible: true });
+    // 核对期间学校可能重绘表格，原按钮失效时停止，避免重新定位到另一行。
+    const control = await button.elementHandle({ timeout: 3000 });
+    try {
+      if (!await this.replacementReady(course, token)) return false;
+      const matches = await control.evaluate((node, expected) => {
+        const entry = node.closest('tr, .cv-row');
+        if (!entry || !node.isConnected || !/^(退课|退选)$/.test(node.innerText.trim())) return false;
+        const fields = entry.querySelectorAll('td, [role=cell], .cv-school-number-col, .cv-school-jxbid-col, .cv-school-index-col, [data-batch-code]');
+        const cells = Array.from(fields, field => field.innerText.trim());
+        const batch = entry.getAttribute('data-batch-code');
+        return (batch ? batch === expected.batch : cells.includes(expected.batch)) && expected.ids.every(id => cells.includes(id));
+      }, { batch: course.batchCode, ids: [original.courseNumber, original.teachingClassId, original.testTeachingClassId].filter(Boolean) });
+      if (!matches) return false;
+      await control.click({ timeout: 2000 });
+    } finally {
+      await control.dispose();
+    }
+    const dialog = page.locator('#cvDialog:visible, [role=dialog]:visible, dialog[open]').filter({ hasText: /退课|退选/ });
+    await dialog.waitFor({ state: 'visible', timeout: 2500 }).catch(() => {});
+    if (await dialog.count()) {
+      if (!await this.replacementReady(course, token)) return false;
+      const text = await dialog.innerText();
+      const ids = text.split(/[^a-zA-Z0-9_-]+/);
+      if (!ids.includes(original.teachingClassId) || !/确认|确定/.test(text) || /失败|禁止|不能|不可退/.test(text)) return false;
+      const confirm = dialog.getByText(/^(确认|确定|确认退课|确认退选)$/).filter({ visible: true });
+      await confirm.click({ timeout: 2000 });
+    }
+    const after = await this.replacementSelections(course, token);
+    return !!after?.target && !after.original;
+  }
+
+  async finishReplacement(course, token) {
+    const state = this.store.state;
+    const original = course.replacement.original;
+    let verified = false;
+    try {
+      const before = await this.replacementSelections(course, token);
+      if (before?.target && before.original) {
+        // 中断后只能人工核对，不能重复点击退课。
+        course.replacement.review = true;
+        this.store.save();
+        verified = await this.withdrawOriginal(course, token);
+      }
+    } catch { /* 无法确认退选结果时保留两门课的核对信息 */ }
+    if (state !== this.store.state || this.findStoredTask(course) !== course) return false;
+    if (!verified) {
+      this.holdReplacement(course, '新课 ' + course.teachingClassId + ' 已选，原课 ' + original.teachingClassId + ' 退选未确认，请在学校核对后解除替换');
+      return false;
+    }
+    delete course.replacement.review;
+    if (termMatches(course.term, state.settings.creditTerm) && Number(original.credit) > 0) {
+      state.settings.termCredits = Math.max(0, Number((state.settings.termCredits - Number(original.credit)).toFixed(2)));
+    }
+    return true;
+  }
+
+  completeCourse(course, result, alreadySelected = false, verifiedRow = result, replaced = false) {
     this.grabWarmups.delete(course.id);
     this.entryWarmupAttempts.delete(course.id);
     const index = this.store.state.courses.findIndex(item => item.id === course.id);
     if (index < 0) return false;
     if (this.store.state.courses[index] !== course) return false;
     if (!this.isDryRun(course)) this.rememberSelection(course, verifiedRow);
+    if (course.replacement) {
+      const { original, group, rank } = course.replacement;
+      if (original && !replaced) {
+        delete course.pendingVerification;
+        this.holdReplacement(course, '已查到目标班，请核对原课与新课，解除替换后再继续');
+        return false;
+      }
+      for (const item of this.store.state.courses) {
+        if (item === course || item.replacement?.group !== group) continue;
+        if (item.replacement.rank < rank) {
+          item.replacement.original = this.selectionSession().verified.get(selectionKey(course))?.row || {
+            ...verifiedRow, courseNumber: course.courseNumber, term: course.term, batchCode: course.batchCode,
+          };
+        } else {
+          delete item.replacement;
+          item.status = 'manual';
+          item.lastResult = { checkedAt: nowIso(), message: '已选中更高顺位的 ' + course.courseNumber + '，停止此候选' };
+        }
+      }
+      delete course.replacement;
+    }
     this.traceGrab(course, 'done', { kind: alreadySelected ? 'already_selected' : 'selected', matched: true });
     const { settings, completed } = this.store.state;
     const newlySelected = !alreadySelected || course.creditPending;
@@ -2929,6 +3095,8 @@ class CourseAgent {
         return;
       }
       if (check.verified) {
+        const replace = !!course.replacement?.original && !alreadySelected;
+        if (replace && !await this.finishReplacement(course, modeToken)) return;
         this.completeCourse(course, {
           ...fallbackMatch,
           credit: check.row.credit,
@@ -2936,7 +3104,7 @@ class CourseAgent {
           teachingClassId: course.teachingClassId,
           testTeachingClassId: course.testTeachingClassId || '',
           teacher: fallbackMatch?.teacher || course.teacher || '',
-        }, alreadySelected, check.row);
+        }, alreadySelected, check.row, replace);
         return;
       }
       if (alreadySelected || kind === 'processing' || kind === 'dom-selected') {
@@ -3284,7 +3452,7 @@ class CourseAgent {
   }
 
   async checkSnipCourse(course) {
-    if (!course || !this.findStoredTask(course)) return;
+    if (!course || !this.findStoredTask(course) || this.replacementBlocked(course)) return;
     const runModeToken = this.modeToken(this.modeOf(course));
     if (!this.modeTokenValid(runModeToken)) return;
     if (course.pendingVerification || course.status === 'pending-verification') {
@@ -3392,6 +3560,14 @@ class CourseAgent {
     if (pf.handled) await pf.handled;
     if (!pf.ok || !this.findStoredTask(course) || !this.modeTokenValid(runModeToken)) return this.abortStoppedModeCheck(course, runModeToken);
 
+    if (course.replacement) {
+      const before = await this.replacementSelections(course, runModeToken);
+      if (!this.modeTokenValid(runModeToken) || this.findStoredTask(course) !== course) return;
+      if (!before || before.target || (course.replacement.original && !before.original)) {
+        this.holdReplacement(course, '请核对登录学号、自动确认及原课和目标班的已选状态，再解除替换重新设置');
+        return;
+      }
+    }
     const { row: _row, choice: _choice, ...availableData } = available;
     this.log('success', `${course.courseNumber} 发现本人确认的教学班可选`, availableData);
     const attemptStartedAt = this.now();
@@ -3444,10 +3620,19 @@ class CourseAgent {
 
   async processDueCourses(due) {
     const run = this.runSeq;
+    const groups = new Map();
+    for (const course of due) {
+      if (!course.replacement) continue;
+      const { group } = course.replacement;
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(course);
+    }
+    for (const queue of groups.values()) queue.sort((a, b) => b.replacement.rank - a.replacement.rank);
+    if (groups.size) due = due.map(item => item.replacement ? groups.get(item.replacement.group).pop() : item);
     for (const course of due) {
       if (!this.running || run !== this.runSeq) break;
       if (this.findStoredTask(course) !== course || !this.modeRunning(this.modeOf(course))) continue;
-      if ((this.runTaskIds && !this.runTaskIds.has(course.id)) || !isCourseDueAt(course, this.now())) continue;
+      if ((this.runTaskIds && !this.runTaskIds.has(course.id)) || !isCourseDueAt(course, this.now(), this.store.state.settings.ignoreBatchOpenTime)) continue;
       try {
         await this.checkCourse(course);
       } catch (error) {
@@ -3481,6 +3666,12 @@ class CourseAgent {
       if (!this.browserActive) return;
     }
     await this.ensureBrowser();
+    if (this.keepBrowserOpen && this.context && (!this.academicHomePage || this.academicHomePage.isClosed())) {
+      const context = this.context;
+      this.openAcademicLogin().then(result => {
+        if (!result.ok && this.context === context && this.keepBrowserOpen) this.log('warn', result.error);
+      });
+    }
     while (this.browserActive) {
       try {
         if (!this.running && this.runtime.login === 'ok') {
@@ -3536,7 +3727,7 @@ class CourseAgent {
           }
           // 退避中的 grab 保留 course.nextCheckAt，不再强制清零立即重发
         }
-        const due = sortDueCourses(active, now);
+        const due = sortDueCourses(active, now, this.store.state.settings.ignoreBatchOpenTime);
         if (!due.length) {
           if (active.every(course => course.nextCheckAt - this.now() > 15_000)) await this.checkIdleSession();
           const waitMs = Math.max(250, Math.min(...active.map(course => course.nextCheckAt - this.now()), 1_000));
@@ -3545,7 +3736,7 @@ class CourseAgent {
         }
         await this.processDueCourses(due);
         // 同一批仍全部到期时让出事件循环，避免跳过任务后连续空转。
-        if (this.running && due.every(course => isCourseDueAt(course, now))) await this.sleep(10);
+        if (this.running && due.every(course => isCourseDueAt(course, now, this.store.state.settings.ignoreBatchOpenTime))) await this.sleep(10);
       } catch (error) {
         if (!this.browserActive) break;
         this.updateRuntime({ diagnostic: classifyError(error) });

@@ -179,12 +179,18 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     const status = await page.locator('#taskStatusFilter').boundingBox();
     assert.ok(status.x < toolbar.x + toolbar.width / 2 && Math.abs(status.y - search.y) < 16);
     assert.ok(await page.isVisible('#taskTableScroll thead th:first-child #selectAllCheckbox'));
+    assert.equal(await page.locator('#openPresetsButton, #openTimetableButton, #editBudgetButton, #academicLoginButton').count(), 0, '按 #1241 移除四个旧入口按钮');
+    assert.equal(await page.locator('#taskToolbar #settingsButton').count(), 1);
+    assert.equal(await page.locator('#taskToolbar #dryRunBadge').count(), 1);
+    assert.equal(await page.locator('#taskToolbar #dryRunCheckbox:visible').count(), 0, '原复选框由按钮切换替代');
+    assert.equal(await page.locator('.top-actions #dryRunBadge, .top-actions #openCreditsButton, .top-actions #settingsButton').count(), 0);
     assert.deepEqual(await page.locator('#taskTableScroll th:not(:first-child)').allTextContents(),
       ['顺序', '操作', '课程', '教师', '时间', '学分', '模式', '批次', '状态', '尝试', '最近结果', '下次时间', '课程号', '班号']);
     await page.click('#toggleSidebarButton');
     assert.equal(await page.getAttribute('#toggleSidebarButton', 'aria-expanded'), 'false');
     assert.equal(await page.locator('#workspaceNav .nav-text:visible').count(), 0);
-    assert.equal(await page.locator('#workspaceNav button[aria-label]:visible').count(), 5);
+    assert.equal(await page.locator('#workspaceNav button[aria-label]:visible').count(), 7);
+    assert.deepEqual(await page.locator('#workspaceNav .nav-text').allTextContents(), ['档案管理', '学业情况', '未来规划', '课程目录', '选课台', '选课预设', '我的课表']);
     await page.fill('#taskSearchInput', 'CN10001');
     await page.click('#splitViewButton');
     assert.ok(await page.isHidden('#splitViewButton'));
@@ -219,7 +225,8 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     await page.getByRole('button', { name: /载入虚构目录示例/ }).click();
     assert.equal(await page.textContent('#addCheckedCatalogRowsButton'), '投入预设');
     assert.ok(await page.isVisible('#catalogPresetSelect'));
-    assert.ok(await page.isVisible('#catalogManagePresetsButton'));
+    assert.equal(await page.locator('#catalogManagePresetsButton').count(), 0, '目录不再渲染管理预设按钮，预设管理改由七页导航进入');
+    assert.deepEqual(await page.evaluate(() => Array.from(document.querySelector('.catalog-filter-row .cat-filter-right').children).map(el => el.id)), ['catalogPresetSelect', 'addCheckedCatalogRowsButton']);
     assert.equal(await page.evaluate(() => document.querySelectorAll('#catalogPage #catalogBasketBox').length), 0, '目录内不再渲染目标篮节点');
     assert.equal(await page.evaluate(() => !!document.querySelector('#catalogPage #catalogGaps')), false);
     assert.equal(await page.evaluate(() => !!document.querySelector('#creditsPage #catalogGaps')), true, '缺口面板归入 creditsPage');
@@ -244,8 +251,20 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
       assert.ok(sizes.bottom < height && sizes.right < width, JSON.stringify(sizes));
       assert.ok(sizes.filterRight <= sizes.pageRight + 1, JSON.stringify(sizes));
     }
-    for (const position of ['上方', '左侧']) {
-      await page.getByLabel(position, { exact: true }).check();
+    const setCatPos = async target => {
+      if (await page.getAttribute('#catalogPage', 'data-catalog-position') !== target) await page.click('#catalogPositionToggle');
+      assert.equal(await page.getAttribute('#catalogPage', 'data-catalog-position'), target);
+    };
+    assert.equal(await page.locator('.catalog-position, [name="catalogPosition"]').count(), 0, '批次位置双 radio 已由单按钮替代');
+    assert.equal(await page.locator('.catalog-sources > summary #catalogPositionToggle').count(), 1);
+    const openBeforePos = await page.locator('.catalog-sources').evaluate(el => el.open);
+    const posBefore = await page.getAttribute('#catalogPage', 'data-catalog-position');
+    await page.click('#catalogPositionToggle');
+    assert.equal(await page.locator('.catalog-sources').evaluate(el => el.open), openBeforePos, '切换批次位置不折叠/展开清单');
+    assert.notEqual(await page.getAttribute('#catalogPage', 'data-catalog-position'), posBefore);
+    await setCatPos(posBefore);
+    for (const targetPos of ['top', 'left']) {
+      await setCatPos(targetPos);
       assert.ok(await page.locator('.catalog-table-wrap').evaluate(el => el.scrollWidth <= el.clientWidth));
     }
 
@@ -278,16 +297,16 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     await page.click('#catalogMaximize');
     assert.equal((await page.locator('#catalogPage').boundingBox()).width, 2821);
     const tableWidth = (await page.locator('.catalog-table-wrap').boundingBox()).width;
-    await page.click('.catalog-sources > summary');
+    await page.click('.catalog-sources > summary > span:first-child');
     assert.ok((await page.locator('.catalog-table-wrap').boundingBox()).width > tableWidth + 200);
-    await page.getByLabel('上方', { exact: true }).check();
+    await setCatPos('top');
     const collapsed = await page.locator('.catalog-table-wrap').boundingBox();
-    await page.click('.catalog-sources > summary');
+    await page.click('.catalog-sources > summary > span:first-child');
     const expanded = await page.locator('.catalog-table-wrap').boundingBox();
     assert.ok(expanded.y > collapsed.y && expanded.width === collapsed.width);
     assert.equal(await page.locator('#addCheckedCatalogRowsButton').isVisible(), true);
-    await page.click('.catalog-sources > summary');
-    await page.getByLabel('左侧', { exact: true }).check();
+    await page.click('.catalog-sources > summary > span:first-child');
+    await setCatPos('left');
     assert.equal(await page.locator('.catalog-sources').evaluate(el => el.open), false);
     await page.click('#catalogMaximize');
 
@@ -309,7 +328,7 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     assert.equal(await page.inputValue('#catalogPager select'), '20');
     assert.equal(await visible.count(), 20, '清空自定义行数回到默认 20');
     assert.deepEqual(await page.evaluate(() => Array.from(document.querySelector('#liveCatalogBar').children).slice(0, 7).map(el => el.id)),
-      ['liveCatalogCampusInfo', 'liveCatalogStatus', 'refreshCatalogBatchButton', 'liveCatalogBatchSelect', 'liveCatalogTypeSelect', 'readLiveCatalogButton', 'syncSelectedButton']);
+      ['liveCatalogCampusInfo', 'liveCatalogStatus', 'refreshCatalogBatchButton', 'liveCatalogBatchSelect', 'liveCatalogTypeSelect', 'syncSelectedButton', 'readLiveCatalogButton']);
     assert.equal(await page.locator('#catalogPager').count(), 1);
     const filterRowGeo = await page.evaluate(() => {
       const r = sel => document.querySelector(sel).getBoundingClientRect();
@@ -321,10 +340,10 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     for (const y of [filterRowGeo.groupY, filterRowGeo.availY, filterRowGeo.hideFullY, filterRowGeo.rightY, filterRowGeo.addY]) {
       assert.ok(Math.abs(y - filterRowGeo.kwY) < 10, `宽屏下筛选、搜索、分页与加入按钮应在同一行：${JSON.stringify(filterRowGeo)}`);
     }
-    await page.click('.catalog-sources > summary');
+    await page.click('.catalog-sources > summary > span:first-child');
     for (const [width, height, minRows] of [[2821, 1486, 20], [1280, 860, 6], [980, 680, 3]]) {
       await page.setViewportSize({ width, height });
-      await page.getByLabel(width >= 1450 ? '左侧' : '上方', { exact: true }).check();
+      await setCatPos(width >= 1450 ? 'left' : 'top');
       const metrics = await page.evaluate(() => {
         const rect = selector => document.querySelector(selector).getBoundingClientRect();
         const table = rect('.catalog-table-wrap');
@@ -412,6 +431,8 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.match(await page.textContent('#profileLabel'), /界面测试档案/);
     assert.doesNotMatch(await page.textContent('#profileLabel'), /0099001/, '档案条展示脱敏账号');
     assert.match(await page.textContent('#profileOverview'), /界面测试档案/);
+    assert.deepEqual(await page.locator('#profileOverview td[colspan] div').allTextContents().then(lines => lines.slice(0, 3).map(line => line.split('　')[0])),
+      ['学号', '历次成绩最后查询', '学业完成最后查询']);
     assert.doesNotMatch(await page.textContent('#profileOverview'), /0099001/);
     await page.click('[aria-controls="tasksPage"]');
 
@@ -499,9 +520,13 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await page.click('[aria-controls="tasksPage"]');
 
     // 登入使用真实本地 HTTP 和调度循环，仅学校交互使用桩。
-    assert.equal(await page.textContent('#startButton'), '登录选课系统');
+    assert.equal(await page.textContent('#startButton'), '登录');
+    const statusColor = id => page.locator(id).evaluate(el => getComputedStyle(el.parentElement).backgroundColor);
+    assert.equal(await statusColor('#runtimeStatus'), 'rgb(255, 242, 186)');
     await page.click('#startButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.runtime.login === 'ok');
+    assert.equal(await statusColor('#loginStatus'), 'rgb(217, 248, 229)');
+    assert.equal(await statusColor('#runtimeStatus'), 'rgb(255, 242, 186)');
     assert.equal(await page.textContent('#runtimeStatus'), '待命');
     assert.deepEqual(service.agent.publicState().runtime.runningModes, []);
     assert.equal(service.agent.checkCourse.mock.callCount(), 0);
@@ -517,7 +542,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.deepEqual(controls, [
       '预约抢课', '开始抢课', '结束抢课',
       '预约蹲课', '开始蹲课', '结束蹲课',
-      '加入预设', '模拟蹲课顺序', '全部折叠备选', '全部展开备选',
+      '加入预设', '替换型蹲课', '全部折叠备选', '全部展开备选',
     ]);
     await page.click('#startSnipButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.runtime.snipRunning === true && window.jnuWorkbench.state.runtime.grabRunning === false);
@@ -1068,6 +1093,39 @@ test('活动与已完成表显示教师/学分/上课时间，新建档案学号
     assert.equal(await activeRow.locator('td').nth(13).textContent(), 'SHOW01');
     assert.equal(await activeRow.locator('td').nth(14).textContent(), 'SH101');
     assert.match(await activeRow.locator('.task-place').textContent(), /1-8周 星期一 第3节-第4节 测试楼201/);
+    // tu2abv（#1261）：顺序列宽加大、左大拖手柄→数字输入→右竖排上下箭头，课程收窄、教师与时间加宽且完整换行显示
+    const colLayout = await page.evaluate(() => {
+      const table = document.querySelector('#tasksPage table[aria-label="活动任务表"]');
+      const ths = [...table.querySelectorAll('thead th')].map(th => th.getBoundingClientRect().width);
+      const cell = document.querySelector('#courseRows tr .order-cell');
+      const handle = cell.querySelector('[data-order-drag]').getBoundingClientRect();
+      const input = cell.querySelector('[data-order-input]').getBoundingClientRect();
+      const up = cell.querySelector('[data-order-up]').getBoundingClientRect();
+      const down = cell.querySelector('[data-order-down]').getBoundingClientRect();
+      const tc = document.querySelector('#courseRows tr .task-teacher');
+      const pl = document.querySelector('#courseRows tr .task-place');
+      const ws = el => { const cs = getComputedStyle(el); return { ws: cs.whiteSpace, te: cs.textOverflow, ov: cs.overflow, fitsW: el.scrollWidth <= el.clientWidth + 2 }; };
+      return {
+        th2: ths[1], th4: ths[3], th5: ths[4], th6: ths[5],
+        handleW: handle.width, handleH: handle.height,
+        handleBeforeInput: handle.right <= input.left + 1,
+        inputBeforeArrows: input.right <= up.left + 1,
+        arrowsVertical: up.bottom <= down.top + 1 && Math.abs(up.left - down.left) < 2,
+        teacherStyle: ws(tc), placeStyle: ws(pl),
+      };
+    });
+    assert.ok(colLayout.th2 >= 106, `顺序列加宽至 112px：${JSON.stringify(colLayout)}`);
+    assert.ok(colLayout.th4 <= 185 && colLayout.th4 < colLayout.th6, `课程列固定收窄且小于时间列：${JSON.stringify(colLayout)}`);
+    assert.ok(colLayout.th5 >= 145 && colLayout.th6 >= 225, `教师与时间（含教室）列加宽：${JSON.stringify(colLayout)}`);
+    assert.ok(colLayout.handleW >= 26 && colLayout.handleH >= 30, `拖动手柄加大易点：${colLayout.handleW}x${colLayout.handleH}`);
+    assert.equal(colLayout.handleBeforeInput, true, '手柄在数字输入前');
+    assert.equal(colLayout.inputBeforeArrows, true, '数字输入在上下箭头前');
+    assert.equal(colLayout.arrowsVertical, true, '上下按钮竖排对齐');
+    assert.notEqual(colLayout.teacherStyle.ws, 'nowrap');
+    assert.notEqual(colLayout.teacherStyle.te, 'ellipsis');
+    assert.equal(colLayout.teacherStyle.ov, 'visible');
+    assert.equal(colLayout.teacherStyle.fitsW, true);
+    assert.equal(colLayout.placeStyle.fitsW, true);
     assert.equal(dialogs, 0, '活动表渲染不得弹拦截弹窗');
     assert.equal((await page.locator('#courseRows').textContent()).includes('已停止自动任务'), false);
 
@@ -1093,7 +1151,7 @@ test('活动与已完成表显示教师/学分/上课时间，新建档案学号
     await page.click('[aria-controls="profilesPage"]');
     await page.click('#newProfileButton');
     await page.waitForSelector('#npAccount');
-    assert.match(await page.locator('#modalBody').textContent(), /请填写本人学号，用于核对学校登录账号。账号不符时仅提示，仍会提交/);
+    assert.match(await page.locator('#modalBody').textContent(), /请填写本人学号，用于核对学校登录学号。学号不符时仅提示，仍会提交/);
     const profilesCountBefore = service.agent.store.listProfiles().length;
     await page.getByRole('button', { name: '创建并激活', exact: true }).click();
     await page.waitForFunction(() => (document.getElementById('toast').textContent || '').includes('请填写本人学号'));
@@ -1310,7 +1368,8 @@ test('目录差异提示、活动任务排序（上下移/单条序号/拖拽）
     }, [t1, t2]);
     await page.waitForFunction(() => window.jnuWorkbench.visibleCourses().map(c => c.courseNumber).join(',') === 'OLD001,C200,C300');
 
-    await page.click('#openPresetsButton');
+    await page.click('#openPresetsNavButton');
+    assert.ok(await page.isVisible('#presetsPage'));
     await page.click('#presetNewButton');
     await page.fill('#presetNameInput', '排序持久化预设');
     await page.fill('#presetTermInput', '2026-2027-2');
@@ -1368,7 +1427,8 @@ test('预设部分加入活动任务仅预检所选行，并保留原预设和�
   const page = await browser.newPage({ viewport: { width: 980, height: 680 } });
   page.setDefaultTimeout(6000);
   await page.goto(base);
-  await page.click('#openPresetsButton');
+  await page.click('#openPresetsNavButton');
+  assert.ok(await page.isVisible('#presetsPage'));
   await page.click('[data-preset-item="' + preset.presetId + '"]');
   await page.uncheck('#presetSelectAll');
   assert.ok(await page.isDisabled('#presetApplyButton'));
@@ -1723,6 +1783,16 @@ test('目录直投预设：按档案记忆与重载恢复、PUT去重与默认�
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(base, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(id => window.jnuWorkbench?.state?.activeProfileId === id, profileId);
+    // 0) 七页侧栏进入 #presetsPage（按 #1241 移除任务栏 #openPresetsButton，入口统一为 #openPresetsNavButton），正常导航切换不依赖弹窗关闭
+    assert.equal(await page.locator('#openPresetsButton').count(), 0, '#1241 移除任务栏选课预设按钮');
+    await page.click('#openPresetsNavButton');
+    assert.ok(await page.isVisible('#presetsPage'), '点击侧栏选课预设后 #presetsPage 可见');
+    assert.ok(await page.isHidden('#modalBackdrop'), '打开预设独立页不弹模态窗');
+    assert.equal(await page.getAttribute('#workspaceNav [aria-current]', 'aria-controls'), 'presetsPage');
+    await page.waitForSelector('#presetsPage .preset-layout');
+    await page.click('#workspaceNav button[aria-controls="tasksPage"]');
+    assert.ok(await page.isVisible('#tasksPage'));
+    assert.equal(await page.getAttribute('#workspaceNav [aria-current]', 'aria-controls'), 'tasksPage');
     await page.click('#openCatalogsButton');
     await page.getByRole('button', { name: /载入虚构目录示例/ }).click();
     await page.waitForSelector('#catalogRowsBody tr [data-cat-row]');
@@ -1737,8 +1807,11 @@ test('目录直投预设：按档案记忆与重载恢复、PUT去重与默认�
     await page.waitForFunction(id => document.querySelector('#catalogPresetSelect')?.value === id, directPreset.presetId);
     assert.equal(await page.inputValue('#catalogPresetSelect'), directPreset.presetId, '重载后恢复上次选择的预设');
 
-    // 2) 已选直接 PUT 写入：去重、新课程定时抢课、保留实验班
+    // 2) 已选直接 PUT 写入：去重、新课程定时抢课、保留实验班；自动 openPair 左目录右预设、原筛选/页数/目录 DOM 保持
     await page.getByRole('button', { name: /载入虚构目录示例/ }).click().catch(() => {});
+    await page.fill('#catKeywordInput', 'SIM');
+    await page.selectOption('#catalogPager select', '10');
+    await page.evaluate(() => { document.getElementById('catalogRowsBody').dataset.kcKeepBody = 'same'; });
     await page.waitForSelector('#catalogRowsBody tr .test-select');
     const labRow = page.locator('#catalogRowsBody tr', { has: page.locator('.test-select') }).first();
     await labRow.locator('.test-select').selectOption('SIM-EX-A2');
@@ -1753,8 +1826,22 @@ test('目录直投预设：按档案记忆与重载恢复、PUT去重与默认�
     assert.equal(added.testTeachingClassId, 'SIM-EX-A2');
     assert.ok(String(added.term || afterFirst.term).includes('2026-2027'));
 
-    // 再次勾选同一行投入（已在预设中，不新增）
-    await labRow.locator('input[data-cat-row]').check();
+    // 自动 openPair：左 catalogPage 右 presetsPage，无模态弹窗，原目录节点/筛选/页数保持
+    await page.waitForFunction(() => {
+      const c = document.getElementById('catalogPage'), p = document.getElementById('presetsPage');
+      return c && p && !c.hidden && !p.hidden && c.parentElement.id === 'pane1' && p.parentElement.id === 'pane2' && document.getElementById('modalBackdrop').classList.contains('hidden');
+    });
+    await page.waitForFunction(() => document.querySelectorAll('#presetsPage #presetTargetsBody tr').length === 2);
+    assert.match(await page.innerText('#presetsPage #presetTargetsBody'), new RegExp(added.teachingClassId), '右页预设立即显示本次新增行');
+    assert.equal(await page.locator('#presetsPage .preset-item.active').getAttribute('data-preset-item'), directPreset.presetId);
+    assert.equal(await page.evaluate(() => document.getElementById('catalogRowsBody')?.dataset.kcKeepBody), 'same', 'openPair 后目录 tbody 原节点保留未重建');
+    assert.equal(await page.inputValue('#catKeywordInput'), 'SIM', '投入预设后原搜索筛选保持');
+    assert.equal(await page.inputValue('#catalogPager select'), '10', '投入预设后原每页行数保持');
+    await page.evaluate(() => { window.__kcPresetLayoutNode = document.querySelector('#presetsPage .preset-layout'); });
+
+    // 再次勾选同一行投入（已在预设中，不新增）；右页预设 DOM 不被重复挂载破坏
+    assert.equal(await page.evaluate(() => window.__kcPresetLayoutNode === document.querySelector('#presetsPage .preset-layout')), true, '右页预设布局节点保持');
+    if (!(await labRow.locator('input[data-cat-row]').isChecked())) await labRow.locator('input[data-cat-row]').check();
     await page.click('#addCheckedCatalogRowsButton');
     await page.waitForTimeout(350);
     assert.equal((await api(base, '/api/presets')).items.find(p => p.presetId === directPreset.presetId).targets.length, 2, '重复投入去重不新增目标');
@@ -1769,26 +1856,39 @@ test('目录直投预设：按档案记忆与重载恢复、PUT去重与默认�
     await page.waitForSelector('#catalogNewPresetButton');
     assert.match(await page.textContent('#modalBackdrop'), /请选择预设/);
     await page.click('#catalogNewPresetButton');
-    await page.waitForSelector('#presetTermInput');
-    await page.click('#presetSaveButton');
-    await page.waitForFunction(() => (document.querySelector('#presetMsgBox')?.textContent || '').includes('请填写预设学期'));
+    await page.waitForFunction(() => {
+      const p = document.getElementById('presetsPage');
+      return p && !p.hidden && document.querySelector('#presetsPage #presetTermInput') && document.getElementById('modalBackdrop').classList.contains('hidden');
+    });
+    await page.click('#presetsPage #presetSaveButton');
+    await page.waitForFunction(() => (document.querySelector('#presetsPage #presetMsgBox')?.textContent || '').includes('请填写预设学期'));
     assert.equal((await api(base, '/api/presets')).items.length, presetsBeforeNew, '未填写学期时不得保存预设');
 
-    await page.fill('#presetTermInput', '2026-2027-2');
-    await page.click('#presetSaveButton');
+    await page.fill('#presetsPage #presetTermInput', '2026-2027-2');
+    await page.click('#presetsPage #presetSaveButton');
     await page.waitForFunction(() => (document.querySelector('#toast')?.textContent || '').includes('预设已新建并保存'));
     const itemsAfterNew = (await api(base, '/api/presets')).items;
     assert.equal(itemsAfterNew.length, presetsBeforeNew + 1);
     const newPreset = itemsAfterNew.find(p => p.presetId !== directPreset.presetId);
     assert.equal(newPreset.term, '2026-2027-2');
     assert.ok(newPreset.targets.length >= 1);
-    await page.click('#modalCloseButton');
+    assert.ok(await page.isHidden('#modalBackdrop'), '页面内保存预设无需也不弹模态窗');
     assert.equal(await page.inputValue('#catalogPresetSelect'), newPreset.presetId, '新建保存后自动选中新预设');
+    // 编辑/离开改用正常侧栏导航（替代原弹窗关闭按钮）
+    await page.click('#workspaceNav button[aria-controls="profilesPage"]');
+    assert.equal(await page.getAttribute('#workspaceNav [aria-current]', 'aria-controls'), 'profilesPage');
+    assert.ok(await page.isHidden('#modalBackdrop'));
 
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForFunction(id => window.jnuWorkbench?.state?.activeProfileId === id, profileId);
     await page.click('#openCatalogsButton');
     await page.waitForFunction(id => document.querySelector('#catalogPresetSelect')?.value === id, newPreset.presetId);
+    // 另验管理预设主入口 #openPresetsNavButton 随时可打开预设独立页（含多个已保存预设项）
+    await page.click('#openPresetsNavButton');
+    assert.ok(await page.isVisible('#presetsPage'));
+    assert.ok((await page.locator('#presetsPage [data-preset-item]').count()) >= 2);
+    await page.click('#openCatalogsButton');
+    await page.waitForSelector('#catalogRowsBody');
 
     // 4) 980×680 目录与学分页双页：两页标题栏可见、目录标题栏预设控件在视口内、缺口在 #creditsPage 下且默认折叠
     await page.setViewportSize({ width: 980, height: 680 });
@@ -1802,7 +1902,7 @@ test('目录直投预设：按档案记忆与重载恢复、PUT去重与默认�
       const catPane = document.querySelector('#catalogPage').closest('.workspace-pane');
       const crPane = document.querySelector('#creditsPage').closest('.workspace-pane');
       const overlap = (a, b) => !(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top);
-      const ids = ['catalogPresetSelect', 'catalogManagePresetsButton', 'catalogMaximize'];
+      const ids = ['catalogPresetSelect', 'addCheckedCatalogRowsButton', 'catalogMaximize'];
       const rects = ids.map(id => { const el = document.getElementById(id); const b = el.getBoundingClientRect(); return { id, left: b.left, right: b.right, top: b.top, bottom: b.bottom, w: b.width, h: b.height }; });
       let pairOverlap = false;
       for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) if (overlap(rects[i], rects[j])) pairOverlap = true;

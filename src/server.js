@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
-const { Store, LEGACY_MODES, normalizeSettingNames, parseGrabActionGap, validCreditSettings } = require('./store');
+const { Store, LEGACY_MODES, normalizeSettingNames, parseGrabActionGap, validCreditSettings, upsertTermCreditLimit } = require('./store');
 const { storedTaskMode, TERMINAL_TASK_STATUSES, fallbackPlanError, targetGroups, sameTerm } = require('../public/lib/course-rules');
 const { CourseAgent } = require('./course-agent');
 const profileModel = require('./profile');
@@ -30,6 +30,7 @@ function fullStatePayload() {
   return {
     ...agent.publicState(),
     ...library.state(),
+    hideDefaultWorkspace: store.hideDefaultWorkspace,
     activeProfileId: store.activeProfileId,
     profile: profilePublic(store.profile),
     profiles: store.listProfiles(),
@@ -47,6 +48,7 @@ function broadcast(event, payload) {
     data = {
       ...payload,
       ...library.state(),
+      hideDefaultWorkspace: store.hideDefaultWorkspace,
       activeProfileId: store.activeProfileId,
       profile: profilePublic(store.profile),
       profiles: store.listProfiles(),
@@ -170,6 +172,7 @@ function pendingResult(item) {
 }
 
 function groupBusy(course) {
+  if (course.replacement?.review) return true;
   if (!course.fallbackFor && !course.fallbackIds?.length) return false;
   const group = course.fallbackFor || course.id;
   return store.state.courses.some(item => item !== course && (item.fallbackFor || item.id) === group && pendingResult(item));
@@ -198,6 +201,9 @@ function mutateCourses(ids, action) {
   }
   const previous = store.state.courses;
   const idSet = new Set(unique);
+  if (action === 'delete' && previous.some(item => idSet.has(item.id) && item.replacement)) {
+    return { ok: false, status: 409, error: '请先解除替换型蹲课再删除任务' };
+  }
   if (action === 'resume' && previous.some(item => idSet.has(item.id) && groupBusy(item))) {
     return { ok: false, status: 409, error: '请先核验组内任务结果' };
   }
@@ -435,6 +441,49 @@ app.post('/api/courses/batch-delete', (request, response) => {
 });
 
 // 批量重排：按传入 id 顺序写入 order = 1..N（用于拖动排序或按编号插入）。
+app.post('/api/courses/replacement', (request, response) => {
+  const { profileId, ids, original, confirm, remove } = request.body || {};
+  requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
+  requireValue(!agent.schedulerBusy, '请先停止任务再调整替换关系', 409);
+  requireValue(Array.isArray(ids) && ids.length && new Set(ids).size === ids.length, '请按优先顺序勾选不同的任务');
+  const tasks = store.state.courses;
+  const members = ids.map(id => tasks.find(item => item.id === id));
+  requireValue(members.every(item => item?.mode === 'snip' && !item.fallbackFor && !item.fallbackIds?.length), '请勾选独立蹲课任务');
+  requireValue(!members.some(pendingResult), '请先核验提交结果', 409);
+  const backups = members.map(item => ({ ...item }));
+  if (remove === true) {
+    const group = members[0].replacement?.group;
+    requireValue(group && members.every(item => item.replacement?.group === group) &&
+      tasks.filter(item => item.replacement?.group === group).length === ids.length, '请核对完整替换组', 409);
+    for (const item of members) delete item.replacement;
+  } else {
+    requireValue(confirm === true && store.profile?.accountId, '请本人确认替换顺序与退课范围');
+    const { term, batchCode } = members[0];
+    requireValue(term && batchCode && members.every(item => !item.replacement && item.batchCode === batchCode &&
+      (item.term === term || sameTerm(item.term, term)) && item.teachingClassId && (!item.hasTest || item.testTeachingClassId)),
+    '请勾选同一学期、同一批次且已指定班号的未分组任务');
+    const selected = agent.publicState().selectedCourses.filter(row => row.batchCode === batchCode);
+    const anchor = original && agent.findExactResultRow(original, selected);
+    requireValue(original ? anchor && original.batchCode === batchCode && original.courseNumber === anchor.courseNumber &&
+      (anchor.term === term || sameTerm(anchor.term, term)) : members.length > 1, '请同步同批次原课，或选择至少两个候选');
+    const targets = anchor ? [...members, anchor] : members;
+    requireValue(new Set(targets.map(item => item.teachingClassId)).size === targets.length &&
+      !members.some(item => agent.findExactResultRow(item, selected)), '候选教学班重复或已经选上');
+    requireValue(!tasks.some(item => item.replacement && item.batchCode === batchCode && targets.some(target =>
+      target.teachingClassId === item.teachingClassId || target.teachingClassId === item.replacement.original?.teachingClassId)), '教学班已有替换关系');
+    const group = crypto.randomUUID();
+    members.forEach((item, index) => {
+      item.replacement = { group, rank: index + 1, original: anchor || null, accountId: store.profile.accountId };
+    });
+  }
+  try { store.save(); } catch (error) {
+    members.forEach((item, index) => restoreCourse(item, backups[index]));
+    throw error;
+  }
+  broadcast('state', agent.publicState());
+  sendState(response);
+});
+
 app.post('/api/courses/reorder', (request, response) => {
   const body = request.body && typeof request.body === 'object' ? request.body : {};
   requireValue(body.profileId === undefined || body.profileId === store.activeProfileId, '档案已切换，请重新核对目标', 409);
@@ -547,6 +596,7 @@ function patchCourse(request, response) {
   const course = store.state.courses.find(item => item.id === request.params.id);
   if (!course) return response.status(404).json({ error: '任务不存在' });
   if (hasMode) {
+    requireValue(!course.replacement, '请先解除替换关系再切换模式', 409);
     requireValue(!course.fallbackFor && !course.fallbackIds?.length, '请先解除备选分组再切换模式', 409);
     requireValue(!course.verifyBeforeRetry, '上次提交结果未确认，请先核验再切换模式', 409);
     requireValue(!course.submissionInFlight && !['checking', 'verifying'].includes(course.status), '检查或提交进行中，请稍后切换模式', 409);
@@ -620,6 +670,7 @@ app.post('/api/courses/:id/clear-pending', async (request, response, next) => {
 
 app.patch('/api/settings', (request, response) => {
   const body = normalizeSettingNames(request.body);
+  requireValue(body.profileId === undefined || body.profileId === store.activeProfileId, '档案已切换，请重新设置', 409);
   const portal = body.portal ?? 'standard';
   const snipMinSeconds = Number(body.snipMinSeconds);
   const snipMaxSeconds = Number(body.snipMaxSeconds);
@@ -663,6 +714,9 @@ app.patch('/api/settings', (request, response) => {
       nextSettings.termCreditLimit = body.termCreditLimit;
       nextSettings.termCredits = body.termCredits;
     }
+    if (body.creditTerm !== undefined && body.termCreditLimit !== undefined) {
+      nextSettings.termCreditLimits = upsertTermCreditLimit(previousSettings.termCreditLimits, body.creditTerm, body.termCreditLimit);
+    }
   }
   if (body.grabActionGapMs !== undefined) {
     const gap = parseGrabActionGap(body.grabActionGapMs);
@@ -671,13 +725,10 @@ app.patch('/api/settings', (request, response) => {
     }
     nextSettings.grabActionGapMs = gap;
   }
-  if (body.keepAlive !== undefined) {
-    if (typeof body.keepAlive !== 'boolean') return response.status(400).json({ error: 'keepAlive 必须是布尔值' });
-    nextSettings.keepAlive = body.keepAlive;
-  }
-  if (body.ignoreBatchOpenTime !== undefined) {
-    if (typeof body.ignoreBatchOpenTime !== 'boolean') return response.status(400).json({ error: 'ignoreBatchOpenTime 必须是布尔值' });
-    nextSettings.ignoreBatchOpenTime = body.ignoreBatchOpenTime;
+  for (const key of ['keepAlive', 'ignoreBatchOpenTime', 'disableIdentityWarning']) {
+    if (body[key] === undefined) continue;
+    requireValue(typeof body[key] === 'boolean', key + ' 必须是布尔值');
+    nextSettings[key] = body[key];
   }
   if (typeof nextSettings.dryRun !== 'boolean') {
     return response.status(400).json({ error: 'dryRun 必须是布尔值' });
@@ -709,9 +760,10 @@ app.patch('/api/settings', (request, response) => {
       return response.status(400).json({ error: 'batchDeadlineAt 必须是 null、毫秒时间戳或有效 ISO 时间字符串' });
     }
   }
+  requireValue(body.hideDefaultWorkspace === undefined || typeof body.hideDefaultWorkspace === 'boolean', '隐藏默认工作区必须是布尔值');
   store.state.settings = nextSettings;
   try {
-    store.save();
+    store.save(body.hideDefaultWorkspace);
   } catch (error) {
     store.state.settings = previousSettings;
     throw error;
@@ -732,10 +784,16 @@ function validatedAccountId(value = '') {
   return accountId;
 }
 
+function resetAccountQueries() {
+  agent.knownSelectedRows = [];
+  agent.selectionSessions.delete(store.state);
+  agent.closeAcademicLogin().catch(() => {});
+}
+
 app.patch('/api/profiles/:profileId/account-id', (request, response) => {
   const { accountId, previousAccountId } = request.body || {};
   store.updateAccountId(request.params.profileId, previousAccountId, validatedAccountId(accountId));
-  if (previousAccountId !== store.profile.accountId) agent.closeAcademicLogin().catch(() => {});
+  if (previousAccountId !== store.profile.accountId) resetAccountQueries();
   broadcast('state', agent.publicState());
   sendState(response);
 });
@@ -751,7 +809,7 @@ app.patch('/api/profiles/:profileId/info', (request, response) => {
     school: body.school,
     accountId,
   });
-  if (body.previousAccountId !== accountId) agent.closeAcademicLogin().catch(() => {});
+  if (body.previousAccountId !== accountId) resetAccountQueries();
   broadcast('state', agent.publicState());
   sendState(response);
 });
@@ -969,10 +1027,20 @@ function readSavedAcademicProgress(profileId) {
     const raw = JSON.parse(fs.readFileSync(academicProgressFile(profileId), 'utf8'));
     // 损坏、结构不符或档案标记不符都按「没有记录」处理，绝不改写或删除文件。
     if (!raw || typeof raw !== 'object' || raw.profileId !== profileId) return null;
+    if (raw.accountId && raw.accountId !== store.profile?.accountId) return null;
     if (!validAcademicProgress(raw.progress)) return null;
     const savedAt = typeof raw.savedAt === 'string' && Number.isFinite(Date.parse(raw.savedAt)) ? raw.savedAt : null;
     return { progress: raw.progress, savedAt };
   } catch (_) { return null; }
+}
+
+function recordQueryTime(kind) {
+  try {
+    store.recordQueryTime(kind);
+    broadcast('state', agent.publicState());
+  } catch {
+    agent.log('warn', '本次查询成功，但未能更新档案查询时间');
+  }
 }
 
 for (const [route, query] of [
@@ -985,6 +1053,7 @@ for (const [route, query] of [
       requireValue(profile && request.body?.profileId === store.activeProfileId, '请核对当前档案', 409);
       const result = await query();
       requireValue(profile === store.profile, '档案或学号已变化，请重新查询', 409);
+      if (result.ok && route === '/api/grade-history') recordQueryTime('grades');
       response.set('Cache-Control', 'no-store').status(result.ok ? 200 : 409).json(result);
     } catch (error) { next(error); }
   });
@@ -1011,14 +1080,22 @@ app.post('/api/academic-progress', async (request, response, next) => {
     agent.log(result.ok ? 'info' : 'warn', result.ok ? '已读取学业进度' : '学业进度读取失败，请查看查询面板');
     // 只有本人档案里的学校查询结果才入库；读取失败、切档或写入异常都不污染上一次的存档。
     if (result.ok && includeDetails) {
-      const savedAt = new Date().toISOString();
-      try {
-        store._writeAtomic(academicProgressFile(profileId), JSON.stringify({ profileId, savedAt, progress: result.progress }) + '\n');
-        result.savedAt = savedAt;
-      } catch (_) {
-        result.saveError = '已读取学业进度，但保存到本地失败，请稍后重试';
+      const { shouldReplaceSavedProgress } = require('../public/lib/past-term-courses.js');
+      const savedRaw = readSavedAcademicProgress(profileId);
+      if (shouldReplaceSavedProgress({ saved: savedRaw, incoming: { profileId, progress: result.progress }, profileId, accountId })) {
+        const savedAt = new Date().toISOString();
+        try {
+          store._writeAtomic(academicProgressFile(profileId), JSON.stringify({ profileId, accountId, savedAt, progress: result.progress }) + '\n');
+          result.savedAt = savedAt;
+        } catch (_) {
+          result.saveError = '已读取学业进度，但保存到本地失败，请稍后重试';
+        }
+      } else if (savedRaw?.savedAt) {
+        // 学校计算时间未更新或本次缺计算时间：保留明细完整的旧存档与原 savedAt，不重复写盘。
+        result.savedAt = savedRaw.savedAt;
       }
     }
+    if (result.ok) recordQueryTime('academic');
     if (preferSaved && result.ok) result.source = 'school';
     response.status(result.ok ? 200 : 409).json(result);
   } catch (error) { next(error); }
@@ -1337,7 +1414,7 @@ async function postStart(request, response, next) {
 async function postStop(request, response, next) {
   try {
     const mode = parseModeInput(request);
-    await agent.stop(mode ? { mode } : {});
+    await agent.stop(mode ? { mode } : { logout: request.body?.logout === true });
     sendState(response);
   } catch (error) {
     next(error);
@@ -1397,7 +1474,7 @@ function startServer(port = PORT) {
       server = candidate;
       restoreAppointment();
       console.log(`暨大选课工作台: http://127.0.0.1:${actualPort}`);
-      console.log('仅监听本机。点击“登录选课系统”进入选课系统，在活动任务栏开始抢课或蹲课。');
+      console.log('仅监听本机。点击“登录”打开选课和教务系统，在选课台开始抢课或蹲课。');
       resolve({ server, port: actualPort, agent, store, shutdown });
     });
   });

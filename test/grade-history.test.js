@@ -54,17 +54,23 @@ function buildHtml(opts = {}) {
   if (opts.identity === 'masked-only') infoHtml = `<div id="infoBar">学号：${String(student).slice(0, 6)}****　姓名：虚构姓名</div>`;
   else if (opts.identity === 'none') infoHtml = '<div id="infoBar">本科-学生-在籍　姓名：虚构姓名</div>';
   else if (opts.identity === 'hidden-input') infoHtml = `<div id="infoBar">学号：202400****</div><input type="hidden" id="XH" name="XH" value="${student}">`;
+  else if (opts.identity === 'async') infoHtml = `<div id="infoBar">学号：${String(student).slice(0, 6)}****　姓名：虚构姓名</div><script>setTimeout(() => { const el = document.getElementById('infoBar'); if (el) el.textContent = '学号：${student}　本科-学生-在籍'; }, ${Number(opts.identityDelayMs) || 500});<\/script>`;
   else infoHtml = `<div id="infoBar">学号：${student}　本科-学生-在籍</div>`;
 
-  const metaHtml = opts.pageMetaXH ? `<script>window.pageMeta = { params: { XH: ${JSON.stringify(opts.pageMetaXH)} } };</script>` : '';
+  const metaHtml = opts.pageMetaXH
+    ? `<script>window.pageMeta = { params: { XH: ${JSON.stringify(opts.pageMetaXH)} } };</script>`
+    : (opts.currentUserId ? `<script>window.CURRENT_PYFACX_USERID = ${JSON.stringify(opts.currentUserId)};</script>` : '');
 
   const termControl = opts.termNative
     ? `<label>学期范围 <select id="termRange"><option value="recent" selected>最近两学期</option><option value="all">全部</option></select></label>`
     : `<ul class="nav-tabs" id="termTabs" style="list-style:none;display:flex;gap:20px"><li data-v="recent" class="${opts.initTerm === 'all' ? '' : 'active'}">最近两学期</li><li data-v="all" class="${opts.initTerm === 'all' ? 'active' : ''}">全部</li></ul>`;
 
+  const sizeValues = Array.isArray(opts.pageSizeOptions) && opts.pageSizeOptions.length ? opts.pageSizeOptions : [10, 20, 50];
+  const sizeOptionsHtml = sizeValues.map(n => `<option value="${n}">${n}</option>`).join('');
+  const sizeMenuHtml = sizeValues.map(n => `<li>${n}</li>`).join('');
   const sizeControl = opts.customSize
-    ? `<div class="ui-select" style="display:inline-block;position:relative"><button type="button" class="ui-select-btn" id="sizeDropBtn">10</button><ul class="ui-select-menu" id="sizeMenu" style="display:none;position:absolute;background:#fff;border:1px solid #ccc"><li>10</li><li>20</li><li>50</li></ul></div>`
-    : `<select id="sizeSelect" aria-label="每页行数"><option value="10">10</option><option value="20">20</option><option value="50">50</option></select>`;
+    ? `<div class="ui-select" style="display:inline-block;position:relative"><button type="button" class="ui-select-btn" id="sizeDropBtn">10</button><ul class="ui-select-menu" id="sizeMenu" style="display:none;position:absolute;background:#fff;border:1px solid #ccc">${sizeMenuHtml}</ul></div>`
+    : `<select id="sizeSelect" aria-label="每页行数">${sizeOptionsHtml}</select>`;
 
   const cfg = {
     rows, headers: HEADERS,
@@ -240,6 +246,22 @@ test('readGradeHistory 加固版离线回归（模拟 EMAP 标签页/箭头分�
     } finally { await context.close(); }
   });
 
+  await t.test('每页100优先、兼容50且异步身份载入后核对', async () => {
+    const { context, page } = await pageFor(browser, {
+      pageSizeOptions: [10, 20, 50, 100], identity: 'async', identityDelayMs: 600, initPage: 3, lateMs: 480, maskMs: 140,
+    });
+    try {
+      const res = await readGradeHistory(page, FAKE_STUDENT);
+      assert.equal(res.ok, true, JSON.stringify(res));
+      assert.equal(res.attempts.length, 56, '完整读取全部学期');
+      assert.equal(await page.inputValue('#sizeSelect'), '100', '优先选择每页100');
+      const sizes = await page.evaluate(() => window.__queries.map(q => q.size));
+      assert.ok(sizes.includes(100), '请求使用每页100');
+      assert.ok(!sizes.includes(50), '有100时不应降级使用50');
+      assert.match(await page.textContent('#infoBar'), new RegExp('学号：' + FAKE_STUDENT), '异步载入完整身份后才读取');
+    } finally { await context.close(); }
+  });
+
   await t.test('自定义非原生下拉（每页自定义按钮+弹出 ul 菜单）选择 50，不误点表内数字', async () => {
     const { context, page } = await pageFor(browser, { customSize: true, initPage: 1 });
     try {
@@ -343,6 +365,12 @@ test('readGradeHistory 加固版离线回归（模拟 EMAP 标签页/箭头分�
       const r = await readGradeHistory(pm.page, FAKE_STUDENT);
       assert.equal(r.ok, true, 'pageMeta XH 完整学号可核对：' + JSON.stringify(r));
     } finally { await pm.context.close(); }
+
+    const cu = await pageFor(browser, { identity: 'none', currentUserId: FAKE_STUDENT });
+    try {
+      const r = await readGradeHistory(cu.page, FAKE_STUDENT);
+      assert.equal(r.ok, true, '教务同源 CURRENT_PYFACX_USERID 可核对：' + JSON.stringify(r));
+    } finally { await cu.context.close(); }
   });
 
   await t.test('缺“全部”控件、重复页、总数不符均失败且不输出部分成绩', async () => {

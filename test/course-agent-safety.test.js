@@ -207,6 +207,12 @@ test('selected courses sync by batch, count credits once, and discard partial or
   agent.courseResultProvider = async () => ({ ok: false, complete: false, rows: [] });
   assert.equal((await agent.syncSelectedCourses('B')).ok, false);
   assert.deepEqual(agent.publicState().selectedCourses, rows);
+  const restarted = new CourseAgent({ store });
+  assert.deepEqual(restarted.publicState().timetableSelectedCourses, rows);
+  store.profile.accountId = 'OTHER';
+  assert.deepEqual(restarted.publicState().timetableSelectedCourses, []);
+  store.profile.accountId = 'TEST-ACCOUNT';
+  assert.deepEqual(restarted.publicState().selectedCourses, [], '重启后的课表快照不能用作实时核验');
   agent.courseResultProvider = async () => {
     store.state = { ...store.state };
     agent.knownSelectedRows = [];
@@ -244,11 +250,14 @@ test('课表只合并本次核验成功的班级，完整同步覆盖，其他�
   assert.equal(selected().length, 1);
   await agent.syncSelectedCourses('B1');
   assert.deepEqual(selected(), [], '完整同步后已退课程不从历史恢复');
+  assert.deepEqual(agent.publicState().timetableSelectedCourses, []);
   assert.deepEqual(agent.publicState().syncedSelectionBatches.sort(), ['B1', 'B2']);
   assert.equal(store.state.completed.length, 2);
   agent.completeCourse(b, bug02ExactRow(b), true);
   assert.equal(selected().length, 1);
+  assert.equal(new CourseAgent({ store }).publicState().timetableSelectedCourses.length, 1);
   store.state = makeStore().state;
+  assert.deepEqual(agent.publicState().timetableSelectedCourses, []);
   assert.deepEqual(selected(), [], '切档丢弃旧核验');
   assert.deepEqual(agent.publicState().syncedSelectionBatches, []);
 });
@@ -1101,6 +1110,79 @@ test('蹲课点击后页面显示已选，其他批次不算成功，迟到结�
   assert.equal(clicks, 1);
   assert.equal(store.state.completed.length, 1);
   assert.equal(store.state.settings.termCredits, 5);
+});
+
+test('替换型蹲课按顺位先选后退，身份变化、结果不全或退选不明停止整组，演练零提交', async () => {
+  for (const scenario of ['正常', '演练', '改号', '缺页', '退选不明']) {
+    const original = { batchCode: 'B1', term: 'T1', courseNumber: 'A', teachingClassId: 'TC-A', teachingPlace: '1-16周 星期五 第1-2节' };
+    const candidates = ['B', 'C', 'D'].map((id, i) => makeGrabTask(id, {
+      mode: 'snip', startAt: null, courseNumber: id, teachingClassId: 'TC-' + id, term: 'T1', batchCode: 'B1',
+      teachingPlace: '1-16周 星期' + '一二三'[i] + ' 第1-2节',
+      replacement: { group: 'group', rank: i + 1, original, accountId: 'TEST-ACCOUNT' },
+    }));
+    const [first, second, third] = candidates;
+    const { agent, store } = setupAgent([...candidates], { dryRun: scenario === '演练' });
+    agent.running = true;
+    agent.runningModes.add('snip');
+    agent.notify = agent.beep = () => {};
+    agent.refreshSnipCourseData = async () => {};
+    let rows = [original];
+    let firstAvailable = false;
+    const actions = [];
+    if (scenario === '改号') store.profile.accountId = 'OTHER';
+    agent.searchCourse = async item => ({ matches: [{
+      teachingClassId: item.teachingClassId, courseName: '合成课程', choiceVisible: true,
+      capacityText: item === first && !firstAvailable ? '50/50' : '1/50',
+    }] });
+    agent.courseResultProvider = async () => ({ ok: true, complete: scenario !== '缺页', rows: [...rows] });
+    agent.attemptEnrollment = async item => {
+      actions.push('选' + item.id);
+      rows.push({ ...bug02ExactRow(item), term: item.term, teachingPlace: item.teachingPlace });
+      return { kind: 'dom-selected', exactSelected: true, success: true };
+    };
+    agent.withdrawOriginal = async item => {
+      if (!rows.some(row => row.courseNumber === item.id)) throw new Error('尚未选上新课');
+      const old = item.replacement.original;
+      actions.push('退' + old.courseNumber);
+      if (scenario === '退选不明') return false;
+      rows = rows.filter(row => row.teachingClassId !== old.teachingClassId);
+      await agent.syncSelectedCourses(item.batchCode);
+      return true;
+    };
+    await agent.processDueCourses([third, second, first]);
+    if (scenario === '正常') {
+      assert.deepEqual(actions, ['选C', '退A']);
+      assert.equal(first.replacement.original.teachingClassId, 'TC-C');
+      assert.equal(third.status, 'manual');
+      firstAvailable = true;
+      first.nextCheckAt = 0;
+      await agent.processDueCourses([first]);
+      assert.deepEqual(actions, ['选C', '退A', '选B', '退C'], JSON.stringify(first.lastResult));
+    } else {
+      await agent.processDueCourses(candidates);
+      assert.deepEqual(actions, scenario === '退选不明' ? ['选C', '退A'] : [], scenario);
+      if (scenario !== '演练') assert.ok(candidates.every(item => item.replacement.review), scenario);
+    }
+  }
+});
+
+test('侧栏设置仅关闭普通核验提示，跳过开抢等待仍保留失败退避', async () => {
+  const task = makeGrabTask('future', { status: 'scheduled', startAt: '2030-01-01T00:00:00Z', nextCheckAt: Date.parse('2030-01-01T00:00:00Z') });
+  const { agent, clock } = setupAgent([task], { disableIdentityWarning: true, ignoreBatchOpenTime: true });
+  let reads = 0;
+  agent.getSessionStudentCode = async () => { reads++; return 'OTHER'; };
+  await agent.checkIdentityBeforeAction();
+  assert.equal(reads, 0);
+  assert.equal(await agent.sessionIdentityMatchesProfile(), false);
+  assert.equal(reads, 1);
+  agent.running = true;
+  agent.runningModes.add('grab');
+  let attempts = 0;
+  agent.checkCourse = async item => { attempts++; agent.scheduleNext(item, true); };
+  await agent.processDueCourses([task]);
+  await agent.processDueCourses([task]);
+  assert.equal(attempts, 1);
+  assert.ok(task.nextCheckAt > clock.now() && task.nextCheckAt < Date.parse(task.startAt));
 });
 
 test('同一账号多门课按序等待处理，快速回包也遵守最小间隔，0 仍串行', async () => {

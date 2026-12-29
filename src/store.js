@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const profileModel = require('./profile');
-const { storedTaskMode, DEFAULT_GRAB_ACTION_GAP_MS } = require('../public/lib/course-rules');
+const { storedTaskMode, DEFAULT_GRAB_ACTION_GAP_MS, normalizeTerm } = require('../public/lib/course-rules');
 
 const LEGACY_MODES = Object.freeze({ snip: 'watch', grab: 'rush' });
 
@@ -14,6 +14,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   autoPickExperiment: false,
   dryRun: true,
   keepAlive: false,
+  disableIdentityWarning: false,
   // 允许跳过「批次开放时间」本地等待（默认关闭）：开启后即使 course.beginTime 未到也会直接提交，
   // 用于学校已实际开放但目录里的批次起始时间过期/不准的场景。
   ignoreBatchOpenTime: false,
@@ -23,6 +24,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   creditTerm: '',
   termCreditLimit: null,
   termCredits: null,
+  termCreditLimits: [],
 });
 
 const DEFAULT_STATE = {
@@ -49,6 +51,30 @@ function validCreditSettings({ creditTerm, termCreditLimit, termCredits }) {
   if (creditTerm === '' && termCreditLimit === null && termCredits === null) return true;
   return typeof creditTerm === 'string' && creditTerm.trim().length > 0 && creditTerm.trim() !== '未识别学期' &&
     validCredits(termCreditLimit) && termCreditLimit > 0 && validCredits(termCredits);
+}
+
+function normalizeTermCreditLimits(input) {
+  const byTerm = new Map();
+  for (const item of Array.isArray(input) ? input : []) {
+    if (!item || typeof item !== 'object') continue;
+    const rawTerm = typeof item.term === 'string' ? item.term.trim() : '';
+    const term = rawTerm ? normalizeTerm(rawTerm) : '';
+    const limit = Number(item.termCreditLimit);
+    if (!term || term === '未识别学期' || !validCredits(limit) || limit <= 0) continue;
+    byTerm.set(term, { term, termCreditLimit: limit });
+  }
+  return [...byTerm.values()].sort((a, b) => b.term.localeCompare(a.term));
+}
+
+function upsertTermCreditLimit(list, termValue, limitValue) {
+  const current = normalizeTermCreditLimits(list);
+  const rawTerm = typeof termValue === 'string' ? termValue.trim() : '';
+  const term = rawTerm ? normalizeTerm(rawTerm) : '';
+  const limit = Number(limitValue);
+  if (!term || term === '未识别学期' || !validCredits(limit) || limit <= 0) return current;
+  const next = current.filter(item => item.term !== term);
+  next.push({ term, termCreditLimit: limit });
+  return next.sort((a, b) => b.term.localeCompare(a.term));
 }
 
 function normalizeSettingNames(input) {
@@ -84,7 +110,9 @@ function normalizeSettings(savedSettings) {
     settings.termCredits = null;
     settings.dryRun = true;
   }
+  settings.termCreditLimits = normalizeTermCreditLimits(source.termCreditLimits);
   settings.keepAlive = source.keepAlive === true;
+  settings.disableIdentityWarning = source.disableIdentityWarning === true;
   settings.ignoreBatchOpenTime = source.ignoreBatchOpenTime === true;
   const attempts = Number(source.maxAttempts);
   settings.maxAttempts = Number.isInteger(attempts) && attempts >= 1 && attempts <= 100 ? attempts : DEFAULT_SETTINGS.maxAttempts;
@@ -345,8 +373,10 @@ class Store {
 
   load() {
     let pointerId = null;
+    this.hideDefaultWorkspace = false;
     try {
       const pointer = JSON.parse(fs.readFileSync(this.activeFile, 'utf8'));
+      this.hideDefaultWorkspace = pointer?.hideDefaultWorkspace === true;
       if (pointer && (pointer.profileId === null || typeof pointer.profileId === 'string')) pointerId = pointer.profileId;
     } catch (error) {
       if (error.code !== 'ENOENT') console.warn(`无法读取当前档案指针，将使用默认工作区: ${error.message}`);
@@ -411,7 +441,12 @@ class Store {
     }
   }
 
-  save() {
+  activePointer(profileId, hideDefaultWorkspace = this.hideDefaultWorkspace) {
+    const pointer = hideDefaultWorkspace ? { profileId, hideDefaultWorkspace } : { profileId };
+    return JSON.stringify(pointer, null, 2) + '\n';
+  }
+
+  save(hideDefaultWorkspace = this.hideDefaultWorkspace) {
     const profileId = this.activeProfileId;
     const tasks = Array.isArray(this.state.courses) ? this.state.courses.map(normalizeRecordMode) : [];
     const snipTasks = tasks.filter(course => course.mode !== 'grab');
@@ -421,11 +456,33 @@ class Store {
       { path: this._modeTasksPath(profileId, 'snip'), text: `${JSON.stringify(snipTasks, null, 2)}\n` },
       { path: this._modeTasksPath(profileId, 'grab'), text: `${JSON.stringify(grabTasks, null, 2)}\n` },
       { path: this._workspacePath(profileId), text: `${JSON.stringify(baseState, null, 2)}\n` },
+      ...(hideDefaultWorkspace === this.hideDefaultWorkspace ? [] : [
+        { path: this.activeFile, text: this.activePointer(profileId, hideDefaultWorkspace) },
+      ]),
     ]);
+    this.hideDefaultWorkspace = hideDefaultWorkspace;
   }
 
   snapshot() {
     return clone(this.state);
+  }
+
+  queryTimes(profile) {
+    const file = path.join(this._workspaceDir(profile.profileId), 'query-times.json');
+    let record;
+    try { record = JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch (error) {
+      if (error.code === 'ENOENT') return {};
+      throw error;
+    }
+    if (record.profileId !== profile.profileId || record.accountId !== profile.accountId) return {};
+    return { academic: record.academic, grades: record.grades };
+  }
+
+  recordQueryTime(kind) {
+    const { profileId, accountId } = this.profile;
+    const record = { profileId, accountId, ...this.queryTimes(this.profile), [kind]: new Date().toISOString() };
+    this._writeAtomic(path.join(this._workspaceDir(profileId), 'query-times.json'), JSON.stringify(record) + '\n');
   }
 
   listProfiles() {
@@ -437,7 +494,10 @@ class Store {
         if (!profile) continue;
         let updatedAt = null;
         try { updatedAt = fs.statSync(this._profilePath(name)).mtime.toISOString(); } catch (_) {}
-        entries.push(summarizeProfile(profile, updatedAt));
+        const summary = summarizeProfile(profile, updatedAt);
+        try { summary.queryTimes = this.queryTimes(profile); }
+        catch { summary.queryTimeError = true; }
+        entries.push(summary);
       }
     } catch (error) {
       if (error.code !== 'ENOENT') console.warn(`无法读取档案目录: ${error.message}`);
@@ -541,7 +601,7 @@ class Store {
     this.save();
     const workspace = this._loadWorkspace(this._workspacePath(targetId), targetId);
     if (targetId) workspace.profileId = targetId;
-    this._writeAtomic(this.activeFile, JSON.stringify({ profileId: targetId }, null, 2) + '\n');
+    this._writeAtomic(this.activeFile, this.activePointer(targetId));
     this.activeProfileId = targetId;
     this.profile = nextProfile;
     this.state = workspace;
@@ -692,6 +752,8 @@ module.exports = {
   validCreditSettings,
   validCredits,
   parseGrabActionGap,
+  normalizeTermCreditLimits,
+  upsertTermCreditLimit,
   normalizeCourseForLoad,
   mergePendingVerifications,
   summarizeProfile,

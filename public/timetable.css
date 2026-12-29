@@ -9,6 +9,60 @@
   line-height: 1.4;
   background: #f8fafc;
 }
+
+/* 我的课表独立页面：结构沿用课表弹窗，但作为 workspace-page 常驻，避免重复挂载。 */
+#timetablePage {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  padding: 12px;
+}
+#timetablePage .schedule-head,
+#timetablePage .schedule-filters {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 10px 16px;
+  background: white;
+  border-bottom: 1px solid var(--line-soft, #e2e8f0);
+}
+#timetablePage .schedule-head h2 { font-size: 18px; margin: 0 10px 0 0; }
+#timetablePage .schedule-head select,
+#timetablePage .schedule-filters select { padding: 6px; max-width: 25vw; }
+#timetablePage #exportTimetableButton { margin-left: auto; }
+#timetablePage .schedule-filters { padding-block: 7px; gap: 14px; }
+#timetablePage .schedule-filters label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+#timetablePage .schedule-filters input { accent-color: var(--teal, #0f766e); }
+#timetablePage #timetableStatus { color: var(--muted, #64748b); margin-left: auto; }
+#timetablePage .schedule-scroll { padding: 12px; overflow: auto; flex: 1; min-height: 0; }
+.timetable-unscheduled { margin-top: 8px; padding: 8px 10px; border: 1px dashed #cbd5e1; border-radius: 8px; background: #fff7ed; color: #9a3412; font-size: 12px; }
+.timetable-unscheduled:empty { display: none; }
+.timetable-unscheduled-title { font-weight: 700; margin-bottom: 4px; }
+.timetable-unscheduled ul { margin: 0; padding-left: 18px; }
+.timetable-unscheduled li { margin: 2px 0; overflow-wrap: anywhere; }
+@media screen {
+  #timetablePage .schedule-scroll { container-type: size; }
+  #timetablePage #timetableView { --tt-step: clamp(27px, (100cqh - 64px) / 12, 52px); }
+}
+@media screen and (max-height: 650px) {
+  #timetablePage .schedule-head,
+  #timetablePage .schedule-filters,
+  #timetablePage .schedule-scroll { padding-block: 4px; }
+}
+@media print {
+  body:has(#timetablePage:not([hidden])) .sidebar,
+  body:has(#timetablePage:not([hidden])) .topbar,
+  body:has(#timetablePage:not([hidden])) .pane-head,
+  body:has(#timetablePage:not([hidden])) .workspace-page:not(#timetablePage),
+  body:has(#timetablePage:not([hidden])) .side-drawer { display: none !important; }
+  body:has(#timetablePage:not([hidden])) #timetablePage { display: block; overflow: visible; padding: 0; }
+  #timetablePage .schedule-head,
+  #timetablePage .schedule-filters { display: none !important; }
+  #timetablePage .schedule-scroll { display: block; overflow: visible; padding: 0; }
+  #timetablePage #timetablePrintTitle { display: block; margin: 0 0 2mm; font-size: 12pt; }
+}
 .timetable-view *, .timetable-view *::before, .timetable-view *::after { box-sizing: border-box; }
 
 .timetable-view .tt-root { width: 100%; }

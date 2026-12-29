@@ -148,6 +148,11 @@ async function queryProgress({ studentCode, entry, includeDetails }) {
       categories: [],
     };
     if (typeof summary.CZSJ === 'string' && /^[0-9 :T./-]{8,30}$/.test(summary.CZSJ)) progress.calculatedAt = summary.CZSJ;
+    if (!progress.calculatedAt) {
+      const bodyText = (document.body && (document.body.innerText || document.body.textContent)) || '';
+      const tm = /本数据上次计算时间\s*[:：]\s*(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(bodyText);
+      if (tm) progress.calculatedAt = tm[1] + '-' + String(tm[2]).padStart(2, '0') + '-' + String(tm[3]).padStart(2, '0') + ' ' + String(tm[4]).padStart(2, '0') + ':' + tm[5] + ':' + (tm[6] || '00');
+    }
     const categories = nodes.filter(node => String(node.FKZH) === '-1' && node.KZM);
     async function readCategory(node) {
       const scope = { KZH: node.KZH, KZLXDM: node.KZLXDM ?? '' };
