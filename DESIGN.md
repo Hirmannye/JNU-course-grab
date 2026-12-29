@@ -59,7 +59,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 │  ├─ 选课台 #tasksPage（初始页）
 │  ├─ 选课预设 #presetsPage
 │  ├─ 我的课表 #timetablePage
-│  └─ 设置 #openSettingsButton（底部）
+│  └─ 设置 #openSettingsButton（灰色侧栏底部）→ 独立页 #settingsPage
 ├─ 顶栏（topbar）
 │  ├─ 当前档案下拉 #profileSelect
 │  ├─ 引擎 #runtimeStatus ｜ 登录 #loginStatus ｜ 学分 #termCreditChip ｜ 预约 #appointmentBadge
@@ -165,7 +165,8 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 **弹窗：时间间隔设置（`openSettingsModal`）**
 
-- 选课台配置蹲课最短和最长间隔、抢课动作间隔及自动确认。侧栏底部「设置」提供每分钟检查登录、跳过批次和开抢时间等待、关闭普通提交学号提示、隐藏默认工作区。跳过等待仍遵守截止时间和重试间隔。
+- 选课台配置蹲课最短和最长间隔、抢课动作间隔及自动确认，修改后点击「保存设置」。
+- 侧栏底部「设置」提供每分钟检查登录、跳过批次和开抢时间等待、关闭普通提交学号提示、隐藏默认工作区。独立设置页支持单页和双页，每行左侧为名称与说明，右侧为即时保存的开关。保存期间锁定列表，失败恢复原值，切档后忽略上个档案的响应。跳过等待仍遵守截止时间和重试间隔。
 - 关闭默认演练需 confirm（风险黄）；保存 → `PATCH /api/settings`。
 
 **失败/恢复要点**：提交结果只认精确核验；`待核验` 行只允许“核验/清标记”；`清标记` 必须人工确认“已到官网核对未选上”；停止/切档时在途提交保留为待核验；登录失效、429 限流、批次截止均有专门状态与退避（§6、§9）。

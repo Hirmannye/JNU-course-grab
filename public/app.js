@@ -681,6 +681,7 @@
         if (!$('presetsPage').hidden && !$('presetsPage').firstChild) this.renderPresetsPage();
         this.timetable?.syncPage();
         const { settings, profile, profiles, activeProfileId } = this.state;
+        if (!$('settingsPage').hidden) this.renderPreferences();
         if (!$('creditsPage').hidden) {
           $('creditBudget').textContent = settings?.creditTerm
             ? normalizeTerm(settings.creditTerm) + ' · 已选 ' + settings.termCredits + ' 学分 · 上限 ' + settings.termCreditLimit + ' 学分'
@@ -857,7 +858,7 @@
         });
 
         $('settingsButton').addEventListener('click', () => this.openSettingsModal());
-        $('openSettingsButton').addEventListener('click', () => this.openPreferences());
+        this.bindPreferences();
         $('openCreditsButton').addEventListener('click', () => this.openCreditModal());
         $('quickAddButton').addEventListener('click', () => this.openQuickAddModal());
         $('modalCloseButton').addEventListener('click', () => this.dismissModal());
@@ -932,6 +933,7 @@
       },
 
       async patchSettings(extra) {
+        const generation = profileGeneration;
         const s = (this.state && this.state.settings) || {};
         const body = {
           portal: s.portal || 'standard',
@@ -943,10 +945,12 @@
         };
         try {
           const next = await api('/api/settings', 'PATCH', body);
+          if (generation !== profileGeneration) return null;
           this.renderState(next);
           this.toast(body.dryRun === false ? '已关闭演练（请谨慎启动）' : '设置已保存');
           return next;
         } catch (e) {
+          if (generation !== profileGeneration) return null;
           if (this.state) this.renderState(this.state);
           this.toast(e.message, true);
           return null;
@@ -2300,30 +2304,48 @@
         return { ...result, note: notes.join('，') };
       },
 
-      openPreferences() {
-        const { settings, activeProfileId } = this.state;
-        const values = { profileId: activeProfileId };
+      bindPreferences() {
         const options = [
           ['hideDefaultWorkspace', '隐藏默认工作区档案', '从本机档案下拉菜单中隐藏默认工作区，保留已有数据'],
           ['keepAlive', '每分钟检查登录状态', '待命或等待任务时只读检查教务或选课登录状态'],
           ['ignoreBatchOpenTime', '跳过批次和开抢时间等待', '开启后任务可立即尝试提交，仍遵守批次截止时间和重试间隔'],
           ['disableIdentityWarning', '关闭档案学号与当前登录学号核验', '关闭普通选课前后的学号核验提示。学业查询、已选同步和替换退课仍须核对本人身份'],
         ];
-        const rows = options.map(([key, label, hint]) => {
-          const checked = key === 'hideDefaultWorkspace' ? this.state.hideDefaultWorkspace : settings[key];
-          const input = el('input', { type: 'checkbox', id: key, checked: checked === true });
-          values[key] = input.checked;
-          input.onchange = () => { values[key] = input.checked; };
-          return el('label', { className: 'check-label', title: hint }, [input, el('span', { text: label })]);
-        });
-        const save = el('button', { className: 'btn success', type: 'button', text: '保存设置' });
-        save.onclick = async () => {
-          save.disabled = true;
-          const next = await this.patchSettings(values);
-          if (next && save.isConnected) this.closeModal();
-          save.disabled = false;
+        const list = el('fieldset', { attrs: { 'aria-label': '设置' } });
+        for (const [key, label, hint] of options) {
+          const input = el('input', {
+            type: 'checkbox', id: key,
+            attrs: { role: 'switch', 'aria-labelledby': key + 'Label', 'aria-describedby': key + 'Hint' },
+          });
+          list.appendChild(el('label', {}, [
+            el('span', {}, [
+              el('strong', { id: key + 'Label', text: label }),
+              el('small', { id: key + 'Hint', text: hint }),
+            ]),
+            input,
+          ]));
+        }
+        list.onchange = async ({ target }) => {
+          const focused = doc.activeElement === target;
+          list.disabled = true;
+          try {
+            await this.patchSettings({ profileId: this.state.activeProfileId, [target.id]: target.checked });
+          } finally {
+            list.disabled = false;
+            this.renderPreferences();
+            if (focused && doc.activeElement === doc.body) target.focus({ preventScroll: true });
+          }
         };
-        this.openModal('设置', [...rows, el('p', { className: 'muted', text: '跳过等待后，启动任务可能立即提交。学业、已选和替换操作仍会核对本人学号。' })], [save]);
+        $('settingsPage').appendChild(list);
+      },
+
+      renderPreferences() {
+        const list = $('settingsPage').firstElementChild;
+        if (list.disabled) return;
+        for (const input of list.elements) {
+          const source = input.id === 'hideDefaultWorkspace' ? this.state : this.state.settings;
+          input.checked = source[input.id] === true;
+        }
       },
 
       openSettingsModal() {

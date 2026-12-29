@@ -10,7 +10,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const PAGE_IDS = ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'tasksPage', 'presetsPage', 'timetablePage'];
+  const PAGE_IDS = ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'tasksPage', 'presetsPage', 'timetablePage', 'settingsPage'];
   const controllers = new WeakMap();
   const sidebarBindings = new WeakSet();
 
@@ -73,6 +73,8 @@
     if (!pages.size) return;
 
     const navButtons = Array.from(nav.querySelectorAll('button[aria-controls]'));
+    const settingsButton = doc.getElementById('openSettingsButton');
+    if (settingsButton) navButtons.push(settingsButton);
     const navById = new Map();
     for (const button of navButtons) {
       const id = button.getAttribute('aria-controls');
@@ -372,32 +374,9 @@
     pane2.addEventListener('click', event => focusPane(2, event));
     pane2.addEventListener('focusin', event => focusPane(2, event));
 
-    nav.addEventListener('click', event => {
-      const button = closestElement(event.target, 'button[aria-controls]');
-      if (!button || !nav.contains(button)) return;
-      const targetId = button.getAttribute('aria-controls');
-      if (!pages.has(targetId)) return;
-      if (state.split && targetId === state.pane2PageId) {
-        setActivePane(2);
-        return;
-      }
-      if (targetId === state.pane1PageId) {
-        setActivePane(1);
-        return;
-      }
-      if (state.split && state.activePane === 2) {
-        const oldPage = pages.get(state.pane2PageId);
-        if (oldPage && oldPage.parentElement !== pane1) pane1.appendChild(oldPage);
-        pane2.appendChild(pages.get(targetId));
-        state.pane2PageId = targetId;
-        state.activePane = 2;
-      } else {
-        state.pane1PageId = targetId;
-        state.activePane = 1;
-      }
-      render();
-      emitChange();
-    });
+    for (const [pageId, button] of navById) {
+      button.addEventListener('click', () => openPage(pageId));
+    }
 
     if (swapButton) swapButton.addEventListener('click', () => swapPanes());
 

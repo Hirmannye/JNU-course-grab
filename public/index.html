@@ -69,7 +69,7 @@
           <span class="nav-text">我的课表</span>
         </button>
       </nav>
-      <button type="button" class="sidebar-toggle-btn" id="openSettingsButton" title="设置" aria-label="设置">
+      <button type="button" class="sidebar-toggle-btn" id="openSettingsButton" title="设置" aria-label="设置" aria-controls="settingsPage">
         <span aria-hidden="true">⚙</span><span class="nav-text">设置</span>
       </button>
     </aside>
@@ -306,6 +306,7 @@
                   <div id="timetableUnscheduled" class="timetable-unscheduled" role="status"></div>
                 </div>
               </section>
+              <section class="workspace-page" id="settingsPage" aria-label="设置" hidden></section>
             </section>
 
             <section class="workspace-pane" id="pane2" aria-label="页面 2" hidden>
