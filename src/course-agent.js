@@ -3271,7 +3271,7 @@ class CourseAgent {
     const reloadError = await this.page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 })
       .then(() => null)
       .catch(error => error);
-    await sleep(700);
+    await this.sleep(700);
 
     if (!await this.isSelectionApp()) {
       this.updateRuntime({ login: 'unknown' });
@@ -3359,12 +3359,11 @@ class CourseAgent {
       diagnostic,
       timing: { searchMs: search.durationMs, pagesScanned: search.pagesScanned },
     };
+    if (!available) this.scheduleNext(course, false);
     this.store.save();
     this.updateRuntime({ diagnostic });
 
     if (!available) {
-      this.scheduleNext(course, false);
-      this.store.save();
       this.log('info', `${course.courseNumber} 当前无余量`, { matches: course.lastResult.matches });
       return;
     }
@@ -3494,7 +3493,7 @@ class CourseAgent {
         if (!this.browserActive) break;
         if (!await this.recoverLogin()) {
           if (!this.browserActive) break;
-          await sleep(5_000);
+          await this.sleep(5_000);
           continue;
         }
         if (!this.running) continue;
@@ -3507,7 +3506,7 @@ class CourseAgent {
             continue;
           }
           this.updateRuntime({ currentCourseId: null, message: '等待添加课程（或所有目标已暂停/到达终态）' });
-          await sleep(1_000);
+          await this.sleep(1_000);
           continue;
         }
         await this.preheatGrabAfterEntry(active.filter(course => !course.pendingVerification && !this.isDryRun(course)));
@@ -3519,7 +3518,7 @@ class CourseAgent {
             continue;
           }
           this.updateRuntime({ currentCourseId: null, message: '等待添加课程' });
-          await sleep(250);
+          await this.sleep(250);
           continue;
         }
         await this.maintainGrabReadiness(active);
@@ -3527,28 +3526,31 @@ class CourseAgent {
         await this.preheatGrabCourses(active.filter(course => !course.pendingVerification));
         if (!this.running) continue;
         active = this.activeCourses();
+        const now = this.now();
         for (const course of active) {
           if (course.pendingVerification || course.status === 'pending-verification') continue; // 待核验只查结果，由 nextCheckAt 控制频率
           // ignoreBatchOpenTime 打开时也不按 startAt 压回 scheduled（默认关闭，保持原行为）。
-        if (!this.store.state.settings.ignoreBatchOpenTime && this.modeOf(course) === 'grab' && course.startAt && new Date(course.startAt).getTime() > Date.now() && course.status !== 'dry-run-ok') {
+          if (!this.store.state.settings.ignoreBatchOpenTime && this.modeOf(course) === 'grab' && course.startAt && new Date(course.startAt).getTime() > now && course.status !== 'dry-run-ok') {
             course.status = this.grabWarmups.has(course.id) ? 'preheated' : 'scheduled';
             course.nextCheckAt = new Date(course.startAt).getTime();
           }
           // 退避中的 grab 保留 course.nextCheckAt，不再强制清零立即重发
         }
-        const due = sortDueCourses(active, Date.now());
+        const due = sortDueCourses(active, now);
         if (!due.length) {
           if (active.every(course => course.nextCheckAt - this.now() > 15_000)) await this.checkIdleSession();
-          const waitMs = Math.max(250, Math.min(...active.map(course => course.nextCheckAt - Date.now()), 1_000));
-          await sleep(waitMs);
+          const waitMs = Math.max(250, Math.min(...active.map(course => course.nextCheckAt - this.now()), 1_000));
+          await this.sleep(waitMs);
           continue;
         }
         await this.processDueCourses(due);
+        // 同一批仍全部到期时让出事件循环，避免跳过任务后连续空转。
+        if (this.running && due.every(course => isCourseDueAt(course, now))) await this.sleep(10);
       } catch (error) {
         if (!this.browserActive) break;
         this.updateRuntime({ diagnostic: classifyError(error) });
         this.log('error', `循环恢复中: ${error.message}`);
-        await sleep(10_000);
+        await this.sleep(10_000);
       }
     }
     if (this.runtime.running) {

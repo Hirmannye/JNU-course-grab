@@ -71,6 +71,47 @@ function setupAgent(courses, settings = {}) {
   return { agent, store, clock, events };
 }
 
+test('调度循环按同一时钟等待，任务未推进时让出事件循环', async () => {
+  const course = makeGrabTask('clock', { mode: 'snip', startAt: null });
+  const { agent, clock } = setupAgent([course]);
+  clock.set(1000);
+  course.nextCheckAt = 1500;
+  agent.running = true;
+  agent.runningModes.add('snip');
+  agent.ensureBrowser = async () => {};
+  agent.recoverLogin = async () => true;
+  agent.activeCourses = () => [course];
+  agent.preheatGrabAfterEntry = agent.maintainGrabReadiness = agent.preheatGrabCourses = async () => {};
+  const waits = [];
+  const checks = [];
+  agent.sleep = async ms => {
+    waits.push(ms);
+    await clock.sleep(ms);
+    if (waits.length >= 2) agent.running = false;
+  };
+  agent.processDueCourses = async () => {
+    checks.push(clock.now());
+    if (checks.length >= 2) agent.running = false;
+  };
+  await agent.runLoop();
+  assert.deepEqual(checks, [1500]);
+  assert.equal(waits[0], 500);
+  assert.ok(waits[1] > 0);
+});
+
+test('蹲课满员结果和下次检查时间一起保存', async () => {
+  const course = makeGrabTask('full-snip', { mode: 'snip', startAt: null });
+  const { agent, store, clock } = setupAgent([course]);
+  agent.refreshSnipCourseData = async () => {};
+  agent.searchCourse = async () => ({ matches: [{
+    courseName: '虚构课程', teachingClassId: course.teachingClassId, capacityText: '50/50', fullFlag: '1', isFull: true,
+  }] });
+  await agent.checkSnipCourse(course);
+  assert.equal(course.status, 'full');
+  assert.ok(course.nextCheckAt > clock.now());
+  assert.equal(store.saves, 2);
+});
+
 test('waiting sessions are opt-in, rate limited, and report clock skew and lost login', async () => {
   const { agent, store, clock } = setupAgent([]);
   agent.running = true;

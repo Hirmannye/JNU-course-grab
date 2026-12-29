@@ -190,6 +190,27 @@ test('state keeps legacy data, exposes profile fields, dryRun default and enrich
   await reader.cancel();
 });
 
+test('SSE 断开持续积压的客户端，重连可读最新状态', async () => {
+  let stalled;
+  service.server.once('request', (_, response) => { stalled = response; });
+  const stream = await fetch(baseUrl + '/api/events');
+  const reader = stream.body.getReader();
+  await reader.read();
+  stalled.cork();
+  try {
+    const state = { runtime: { message: 'x'.repeat(8192) } };
+    for (let i = 0; i < 256; i++) service.agent.emit('state', state);
+    assert.equal(stalled.destroyed, true);
+  } finally {
+    stalled.uncork();
+    await reader.cancel().catch(() => {});
+  }
+  const fresh = await fetch(baseUrl + '/api/events');
+  const next = fresh.body.getReader();
+  assert.match(Buffer.from((await next.read()).value).toString(), /event: state/);
+  await next.cancel();
+});
+
 test('profiles isolate tasks/completed, switching stops old engine and preserves pending records', async () => {
   const createdAlpha = await request('/api/profiles', {
     method: 'POST',

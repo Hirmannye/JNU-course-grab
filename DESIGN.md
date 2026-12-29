@@ -1,8 +1,8 @@
 # 暨大选课工作台 · 操作树与接口设计
 
-> 读者：第一次接手的前端/后端同学，以及核对接口的 agent。
-> 依据：当前仓库源码：`public/index.html`、`public/app.js`、`public/lib/workspace.js`、`public/lib/timetable-panel.js`、`public/style.css`、`src/server.js`、`src/plan-library.js`、`src/course-agent.js`、`src/enroll-api.js`、`src/grade-history.js`、`src/academic-progress.js`。
-> 核对日期：2026-12-29。本文描述当前实现的操作层级、入口、接口与数据流；路径、DOM 选择器与函数名用于核对实现。
+工作台负责在当前档案中选班、制定预设、调度任务和核验结果。用户在受控浏览器中人工登录，学业与成绩入口读取学校数据。114 负责产生培养方案、清单与成绩文件。工作台可在本地核算，学校成绩查询结果仅供本次查看与核算。
+
+从第 3 节定位页面操作，第 4 节追踪弹窗返回路径，第 7 节核对接口，第 9 节处理失败。版本目标和验收记录见 [项目清单](TODO.md)。
 
 ## 目录
 
@@ -15,7 +15,8 @@
 7. [接口与路径核对表](#7-接口与路径核对表)
 8. [隐私边界与本地数据](#8-隐私边界与本地数据)
 9. [失败与恢复矩阵](#9-失败与恢复矩阵)
-10. [文案规范与颜色规范](#10-文案规范与颜色规范)
+10. [文案与颜色规范](#10-文案与颜色规范)
+11. [最小验证命令](#11-最小验证命令)
 
 ---
 
@@ -497,12 +498,19 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 ### 7.2 本地 HTTP 接口（全部仅本机）
 
+| 业务 | 注册与处理位置 | 主要数据或操作 |
+| --- | --- | --- |
+| 目录快照和预设 | [plan-library.js](src/plan-library.js) 的 `register` 和 `savePreset` | 导入预览、按档案保存、选择当前预设和更新冲突检查 |
+| 任务、预约、运行状态 | [server.js](src/server.js) → [course-agent.js](src/course-agent.js) | 校验档案与任务范围、调度、推送状态和日志 |
+| 教务登录与查询 | [server.js](src/server.js) → `openAcademicLogin`、`readGradeHistory` 和 [academic-progress.js](src/academic-progress.js) | 登录上下文、本人身份校验、学业存档和临时成绩 |
+| 个人档案 | [server.js](src/server.js) → [profile.js](src/profile.js)、[store.js](src/store.js) | 创建、切换、导入导出及持久化 |
+
 **状态 / 引擎 / 设置**
 
 | 方法与路径 | 用途 | 说明 |
 | --- | --- | --- |
 | `GET /api/state` | 完整状态 + 最近日志 | 首次加载与兜底刷新；同时有 SSE |
-| `GET /api/events` | SSE 推送 `state` / `log` | 日志内存保留最近 200 条 |
+| `GET /api/events` | SSE 推送 `state` / `log` | 保留最近 200 条日志。发送前若该连接已积压至少 1 MiB，服务端断开该连接。EventSource 重连后收到最新状态，断连期间的日志事件不回放。 |
 | `POST /api/login` | 打开选课系统登录 | 受控浏览器人工登录 |
 | `POST /api/start` | 启动引擎（可带 mode） | 兼容旧入口 |
 | `POST /api/start-mode` | 按模式启动（snip/grab） | 前端 `bindModeButton` 使用 |
@@ -727,4 +735,14 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 ---
 
-*核对日期：2026-12-29 · 依据当前源码（`public/index.html`、`public/app.js`、`public/style.css`、`src/server.js`、`src/course-agent.js` 等）*
+## 11. 最小验证命令
+
+在仓库根目录执行。浏览器测试使用本机 Edge 和虚构数据。
+
+~~~powershell
+npm.cmd run check
+node --test test/workbench-ui.test.js test/academic-progress-ui.test.js test/profiles-api.test.js
+git diff --check
+~~~
+
+最终验收按 [AGENTS.md](AGENTS.md) 执行全量回归和内存检查。

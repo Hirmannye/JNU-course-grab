@@ -16,6 +16,7 @@ const RUNTIME_DIR = process.env.JNU_RUNTIME_DIR || path.join(ROOT, 'runtime');
 const store = new Store(path.join(RUNTIME_DIR, 'state.json'));
 const library = createLibrary(store);
 const clients = new Set();
+const MAX_SSE_BACKLOG_BYTES = 1024 * 1024;
 const logs = [];
 
 function profilePublic(profile) {
@@ -40,6 +41,7 @@ function broadcast(event, payload) {
     logs.unshift(payload);
     if (logs.length > 200) logs.length = 200;
   }
+  if (!clients.size) return;
   let data = payload;
   if (event === 'state') {
     data = {
@@ -51,7 +53,15 @@ function broadcast(event, payload) {
     };
   }
   const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const response of clients) response.write(frame);
+  for (const response of clients) {
+    // EventSource 重连时会拿到最新状态。允许单帧大快照先排空。
+    if (response.writableLength >= MAX_SSE_BACKLOG_BYTES) {
+      clients.delete(response);
+      response.destroy();
+      continue;
+    }
+    response.write(frame);
+  }
 }
 
 const agent = new CourseAgent({
