@@ -1037,7 +1037,7 @@ test('P7 折叠组删除确认：确认连带隐藏备选、取消不删、待�
     assert.equal(await count(), 6, '取消确认零删除');
 
     // 2) 确认后只把甲组首选+2 隐藏备选整组删除，其余组与独立任务不动
-    assert.equal(await clickDeleteAndRead(true, () => window.jnuWorkbench.state.courses.length === 3), '已批量删除 3 个本地任务');
+    assert.equal(await clickDeleteAndRead(true, () => window.jnuWorkbench.state.courses.length === 3 && (document.getElementById('toast').textContent || '').includes('已批量删除 3 个本地任务')), '已批量删除 3 个本地任务');
     assert.deepEqual(await page.evaluate(() => window.jnuWorkbench.state.courses.map(c => c.id).sort()), [pB.id, fb1.id, ind.id].sort());
 
     // 3) 乙组折叠但备选待核验：确认也不能删待核验备选，整组保留

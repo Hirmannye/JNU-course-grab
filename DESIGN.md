@@ -386,6 +386,8 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 入口：侧栏“我的课表” ｜ 选课预设“查看课表”（带草稿）
 └─ 独立课表页（L1）
    ├─ 顶部：标题“我的课表”、学期 #timetableTerm、周次 #timetableWeek
+   │  ├─ 切换学期 → 预读本地存档并补查匹配目录 → 按最后选择更新课表。预读失败时恢复原学期并提示错误
+   │  │  └─ 等待期间保留原视图，可继续切换学期，暂停切周、只看首选、导出和打印
    │  ├─ 读取课表 #readSchoolTimetable → POST /api/school-timetable → 更改、选择学期、确定、核验、保存
    │  ├─ 读取学分 #readTimetableCredits → POST /api/term-credits（仅本次预览，不保存、不再开弹窗）
    │  ├─ 导出离线 HTML #exportTimetableButton

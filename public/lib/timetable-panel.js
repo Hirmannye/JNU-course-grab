@@ -34,6 +34,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   let pastLoadAttempted = false;
   let schoolRequest = 0;
   let school = null;
+  let displayedTerm = null;
   let unscheduledRows = [];
 
   week.add(new Option('全部周次', '0'));
@@ -50,6 +51,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   function clearState() {
     schoolRequest++;
     school = null;
+    displayedTerm = null;
     unscheduledRows = [];
     status.classList.remove('red', 'login-pending');
     if (schoolButton) schoolButton.disabled = false;
@@ -63,15 +65,14 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     schoolCredits = null;
     visible = [];
     courses = [];
+    updateControls(false);
     lastRows = '';
     active = false;
   }
 
   function prepare(source, currentDraft) {
-    schoolRequest++;
-    school = null;
-    lastRows = '';
-    if (schoolButton) schoolButton.disabled = false;
+    generation++;
+    clearState();
     draft = currentDraft;
     const plans = workbench.state?.presets || [];
     preset.replaceChildren(...plans.map(p => new Option(p.name, p.presetId)));
@@ -129,12 +130,12 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     clearState();
   }
 
-  function sources() {
+  function sources(timetable = school) {
     const state = workbench.state || {};
     const plan = preset.value === 'draft' ? draft : state.presets?.find(p => p.presetId === preset.value);
     const snapshot = Array.isArray(state.timetableSelectedCourses) ? state.timetableSelectedCourses : (state.selectedCourses || state.knownSelectedRows || []);
     return {
-      selected: school && school.source !== 'empty' ? school.courses.map(row => ({ ...row, term: school.term })) : snapshot,
+      selected: timetable && timetable.source !== 'empty' ? timetable.courses.map(row => ({ ...row, term: timetable.term })) : snapshot,
       tasks: state.courses || [],
       preset: (plan?.targets || []).map(row => ({ ...row, term: row.term || plan.term, batchCode: row.batchCode || plan.batchCode })),
       past: (Array.isArray(state.pastTermCourses) && state.pastTermCourses.length ? state.pastTermCourses : (Array.isArray(workbench.pastTermCourses) ? workbench.pastTermCourses : (Array.isArray(state.pastTermCourses) ? state.pastTermCourses : []))),
@@ -260,59 +261,64 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
       return;
     }
     const request = ++schoolRequest;
+    generation++;
+    updateControls(true);
     const live = () => request === schoolRequest && isVisibleNow() &&
       workbench.state.activeProfileId === profileId && workbench.state.profile?.accountId === accountId;
     schoolButton.disabled = true;
     status.classList.remove('red');
-    if (preferSaved) {
-      generation++;
-      visible = courses = unscheduledRows = [];
-      view.replaceChildren();
-      unscheduled?.replaceChildren();
-      printButton.disabled = exportButton.disabled = week.disabled = true;
-      document.getElementById('timetablePrintTitle').textContent = '';
-    }
     try {
       if (!preferSaved && runtime.login !== 'ok' && !await workbench.waitForSchoolLogin(status, live, 'timetable')) return;
       if (!live()) return;
       status.textContent = preferSaved ? '正在读取课表存档…' : '正在读取教务课表…';
       const result = await api('/api/school-timetable', 'POST', { profileId, accountId, term: wanted, preferSaved });
       if (!live()) return;
-      school = result;
+      let nextSchool = result;
       if (preferSaved && !wanted) {
         const latest = (workbench.state.timetableSelectedCourses || [])
           .map(row => window.CourseRules.normalizeTerm(row.term)).filter(Boolean).sort().pop();
-        if (latest && latest > (result.term || '')) school = { source: 'empty', term: latest, terms: result.terms };
+        if (latest && latest > (result.term || '')) nextSchool = { source: 'empty', term: latest, terms: result.terms };
       }
       if (!preferSaved) selectedInput.checked = true;
       lastRows = '';
-      await refresh(null, school.term || '');
+      await refresh(null, nextSchool.term || wanted || '', nextSchool);
     } catch (error) {
-      if (live() && preferSaved) {
-        school = { source: 'empty', term: wanted, terms: school?.terms };
+      if (!live()) return;
+      if (displayedTerm !== null) {
+        term.value = displayedTerm;
+      } else if (preferSaved) {
         lastRows = '';
-        await refresh(null, wanted);
+        await refresh(null, wanted, { source: 'empty', term: wanted });
       }
       if (live()) {
         status.classList.add('red');
         status.textContent = error.message;
       }
     } finally {
-      if (live()) schoolButton.disabled = false;
+      if (live()) {
+        schoolButton.disabled = false;
+        updateControls(false);
+      }
     }
   }
 
   schoolButton?.addEventListener('click', () => loadSchool(false));
 
+  function updateControls(loading) {
+    week.disabled = primaryOnlyToggle.disabled = loading;
+    printButton.disabled = loading || !visible.length;
+    exportButton.disabled = printButton.disabled || exporting;
+  }
+
   function draw() {
-    if (!term.selectedOptions.length) return;
+    if (week.disabled || !term.selectedOptions.length) return;
+    displayedTerm = term.value;
     const scope = primaryOnlyToggle.checked ? window.Timetable.primaryOnly(courses) : courses;
     visible = scope.filter(course => course.term === term.value);
     document.getElementById('timetablePrintTitle').textContent = '我的课表 · ' + term.selectedOptions[0].textContent;
     window.Timetable.render(view, visible, Number(week.value), budget());
     drawUnscheduled(unscheduledRows.filter(row => row.past || row.term === term.value));
-    printButton.disabled = !visible.length;
-    exportButton.disabled = !visible.length || exporting;
+    updateControls(false);
   }
 
   function drawUnscheduled(rows) {
@@ -336,14 +342,20 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     unscheduled.replaceChildren(title, list);
   }
 
-  async function refresh(event, schoolTerm) {
+  async function refresh(event, schoolTerm, nextSchool = school) {
     if (!isVisibleNow()) return;
     const showSchool = schoolButton && selectedInput.checked && workbench.state?.profile?.accountId;
-    let groups = sources();
+    let groups = sources(nextSchool);
     const showPreset = event?.target === preset || (event?.target?.value === 'preset' && event.target.checked);
     const preferredTerm = showPreset ? window.CourseRules.normalizeTerm(groups.preset[0]?.term) : schoolTerm ?? term.value;
+    if (schoolButton?.disabled && schoolTerm === undefined) {
+      if (!event) return;
+      schoolRequest++;
+      generation++;
+      schoolButton.disabled = false;
+      lastRows = '';
+    }
     if (showSchool && schoolTerm === undefined) {
-      if (schoolButton.disabled && !event) return;
       if (!school || (school.term || '') !== preferredTerm) return loadSchool(true, preferredTerm);
     }
     const requestGeneration = generation;
@@ -352,7 +364,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
       pastLoadAttempted = true;
       try { await workbench.loadPastTermCourses(); } catch (_) {}
       if (requestGeneration !== generation || !isVisibleNow()) return;
-      groups = sources();
+      groups = sources(nextSchool);
       lastRows = '';
     }
     const selected = groups.selected
@@ -386,10 +398,8 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     const request = ++generation;
     const catalogs = [];
     let failures = 0;
-    visible = [];
-    courses = [];
-    printButton.disabled = exportButton.disabled = week.disabled = term.disabled = true;
-    view.replaceChildren();
+    updateControls(true);
+    if (!showSchool) term.disabled = true;
     status.textContent = '正在核对本地目录…';
     for (const summary of summaries) {
       try {
@@ -402,6 +412,8 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
         failures++;
       }
     }
+    // 目录补齐后才切换数据源，避免中途换学期时把未显示的课表当成回退目标。
+    school = nextSchool;
     // 学校结果可能只给批次。只在批次唯一对应一个学期时补全。
     const termsByBatch = new Map();
     for (const item of [...rows, ...selected, ...(workbench.state?.catalogs || [])]) {
@@ -464,10 +476,10 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     if (schoolButton && selectedInput.checked && workbench.state.profile?.accountId) {
       if (!term.value) {
         schoolRequest++;
+        generation++;
         schoolButton.disabled = false;
-        school = { source: 'empty', term: '', terms: school?.terms };
         lastRows = '';
-        return refresh();
+        return refresh(null, '', { source: 'empty', term: '', terms: school?.terms });
       }
       return loadSchool(true);
     }
@@ -491,7 +503,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
       if (request === generation) status.textContent = '导出失败，请重试。' + error.message;
     } finally {
       exporting = false;
-      exportButton.disabled = !visible.length;
+      exportButton.disabled = printButton.disabled;
     }
   });
   return { open, close, refresh, syncPage, reset };

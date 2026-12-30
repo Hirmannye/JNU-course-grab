@@ -1425,6 +1425,7 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     assert.match(await budget.innerText(), /未设置/);
     assert.deepEqual((await page.locator('.tt-b-name').allTextContents()).sort(), ['上学期任务', '上学期预设']);
     await page.selectOption('#timetableTerm', cat.term);
+    await page.locator('.tt-block', { hasText: '虚构楼201' }).waitFor();
     for (const [width, height] of [[1280, 860], [1366, 768], [980, 600], [980, 680]]) {
       await page.setViewportSize({ width, height });
       const fits = await page.evaluate(() => {
