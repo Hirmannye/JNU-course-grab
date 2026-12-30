@@ -223,7 +223,9 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     assert.equal((await read()).status, 409);
     status = 200;
     for (body of ['我的课表 未安排时间课程', grid.replace('1-17周 1-2节', '未知时段'), '{"rows":[]}',
-      '{"menu":[{"name":"首页"}]}', '{"total":2,"rows":[{"courseNumber":"C1"}]}']) {
+      '{"menu":[{"name":"首页"}]}', '{"total":2,"rows":[{"courseNumber":"C1"}]}',
+      '{"totalCount":2,"rows":[{"courseNumber":"C1"}]}',
+      '{"totalCount":1,"truncated":true,"rows":[{"courseNumber":"C1"}]}']) {
       assert.equal((await read()).status, 409);
       assert.equal(store.state.timetableSelectedCourses, saved);
     }

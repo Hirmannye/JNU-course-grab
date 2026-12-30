@@ -9,6 +9,8 @@ const CENTRAL = 0x02014b50;
 // 学校导出的成绩表只有几百 KB；给一个硬上限，避免误传大文件或压缩炸弹。
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_ENTRY_BYTES = 64 * 1024 * 1024;
+const MAX_COLUMNS = 16_384;
+const MAX_CELLS = 1_000_000;
 
 function readZipEntries(buffer) {
   if (!buffer || !buffer.length) throw new Error('文件为空');
@@ -71,18 +73,26 @@ function textOf(xml) {
 function columnIndex(ref) {
   const letters = String(ref || '').replace(/[^A-Z]/g, '');
   let index = 0;
-  for (const ch of letters) index = index * 26 + (ch.charCodeAt(0) - 64);
+  for (const ch of letters) {
+    index = index * 26 + (ch.charCodeAt(0) - 64);
+    if (index > MAX_COLUMNS) throw new Error('工作表列号超出 XLSX 范围');
+  }
   return index - 1;
 }
 
-function parseSheet(xml, shared) {
+function parseSheet(xml, shared, budget = { remaining: MAX_CELLS }) {
   const rows = [];
   for (const rowMatch of String(xml || '').matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
     const cells = [];
     for (const cellMatch of rowMatch[1].matchAll(/<c\b([^>]*)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
       const attrs = cellMatch[1] || '';
       const body = cellMatch[2] || '';
-      const ref = /r="([A-Z]+\d+)"/.exec(attrs);
+      const ref = /(?:^|\s)r="([A-Z]+)\d+"/.exec(attrs);
+      const index = ref ? columnIndex(ref[1]) : cells.length;
+      if (index >= MAX_COLUMNS) throw new Error('工作表列号超出 XLSX 范围');
+      // 计入空白补位和实际解析的单元格（包括重复引用）。
+      budget.remaining -= Math.max(1, index + 1 - cells.length);
+      if (budget.remaining < 0) throw new Error('工作簿单元格数量超出限制');
       const type = /t="([^"]+)"/.exec(attrs);
       let value = '';
       if (type && type[1] === 's') {
@@ -94,7 +104,6 @@ function parseSheet(xml, shared) {
         const raw = /<v>([\s\S]*?)<\/v>/.exec(body);
         value = raw ? decodeXml(raw[1]) : '';
       }
-      const index = ref ? columnIndex(ref[1]) : cells.length;
       while (cells.length < index) cells.push('');
       cells[index] = String(value ?? '').trim();
     }
@@ -118,11 +127,12 @@ function readXlsx(buffer) {
     : [];
   const names = sheetNames(buffer, entries);
   const sheets = [];
+  const budget = { remaining: MAX_CELLS };
   const sheetPaths = [...entries.keys()].filter(name => /^xl\/worksheets\/sheet\d+\.xml$/.test(name)).sort();
   for (const path of sheetPaths) {
     const xml = readZipFile(buffer, entries, path);
     const index = Number((/sheet(\d+)\.xml$/.exec(path) || [])[1] || 0) - 1;
-    sheets.push({ name: names[index]?.name || ('Sheet' + (index + 1)), rows: parseSheet(xml.toString('utf8'), shared) });
+    sheets.push({ name: names[index]?.name || ('Sheet' + (index + 1)), rows: parseSheet(xml.toString('utf8'), shared, budget) });
   }
   return { sheets };
 }

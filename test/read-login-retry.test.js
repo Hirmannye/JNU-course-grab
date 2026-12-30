@@ -10,7 +10,7 @@ function makeAgent(readResults) {
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });
   agent.running = false;
   Object.defineProperty(agent, 'browserActive', { value: true, configurable: true });
-  agent.getSessionStudentCode = async () => 'A1';
+  agent.context = { pages: () => [] };
   const calls = [];
   agent.readAcademicRecord = async () => { calls.push('read'); return readResults.shift() || { ok: false, error: 'done' }; };
   agent.login = async () => { calls.push('login'); };
@@ -60,20 +60,51 @@ test('学业完成读取同样遵守 allowLogin 开关', async () => {
   assert.deepEqual(allowed.calls, ['read', 'login', 'wait', 'read']);
 });
 
-test('成绩首次查询及认证后续读都先核对学号', async () => {
-  const { agent, calls } = makeAgent([{ ok: true }]);
-  agent.getSessionStudentCode = async () => 'B2';
-  assert.equal((await agent.readGradeHistory({ allowLogin: true })).ok, false);
-  assert.deepEqual(calls, []);
-  const accounts = ['', 'B2'];
-  agent.getSessionStudentCode = async () => accounts.shift();
-  assert.equal((await agent.readGradeHistory({ allowLogin: true })).ok, false);
-  assert.deepEqual(calls, ['login', 'wait']);
+test('有选课会话也要核验教务身份，重载成绩页，再核对后返回', async () => {
+  const { academicTargets } = require('../src/academic-progress');
+  const accountId = '2026000001';
+  for (const identities of [[accountId, accountId], ['2026000002'], [accountId, '2026000002']]) {
+    const { agent } = makeAgent([]);
+    delete agent.readAcademicRecord;
+    agent.store.profile.accountId = accountId;
+    agent.getSessionStudentCode = async () => '2026000003';
+    const calls = [];
+    const page = {
+      isClosed: () => false,
+      url: () => academicTargets.grades,
+      reload: async () => { calls.push('reload'); },
+      evaluate: async (fn, request) => {
+        if (request?.url) {
+          calls.push('read');
+          return { status: 200, text: JSON.stringify({
+            total: 1, rows: [{ XNM: '2026', XQM: '1', KCMC: '虚构课程', XF: 1, CJ: 90 }],
+          }) };
+        }
+        return fn.name !== 'snapshotGradePage' && !fn.toString().includes('导出');
+      },
+      waitForTimeout: async () => { throw new Error('测试接口兜底'); },
+    };
+    let checked = 0;
+    agent.context = {
+      pages: () => [page],
+      newPage: async () => ({
+        goto: async () => { calls.push('verify'); },
+        url: () => academicTargets.academic,
+        waitForFunction: async () => ({ jsonValue: async () => identities[checked++] }),
+        close: async () => { calls.push('close'); },
+      }),
+    };
+    const result = await agent.readGradeHistory();
+    assert.equal(result.ok, identities.length === 2 && identities[1] === accountId, result.error);
+    assert.deepEqual(calls, identities.length === 1 ? ['verify', 'close'] :
+      ['verify', 'close', 'reload', 'read', 'verify', 'close']);
+  }
 });
 
 test('登出后迟到的成绩请求不会重开登录窗口', async () => {
   const { agent, calls } = makeAgent([]);
   delete agent.browserActive;
+  agent.context = null;
   agent.getSessionStudentCode = async () => '';
   assert.equal((await agent.readGradeHistory({ allowLogin: true })).ok, false);
   assert.deepEqual(calls, []);

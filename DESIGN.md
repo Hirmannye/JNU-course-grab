@@ -47,7 +47,13 @@
 - **L2 弹窗/对话框**：通用单例 `#modalBackdrop`（`openModal(title, bodyNodes, footNodes, onDismiss = null)` / `closeModal()` / `dismissModal()`）；`dismissModal()` 关闭后触发 `onDismiss` 用于“返回上一层”，`closeModal()` 不触发。
 - **L3 弹窗内折叠**：`<details>`（批次清单等）与弹窗内切换视图（清单导入第 1/2 步）。
 - **L4 弹窗内弹窗（例外）**：只允许可返回、可取消、保留上一层草稿的临时层。当前实现通过 `openModal` 第 4 参 `onDismiss` 实现返回（如预设预约、预设导入、取消新建档案）；弹窗替换必须提供返回并保留草稿。
-- **气泡确认（Popconfirm）**：风险确认（关闭默认演练、删除/清空、不完整目录确认、清待核验、模式转抢课、替换蹲课等）统一用 `window.Popconfirm.show`（非模态浮层，一次性确认层，不算新增导航层级），不用原生 `window.confirm`，也不得用它承载主流程。
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:08be60a8f2d520ad76adb5e2c0ab6a820e52327722b45de64bce975f729e2f82 -->
+
+- **气泡确认（Popconfirm）**：风险确认（关闭默认演练、删除/清空、不完整目录确认、清待核验、模式转抢课、替换蹲课等）统一用 `window.Popconfirm.show`（非模态浮层，一次性确认层，不算新增导航层级），不用原生 `window.confirm`，也不得用它承载主流程。 危险确认的说明可换行，替换蹲课的两门课都可能丢失这一风险须完整显示。
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### 1.2 当前 DOM 并发层数结论
 
@@ -384,7 +390,13 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 ```
 
 - 两个课表按钮成功后均调用 `showSelectedOnlyView`，清空预设、取消「只看首选」并显示本期全部周次。读取失败时显示错误，保留原有视图与筛选。预设下拉框有值时只显示该预设，切换预设时恢复全部周次并保留「只看首选」设置。清空选择后恢复本期课表。
-- 本地按钮使用 `/api/state` 中的本期已选快照与本机目录。读取按钮在受控浏览器的独立页打开选课系统的 `curriculum.do`，`src/catalog-reader.js` 解析课表网格或结构化课程。按当前档案和学号更新 `timetableSelectedCourses`。身份变化、页面无法识别或无法确认空课表时保留原快照。
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8c8b9470191be5b4f0287a170274b2cfc95511e55e1a731c416373ef22ac5143 -->
+
+- 本地按钮使用 `/api/state` 中的本期已选快照与本机目录。读取按钮在受控浏览器的独立页打开选课系统的 `curriculum.do`，`src/catalog-reader.js` 解析课表网格或结构化课程。按当前档案和学号更新 `timetableSelectedCourses`。身份变化、页面无法识别或无法确认空课表时保留原快照。 结构化响应的总数必须与实际行数一致；截断或明确的分页残片不替换快照。
+
+<!-- /coderabbit-ai-generated:v1 -->
 - 记录缺学期时，按批次匹配本地课程和目录摘要，只有唯一学期时才补入。`timetable.js` 将同学期已选总分与尚未选中的首选和独立课程学分相加。仅查看预设时也核对已选明细，重叠课程只计一次。明细缺失时提示「已选重叠待核对」，显示估算下限。
 - 整张本期课表没有批次时，`timetableCompleteTerm` 标记整表所属学期，课表以该快照为准。按批次同步时，`timetableSyncedBatches` 记录完整同步过的批次，重启后也能识别空的同步结果。缺少整表时，可从其余批次的本机目录 `selected` 标记补充已选。实时核验使用当前会话的 `syncedSelectionBatches`。
 - 旧版教务课表和过往学期入口已移除。恢复说明见[教务课表归档](docs/school-timetable.md)。
@@ -413,16 +425,28 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 ### 5.2 历次成绩（全部学期，`src/grade-history.js`）
 
-流程：`openGradeHistory`（`public/app.js`）→ `POST /api/grade-history {profileId}`（`src/server.js`）→ `CourseAgent.readGradeHistory` → `academic-progress.readGrades(context, studentCode)` → `openAcademicPage(context, gradesEntry, '#/cjcx')` → `readGradeHistory(page, studentCode)`。
+<!-- coderabbit-ai-generated:v1 -->
 
-- **入口地址**：`gradesEntry = 'https://jw.jnu.edu.cn/jwapp/sys/cjcx/*default/index.do'`；已有同源同 pathname 的教务页则复用，否则新开并 `goto(entry + '#/cjcx')`。
-- **身份核对**。检查成绩页域名和路径，核对当前档案与已登录学号。成绩页未提供学号且缺选课会话时，查询前后通过同一教务上下文中的学业完成页复核。无法确认或身份不符时终止。
-- **全量步骤**：等待加载遮罩（`.loading-mask`/`block-mask`/`blockUI`/`aria-busy`）消失与表格稳定（≥260ms）→ 顶部学期控件切“全部/全部学期”（需与最近两学期同容器）→ 点搜索 → 回到第 1 页 → 每页优先 100 条，兼容 50 条（兼容原生 select 与自定义 portal 菜单）→ 翻页读完：支持下一页箭头/`seek-next`/页码输入/总记录数与总页数核对；每页再核身份。
-- **读取顺序**：表格（先切「全部」并翻页读全）→ 导出（仅当表格读不全；下载最长 15 秒）→ 接口（最多 8 秒）。表格必须排在最前，否则页面会停在「最近两学期」、导出的范围也不对。
+<!-- coderabbit-ai-generated-section:v1:dc899f655378d41148aa1c75f8e4a68b2d0740e395747becf96bae6efeaf27b1 -->
+
+流程：`openGradeHistory`（`public/app.js`）→ `POST /api/grade-history {profileId}`（`src/server.js`）→ `CourseAgent.readGradeHistory` → `academic-progress.readGrades(context, studentCode)` → 核验教务会话 → 打开或重载成绩页 → `readGradeHistory(page, studentCode)` → 成功返回前复核教务会话。
+
+- **入口地址**：`gradesEntry = 'https://jw.jnu.edu.cn/jwapp/sys/cjcx/*default/index.do'`；已有同源同路径的成绩页则重新载入，否则新开并导航至 `entry + '#/cjcx'`。
+- **身份核对**。查询前后都在同一教务浏览器上下文中新开学业完成页，核对教务会话学号与当前档案。成绩页学号仅作附注；选课系统可以登录其他账号。教务身份无法确认或不符时终止。
+- **全量步骤**：等待加载遮罩（`.loading-mask`/`block-mask`/`blockUI`/`aria-busy`）消失与表格稳定（≥260ms）→ 顶部学期控件切“全部/全部学期”（需与最近两学期同容器）→ 点搜索 → 回到第 1 页 → 每页优先 100 条，兼容 50 条（兼容原生 select 与自定义 portal 菜单）→ 翻页读完：支持下一页箭头/`seek-next`/页码输入/总记录数与总页数核对；成绩页的学号仅作附注。
+- **读取顺序**：表格（先切「全部」并翻页读全）→ 导出（仅当表格读不全；下载最长 15 秒）→ 接口（最多 8 秒）。表格必须排在最前，否则页面会停在「最近两学期」、导出的范围也不对。接口回退必须有可核对的总数，缺页时从首页补读；总数、末页或成绩行校验失败时整次读取失败。
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **真页面结构**：jqGrid 把表头与表体拆成两个 `<table>`；通过判定用「绩点」（0 不及格），「显示等级成绩」是百分制/五级制，不是分数列。
 - **失败即整体失败**：重复页、页码回退、总记录数不一致、未到末页却无下一页、超安全页数 → `{ok:false, error}`，**不返回部分 attempts**。
 - **随档案保存**：成功读取后把 `attempts` 整体写入 `<档案目录>/grades.json`（`{ accountId, profileId, savedAt, termScope, attempts }`），原子替换、不做增量合并；读取失败、学号/档案不符、空结果都不改动上次成功存档。`POST /api/grade-history { profileId, preferSaved: true }` 只读本机：有存档返回 `source:'local'`，没有可用存档（含损坏、学号不符）返回 `{ ok:true, source:'empty', attempts:[], savedAt:null }`，**不会自动去学校读**，由前端决定是否登录后重读。
-- **导入学校导出文件**：`POST /api/grade-history/import { profileId, accountId, xlsxBase64, confirm }`。`confirm:false` 只预览（`{ok:true, attempts, termScope:'all'}`，不落盘）；`confirm:true` 必须带与当前档案一致的 `accountId`，解析后原子替换 `grades.json` 并返回 `savedAt`。文件 20MB、解压 64MB 上限，解析失败/超限/学号不符一律不改动旧存档。
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2556ef410b3114a369ff4a456019f5d400042bae14f454e84765157a1a353e9c -->
+
+- **导入学校导出文件**：`POST /api/grade-history/import { profileId, accountId, xlsxBase64, confirm }`。`confirm:false` 只预览（`{ok:true, attempts, termScope:'all'}`，不落盘）；`confirm:true` 必须带与当前档案一致的 `accountId`，解析后原子替换 `grades.json` 并返回 `savedAt`。文件 20MB、单 ZIP 条目解压 64MB、每行 16,384 列、每工作簿 100 万个单元格（含空白补位）上限，解析失败/超限/学号不符一律不改动旧存档。
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **成功返回**：`{ok:true, attempts:[{term, courseCode, courseName, category, group, credits, score, gpa, retake, passed}]}`；`score` 保留字符串原样（无成绩列时为空，改由 `gpa` 表示）；`passed` 为 true/false/null（null 显示“待核对”，如缓考/缺考）；保留重修/补考各次尝试，不去重（仅合并相邻页边界重叠）。
 - 改号和切档时清空当前成绩视图。成功查询时间按档案单独记录。
 

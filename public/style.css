@@ -1265,6 +1265,11 @@ body, .app-shell, .main-shell { background: var(--shell-bg, #f9fafb); }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.kc-pc.is-danger .kc-pc-detail {
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
 .kc-pc-detail[hidden] { display: none; }
 .kc-pc-foot { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 12px; }
 .kc-pc-btn {

@@ -33,3 +33,15 @@ test('页内函数自包含：可直接交给 page.evaluate 序列化', () => {
   assert.equal(typeof readSelectionTimetableInPage, 'function');
   assert.equal(readSelectionTimetableInPage.toString().includes('require('), false, '页内函数不得引用模块作用域');
 });
+
+test('当前课表拒绝截断、缺页和不一致的总数', () => {
+  const rows = [{ courseNumber: 'C1' }];
+  for (const metadata of [
+    { totalCount: 2 }, { totalCount: 'oops' }, { totalCount: [1] }, { total: 1, totalCount: 2 },
+    { truncated: true }, { truncated: 'true' }, { extParams: { totalSize: 2 } },
+    { total: 1, totalPages: 2 }, { pageNumber: 1 },
+  ]) {
+    assert.equal(findTimetableRows({ ...metadata, data: { rows } }), null);
+  }
+  assert.equal(findTimetableRows({ data: { rows, totalCount: '1', truncated: false } }), rows);
+});

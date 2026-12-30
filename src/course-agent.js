@@ -1709,23 +1709,17 @@ class CourseAgent {
     if (this.readingGrades) return { ok: false, error: '历次成绩正在读取，请稍候' };
     this.readingGrades = true;
     try {
-      // 有选课会话时沿用原账号核对，否则由教务成绩页核对。
       const expected = String(this.activeProfileInfo()?.accountId || '').trim();
       const profile = this.store.profile;
       const read = async () => {
         const run = this.runSeq;
         const current = () => this.runSeq === run && this.store.profile === profile && profile?.accountId === expected;
-        const before = await this.getSessionStudentCode();
-        if (!expected || !current() || (before && before !== expected)) {
-          return { ok: false, error: '请先使用当前档案对应的账号完成统一认证' };
+        if (!expected || !current()) return { ok: false, error: '请核对当前档案与学号' };
+        if (!this.context) {
+          return { ok: false, code: 'NEED_LOGIN', retryable: true, error: '请先完成统一认证' };
         }
-        if (!before && !this.context) return { ok: false, code: 'NEED_LOGIN', retryable: true, error: '请先完成统一认证' };
-        const result = await this.readAcademicRecord((context, id) => readGrades(context, id, !before));
-        const after = result.ok && await this.getSessionStudentCode();
-        if ((result.ok && (before || after) && after !== expected) || !current()) {
-          return { ok: false, error: '档案或登录身份已变化，请重新查询' };
-        }
-        return result;
+        const result = await this.readAcademicRecord(readGrades);
+        return current() ? result : { ok: false, error: '档案或登录身份已变化，请重新查询' };
       };
       return await this.retryAfterLogin(read, await read(), options);
     } finally {

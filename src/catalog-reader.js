@@ -594,16 +594,31 @@ function timetableField(row, keys) {
 // 只有一份完整的课程数组才能替换快照，拒绝分页残片和错误响应。
 function findTimetableRows(value, depth = 0) {
   if (depth > 6 || value === null || typeof value !== 'object') return null;
-  if (value.success === false || value.ok === false || value.hasMore === true || value.complete === false || value.error) return null;
+  if (value.success === false || value.ok === false || value.error) return null;
   if (Array.isArray(value)) {
     return value.length && value.every(row => row && typeof row === 'object' &&
       (timetableField(row, TIMETABLE_FIELDS.courseNumber) || timetableField(row, TIMETABLE_FIELDS.teachingClassId))) ? value : null;
   }
+  const metadata = [value, value.extParams].filter(Boolean);
+  if (metadata.some(meta => (meta.hasMore !== undefined && meta.hasMore !== false) ||
+      (meta.complete !== undefined && meta.complete !== true) ||
+      (meta.truncated !== undefined && meta.truncated !== false))) return null;
+  const totals = [value.total, value.totalCount, value.totalRows, value.extParams?.totalSize]
+    .filter(total => total !== undefined);
+  const validCount = count => (typeof count === 'string' || typeof count === 'number') &&
+    /^\d+$/.test(String(count).trim()) && Number.isSafeInteger(Number(count));
+  const countMatches = (count, expected) => validCount(count) && Number(count) === expected;
   let rows = null;
   for (const item of Object.values(value)) {
     const found = findTimetableRows(item, depth + 1);
     if (!found) continue;
-    if (rows || (value.total != null && Number(value.total) !== found.length)) return null;
+    if (rows || totals.some(total => !countMatches(total, found.length))) return null;
+    for (const { totalPages, pageNumber, pageSize } of metadata) {
+      if (totalPages === undefined && pageNumber === undefined && pageSize === undefined) continue;
+      if (!totals.length || (totalPages !== undefined && !countMatches(totalPages, 1)) ||
+          (pageNumber !== undefined && !countMatches(pageNumber, 1)) ||
+          (pageSize !== undefined && (!validCount(pageSize) || Number(pageSize) < found.length))) return null;
+    }
     rows = found;
   }
   return rows;

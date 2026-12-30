@@ -1,6 +1,6 @@
 'use strict';
 
-const { readGradeHistory, gradeIdentityMatches } = require('./grade-history');
+const { readGradeHistory } = require('./grade-history');
 const academicPages = new WeakSet();
 const academicHome = 'https://jw.jnu.edu.cn/';
 const academicEntry = 'https://jw.jnu.edu.cn/jwapp/sys/xywccx/*default/index.do';
@@ -34,7 +34,7 @@ async function waitForAcademicApp(page, timeoutMs = 15000) {
   return false;
 }
 
-async function openAcademicPage(context, entry, hash) {
+async function openAcademicPage(context, entry, hash, reloadExisting = false) {
   const existing = context.pages().reverse().find(page => {
     if (page.isClosed() || !URL.canParse(page.url())) return false;
     const url = new URL(page.url());
@@ -42,6 +42,10 @@ async function openAcademicPage(context, entry, hash) {
   });
   if (existing) {
     academicPages.add(existing);
+    if (reloadExisting) {
+      await existing.reload({ waitUntil: 'commit', timeout: 20000 });
+      await waitForAcademicApp(existing);
+    }
     return existing;
   }
   const page = await context.newPage();
@@ -75,15 +79,13 @@ async function verifyAcademicAccount(context, studentCode) {
   }
 }
 
-async function readGrades(context, studentCode, verifyAccount = false) {
+async function readGrades(context, studentCode) {
   try {
-    const page = await openAcademicPage(context, gradesEntry, '#/cjcx');
-    if (isAcademicLogin(page.url())) throw needLogin();
-    const verified = () => gradeIdentityMatches(page, studentCode, () => verifyAcademicAccount(context, studentCode));
     const mismatch = { ok: false, error: '无法确认教务登录账号与档案一致，请核对登录账号' };
-    if (verifyAccount && !await verified()) return mismatch;
+    if (!await verifyAcademicAccount(context, studentCode)) return mismatch;
+    const page = await openAcademicPage(context, gradesEntry, '#/cjcx', true);
     const result = await readGradeHistory(page, studentCode);
-    if (verifyAccount && result.ok && !await verified()) return mismatch;
+    if (result.ok && !await verifyAcademicAccount(context, studentCode)) return mismatch;
     return result;
   } catch (error) {
     if (error && error.code === 'NEED_LOGIN') {

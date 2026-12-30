@@ -114,3 +114,15 @@ test('导出文件不是 xlsx 或缺少必要表头时给出明确错误', () =>
   assert.equal(wrong.ok, false);
   assert.match(wrong.error, /表头/);
 });
+
+test('XLSX 列号上限和跨表单元格预算包含空白补位', () => {
+  const sheet = (column, rows = 1) => Array.from({ length: rows }, (_, i) =>
+    '<row><c r="' + column + (i + 1) + '"><v>1</v></c></row>').join('');
+  const workbook = (...xml) => makeZip(xml.map((data, i) =>
+    ({ name: 'xl/worksheets/sheet' + (i + 1) + '.xml', data })));
+  assert.equal(readXlsx(workbook(sheet('XFD'))).sheets[0].rows[0].length, 16_384);
+  assert.throws(() => readXlsx(workbook(sheet('XFE'))), /列号/);
+  const withinBudget = sheet('XFD', 31);
+  assert.equal(readXlsx(workbook(withinBudget)).sheets[0].rows.length, 31);
+  assert.throws(() => readXlsx(workbook(withinBudget, withinBudget)), /单元格数量/);
+});

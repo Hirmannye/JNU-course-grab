@@ -281,6 +281,18 @@ test('Popconfirm 浏览器实测：视觉规范、箭头指向、三种关闭、
       await page.waitForSelector('#kcPopconfirm:not([hidden])');
       assert.match(await page.textContent('#kcPcDetail'), /原课 A2.*目标 C0.*两门都可能丢失/);
       assert.match(await page.textContent('#kcPcDetail'), accept ? /上课时间冲突/ : /同课程号/);
+      const riskVisible = await page.locator('#kcPcDetail').evaluate(element => {
+        const text = element.firstChild;
+        const range = document.createRange();
+        range.setStart(text, text.length - '两门都可能丢失。'.length);
+        range.setEnd(text, text.length);
+        const bounds = element.getBoundingClientRect();
+        const lines = [...range.getClientRects()];
+        return lines.length > 0 && lines.every(line => line.left >= bounds.left - 1 &&
+          line.right <= bounds.right + 1 && line.top >= bounds.top - 1 && line.bottom <= bounds.bottom + 1);
+      });
+      assert.equal(riskVisible, true, '结尾风险文字没有被裁切');
+
       const sent = page.waitForResponse(r => r.url().endsWith('/api/courses/replacement-confirm'));
       if (accept) await page.click('#kcPopconfirm .kc-pc-confirm');
       else await page.keyboard.press('Escape');

@@ -579,15 +579,6 @@ async function getSnap(page) {
   return page.evaluate(snapshotGradePage);
 }
 
-// 仅统一认证登录时，选课站没有可供比对的账号，改在成绩业务页前后核对。
-async function gradeIdentityMatches(page, studentCode, onMissing) {
-  const url = new URL(page.url());
-  if (url.origin !== 'https://jw.jnu.edu.cn' || !GRADE_PATH_RE.test(url.pathname)) return false;
-  const snap = await waitForIdentity(page, await getSnap(page), onMissing ? 600 : 3000);
-  if (!snap?.studentCodes?.length && onMissing) return onMissing();
-  return !!snap?.studentCodes?.length && snap.studentCodes.every(code => codeMatches(code, studentCode));
-}
-
 async function waitForIdentity(page, initial, timeoutMs = 3000) {
   let snap = initial;
   const deadline = Date.now() + timeoutMs;
@@ -684,7 +675,7 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
       return { ok: false, error: '当前页面不是指定的 HTTPS 成绩查询地址' };
     }
 
-    // 用户决定（#1642）：历次成绩只核对登入使用的学号与档案（由 readForCurrentProfile 在前后各校验一次），
+    // 用户决定（#1642）：历次成绩只核对登入使用的学号与档案（由 readGrades 查询教务会话，在前后各校验一次），
     // 不再用成绩页面上的身份字段拦截读取；页面上若有可见学号，只作为附注返回，不参与放行判定。
     const notePageIdentity = s => {
       const codes = (s && s.studentCodes) || [];
@@ -1158,22 +1149,27 @@ function toTerm(xnm, xqm) {
 function pickField(row, keys) {
   for (const key of keys) {
     for (const name of Object.keys(row)) {
-      if (name.toLowerCase() === key.toLowerCase() && row[name] !== null && row[name] !== undefined && String(row[name]).trim() !== '') return String(row[name]).trim();
+      const value = row[name];
+      if (name.toLowerCase() === key.toLowerCase() &&
+          (typeof value === 'string' || Number.isFinite(value)) && String(value).trim() !== '') return String(value).trim();
     }
   }
   return '';
 }
 
 function mapApiRow(row) {
-  const courseName = pickField(row, ['KCMC', 'kcmc', '课程名称', '课程名']);
-  if (!courseName) return null;
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+  const courseName = normText(pickField(row, ['KCMC', 'kcmc', '课程名称', '课程名']));
+  const year = pickField(row, ['XNM', 'xnm', '学年']);
+  const semester = pickField(row, ['XQM', 'xqm', '学期']);
+  if (!courseName || !/^\d{4}$/.test(year) || !/^[123]$/.test(semester)) return null;
   const creditText = pickField(row, ['XF', 'xf', '学分']);
   const credits = parseCredits(creditText);
   if (credits === null) return null;
   const score = pickField(row, ['CJ', 'cj', '成绩', 'ZCJ', '总成绩']);
   return {
-    term: normalizeTerm(toTerm(pickField(row, ['XNM', 'xnm', '学年']), pickField(row, ['XQM', 'xqm', '学期']))),
-    courseName: normText(courseName),
+    term: toTerm(year, semester),
+    courseName,
     courseCode: pickField(row, ['KCH', 'kch', '课程号']),
     credits,
     category: normText(pickField(row, ['KCLB_DISPLAY', '课程类别', 'KCLB', 'KCXZ_DISPLAY', 'KCXZ', 'kcxz', '课程性质'])),
@@ -1196,70 +1192,128 @@ function scoreRows(value) {
   return score >= 6 ? score : -1;
 }
 
-// 从任意 EMAP 返回体里挑出最像成绩表的数组。
-function extractGradeRows(payload) {
+// 保留成绩数组所属的各层对象，核对与该数组一起返回的分页元数据。
+function extractGradePage(payload) {
   let best = null;
-  const walk = (value, depth) => {
-    if (depth > 6 || value === null || value === undefined) return;
+  function walk(value, path, parents) {
+    if (!value || typeof value !== 'object' || path.length > 6) return;
     if (Array.isArray(value)) {
       const score = scoreRows(value);
-      if (score > 0 && (!best || score > best.score)) best = { score, rows: value };
-      for (const item of value) walk(item, depth + 1);
+      if (score > 0 && (!best || score > best.score)) {
+        best = { score, rows: value, path: JSON.stringify(path), parents };
+      }
       return;
     }
-    if (typeof value === 'object') {
-      for (const key of Object.keys(value)) walk(value[key], depth + 1);
-    }
-  };
-  walk(payload, 0);
-  return best ? best.rows : null;
+    for (const [key, child] of Object.entries(value)) walk(child, [...path, key], [...parents, value]);
+  }
+  walk(payload, [], []);
+  return best;
+}
+
+function extractGradeRows(payload) {
+  return extractGradePage(payload)?.rows || null;
+}
+
+const MAX_API_PAGES = 100;
+const API_PAGE_SIZE = 100;
+const API_TIMEOUT_MS = 8000;
+
+function parseGradeApiPage(response, pageNumber) {
+  if (!response || !Number.isInteger(response.status) || response.status < 200 || response.status >= 300) {
+    throw new Error('请求未成功');
+  }
+  let payload;
+  try { payload = JSON.parse(response.text); } catch { throw new Error('JSON 解析失败'); }
+  const found = extractGradePage(payload);
+  if (!found) throw new Error('未找到成绩数组');
+  const { rows, path, parents } = found;
+  const metadata = parents.flatMap(node => [node, node.extParams]).filter(Boolean);
+  const totals = metadata.flatMap(meta => [meta.total, meta.totalCount, meta.totalRows, meta.totalSize])
+    .filter(value => value !== undefined);
+  const validCount = value => (typeof value === 'number' || typeof value === 'string') &&
+    /^\d+$/.test(String(value).trim()) && Number.isSafeInteger(Number(value));
+  const total = Number(totals[0]);
+  if (!totals.length || totals.some(value => !validCount(value) || Number(value) !== total) ||
+      total < rows.length || total > MAX_API_PAGES * API_PAGE_SIZE) throw new Error('无法核对成绩总数');
+  if (metadata.some(meta => meta.ok === false || meta.success === false || meta.error || meta.truncated === true ||
+      (meta.pageNumber !== undefined && (!validCount(meta.pageNumber) || Number(meta.pageNumber) !== pageNumber)))) {
+    throw new Error('成绩分页状态异常');
+  }
+  const pageCounts = metadata.map(meta => meta.totalPages).filter(value => value !== undefined);
+  const totalPages = pageCounts.length ? Number(pageCounts[0]) : null;
+  if (pageCounts.some(value => !validCount(value) || Number(value) !== totalPages) ||
+      (totalPages !== null && (totalPages < pageNumber || totalPages > MAX_API_PAGES))) {
+    throw new Error('成绩总页数异常');
+  }
+  const attempts = rows.map(mapApiRow);
+  if (attempts.some(row => !row)) throw new Error('存在无法解析的成绩行');
+  const hasMore = totalPages > pageNumber || metadata.some(meta => meta.hasMore === true || meta.complete === false);
+  const last = totalPages === pageNumber || metadata.some(meta => meta.hasMore === false || meta.complete === true);
+  if (hasMore && last) throw new Error('成绩末页标记不一致');
+  return { rows, path, total, attempts, hasMore, last };
 }
 
 async function readGradesViaApi(page) {
   if (!page || typeof page.evaluate !== 'function') return { ok: false, error: '当前浏览器不可用' };
-  let responses = [];
-  try {
-    responses = await page.evaluate(async candidates => {
-      const results = [];
-      for (const candidate of candidates) {
-        try {
-          const response = await fetch(candidate.url, {
-            method: candidate.method,
-            credentials: 'include',
-            headers: candidate.method === 'POST'
-              ? { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json, text/javascript, */*; q=0.01' }
-              : { Accept: 'application/json, text/javascript, */*; q=0.01' },
-            body: candidate.method === 'POST' ? candidate.body : undefined,
-          });
-          const text = await response.text();
-          results.push({ url: candidate.url, status: response.status, text, type: response.headers.get('content-type') || '' });
-        } catch (error) {
-          results.push({ url: candidate.url, error: String((error && error.message) || error) });
-        }
-      }
-      return results;
-    }, GRADE_API_CANDIDATES);
-  } catch (error) {
-    return { ok: false, error: '页面内请求失败：' + String((error && error.message) || error).slice(0, 120) };
-  }
+  const deadline = Date.now() + API_TIMEOUT_MS;
   const tried = [];
-  for (const response of Array.isArray(responses) ? responses : []) {
-    if (response.error) { tried.push(response.url + ' -> ' + response.error.slice(0, 60)); continue; }
-    const looksJson = /json/i.test(response.type) || /^\s*[\[{]/.test(response.text || '');
-    if (!looksJson) {
-      // 把状态码、内容类型与响应开头带回，便于判断是登录跳转、错误页还是参数不对。
-      const head = String(response.text || '').replace(/\s+/g, ' ').slice(0, 80);
-      tried.push(response.url + ' -> ' + response.status + ' ' + (response.type || 'no-type') + (head ? ' | ' + head : ''));
-      continue;
+  async function request(candidate, pageNumber, paged = false) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('成绩接口超时');
+    const target = { ...candidate };
+    if (paged) {
+      const params = new URLSearchParams(target.body || target.url.split('?')[1] || '');
+      params.set('pageNumber', String(pageNumber));
+      params.set('pageSize', String(API_PAGE_SIZE));
+      if (target.method === 'POST') target.body = params.toString();
+      else target.url = target.url.split('?')[0] + '?' + params;
     }
-    let payload;
-    try { payload = JSON.parse(response.text); } catch (_) { tried.push(response.url + ' -> JSON 解析失败'); continue; }
-    const rows = extractGradeRows(payload);
-    if (!rows || !rows.length) { tried.push(response.url + ' -> 未找到成绩数组'); continue; }
-    const attempts = rows.map(mapApiRow).filter(Boolean);
-    if (!attempts.length) { tried.push(response.url + ' -> 行字段未识别'); continue; }
-    const terms = new Set(attempts.map(row => row.term).filter(Boolean));
-    return { ok: true, attempts, source: 'api', api: response.url, pageIdentity: 'unknown', termScope: terms.size >= 2 ? 'all' : 'recent' };
+    const response = await page.evaluate(async ({ url, method, body, remaining }) => {
+      const result = await fetch(url, {
+        method, credentials: 'include', mode: 'same-origin', redirect: 'error',
+        signal: AbortSignal.timeout(remaining),
+        headers: method === 'POST'
+          ? { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' }
+          : { Accept: 'application/json' },
+        body: method === 'POST' ? body : undefined,
+      });
+      return { status: result.status, text: await result.text() };
+    }, { ...target, remaining });
+    return parseGradeApiPage(response, pageNumber);
+  }
+
+  for (const candidate of GRADE_API_CANDIDATES) {
+    if (Date.now() >= deadline) break;
+    try {
+      const initial = await request(candidate, 1);
+      let attempts = initial.attempts;
+      if (attempts.length < initial.total) {
+        if (initial.last) throw new Error('成绩总数与末页标记不符');
+        // 从显式首页重新开始，避免混用服务器默认页长和请求页长。
+        attempts = [];
+        const seen = new Set();
+        let firstSize = 0;
+        for (let number = 1; number <= MAX_API_PAGES && attempts.length < initial.total; number++) {
+          const batch = await request(candidate, number, true);
+          const size = batch.rows.length;
+          if (number === 1) firstSize = size;
+          const count = attempts.length + size;
+          const signature = JSON.stringify(batch.rows.map(row => JSON.stringify(row, Object.keys(row).sort())).sort());
+          if (batch.path !== initial.path || batch.total !== initial.total || !size || count > batch.total ||
+              size > firstSize || (count < batch.total && (size !== firstSize || batch.last)) ||
+              (count === batch.total && batch.hasMore) || seen.has(signature)) throw new Error('成绩分页不完整或重复');
+          seen.add(signature);
+          for (const attempt of batch.attempts) attempts.push(attempt);
+        }
+      } else if (initial.hasMore) {
+        throw new Error('成绩总数与续页标记不符');
+      }
+      if (attempts.length !== initial.total) throw new Error('未读完所有成绩分页');
+      const terms = new Set(attempts.map(row => row.term));
+      return { ok: true, attempts, source: 'api', api: candidate.url, pageIdentity: 'unknown', termScope: terms.size >= 2 ? 'all' : 'recent' };
+    } catch (error) {
+      tried.push(candidate.url + ' -> ' + String(error.message || error).slice(0, 60));
+    }
   }
   return { ok: false, error: '教务接口未返回可识别的成绩表' + (tried.length ? '（' + tried.join('；').slice(0, 200) + '）' : '') };
 }
@@ -1319,7 +1373,7 @@ async function readGradeHistory(page, studentCode) {
   let timer;
   const api = await Promise.race([
     readGradesViaApi(page).catch(error => ({ ok: false, error: String((error && error.message) || error) })),
-    new Promise(resolve => { timer = setTimeout(() => resolve({ ok: false, error: '成绩接口 8 秒内无响应，已跳过' }), 8000); }),
+    new Promise(resolve => { timer = setTimeout(() => resolve({ ok: false, error: '成绩接口 8 秒内无响应，已跳过' }), API_TIMEOUT_MS); }),
   ]).finally(() => clearTimeout(timer));
   mark('api', stageAt);
   if (api.ok && api.attempts && api.attempts.length) {
@@ -1334,4 +1388,4 @@ async function readGradeHistory(page, studentCode) {
   return { ...table, apiError: api.error, ...(exportError ? { exportError } : {}), timings };
 }
 
-module.exports = { gradeIdentityMatches, readGradeHistory, readGradeHistoryTable, readExportedTable, parseExportedBuffer, collectExportButtons, pickExportButton, readGradesViaApi, extractGradeRows, mapApiRow, toTerm, mapHeaders, parseTableRows };
+module.exports = { readGradeHistory, readGradeHistoryTable, readExportedTable, parseExportedBuffer, collectExportButtons, pickExportButton, readGradesViaApi, extractGradeRows, mapApiRow, toTerm, mapHeaders, parseTableRows };

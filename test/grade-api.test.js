@@ -9,6 +9,7 @@ const PAYLOAD = {
   code: '0',
   datas: {
     xscjcx: {
+      extParams: { totalSize: 2 },
       rows: [
         { XNM: '2025', XQM: '1', KCMC: '数据科学导论', KCH: '11022170', XF: '2', CJ: '88', KCXZ: '基础必修课', SFJG: '1' },
         { XNM: '2024', XQM: '2', KCMC: '高等数学II', KCH: '07010009', XF: '3', CJ: '优秀', KCXZ: '基础必修课', SFJG: '1' },
@@ -35,7 +36,7 @@ test('从 EMAP 返回体里挑出成绩数组并映射成成绩行', () => {
 test('页面内接口读取继承会话：成功时给出 source=api 与学期范围', async () => {
   const page = {
     url: () => 'https://jw.jnu.edu.cn/jwapp/sys/cjcx/*default/index.do',
-    evaluate: async () => [{ url: '/api', status: 200, type: 'application/json', text: JSON.stringify(PAYLOAD) }],
+    evaluate: async () => ({ status: 200, text: JSON.stringify(PAYLOAD) }),
   };
   const result = await readGradesViaApi(page);
   assert.equal(result.ok, true, JSON.stringify(result.error || ''));
@@ -47,7 +48,7 @@ test('页面内接口读取继承会话：成功时给出 source=api 与学期�
 test('接口与导出都不可用时回落到页面表格，并带上失败原因', async () => {
   const page = {
     url: () => 'https://jw.jnu.edu.cn/jwapp/sys/cjcx/*default/index.do',
-    evaluate: async () => [{ url: '/api', status: 302, type: 'text/html', text: '' }],
+    evaluate: async () => ({ status: 302, text: '' }),
     waitForEvent: () => { throw new Error('不应走到下载'); },
   };
   const result = await readGradesViaApi(page);
@@ -56,4 +57,44 @@ test('接口与导出都不可用时回落到页面表格，并带上失败原�
   // 没有导出按钮、表格也读不出来时，最终结果应是失败且带 apiError，而不是误报成功。
   const final = await readGradeHistory({ url: () => 'http://example.com/', evaluate: async () => [] }, '2024000001');
   assert.equal(final.ok, false);
+});
+
+const gradeRows = PAYLOAD.datas.xscjcx.rows;
+const reply = (rows, totalSize, meta = {}) => ({
+  status: 200,
+  text: JSON.stringify({ datas: { xscjcx: { ...meta, rows, extParams: { totalSize } } } }),
+});
+
+test('成绩接口显式从首页读到总数，保留重修记录', async () => {
+  const seen = [];
+  const retake = { ...gradeRows[0], CJ: '95' };
+  const result = await readGradesViaApi({
+    evaluate: async (_, { body }) => {
+      const params = new URLSearchParams(body);
+      const pageNumber = params.get('pageNumber');
+      seen.push(pageNumber);
+      return reply([pageNumber === '2' ? retake : gradeRows[0]], 2,
+        pageNumber ? { pageNumber, hasMore: pageNumber === '1' } : {});
+    },
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(seen, [null, '1', '2']);
+  assert.deepEqual(result.attempts.map(row => row.score), ['88', '95']);
+});
+
+test('成绩接口拒绝总数不明、缺页、重复页、截断及无效行，不返回部分成绩', async () => {
+  const invalidRow = { ...gradeRows[1], XF: undefined };
+  for (const evaluate of [
+    async () => reply(gradeRows, undefined),
+    async (_, { body }) => new URLSearchParams(body).get('pageNumber') === '2'
+      ? reply([], 2) : reply([gradeRows[0]], 2),
+    async () => reply([gradeRows[0]], 2),
+    async () => reply(gradeRows, 2, { truncated: true }),
+    async () => reply(gradeRows, 2, { hasMore: true }),
+    async () => reply([gradeRows[0], invalidRow], 2),
+  ]) {
+    const result = await readGradesViaApi({ evaluate });
+    assert.equal(result.ok, false);
+    assert.equal(result.attempts, undefined);
+  }
 });

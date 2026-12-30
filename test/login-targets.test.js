@@ -146,7 +146,7 @@ test('先登录再读：登录态有效时成绩读取直接读，不再拉起�
   const calls = [];
   const { agent } = makeAgent({
     browserActive: true,
-    getSessionStudentCode: async () => 'A1',
+    context: { pages: () => [] },
     readAcademicRecord: async () => { calls.push('read'); return { ok: true, attempts: [] }; },
     login: async () => { calls.push('login'); },
   });
@@ -160,7 +160,7 @@ test('先登录再读：需要认证时拉起登录后只续读一次', async ()
   let attempt = 0;
   const { agent } = makeAgent({
     browserActive: true,
-    getSessionStudentCode: async () => 'A1',
+    context: { pages: () => [] },
     readAcademicRecord: async () => {
       calls.push('read');
       return attempt++ === 0
