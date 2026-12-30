@@ -838,11 +838,18 @@
     return [course.teachingClassId, course.testTeachingClassId].join('|');
   }
 
-  // 批次或学期在两边都有值且不一致时不算同一门，避免把跨学期的同名班合并。
-  function sameTimetableCourse(existing, course) {
-    if (existing.batchCode && course.batchCode && existing.batchCode !== course.batchCode) return false;
-    if (existing.term && course.term && !sameTerm(existing.term, course.term)) return false;
-    return true;
+  // 跨批合并的收紧条件：只有「双方学期都明确且相同 + 课程号不冲突 + 都不是本地编号」才认为是同一门。
+  // 目的：同一门课在选课结果里带两个 batchCode 时不重复计学分，但不能因此把跨学期或异号的班串成一门。
+  // 学分按课号去重的最终口径在 public/lib/timetable.js 的 analyze 里，这里只决定课表行是否合并。
+  function sameTimetableCourse(existing, course, isLocal) {
+    if (existing.localClassId || isLocal) return false;
+    if (existing.courseNumber && course.courseNumber && existing.courseNumber !== course.courseNumber) return false;
+    if (existing.term && course.term) return sameTerm(existing.term, course.term);
+    // 有一方没写学期时：批次要么相同、要么有一方没写（未知不算冲突）。
+    // 两边都写了不同批次、又没有明确的同学期证据时一律不合并，避免跨批串课。
+    const leftBatch = existing.batchCode || '';
+    const rightBatch = course.batchCode || '';
+    return !leftBatch || !rightBatch || leftBatch === rightBatch;
   }
 
   function buildTimetableCourses(rows, catalogs) {
@@ -874,7 +881,8 @@
       const key = timetableKey(course);
       if (!map.has(key)) map.set(key, []);
       const bucket = map.get(key);
-      const existing = bucket.find((item) => sameTimetableCourse(item, course));
+      const isLocalRow = row.localClassId === true;
+      const existing = bucket.find((item) => sameTimetableCourse(item, course, isLocalRow));
       if (!existing) {
         bucket.push({
           courseNumber: course.courseNumber,

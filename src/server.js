@@ -1109,6 +1109,17 @@ app.post('/api/selected-courses/sync', async (request, response, next) => {
   } catch (error) { next(error); }
 });
 
+app.post('/api/selection-timetable', async (request, response, next) => {
+  try {
+    const { profileId } = request.body || {};
+    requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
+    const result = await agent.readSelectionTimetable();
+    if (!result.ok) return response.status(409).json(result);
+    broadcast('state', agent.publicState());
+    response.json({ ...fullStatePayload(), ...result });
+  } catch (error) { next(error); }
+});
+
 app.post('/api/term-credits', async (request, response, next) => {
   try {
     const { profileId } = request.body || {};
@@ -1178,90 +1189,6 @@ function recordQueryTime(kind) {
   }
 }
 
-// 教务课表按档案保存：<档案目录>/school-timetable.json，学号字段在前用于核验；
-// 每个学期一条，空课表允许清空该学期；失败、切档、迟到和并发都不覆盖上一次成功结果。
-function schoolTimetableFile(profileId) {
-  return path.join(store.profilesDir, profileId, 'school-timetable.json');
-}
-
-function validTimetableCourses(courses, term) {
-  return Array.isArray(courses) && courses.every(row => row && typeof row === 'object' &&
-    !Array.isArray(row) && typeof row.courseName === 'string' && row.courseName.trim() &&
-    (row.term === undefined || row.term === term));
-}
-
-function readSchoolTimetableFile(profileId, accountId) {
-  let raw;
-  try {
-    raw = JSON.parse(fs.readFileSync(schoolTimetableFile(profileId), 'utf8'));
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw Object.assign(new Error('无法读取本地课表存档，请检查文件后重试'), { statusCode: 500 });
-  }
-  requireValue(raw?.profileId && raw.accountId && raw.terms && typeof raw.terms === 'object' && !Array.isArray(raw.terms) &&
-    Object.entries(raw.terms).every(([key, entry]) => normalizeTimetableTerm(key) === key && key && validTimetableCourses(entry?.courses, key)),
-    '课表存档格式异常，请检查文件后重试', 409);
-  if (raw.profileId !== profileId || raw.accountId !== accountId) return null;
-  return raw;
-}
-
-function savedTimetableTerms(terms) {
-  return Object.keys(terms || {}).filter(term => /^\d{4}-\d{4}-[1-3]$/.test(term)).sort().reverse();
-}
-
-function normalizeTimetableTerm(value) {
-  const term = String(value === undefined || value === null ? '' : value).trim();
-  return /^\d{4}-\d{4}-[1-3]$/.test(term) ? term : '';
-}
-
-let timetableQuerySeq = 0;
-app.post('/api/school-timetable', async (request, response, next) => {
-  try {
-    const { profileId, accountId, term, preferSaved } = request.body || {};
-    requireValue(preferSaved === undefined || typeof preferSaved === 'boolean', '请核对读取方式', 400);
-    requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
-    const currentAccount = store.profile?.accountId || '';
-    requireValue(currentAccount, '请先填写当前档案学号', 409);
-    requireValue(!accountId || accountId === currentAccount, '学号与当前档案不一致，请重新核对', 409);
-    const rawTerm = term === undefined || term === null || term === '' ? '' : term;
-    const wanted = normalizeTimetableTerm(rawTerm);
-    requireValue(rawTerm === '' || wanted, '学期格式应为 2025-2026-1', 400);
-    const saved = readSchoolTimetableFile(profileId, currentAccount);
-    const terms = savedTimetableTerms(saved && saved.terms);
-    if (preferSaved === true) {
-      const pick = wanted || terms[0] || '';
-      const entry = pick && saved ? saved.terms[pick] : null;
-      if (!entry) return response.set('Cache-Control', 'no-store').json({ ok: true, source: 'empty', term: pick || null, courses: [], terms });
-      return response.set('Cache-Control', 'no-store').json({ ok: true, source: 'local', term: pick, courses: Array.isArray(entry.courses) ? entry.courses : [], savedAt: entry.savedAt || null, terms });
-    }
-    const seq = ++timetableQuerySeq;
-    const result = await agent.readSchoolTimetable(wanted || undefined, { allowLogin: true });
-    requireValue(profileId === store.activeProfileId && currentAccount === (store.profile?.accountId || ''), '档案或学号已变化，请重新查询', 409);
-    requireValue(seq === timetableQuerySeq, '已有更新的课表查询，请读取最新结果', 409);
-    if (!result || !result.ok) {
-      const body = { ok: false, error: (result && result.error) || '课表读取失败，请稍后重试' };
-      if (result && result.code === 'TIMETABLE_FORBIDDEN') {
-        body.code = 'TIMETABLE_FORBIDDEN';
-        body.stage = String(result.stage || '');
-        body.fallback = String(result.fallback || 'timetable-archive');
-      }
-      return response.status(409).set('Cache-Control', 'no-store').json(body);
-    }
-    const readTerm = normalizeTimetableTerm(result.term);
-    requireValue(readTerm && (!wanted || wanted === readTerm), '学校返回的学期与请求不符，请重新查询', 409);
-    const courses = result.courses;
-    requireValue(validTimetableCourses(courses, readTerm), '课表读取不完整，请重新查询', 409);
-    const savedAt = new Date().toISOString();
-    const latest = readSchoolTimetableFile(profileId, currentAccount) || { terms: {} };
-    latest.terms[readTerm] = { savedAt, courses };
-    try {
-      store._writeAtomic(schoolTimetableFile(profileId), JSON.stringify({ accountId: currentAccount, profileId, updatedAt: savedAt, terms: latest.terms }) + '\n');
-    } catch (_) {
-      return response.status(500).json({ ok: false, error: '已读取课表，但保存到本地失败，未覆盖上次存档' });
-    }
-    response.set('Cache-Control', 'no-store').json({ ok: true, source: 'school', term: readTerm, courses, savedAt, terms: savedTimetableTerms(latest.terms) });
-  } catch (error) { next(error); }
-});
 // 导入学校导出的「全部成绩查询」xlsx：confirm=false 只预览；confirm=true 同一份字节重新解析后整文件替换本人存档。
 const GRADE_IMPORT_MAX_BASE64 = 28 * 1024 * 1024;
 const GRADE_IMPORT_MAX_BYTES = 20 * 1024 * 1024;
@@ -1374,7 +1301,7 @@ app.post('/api/academic-progress', async (request, response, next) => {
     agent.log(result.ok ? 'info' : 'warn', result.ok ? '已读取学业进度' : '学业进度读取失败，请查看查询面板');
     // 只有本人档案里的学校查询结果才入库；读取失败、切档或写入异常都不污染上一次的存档。
     if (result.ok && includeDetails) {
-      const { shouldReplaceSavedProgress } = require('../public/lib/past-term-courses.js');
+      const { shouldReplaceSavedProgress } = require('./academic-progress');
       const savedRaw = readSavedAcademicProgress(profileId);
       if (shouldReplaceSavedProgress({ saved: savedRaw, incoming: { profileId, progress: result.progress }, profileId, accountId })) {
         const savedAt = new Date().toISOString();
@@ -1728,7 +1655,7 @@ app.post('/api/login', async (request, response, next) => {
   try {
     if (request.body?.profileId != null) requireValue(request.body.profileId === store.activeProfileId, '档案已切换，请重新登录', 409);
     const target = request.body?.target;
-    requireValue(target === undefined || ['selection', 'grades', 'academic', 'timetable'].includes(target), '登录目标无效', 400);
+    requireValue(target === undefined || ['selection', 'grades', 'academic'].includes(target), '登录目标无效', 400);
     await agent.login(target);
     sendState(response);
   } catch (error) {

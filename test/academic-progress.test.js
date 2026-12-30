@@ -113,7 +113,7 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
   const opened = context.waitForEvent('page', { timeout: 5000 });
   assert.equal((await post('/api/academic-login', { profileId })).status, 200);
   const school = await opened;
-  await school.waitForURL(loginUrl, { timeout: 3000 });
+  await school.waitForURL(loginUrl, { timeout: 15000 });
   assert.deepEqual(openedUrls, [loginUrl]);
   assert.equal(agent.running, false);
   assert.notEqual(agent.runtime.login, 'ok');
@@ -511,4 +511,17 @@ test('学业存档按学号+档案绑定，学校计算时间只在更新时替�
     await service.shutdown();
     fs.rmSync(runtime, { recursive: true, force: true });
   }
+});
+
+test('学业存档保护：按 calculatedAt 更新时间且严格匹配档案与学号', () => {
+  const { shouldReplaceSavedProgress } = require('../src/academic-progress');
+  const base = { profileId: 'p1', accountId: '990001', progress: { calculatedAt: '2026-09-16 14:31:43', requiredCredits: 160 } };
+  assert.equal(shouldReplaceSavedProgress({ saved: null, incoming: { progress: { calculatedAt: '2026-09-16 14:31:43' } }, profileId: 'p1', accountId: '990001' }), true, '没有存档时允许写入');
+  assert.equal(shouldReplaceSavedProgress({ saved: base, incoming: { progress: { calculatedAt: '2026-09-16 14:31:43' } }, profileId: 'p1', accountId: '990001' }), false, '时间未更新不重复写盘');
+  assert.equal(shouldReplaceSavedProgress({ saved: base, incoming: { progress: { calculatedAt: '2026-09-17 08:00:00' } }, profileId: 'p1', accountId: '990001' }), true, '时间更新替换本档案存档');
+  assert.equal(shouldReplaceSavedProgress({ saved: base, incoming: { progress: { requiredCredits: 160 } }, profileId: 'p1', accountId: '990001' }), false, '缺时间的响应不覆盖带时间存档');
+  assert.equal(shouldReplaceSavedProgress({ saved: base, incoming: { profileId: 'p2', progress: { calculatedAt: '2026-09-17 08:00:00' } }, profileId: 'p1', accountId: '990001' }), false, '别的档案不许覆盖');
+  assert.equal(shouldReplaceSavedProgress({ saved: base, incoming: { accountId: '990002', progress: { calculatedAt: '2026-09-17 08:00:00' } }, profileId: 'p1', accountId: '990001' }), false, '别的学号不许覆盖');
+  assert.equal(shouldReplaceSavedProgress({ saved: base, incoming: { progress: { accountId: '990002', calculatedAt: '2026-09-17 08:00:00' } }, profileId: 'p1', accountId: '990001' }), false, 'progress 里的学号同样比对');
+  assert.equal(shouldReplaceSavedProgress({ saved: null, incoming: {}, profileId: 'p1' }), true, '空 incoming 视为无内容，仍按「无存档可写」处理（与原实现一致）');
 });

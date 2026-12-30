@@ -59,18 +59,18 @@ async function bootServer(t) {
   return { service, base, post, profileId, runtime };
 }
 
-test('登录目标接口：四类目标透传，非法目标拒绝且不触碰登录', async t => {
+test('登录目标接口：三类目标透传，非法目标拒绝且不触碰登录', async t => {
   const { service, post, profileId } = await bootServer(t);
   const calls = [];
   service.agent.login = async target => { calls.push(target); };
-  for (const target of ['selection', 'grades', 'academic', 'timetable']) {
+  for (const target of ['selection', 'grades', 'academic']) {
     const result = await post('/api/login', { profileId, target });
     assert.equal(result.status, 200, target + ' 应受理：' + JSON.stringify(result.body));
   }
-  assert.deepEqual(calls, ['selection', 'grades', 'academic', 'timetable']);
+  assert.deepEqual(calls, ['selection', 'grades', 'academic']);
   const invalid = await post('/api/login', { profileId, target: 'transcript' });
   assert.equal(invalid.status, 400);
-  assert.equal(calls.length, 4, '非法目标不得调用登录');
+  assert.equal(calls.length, 3, '非法目标不得调用登录');
 });
 
 test('教务目标登录：登记目标并打开教务入口，不依赖选课门户', async () => {
@@ -81,14 +81,14 @@ test('教务目标登录：登记目标并打开教务入口，不依赖选课�
   assert.equal(agent.runtime.login, 'unknown');
   assert.deepEqual(started, [false], '只启动一次登录循环');
   assert.match(academicTargets.grades, /\/cjcx\//, '成绩目标就是历次成绩入口');
-  assert.ok(academicTargets.academic && academicTargets.timetable, '学业与课表同样有教务入口');
+  assert.ok(academicTargets.academic, '学业同样有教务入口');
 });
 
 test('已有受控浏览器时只登记登录目标，不重启循环；已登录则不改目标', async () => {
   const { agent, started } = makeAgent();
   Object.defineProperty(agent, 'browserActive', { value: true, configurable: true });
-  await agent.login('timetable');
-  assert.equal(agent.loginTarget, 'timetable');
+  await agent.login('academic');
+  assert.equal(agent.loginTarget, 'academic');
   assert.deepEqual(started, [], '不得重启登录循环');
   agent.loginTarget = null;
   agent.runtime.login = 'ok';

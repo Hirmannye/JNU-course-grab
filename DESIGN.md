@@ -1,14 +1,14 @@
 # 暨大选课工作台 · 操作树与接口设计
 
-学生打开工作台，要能知道离毕业还差什么、本期有哪些课能补上缺口、最终选上了哪些班。用户在受控浏览器中完成登录，学业、成绩和课表按档案保存在本机。
+学生打开工作台，要能知道离毕业还差什么、本期有哪些课能补上缺口、最终选上了哪些班。用户在受控浏览器中完成登录，学业、成绩和已选快照按档案保存在本机。
 
 ### 一名学生怎样安排本期选课
 
 1. 在「档案管理」选择自己的档案，核对学号。在「学业情况」查学业完成和历次成绩，后续打开先看上次存档。用学期 × 课程群表核对已修学分，点开历次成绩查某门课的重修记录。
 2. 打开「未来规划」查看学分计划。例如基础选修课要求 8 分、已修 6 分，且没有在读课程，先找本期能补足 2 分的课。必修缺课即使本期没开也要保留，成绩与方案归属不清的课程留给本人核对。
-3. 在「未来规划」选课程群，点「去目录选班」。双页并排查看缺口和本期开班，核对时间、教师、余量及实验班后投入预设。选入一门 2 分的首选课后，预计缺口降到 0，已修仍为 6 分。另加备选班也只算一次。
+3. 在「未来规划」选课程群，点「去目录选班」。双页并排查看缺口和本期开班，核对时间、教师、余量及实验班后加入预设。选入一门 2 分的首选课后，预计缺口降到 0，已修仍为 6 分。另加备选班也只算一次。
 4. 在预设中调整首选与备选顺序，用「查看课表」对照已选课和每周冲突，核对本学期上限。选定课程加入抢课或蹲课任务，有明确开放时间时可预约启动。
-5. 执行后核对学校已选结果，再到「我的课表」刷新对应学期。期末重读成绩和学业完成情况，以学校最新认定为下次规划的起点。
+5. 执行后核对学校已选结果，再到「我的课表」查看已选快照。期末重读成绩和学业完成情况，以学校最新认定为下次规划的起点。
 
 从第 3 节定位页面操作，第 4 节追踪弹窗返回路径，第 7 节核对接口，第 9 节处理失败。版本目标和验收记录见 [项目清单](TODO.md)。
 
@@ -281,22 +281,21 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 │  │  ├─ 只看可选 #catAvailableOnly / 只看清单课程 #catPlannedOnly / 隐藏已选 / 隐藏冲突 / 隐藏已满
 │  │  ├─ 关键词 #catKeywordInput，紧接课程群和筛选项
 │  │  ├─ 左侧分页与勾选数：每页 10/20/50/100/全部/自定义（默认 20）、上一页/下一页、#catalogRowCount、已勾选数
-│  │  └─ 右侧 #catalogPresetSelect 紧邻「投入预设」→ addCheckedCatalogRowsToPreset
+│  │  └─ 右侧 #catalogPresetSelect 紧邻「加入预设」→ addCheckedCatalogRowsToPreset
 │  ├─ 作用域 #catalogScope（全部方案课程 / 当前分类 + 取消分类筛选）
 │  ├─ 不完整提示 #catalogIncompleteBanner（不完整目录仍可浏览；投入前需确认）
 │  └─ 结果表 #catalogRowsBody：全选 #catalogCheckAll；列：勾选、课程/教师、课号/班号、学分、时间地点、人数/容量、批次/类别、状态
 │     └─ 行内实验班选择（含实验班课程需选具体实验班才能投入）
-└─ 弹窗“请选择预设”（无已选预设时）
-   ├─ 返回选择 → 关闭弹窗
-   └─ 用勾选课程新建预设 → 右侧选课预设草稿 → 保存 POST /api/presets
+└─ 目录下拉选「新建预设」或当前档案已有预设 → 加入预设
 ```
 
-**目录直投（投入预设）分支：**
+**目录直投（加入预设）分支：**
 
 1. `checkedCatalogTargets()` 从勾选集合取目标：跳过已选课程；跳过“含实验班但未选定具体实验班”；缺课型不猜；返回 `{targets, skipped, keys}`。
 2. 无当前档案 → 打开选课预设页（内部提示先新建档案）。
-3. 已选预设 → 合并目标（学期不一致 toast 提示；重复跳过）；目录不完整时 Popconfirm 气泡确认并标 `catalogConfirmed`；写 `PUT /api/presets/:id`（带 `expectedUpdatedAt`）；成功后清除已投入项的勾选，openPair 保持左侧目录并立即刷新右侧对应预设。已有草稿按预设 ID 合入新增行，保留编辑内容与勾选，切档清空。
-4. 未选预设 → “请选择预设”弹窗 → 用勾选课程新建预设 → 预设编辑器草稿（`_catalogKeys`）→ 保存 `POST /api/presets`。
+3. 新建和追加共用学期检查与去重。跨学期拒绝，重复教学班跳过，目录不完整时用气泡确认并标记 `catalogConfirmed`。
+4. 下拉首项「新建预设」→ `POST /api/presets` 从目标识别学期，保存后自动选中新预设并在右侧打开。所有目标都缺学期时，先在右侧打开可补填学期的草稿，用户点「保存」后才写入。
+5. 选择已有预设 → 沿用学期和开抢时间，调用 `PUT /api/presets/:id`（带 `expectedUpdatedAt`）。成功后清除已加入项的勾选并刷新右侧预设。已有草稿按预设 ID 合入新增行，保留编辑内容与勾选，切档清空。
 
 **弹窗：目录快照导入预览（`handleCatalogSnapshotImport`）**
 
@@ -311,13 +310,13 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 ### 4.1 选课预设（`openPresetsPage`）
 
 ```text
-入口：侧栏选课预设 ｜ 加入预设 ｜ 课程目录投入预设或新建
+入口：侧栏选课预设 ｜ 加入预设 ｜ 课程目录加入预设或新建
 └─ #presetsPage（L1）
    ├─ 左栏：预设新建 / 导入（选 JSON 文件）
    │  └─ 导入 → 弹窗“导入选课预设”（L2 临时层，带“返回预设”；onDismiss 回选课预设并保留 activePresetDraft）→ POST /api/presets/import/preview → 勾选“本人确认导入该预设到当前档案” → 确认导入（蓝 primary）→ POST /api/presets/import {confirm:true} → 刷新预设页
    ├─ 左栏：预设列表 #presetListBox（项数/学期/批次前缀）→ 点击切换当前草稿
    ├─ 右栏：编辑器 #presetEditorBox
-   │  ├─ 预设名称、学期、默认批次、开抢时间（北京时间）
+   │  ├─ 预设名称、学期（新建时从任务自动识别，缺失时可按 2026-2027-1 补填）、默认批次、开抢时间（北京时间）
    │  ├─ 动作栏
    │  │  ├─ 保存 → 新建 POST /api/presets；已有 PUT /api/presets/:id（expectedUpdatedAt 乐观锁）
    │  │  ├─ 另存为 → 名称+“（副本）” → POST /api/presets
@@ -339,8 +338,8 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 ```
 
 - 数据模型：`normalizePreset`（v1/v2 兼容），目标含 `courseNumber`、`teachingClassId`、`testTeachingClassId`、`teachingClassType`、`campus`、`isMajor`、`mode`、`term`、`batchCode`、`credit`、`place`、`order`、`fallbackFor` 等；组内备选用 `fallbackFor` 关联首选。
-- 学期与当前目录不一致时提示；重复目标跳过；保存后更新目录预设选择与当前草稿。
-- 入口与标题：任务“加入预设”打开同名弹窗；预设页“选课预设”；导入预览“导入选课预设”；预约弹窗“按预设预约”；编辑器按钮为“按此预设预约”“加入活动任务（N）”；目录按钮“投入预设”；任务页入口“导入清单”打开“导入课程清单”。
+- 新建草稿及导入当前任务时，`syncPresetTermUi` 将唯一目标学期设为只读。目标都缺学期时，用户可按 `xxxx-xxxx-x` 格式填写和修改。服务端 `normalizePreset` 调用 `inferPresetTerm` 补入唯一学期，按 `normalizeTerm` 比对目标，拒绝跨学期保存。已保存预设的学期只读。
+- 入口与标题：任务“加入预设”打开同名弹窗；预设页“选课预设”；导入预览“导入选课预设”；预约弹窗“按预设预约”；编辑器按钮为“按此预设预约”“加入活动任务（N）”；目录按钮“加入预设”；任务页入口“导入清单”打开“导入课程清单”。
 
 ### 4.2 应用内预约（`openAppointmentModal(options)`）
 
@@ -370,25 +369,26 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 ```text
 入口：侧栏“我的课表” ｜ 选课预设“查看课表”（带草稿）
 └─ 独立课表页（L1）
-   ├─ 顶部：标题“我的课表”、学期 #timetableTerm、周次 #timetableWeek
-   │  ├─ 切换学期 → 预读本地存档并补查匹配目录 → 按最后选择更新课表。预读失败时恢复原学期并提示错误
-   │  │  └─ 等待期间保留原视图，可继续切换学期，暂停切周、只看首选、导出和打印
-   │  ├─ 读取课表 #readSchoolTimetable → POST /api/school-timetable → 更改、选择学期、确定、核验、保存
-   │  │  └─ 403 且指定学期 → 同学期本地存档 → 同学期过往课程推算 → 保留原视图并报错
+   ├─ 标题行“我的课表”
+   │  ├─ 本期已选 → 勾选显示本期已选课程
+   │  ├─ 本地本期课表 #localTimetableButton → 显示当前档案的本地课表
+   │  ├─ 读取本期课表 #readSelectionTimetableButton → 必要时统一认证 → POST /api/selection-timetable
+   │  ├─ 选择预设 #timetablePreset → 立即切至该预设
+   │  ├─ 只看首选 #timetablePrimaryOnly → 隐藏纯备选
+   │  ├─ 周次 #timetableWeek → 全部周次或第 1 至 25 周
+   │  ├─ 导出图片 #exportTimetableImageButton → 按当前周次与筛选条件生成 PNG
    │  ├─ 导出离线 HTML #exportTimetableButton → 下载前若课表已重绘，取消过期导出
    │  ├─ 打印课表 #printTimetableButton
    │  └─ 返回选课台 #closeTimetableButton → 单页返回来源页，预设预览返回预设。双页独立课表将焦点交给另一页，继续加载当前学期
-   ├─ 依次为本期已选、活动已选、只看首选、选课预设和过往学期，默认来源仅本期已选
-   ├─ 只看首选 #timetablePrimaryOnly（默认勾选）
-   ├─ 状态 #timetableStatus；周视图 #timetableView（并排冲突标红，点击/键盘看详情）
-   └─ 空已选提示“请点击「读取课表」”
+   ├─ 默认勾选本期已选、只看首选 #timetablePrimaryOnly
+   └─ 周视图 #timetableView（并排冲突标红，点击或键盘查看详情）
 ```
 
-- 教务学期菜单从学号前四位的入学年起，最多四个学年，截止当年。每年含第三学期（暑期），无法判断入学年时按最近四年显示。
-- `timetable-panel.js` 优先读取当前档案中学期最新的数据。同学期优先教务课表，否则用 `/api/state` 中按学号隔离的已选快照。选课核验成功时写入快照，批次完整同步时更新。过往学期合并学业和已加载的成绩，缺时间时单列。课表冲突和学分由 `timetable.js` 计算。
-- 读取课表与认证后续读共用教务入口。优先从教务首页点击「我的课表」，等待原页跳转或学校新开的课表页，使用学校本次生成的入口。已有可用课表页且目标学期与当前显示的学期不同时，直接在页内切换学期。读取同学期或未指定学期时刷新原页。遇到 403 时提示拒绝发生在进入课表还是切换学期，保留原存档。入口被拒时可从教务首页打开「我的课表」后重试。
-- 仅主动读取具体学期收到 `TIMETABLE_FORBIDDEN` 时触发回退。面板用 `preferSaved: true` 查同档案、同学号和同学期的存档。缺少可用存档时，按目标学期筛选过往课程及未排课明细。面板标明来源，推算结果只在界面展示。切换档案、学期或关闭页面后丢弃旧响应。学校导出依赖目标学期已成功显示。
-- `readSchoolTimetable` 从学校页面读取课表。指定学期时点击「更改」、选择学期并确认，等待目标学期稳定。前后核对学号和学期，只有学校明确显示无课才允许清空该学期。缺班号的本地标识只用于合并时段。明细模式按列名读取，分页时核对记录范围、总条数、总页数与重复行。页码先于课程行更新时等待新数据，缺页或学期、身份变化时放弃整次结果。
+- 两个课表按钮成功后均调用 `showSelectedOnlyView`。只勾选「本期已选」，清空预设，恢复全部周次。读取失败时显示错误，保留原有视图与筛选。选择非空预设会取消「本期已选」，恢复全部周次，保留「只看首选」设置。之后可手动勾选叠加。切回「选择预设」时恢复「本期已选」。
+- 本地按钮使用 `/api/state` 中的本期已选快照与本机目录。读取按钮在受控浏览器的独立页打开选课系统的 `curriculum.do`，`src/catalog-reader.js` 解析课表网格或结构化课程。按当前档案和学号更新 `timetableSelectedCourses`。身份变化、页面无法识别或无法确认空课表时保留原快照。
+- 记录缺学期时，按批次匹配本地课程和目录摘要，只有唯一学期时才补入。`timetable.js` 将同学期已选总分与尚未选中的首选和独立课程学分相加。仅查看预设时也核对已选明细，重叠课程只计一次。明细缺失时提示「已选重叠待核对」，显示估算下限。
+- 整张本期课表没有批次时，`timetableCompleteTerm` 标记整表所属学期，课表以该快照为准。按批次同步时，`timetableSyncedBatches` 记录完整同步过的批次，重启后也能识别空的同步结果。缺少整表时，可从其余批次的本机目录 `selected` 标记补充已选。实时核验使用当前会话的 `syncedSelectionBatches`。
+- 旧版教务课表和过往学期入口已移除。恢复说明见[教务课表归档](docs/school-timetable.md)。
 
 ---
 
@@ -399,7 +399,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | 入口 | 打开的系统 | 本地接口 | 当前行为 |
 | --- | --- | --- | --- |
 | 顶栏「登录」 | 统一认证 | `POST /api/login` | 打开或复用当前档案浏览器 |
-| 目录、已选、学分、学业、历次成绩、课表 | 选课系统或对应的教务查询页 | `POST /api/login {profileId, target}` | 本人认证后继续原读取，停在认证成功页或教务首页时补跳一次教务目标页 |
+| 目录、已选、学分、学业、历次成绩 | 选课系统或对应的教务查询页 | `POST /api/login {profileId, target}` | 本人认证后继续原读取，停在认证成功页或教务首页时补跳一次教务目标页 |
 
 - `waitForSchoolLogin` 通过登录响应与 SSE 等待 `runtime.login` 变为 `ok`，成功后继续原查询并保留登录窗口。等待期间切档、改学号、关闭查询、停止登录、未获授权或等待满 30 分钟时取消续读。进入目录只刷新批次。查看本地存档直接读取本机文件。
 
@@ -425,7 +425,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 - **随档案保存**：成功读取后把 `attempts` 整体写入 `<档案目录>/grades.json`（`{ accountId, profileId, savedAt, termScope, attempts }`），原子替换、不做增量合并；读取失败、学号/档案不符、空结果都不改动上次成功存档。`POST /api/grade-history { profileId, preferSaved: true }` 只读本机：有存档返回 `source:'local'`，没有可用存档（含损坏、学号不符）返回 `{ ok:true, source:'empty', attempts:[], savedAt:null }`，**不会自动去学校读**，由前端决定是否登录后重读。
 - **导入学校导出文件**：`POST /api/grade-history/import { profileId, accountId, xlsxBase64, confirm }`。`confirm:false` 只预览（`{ok:true, attempts, termScope:'all'}`，不落盘）；`confirm:true` 必须带与当前档案一致的 `accountId`，解析后原子替换 `grades.json` 并返回 `savedAt`。文件 20MB、解压 64MB 上限，解析失败/超限/学号不符一律不改动旧存档。
 - **成功返回**：`{ok:true, attempts:[{term, courseCode, courseName, category, group, credits, score, gpa, retake, passed}]}`；`score` 保留字符串原样（无成绩列时为空，改由 `gpa` 表示）；`passed` 为 true/false/null（null 显示“待核对”，如缓考/缺考）；保留重修/补考各次尝试，不去重（仅合并相邻页边界重叠）。
-- 本次查询的学期、课程号、课程名和学分可供过往课表匹配，改号和切档时清空。成功查询时间按档案单独记录。
+- 改号和切档时清空当前成绩视图。成功查询时间按档案单独记录。
 
 ### 5.3 学业完成与修读建议（`src/academic-progress.js`）
 
@@ -468,7 +468,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 1. **读目录**：`POST /api/catalogs/read` → `agent.readCatalog(options)` 在选课页面分页读取全部教学班 → `validateCatalog`（`src/catalog-schema.js`）校验批次/完整性/字段 → `library.saveCatalog` 存到当前档案 `catalogs/` → 广播 state。`POST /api/catalogs/context` 只刷新批次列表，不落盘。
 2. **快照导入**：本地 JSON → 预览（`/api/catalogs/import/preview`）→ 确认（`/api/catalogs/import`，`confirm:true`）；不完整快照需勾选确认并如实标记；临时浏览不落盘。
-3. **选目标**：目录页勾选行 → `checkedCatalogTargets()` 跳过已选、缺实验班选择，缺课型不猜 → 已选预设则合并写入（`PUT /api/presets/:id` + `expectedUpdatedAt`），未选预设则新建草稿。
+3. **选目标**。目录页勾选行 → `checkedCatalogTargets()` 跳过已选、缺实验班选择，缺课型不猜 → 已选预设则合并写入（`PUT /api/presets/:id` + `expectedUpdatedAt`）。选「新建预设」时，识别出唯一学期就直接保存并打开新预设，缺学期则打开草稿补填。
 4. **预设 → 任务**：预设编辑器勾选子集 → `POST /api/courses/batch-add`（`applyPresetToTasks`，写任务字段：模式/学期/批次/课型/实验班/order 等）→ 任务进入 `state.courses`，可在任务页开始抢课/蹲课或加入预约。
 5. **预约**：绑定任务子集与模式 → `POST /api/appointment` → 到点由服务端触发对应模式；过期/条件变化转待确认，人工重确认。
 
@@ -500,7 +500,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | --- | --- | --- |
 | 目录快照和预设 | [plan-library.js](src/plan-library.js) 的 `register` 和 `savePreset` | 导入预览、按档案保存、选择当前预设和更新冲突检查 |
 | 任务、预约、运行状态 | [server.js](src/server.js) → [course-agent.js](src/course-agent.js) | 校验档案与任务范围、调度、推送状态和日志 |
-| 教务登录与查询 | [server.js](src/server.js) → `CourseAgent.login`、`readGradeHistory`、`readSchoolTimetable` 和 [academic-progress.js](src/academic-progress.js) | 复用本人登录上下文、核对身份，按档案保存学业、成绩和课表 |
+| 教务登录与查询 | [server.js](src/server.js) → `CourseAgent.login`、`readGradeHistory` 和 [academic-progress.js](src/academic-progress.js) | 复用本人登录上下文、核对身份，按档案保存学业和成绩 |
 | 个人档案 | [server.js](src/server.js) → [profile.js](src/profile.js)、[store.js](src/store.js) | 创建、切换、导入导出及持久化 |
 
 **状态 / 引擎 / 设置**
@@ -509,7 +509,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | --- | --- | --- |
 | `GET /api/state` | 完整状态 + 最近日志 | 首次加载与兜底刷新；同时有 SSE |
 | `GET /api/events` | SSE 推送 `state` / `log` | 保留最近 200 条日志。发送前若该连接已积压至少 1 MiB，服务端断开该连接。EventSource 重连后收到最新状态，断连期间的日志事件不回放。 |
-| `POST /api/login` | 可选 `profileId`、`target`（selection、grades、academic、timetable） | 未指定目标时打开统一认证 |
+| `POST /api/login` | 可选 `profileId`、`target`（selection、grades、academic） | 未指定目标时打开统一认证 |
 | `POST /api/start` | 启动引擎（可带 mode） | 兼容旧入口 |
 | `POST /api/start-mode` | 按模式启动（snip/grab） | 前端 `bindModeButton` 使用 |
 | `POST /api/stop` | 停止引擎并清理当前浏览器登录状态 | 顶栏「登出停止」 |
@@ -557,10 +557,10 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | --- | --- |
 | `POST /api/selected-courses/sync` | 查询本批次已选课（`{profileId, batchCode}`；写 `#liveCatalogNotice`） |
 | `POST /api/term-credits` | 读取选课页学期学分/上限（`{profileId}`） |
+| `POST /api/selection-timetable` | `{profileId}` → 读取选课系统本期课表。成功返回 `{ok:true, count, ...fullStatePayload()}`，失败保留原课表并返回错误信息。课表快照仅用于显示，选退结果由实时核验确定。 |
 | `POST /api/academic-login` | 统一认证兼容入口（`{profileId}`） |
 | `POST /api/grade-history` | `{profileId, accountId?, preferSaved?}`，本地读取或从学校查询成绩 |
 | `POST /api/grade-history/import` | `{profileId, accountId, xlsxBase64, confirm}`，预览或确认导入 |
-| `POST /api/school-timetable` | `{profileId, accountId?, term?, preferSaved?}`，本地默认最新学期，学校默认教务当前学期。返回 `source, term, courses, savedAt, terms`，无存档时 `source=empty`。学校拒绝访问时本机返回 HTTP 409，含 `error`、`code=TIMETABLE_FORBIDDEN`、`stage`（`entry` 或 `switch-term`）和 `fallback=timetable-archive` |
 | `POST /api/academic-progress` | 学业完成查询（`{profileId, includeDetails:true}`；成功写存档） |
 | `GET /api/academic-progress?profileId=` | 读取当前档案本地学业存档 |
 
@@ -576,7 +576,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | `POST /api/catalogs/context` | 只读刷新批次列表（不保存） |
 | `POST /api/catalogs/read` | 从选课系统读取并保存目录快照（服务端 `agent.readCatalog` + `validateCatalog` + `library.saveCatalog`） |
 | `GET /api/presets` | 当前档案预设列表 |
-| `PUT /api/presets/selection/current` | 保存目录当前选中的预设（`{profileId, presetId}`） |
+| `PUT /api/presets/selection/current` | 按档案保存目录下拉选择（`{profileId, presetId}`），空字符串表示「新建预设」 |
 | `GET /api/presets/:id`、`GET /api/presets/:id/export` | 读取/导出预设 |
 | `POST /api/presets`、`POST /api/presets/import/preview`、`POST /api/presets/import` | 新建/导入预览/导入确认（`confirm:true`） |
 | `PUT /api/presets/:id` | 更新预设（`expectedUpdatedAt` 乐观锁，冲突 409） |
@@ -590,6 +590,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 | 目标 | 路径/入口 | 实现位置 |
 | --- | --- | --- |
+| 选课系统本期课表 | `https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/*default/curriculum.do` | `src/course-agent.js` 的 `readSelectionTimetable`、`src/catalog-reader.js` 的 `readSelectionTimetableInPage` |
 | 选课登录/目录/已选/提交/状态 | `jwxk.jnu.edu.cn` 选课应用：`.../xsxkapp/sys/xsxkapp/elective/volunteer.do`（提交）、`.../studentstatus.do`（队列状态）、结果查询与目录分页接口 | `src/enroll-api.js`、`src/course-agent.js`、`src/catalog-reader.js` |
 | 教务首页 | `https://jw.jnu.edu.cn/` | `academic-progress.js` `academicHome` |
 | 学业完成 | `https://jw.jnu.edu.cn/jwapp/sys/xywccx/*default/index.do`（`#/xywccx`） | `academic-progress.js` `academicEntry` |
@@ -603,7 +604,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 - 本地服务只监听 `127.0.0.1`（`src/server.js` `startServer`），并带 Origin 守卫：拒绝外部网页 Origin 调用本地 `/api/*`（本机同源页面除外）。
 - 安全响应头：CSP `default-src 'self'`、`X-Content-Type-Options`、`Referrer-Policy`；请求体 JSON 上限：`/api/catalogs` 12 MB，其余 512 KB。
-- 档案、任务、目录、预设、学业、成绩和课表保存在本机。学校站点通过本人登录的受控浏览器访问。
+- 档案、任务、目录、预设、学业、成绩和已选快照保存在本机。学校站点通过本人登录的受控浏览器访问。
 
 ### 8.2 本地文件布局（`src/store.js`、`src/plan-library.js`、`src/course-agent.js`）
 
@@ -619,7 +620,6 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | `profiles/<profileId>/catalogs/` | 目录快照 JSON（按档案隔离） |
 | `profiles/<profileId>/presets/` | 选课预设 JSON（按档案隔离） |
 | `profiles/<profileId>/query-times.json` | 当前档案对应学号的成绩与学业完成最后成功查询时间，读取本地存档时保留 |
-| `profiles/<profileId>/school-timetable.json` | `accountId`、`profileId`、`updatedAt` 和各学期的 `savedAt`、`courses`，按学期原子更新 |
 | `profiles/<profileId>/academic-progress.json` | 最近一次成功的学业完成存档（`profileId`、`accountId`、`savedAt`、`progress`） |
 | `profiles/<profileId>/browser-profile/` | 该档案的 Chromium 持久化 profile（cookie/登录态/缓存） |
 | `<runtime>/grab-*.log`（实战日） | 仅 2026-12-29 北京时间窗口的脱敏追踪/回执（仅本机） |
@@ -652,6 +652,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | 浏览器启动失败/页面结构变化 | 错误提示/日志诊断；任务转人工 | 不盲目点击；缺唯一精确教学班/实验班不提交；可重新登录后核验/重试 |
 | 选课登录失效（302/登录页） | 登录 chip 不可用 + 提示重新登入 | `auth` 分类；停止提交，等待人工登录后恢复；看门狗空闲时只读检查登录 |
 | 教务系统未登录或已过期 | 提示重新登录 | 顶栏点「登录」后重新读取 |
+| 本期课表为空、页面无法解析、身份变化或保存失败 | 标题行显示错误，保留原视图与筛选 | 服务返回 409，保留原快照。核对当前档案及选课系统页面后重试。 |
 | 抢课提交超时/断网（ambiguous） | 任务进入等待/待核验 | 8s 宽限只读核验 → 命中完成不重发；不完整转待核验；完整未命中且窗口内才带 `verifyBeforeRetry` 重试 |
 | 回执 code=2 队列忙/未处理完 | 诊断 `site_rejected`，状态 retry-wait | 保留尝试数与学分预留，不置成功、不切备选；下次先只读核验命中即完成 |
 | 回执显式满员 | 状态满员/转下一备选 | 仅显式容量文案触发 `capacityRejected` 放行备选；非容量文案不误切；“系统队列已满”走有界重试 |
@@ -664,7 +665,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | 学业查询失败 | 回退显示本地存档并标“查询失败 · 显示本地存档” | 不覆盖旧存档；切档/重开清旧响应；无存档时仅错误提示 |
 | 学分读取失败/运行中 | 弹窗状态行错误或“任务运行中…” | 运行中禁止读取/编辑/保存；无档案可手动填或清空 |
 | 目录读取失败/批次不符 | `#liveCatalogNotice`/toast 错误 | 不保存；校验返回批次与所选批次一致；可刷新批次重读 |
-| 目录不完整 | 不完整标记/原因/`#catalogIncompleteBanner` | 可浏览；投入预设/保存快照前需勾选确认，如实标记 `complete:false`/原因 |
+| 目录不完整 | 不完整标记/原因/`#catalogIncompleteBanner` | 可浏览；加入预设/保存快照前需勾选确认，如实标记 `complete:false`/原因 |
 | 目录已选同步失败 | 公告区错误 | 需当前档案已登录；失败不改任务/预设 |
 | 勾选课程含实验班未选/已选/缺课型 | 跳过并提示 | 已选跳过；实验班未选定跳过；缺课型不猜；不完整目录需确认 |
 | 预设保存冲突（409）/校验失败 | `#presetMsgBox`/toast | 乐观锁 `expectedUpdatedAt` 冲突需重开核对；校验必填项并保留草稿 |
@@ -704,12 +705,12 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | 手动添加 | 添加教学班 → 手动添加任务 → 核对并加入任务 | 提交按钮绿；只加入本地任务，不向学校提交 |
 | 预设 | 选课预设 | 编辑器动作：保存、另存为、导出、查看课表、加入活动任务（N，绿）、按此预设预约、删除（红）；导入弹窗“导入选课预设”，带“返回预设” |
 | 任务加入预设 | 加入预设 | 弹窗标题同名；可新建或并入已有预设 |
-| 目录 | 投入预设 / 导入快照 / 删除全部快照 / 查询本批次已选课 | 投入预设蓝 `.btn.primary`；删除全部快照红 soft 且确认；弹窗“目录快照导入预览” |
+| 目录 | 加入预设 / 导入快照 / 删除全部快照 / 查询本批次已选课 | 加入预设蓝 `.btn.primary`；删除全部快照红 soft 且确认；弹窗“目录快照导入预览” |
 | 目录实时条 | 校区名（如“番禺校区”）深色粗体；状态“已加载 N 个批次” | 无“校区：”前缀；无校区名时显示“校区待查询/校区 <代码>”，title 为校区代码 |
-| 课表 | 我的课表 / 查看课表 / 读取课表 / 导出离线 HTML / 打印课表 | 从预设编辑器打开“查看课表”时带未保存草稿 |
+| 课表 | 我的课表 / 查看课表 / 本地本期课表 / 读取本期课表 / 导出图片 / 导出离线 HTML / 打印课表 | 从预设编辑器打开“查看课表”时带未保存草稿。离线 HTML 可切换周次和导出图片。 |
 | 学分弹窗 | 学分核对与编辑 / 重新读取 | 课程目录的当期学分入口 |
-| 学业与成绩 | 查询学业情况 / 查询历次成绩 / 导入教务系统成绩 XLSX | 按档案保存，供五表、未来规划与过往课表使用 |
-| 未选预设 | 请选择预设 | 返回选择 / 用勾选课程新建预设 |
+| 学业与成绩 | 查询学业情况 / 查询历次成绩 / 导入教务系统成绩 XLSX | 按档案保存，供五表与未来规划使用 |
+| 目录目标下拉 | 新建预设 / 已有预设 | 加入预设 |
 | 预约 | 管理预约 / 按预设预约 / 预约抢课 / 预约蹲课 / 取消预约 | 取消预约红 `.btn.danger`；从预设打开时带“返回预设” |
 | 日志抽屉 | 清空显示 | 仅清空前端日志显示，不影响任务 |
 
@@ -722,7 +723,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | **危险红** | 删除、清空、不可逆操作 | `--danger: #ad263b`、`--danger-bg: #ffecef`；`.btn.danger`（#c0283d 白字）、`.btn.danger-soft`（浅红底红字） | 批量删除、清空已完成历史、删除预设、删除单个/全部目录快照、任务行删除、取消预约 |
 | **生效绿** | 启用、开始、恢复、应用生效 | `--teal: #006857`、`--teal-bg: #e0f6ed`；`.btn.success`（#167344 白字）、`.btn.success-soft`（#e6f6ec 绿字） | 开始抢课、开始蹲课、恢复选中、恢复任务、预设“加入活动任务”、清单“更新清单并选班”“将所选班级加入任务表”、手动“核对并加入任务” |
 | **风险黄** | 关闭保护、忽略限制、清除待核验、修改上限、预约重确认/取消、停止、暂停、不完整目录确认 | `--amber: #854600`、`--amber-bg: #fff3dc`；`.btn.warning`（#f2b63d 深色字）、`.btn.warning-soft`（#fff5dc 深黄字） | 登出停止、结束抢课/结束蹲课、停用选中、停用、清标记；关闭默认演练后 chip 变黄 `live-mode`；风险横幅与确认提示 |
-| **预设/档案蓝** | 选课预设与私人档案入口，以及主操作强调 | `--blue: #1555a5`、`--blue-bg: #e6f1ff`；`.btn.primary`（蓝 #1555a5 白字）、`.btn.primary-soft`（蓝浅底蓝字） | `.btn.primary`：投入预设、加入预设、新建档案、登录、查询学业情况、查询历次成绩、打印课表、保存/确认导入等；`.btn.primary-soft`：导入清单、读取当期学分、导出离线 HTML、导入档案等次级入口 |
+| **预设/档案蓝** | 选课预设与私人档案入口，以及主操作强调 | `--blue: #1555a5`、`--blue-bg: #e6f1ff`；`.btn.primary`（蓝 #1555a5 白字）、`.btn.primary-soft`（蓝浅底蓝字） | `.btn.primary`：加入预设、新建档案、登录、查询学业情况、查询历次成绩、打印课表、保存/确认导入等；`.btn.primary-soft`：导入清单、读取当期学分、导出离线 HTML、导入档案等次级入口 |
 | **中性** | 关闭、取消、返回、刷新、查看、筛选、导出（非危险）、重新读取、载入示例 | `.btn`（白底描边）；`.link-btn`（蓝字链接） | 关闭、取消、返回预设、时间间隔设置、添加教学班、设置学分上限、导出当前档案、载入虚构目录示例等 |
 | **状态与局部** | 状态 pill、健康状态、导航当前页、校区信息 | `.pill.ok/selected/dry-run-ok` 绿；`.pill.warn/pending-verification/preheated/manual/retry-wait` 黄；`.pill.bad/full/error/permanent-failed/deadline/max-attempts` 红；`#liveCatalogCampusInfo { color:#1f2937; font-weight:700 }`；`--teal` 用于导航当前页/健康 ok/日志 success；`--blue` 用于焦点 outline、链接、选中行 | 任务状态、目录与课表状态、诊断健康格、实时日志与校区信息 |
 

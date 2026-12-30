@@ -12,7 +12,6 @@
   <link rel="stylesheet" href="/appearance.css">
   <link rel="stylesheet" href="/grade-views.css">
   <script src="/lib/course-rules.js" defer></script>
-  <script src="/lib/past-term-courses.js" defer></script>
   <script src="/lib/workspace.js" defer></script>
   <script src="/lib/planner-preview.js" defer></script>
   <script src="/lib/credit-engine.js" defer></script>
@@ -375,7 +374,7 @@
 
               <section id="catalogPage" class="workspace-page" aria-label="课程目录" hidden>
                 <div class="catalog-tools">
-                  <select id="catalogPresetSelect" aria-label="目标预设"><option value="">请选择预设</option></select>
+                  <select id="catalogPresetSelect" aria-label="目标预设"><option value="">新建预设</option></select>
                   <button type="button" class="btn small" id="catalogPlanRecommendButton" title="按本档案学业存档和同学期预设筛选缺口课程的可选班次">培养方案推荐</button>
                   <span class="catalog-credit-bar">
                     <span id="creditBudget" class="muted"></span>
@@ -389,22 +388,18 @@
               <section class="workspace-page" id="timetablePage" aria-label="我的课表" hidden>
                 <header class="schedule-head">
                   <h2 id="timetableTitle">我的课表</h2>
-                  <select id="timetableTerm" aria-label="课表学期"></select>
-                  <button class="btn primary-soft" id="readSchoolTimetable" type="button" title="从教务系统重新读取所选学期，更新当前档案的课表">读取课表</button>
+                  <label><input type="checkbox" value="selected">本期已选</label>
+                  <button class="btn" id="localTimetableButton" type="button" title="显示本机保存的本期课表">本地本期课表</button>
+                  <button class="btn" id="readSelectionTimetableButton" type="button" title="跳转到选课系统当前课表并读取覆盖本地本期课表">读取本期课表</button>
+                  <select id="timetablePreset" aria-label="课表预设"></select>
+                  <label class="schedule-primary-only" title="隐藏纯备选课程，只统计首选"><input type="checkbox" id="timetablePrimaryOnly" checked>只看首选</label>
                   <select id="timetableWeek" aria-label="课表周次"></select>
+                  <span id="timetableStatus" role="status"></span>
+                  <button class="btn primary-soft btn-icon-export" id="exportTimetableImageButton" type="button">导出图片</button>
                   <button class="btn primary-soft btn-icon-export" id="exportTimetableButton" type="button">导出离线 HTML</button>
                   <button class="btn primary" id="printTimetableButton" type="button">打印课表</button>
                   <button class="btn" id="closeTimetableButton" type="button">返回选课台</button>
                 </header>
-                <div class="schedule-filters">
-                  <label><input type="checkbox" value="selected">本期已选</label>
-                  <label><input type="checkbox" value="tasks">活动已选</label>
-                  <label class="schedule-primary-only" title="隐藏纯备选课程，只统计首选"><input type="checkbox" id="timetablePrimaryOnly" checked> 只看首选</label>
-                  <label><input type="checkbox" value="preset">选课预设</label>
-                  <select id="timetablePreset" aria-label="课表预设"></select>
-                  <label><input type="checkbox" value="past">过往学期</label>
-                  <span id="timetableStatus" role="status"></span>
-                </div>
                 <div class="schedule-scroll">
                   <h2 id="timetablePrintTitle"></h2>
                   <div class="timetable-view" id="timetableView"></div>

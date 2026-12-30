@@ -225,7 +225,7 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
 
     await page.click('#openCatalogsButton');
     await page.getByRole('button', { name: /载入虚构目录示例/ }).click();
-    assert.equal(await page.textContent('#addCheckedCatalogRowsButton'), '投入预设');
+    assert.equal(await page.textContent('#addCheckedCatalogRowsButton'), '加入预设');
     assert.ok(await page.isVisible('#catalogPresetSelect'));
     assert.equal(await page.locator('#catalogManagePresetsButton').count(), 0, '目录不再渲染管理预设按钮，预设管理改由七页导航进入');
     assert.deepEqual(await page.evaluate(() => Array.from(document.querySelector('.catalog-filter-row .cat-filter-right').children).map(el => el.id)), ['catalogPresetSelect', 'addCheckedCatalogRowsButton']);
@@ -1870,34 +1870,33 @@ test('目录直投预设：按档案记忆与重载恢复、PUT去重与默认�
     await page.waitForTimeout(350);
     assert.equal((await api(base, '/api/presets')).items.find(p => p.presetId === directPreset.presetId).targets.length, 2, '重复投入去重不新增目标');
 
-    // 3) 未选预设弹「请选择预设」→ 用勾选新建打开草稿 → 未填学期拒绝保存 → 填学期后保存并选中 → 重载恢复
+    // 3) 下拉首项「新建预设」→ 直接点「加入预设」由后端推断学期并落盘、自动选中新预设 → 下拉新建/已有往返 → 重载恢复
+    assert.equal((await page.locator('#catalogPresetSelect option').first().innerText()).trim(), '新建预设');
     await page.selectOption('#catalogPresetSelect', '');
     if ((await page.locator('#catalogRowsBody input[data-cat-row]:checked').count()) === 0) {
       await page.locator('#catalogRowsBody input[data-cat-row]').first().check();
     }
-    const presetsBeforeNew = (await api(base, '/api/presets')).items.length;
+    const beforeItems = (await api(base, '/api/presets')).items;
+    const idsBeforeNew = new Set(beforeItems.map(p => p.presetId));
+    const createPost = page.waitForResponse(r => r.url().endsWith('/api/presets') && r.request().method() === 'POST');
     await page.click('#addCheckedCatalogRowsButton');
-    await page.waitForSelector('#catalogNewPresetButton');
-    assert.match(await page.textContent('#modalBackdrop'), /请选择预设/);
-    await page.click('#catalogNewPresetButton');
-    await page.waitForFunction(() => {
-      const p = document.getElementById('presetsPage');
-      return p && !p.hidden && document.querySelector('#presetsPage #presetTermInput') && document.getElementById('modalBackdrop').classList.contains('hidden');
-    });
-    await page.click('#presetsPage #presetSaveButton');
-    await page.waitForFunction(() => (document.querySelector('#presetsPage #presetMsgBox')?.textContent || '').includes('请填写预设学期'));
-    assert.equal((await api(base, '/api/presets')).items.length, presetsBeforeNew, '未填写学期时不得保存预设');
-
-    await page.fill('#presetsPage #presetTermInput', '2026-2027-2');
-    await page.click('#presetsPage #presetSaveButton');
-    await page.waitForFunction(() => (document.querySelector('#toast')?.textContent || '').includes('预设已新建并保存'));
+    assert.equal((await createPost).ok(), true, '选「新建预设」直接投递创建，不弹中转对话框');
+    await page.locator('#toast', { hasText: /已新建预设/ }).waitFor();
     const itemsAfterNew = (await api(base, '/api/presets')).items;
-    assert.equal(itemsAfterNew.length, presetsBeforeNew + 1);
-    const newPreset = itemsAfterNew.find(p => p.presetId !== directPreset.presetId);
-    assert.equal(newPreset.term, '2026-2027-2');
+    assert.equal(itemsAfterNew.length, beforeItems.length + 1);
+    const newPreset = itemsAfterNew.find(p => !idsBeforeNew.has(p.presetId));
+    assert.ok(newPreset);
+    assert.ok(newPreset.term && newPreset.term.startsWith('2026-2027-'), '后端按目标任务推断学期: ' + newPreset.term);
     assert.ok(newPreset.targets.length >= 1);
-    assert.ok(await page.isHidden('#modalBackdrop'), '页面内保存预设无需也不弹模态窗');
+    assert.ok(await page.isHidden('#modalBackdrop'), '直接新建并落盘无需弹模态窗');
     assert.equal(await page.inputValue('#catalogPresetSelect'), newPreset.presetId, '新建保存后自动选中新预设');
+    await page.selectOption('#catalogPresetSelect', directPreset.presetId);
+    assert.equal(await page.inputValue('#catalogPresetSelect'), directPreset.presetId, '下拉可切回已有预设');
+    await page.selectOption('#catalogPresetSelect', '');
+    assert.equal(await page.inputValue('#catalogPresetSelect'), '', '下拉可再切回「新建预设」');
+    const selBack = page.waitForResponse(r => r.url().endsWith('/api/presets/selection/current') && r.request().method() === 'PUT' && r.request().postDataJSON()?.presetId === newPreset.presetId);
+    await page.selectOption('#catalogPresetSelect', newPreset.presetId);
+    await selBack;
     // 编辑/离开改用正常侧栏导航（替代原弹窗关闭按钮）
     await page.click('#workspaceNav button[aria-controls="profilesPage"]');
     assert.equal(await page.getAttribute('#workspaceNav [aria-current]', 'aria-controls'), 'profilesPage');

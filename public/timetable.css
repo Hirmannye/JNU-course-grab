@@ -18,24 +18,24 @@
   overflow: hidden;
   padding: 12px;
 }
-#timetablePage .schedule-head,
-#timetablePage .schedule-filters {
+#timetablePage .schedule-head {
   display: flex;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
   align-items: center;
-  padding: 10px 16px;
+  padding: 8px 12px;
   background: white;
   border-bottom: 1px solid var(--line-soft, #e2e8f0);
 }
-#timetablePage .schedule-head h2 { font-size: 18px; margin: 0 10px 0 0; }
-#timetablePage .schedule-head select,
-#timetablePage .schedule-filters select { padding: 6px; max-width: 25vw; }
+#timetablePage .schedule-head h2 { font-size: 18px; margin: 0 6px 0 0; white-space: nowrap; }
+#timetablePage .schedule-head select { padding: 6px; max-width: min(24vw, 200px); }
+#timetablePage .schedule-head #timetableWeek { max-width: 112px; }
+#timetablePage .schedule-head label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; white-space: nowrap; font-size: 13px; }
+#timetablePage .schedule-head label input { accent-color: var(--teal, #0f766e); margin: 0; }
 #timetablePage #exportTimetableButton { margin-left: auto; }
-#timetablePage .schedule-filters { padding-block: 7px; gap: 14px; }
-#timetablePage .schedule-filters label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
-#timetablePage .schedule-filters input { accent-color: var(--teal, #0f766e); }
-#timetablePage #timetableStatus { color: var(--muted, #64748b); margin-left: auto; }
+#timetablePage #exportTimetableImageButton { margin-left: auto; }
+#timetablePage #exportTimetableImageButton ~ #exportTimetableButton { margin-left: 0; }
+#timetablePage #timetableStatus { color: var(--muted, #64748b); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 #timetablePage #timetableStatus.red { color: #b91c1c; }
 #timetablePage .schedule-scroll { padding: 12px; overflow: auto; flex: 1; min-height: 0; }
 .timetable-unscheduled { margin-top: 8px; padding: 8px 10px; border: 1px dashed #cbd5e1; border-radius: 8px; background: #fff7ed; color: #9a3412; font-size: 12px; }
@@ -49,13 +49,13 @@
 }
 @media screen and (max-height: 650px) {
   #timetablePage .schedule-head,
-  #timetablePage .schedule-filters,
   #timetablePage .schedule-scroll { padding-block: 4px; }
 }
 @media screen and (max-width: 1100px) {
-  #timetablePage .schedule-head, #timetablePage .schedule-filters { gap: 6px; padding-inline: 8px; }
+  #timetablePage .schedule-head { gap: 6px; padding-inline: 8px; }
   #timetablePage .schedule-head h2 { margin: 0; }
   #timetablePage .schedule-head .btn { padding-inline: 7px; }
+  #timetablePage .schedule-head select { max-width: 150px; }
 }
 @media print {
   body:has(#timetablePage:not([hidden])) .sidebar,
@@ -64,8 +64,7 @@
   body:has(#timetablePage:not([hidden])) .workspace-page:not(#timetablePage),
   body:has(#timetablePage:not([hidden])) .side-drawer { display: none !important; }
   body:has(#timetablePage:not([hidden])) #timetablePage { display: block; overflow: visible; padding: 0; }
-  #timetablePage .schedule-head,
-  #timetablePage .schedule-filters { display: none !important; }
+  #timetablePage .schedule-head { display: none !important; }
   #timetablePage .schedule-scroll { display: block; overflow: visible; padding: 0; }
   #timetablePage #timetablePrintTitle { display: block; margin: 0 0 2mm; font-size: 12pt; }
 }

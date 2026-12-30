@@ -224,6 +224,32 @@
       return Boolean(await pc.show({ fallbackMessage: String(msg == null ? '' : msg), ...opts }));
     };
     const downloadFn = env.downloadFn || (async (filename, text, mime) => {
+      if (typeof text === 'string' && /^data:image\/[a-z0-9.+-]+;base64,/i.test(text)) {
+        const base64 = text.slice(text.indexOf(',') + 1);
+        const imageMime = mime || text.slice(5, text.indexOf(';')) || 'image/png';
+        if (win.jnuDesktop && typeof win.jnuDesktop.saveTextFile === 'function') {
+          try {
+            const saved = await win.jnuDesktop.saveTextFile({ title: '导出 ' + filename, defaultName: filename, mime: imageMime, base64 });
+            if (saved && (saved.canceled || saved.path)) return saved;
+          } catch (error) {
+            try { if (typeof win.alert === 'function') win.alert('导出失败：' + (error && error.message || error)); } catch (_) {}
+            return;
+          }
+        }
+        const binary = win.atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        const blob = new Blob([bytes], { type: imageMime });
+        const url = URL.createObjectURL(blob);
+        const a = doc.createElement('a');
+        a.href = url;
+        a.download = filename;
+        doc.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return;
+      }
       const content = String(text == null ? '' : text);
       if (win.jnuDesktop && typeof win.jnuDesktop.saveTextFile === 'function') {
         try {
@@ -1315,8 +1341,6 @@
         if (!this.state && win.Appearance) this.bindAppearance(next.appearance);
         const profileIdentityChanged = this.state?.activeProfileId !== next.activeProfileId || this.state?.profile?.accountId !== next.profile?.accountId;
         if (profileIdentityChanged) {
-          this.pastTermGrades = [];
-          this.pastTermCourses = [];
           this.hideAcademicPanel();
           if (this.state) {
             this.timetable?.reset();
@@ -3490,7 +3514,7 @@
         return list;
       },
 
-      // ---------- 课程目录快照浏览、跨目录勾选与投入预设 ----------
+      // ---------- 课程目录快照浏览、跨目录勾选与加入预设 ----------
       clearCatalogPage() {
         this._plannedOnlyKeys = null;
         this._plannedOnlySource = null;
@@ -3615,7 +3639,7 @@
         const planned = el('input', { type: 'checkbox', id: 'catPlannedOnly', checked: plannedOnly });
         const group = el('select', { id: 'catAcademicGroup', disabled: true, attrs: { 'aria-label': '培养方案分类与课程群' } }, [option('', '全部课程群')]);
         const available = el('input', { type: 'checkbox', id: 'catAvailableOnly', checked: !!academic });
-        const addCheckedBtn = el('button', { className: 'btn small primary', type: 'button', text: '投入预设', title: '将勾选的教学班保存到所选预设，沿用预设学期和开抢时间', attrs: { id: 'addCheckedCatalogRowsButton' } });
+        const addCheckedBtn = el('button', { className: 'btn small primary', type: 'button', text: '加入预设', title: '将勾选的教学班加入所选预设（选「新建预设」则直接新建并按任务带出学期），沿用已有预设学期和开抢时间', attrs: { id: 'addCheckedCatalogRowsButton' } });
         const sizeSelect = el('select', { attrs: { 'aria-label': '每页行数' } }, [
           option('10', '10 行/页'), option('20', '20 行/页'), option('50', '50 行/页'), option('100', '100 行/页'),
           option('all', '显示全部'), option('custom', '自定义行数'),
@@ -4056,32 +4080,6 @@
         note('悬停课程查看课号与学校状态。开班和余量以实时目录为准。');
       },
 
-      async loadPastTermCourses() {
-        const profileId = this.state.activeProfileId;
-        if (!profileId) return;
-        const grades = this.pastTermGrades;
-        const accountId = this.state.profile?.accountId;
-        try {
-          const { progress } = await api('/api/academic-progress?profileId=' + encodeURIComponent(profileId));
-          if (grades !== this.pastTermGrades) return;
-          const progressCourses = (progress?.nodes || []).flatMap(node => node.courses || []).filter(row => row.term && row.selected === true);
-          const input = { grades, progressCourses, progress, profileId, accountId, excludeTerms: [progress?.selectionTerm] };
-          const terms = new Set(win.PastTermCourses.build(input).map(item => item.term));
-          const catalogs = [];
-          for (const summary of this.state.catalogs || []) {
-            if (!terms.has(normalizeTerm(summary.term))) continue;
-            const id = summary.catalogId;
-            const catalog = this.loadedCatalogs.get(id) || (await api('/api/catalogs/' + encodeURIComponent(id))).catalog;
-            if (grades !== this.pastTermGrades) return;
-            catalogs.push(catalog);
-          }
-          this.pastTermCourses = win.PastTermCourses.build({ ...input, catalogs });
-          if (!this.pastTermCourses.length) this.toast('请先在学业情况查询历次成绩，或核对是否有过往学期课程');
-        } catch (error) {
-          if (grades === this.pastTermGrades) this.toast('读取过往课表失败：' + error.message, true);
-        }
-      },
-
       async importGradeWorkbook(file) {
         const profileId = this.state?.activeProfileId;
         const accountId = this.state?.profile?.accountId;
@@ -4117,8 +4115,6 @@
 
       useGradeHistory({ attempts, source }) {
         const label = { local: '本地存档', xlsx: '学校 XLSX' }[source] || '教务读取';
-        this.pastTermCourses = [];
-        this.pastTermGrades = attempts.map(({ term, courseCode, courseName, credits }) => ({ term, courseCode, courseName, credits }));
         this._threeWayRecordToken = (this._threeWayRecordToken || 0) + 1;
         this._threeWayBusy = false;
         this._threeWayRecord = { attempts, label: label + ' ' + attempts.length + ' 条' };
@@ -5640,7 +5636,7 @@
           const cb = el('input', {
             type: 'checkbox', checked: !cand.alreadySelected && this.catalogCheckedKeys.has(key),
             disabled: !!cand.alreadySelected,
-            title: cand.alreadySelected ? '已选课程不可投入预设' : '',
+            title: cand.alreadySelected ? '已选课程不可加入预设' : '',
             attrs: { 'data-cat-row': key, 'aria-label': `选择 ${cand.courseName} ${cand.id} ${cand.testTeachingClassId}` },
           });
           cb.addEventListener('change', () => {
@@ -5774,7 +5770,7 @@
         const labels = items.map(presetLabel);
         if (select.options.length !== items.length + 1 || items.some((p, i) =>
           select.options[i + 1].value !== p.presetId || select.options[i + 1].text !== labels[i])) {
-          select.replaceChildren(option('', '请选择预设'), ...items.map((p, i) => option(p.presetId, labels[i])));
+          select.replaceChildren(option('', '新建预设'), ...items.map((p, i) => option(p.presetId, labels[i])));
         }
         select.value = items.some(p => p.presetId === selected) ? selected : '';
         this.catalogPresetId = select.value;
@@ -5856,52 +5852,76 @@
         return { targets, skipped, keys };
       },
 
-      async addCheckedCatalogRowsToPreset(create = false) {
+      async addCheckedCatalogRowsToPreset() {
         const profileId = this.state?.activeProfileId;
         if (!profileId) return this.openPresetsPage(null, true);
         const select = $('catalogPresetSelect');
-        const preset = create ? null : this.getPresetsList().find(p => p.presetId === select.value);
-        if (!create && !preset) {
-          const choose = el('button', { type: 'button', className: 'btn', text: '返回选择' });
-          choose.onclick = () => { this.closeModal(); select.focus(); };
-          const start = el('button', { type: 'button', className: 'btn primary', id: 'catalogNewPresetButton', text: '用勾选课程新建预设' });
-          start.onclick = () => { this.closeModal(); this.addCheckedCatalogRowsToPreset(true); };
-          this.openModal('请选择预设', [el('p', { text: '请在目录上方选择目标预设，或用勾选的课程新建预设。' })], [choose, start]);
-          return;
-        }
+        const startCatalogPreset = select.value;
+        const preset = select.value ? this.getPresetsList().find(p => p.presetId === select.value) || null : null;
         const { targets, skipped, keys } = this.checkedCatalogTargets();
         if (!targets.length) return this.toast(skipped[0] || '请先勾选教学班', true);
-        if (termMismatch(targets, preset?.term)) return this.toast('学期不一致，请选择同一学期的课程和预设', true);
+        if (termMismatch(targets)) return this.toast('目标学期不一致，请先统一学期后再保存预设', true);
+        if (preset && termMismatch(targets, preset.term)) return this.toast('学期不一致，请选择同一学期的课程和预设', true);
         const merged = Rules.mergePresetTargets(preset?.targets || [], targets);
         if (merged.error) return this.toast(merged.error, true);
         if (!merged.added.length) return this.toast('所选教学班已在预设中，已跳过重复项' + (skipped.length ? '。' + skipped[0] : ''));
         const incomplete = merged.targets.slice(-merged.added.length).filter(t => t.catalogComplete === false);
         if (incomplete.length) {
-          if (!await confirmFn('有 ' + incomplete.length + ' 个教学班来自不完整目录，可能缺页或截断。已核对原因并确认投入预设？', {
+          if (!await confirmFn('有 ' + incomplete.length + ' 个教学班来自不完整目录，可能缺页或截断。已核对原因并确认加入预设？', {
             title: incomplete.length + ' 个教学班来自不完整目录',
-            detail: '有 ' + incomplete.length + ' 个教学班来自不完整目录，可能缺页或截断，确认投入预设？',
+            detail: '有 ' + incomplete.length + ' 个教学班来自不完整目录，可能缺页或截断，确认加入预设？',
             anchor: doc.getElementById('addCheckedCatalogRowsButton'),
           })) return;
           for (const target of incomplete) target.catalogConfirmed = true;
         }
-        if (create) {
+        const targetTerms = new Set(targets.map(t => normalizeTerm(t.term)).filter(Boolean));
+        if (!preset && !targetTerms.size) {
           const draft = this.newPresetDraftObject(merged.targets);
-          draft.batchCode = targets[0].batchCode;
+          draft.batchCode = targets.find(t => t.batchCode)?.batchCode || '';
+          draft.term = '';
           draft._catalogKeys = keys;
-          this.openPresetsPage(draft, true);
-          if (skipped.length) this.showPresetMsg(skipped.join('；'), true);
+          await this.openPresetsPage(draft, true);
+          const tip = '请填写学期，格式 xxxx-xxxx-x（学年-学年-学期，如 2026-2027-2）';
+          this.showPresetMsg(tip, false);
+          this.toast(tip);
           return;
         }
-        const payload = { ...preset, targets: merged.targets };
-        payload.targets.forEach((target, i) => { target.order = i + 1; });
-        const invalid = this.validatePresetForBackend(payload);
-        if (invalid) return this.toast(invalid, true);
         const button = $('addCheckedCatalogRowsButton');
         if (button.dataset.saving) return;
         button.dataset.saving = '1';
         button.disabled = true;
         const generation = profileGeneration;
         try {
+          if (!preset) {
+            const draft = this.newPresetDraftObject(merged.targets);
+            draft.batchCode = targets.find(t => t.batchCode)?.batchCode || '';
+            const payload = this.buildPresetPayload(draft);
+            payload.term = '';
+            delete payload.presetId;
+            const invalid = this.validatePresetForBackend(payload);
+            if (invalid) { this.toast(invalid, true); return; }
+            const res = await api('/api/presets', 'POST', { preset: payload, profileId });
+            if (generation !== profileGeneration || !await this.applyBackendResult(res, profileId, 'presets')) return;
+            for (const key of keys) this.catalogCheckedKeys.delete(key);
+            this.presetDrafts.delete(res.preset.presetId);
+            if (this.catalogPresetId === startCatalogPreset && select.isConnected && select.value === startCatalogPreset) {
+              this.catalogPresetId = res.preset.presetId;
+              this.editPreset(res.preset);
+              await this.openPresetsPage(null, true);
+              this.selectCatalogPreset(res.preset.presetId, false);
+            } else {
+              this.renderCatalogPresets();
+            }
+            await this.renderCatalogRows(true);
+            const notes = skipped.slice();
+            if (merged.duplicates.length) notes.push('跳过 ' + merged.duplicates.length + ' 个重复项');
+            this.toast(['已新建预设「' + res.preset.name + '」并加入 ' + res.preset.targets.length + ' 个教学班（学期 ' + (res.preset.term || '') + '）', ...notes].join('；'));
+            return;
+          }
+          const payload = { ...preset, targets: merged.targets };
+          payload.targets.forEach((target, i) => { target.order = i + 1; });
+          const invalid = this.validatePresetForBackend(payload);
+          if (invalid) return this.toast(invalid, true);
           const res = await api('/api/presets/' + encodeURIComponent(preset.presetId), 'PUT', {
             profileId, preset: payload, expectedUpdatedAt: preset.updatedAt,
           });
@@ -5924,9 +5944,9 @@
           await this.renderCatalogRows(true);
           const notes = skipped.slice();
           if (merged.duplicates.length) notes.push('跳过 ' + merged.duplicates.length + ' 个重复项');
-          this.toast(['已投入预设「' + preset.name + '」' + merged.added.length + ' 个教学班', ...notes].join('；'));
+          this.toast(['已加入预设「' + preset.name + '」' + merged.added.length + ' 个教学班', ...notes].join('；'));
         } catch (error) {
-          if (generation === profileGeneration) this.toast('投入预设失败：' + error.message, true);
+          if (generation === profileGeneration) this.toast((preset ? '加入预设失败：' : '新建预设失败：') + error.message, true);
         } finally {
           delete button.dataset.saving;
           if (button.isConnected) button.disabled = !this.catalogCheckedKeys.size;
@@ -6251,7 +6271,7 @@
         if (this.state?.activeProfileId !== profileId) return;
         if (!$('modalBackdrop').classList.contains('hidden')) return;
         if (!items.length) return this.openPresetsPage(newDraft);
-        const select = el('select', { id: 'mergePresetSelect', attrs: { 'aria-label': '选择投入的预设' } });
+        const select = el('select', { id: 'mergePresetSelect', attrs: { 'aria-label': '选择加入的预设' } });
         select.append(option('', '新建选课预设'));
         for (const preset of items) {
           select.append(option(preset.presetId, presetLabel(preset)));
@@ -6292,7 +6312,7 @@
         const nameInput = el('input', { id: 'presetNameInput', type: 'text', value: draft.name || '' });
         nameInput.addEventListener('input', () => { draft.name = nameInput.value; });
         nameInput.onchange = () => this.renderPresetSelect();
-        const termInput = el('input', { id: 'presetTermInput', type: 'text', value: normalizeTerm(draft.term) });
+        const termInput = el('input', { id: 'presetTermInput', type: 'text', value: normalizeTerm(draft.term), attrs: { placeholder: 'xxxx-xxxx-x' } });
         termInput.addEventListener('input', () => { if (!termInput.readOnly) draft.term = termInput.value; });
         termInput.onchange = () => this.renderPresetSelect();
         const batchInput = el('input', { id: 'presetBatchInput', type: 'text', value: draft.batchCode || '', placeholder: '默认批次（目标可单独覆盖）' });
@@ -6303,7 +6323,8 @@
 
         const grid = el('div', { className: 'form-grid' }, [
           el('div', { className: 'form-field full' }, [el('label', { text: '预设名称', attrs: { for: 'presetNameInput' } }), nameInput]),
-          el('div', { className: 'form-field' }, [el('label', { text: '学期', attrs: { for: 'presetTermInput' } }), termInput]),
+          el('div', { className: 'form-field' }, [el('label', { text: '学期', attrs: { for: 'presetTermInput' } }), termInput,
+            el('div', { id: 'presetTermHint', className: 'muted preset-term-hint', text: '格式 xxxx-xxxx-x（学年-学年-学期，如 2026-2027-2）' })]),
           el('div', { className: 'form-field' }, [el('label', { text: '默认批次', attrs: { for: 'presetBatchInput' } }), batchInput]),
           el('div', { className: 'form-field full' }, [
             el('label', { text: '开抢时间（北京时间，留空则按各批次开始时间执行）', attrs: { for: 'presetStartInput' } }),
@@ -6564,6 +6585,39 @@
         ], [cancelBtn, okBtn]);
       },
 
+      syncPresetTermUi(draft) {
+        const termInput = $('presetTermInput');
+        if (!termInput || !draft) return;
+        const hint = $('presetTermHint');
+        const termSet = new Set((draft.targets || []).map(t => normalizeTerm(t && t.term)).filter(Boolean));
+        const inferred = termSet.size === 1 ? [...termSet][0] : '';
+        if (draft.presetId) {
+          termInput.value = normalizeTerm(draft.term) || inferred;
+          termInput.readOnly = true;
+          if (hint) { hint.textContent = ''; hint.hidden = true; }
+          return;
+        }
+        if (inferred) {
+          draft.term = inferred;
+          draft._termAuto = inferred;
+          termInput.value = inferred;
+          termInput.readOnly = true;
+          if (hint) { hint.hidden = false; hint.textContent = '从任务自动识别'; }
+          return;
+        }
+        if (draft._termAuto && draft.term === draft._termAuto) draft.term = '';
+        draft._termAuto = '';
+        termInput.value = draft.term || '';
+        termInput.readOnly = false;
+        termInput.placeholder = 'xxxx-xxxx-x';
+        if (hint) {
+          hint.hidden = false;
+          hint.textContent = termSet.size > 1
+            ? '目标学期不一致，请先统一学期后再保存预设'
+            : '可手填学期，格式 xxxx-xxxx-x（学年-学年-学期，如 2026-2027-2），输完仍可修改';
+        }
+      },
+
       renderPresetTargetsTable() {
         if (this._presetPlanCleanup) { this._presetPlanCleanup(); this._presetPlanCleanup = null; }
         const tbody = $('presetTargetsBody');
@@ -6574,14 +6628,15 @@
         const fixed = draft.presetId || draft.targets.some(t => !t[manualPresetRow]);
         const manual = draft.targets.some(t => t[manualPresetRow]);
         $('presetEditorBox').querySelector('.preset-col-batch').classList.toggle('hidden', !manual);
-        for (const [field, input] of [['term', $('presetTermInput')], ['batchCode', $('presetBatchInput')]]) {
-          if (field === 'term' && draft._catalogKeys) continue;
-          if (fixed && !draft[field]) {
-            draft[field] = draft.targets.find(t => !t[manualPresetRow] && t[field])?.[field] || '';
-            input.value = draft[field];
+        this.syncPresetTermUi(draft);
+        const batchInput = $('presetBatchInput');
+        if (batchInput) {
+          if (fixed && !draft.batchCode) {
+            draft.batchCode = draft.targets.find(t => !t[manualPresetRow] && t.batchCode)?.batchCode || '';
+            batchInput.value = draft.batchCode;
           }
-          input.readOnly = Boolean(fixed && draft[field]);
-          if (field === 'batchCode') input.parentElement.classList.toggle('hidden', input.readOnly || !!draft._catalogKeys);
+          batchInput.readOnly = Boolean(fixed && draft.batchCode);
+          batchInput.parentElement.classList.toggle('hidden', batchInput.readOnly || !!draft._catalogKeys);
         }
         const edit = planEditor(draft.targets, () => this.renderPresetTargetsTable(), {
           onAddFallback: (group, groupNo, btn) => this.openPresetFallbackPicker(group, groupNo, btn),
@@ -6781,6 +6836,7 @@
         const d = this.activePresetDraft;
         if (!d) return null;
         if ($('presetNameInput')) d.name = $('presetNameInput').value.trim() || '未命名预设';
+        if ($('presetTermInput') && !$('presetTermInput').readOnly) d.term = $('presetTermInput').value.trim();
         if ($('presetStartInput')) {
           d._startLocal = $('presetStartInput').value;
           d.startAt = d._startLocal ? beijingInputToIso(d._startLocal) : null;
@@ -6847,9 +6903,11 @@
 
       validatePresetForBackend(payload) {
         if (!payload.name || !payload.name.trim()) return '请填写预设名称 name';
-        if (!payload.term || !payload.term.trim()) return '请填写学期（或目标中至少含一个学期）';
+        if (!payload.targets || !payload.targets.length) return '请先从当前任务导入目标，或在课程目录勾选教学班后点「加入预设」。';
+        const targetTerms = new Set(payload.targets.map(t => normalizeTerm(t && t.term)).filter(Boolean));
+        if (targetTerms.size > 1) return '目标学期不一致，请先统一学期后再保存预设';
+        if ((!payload.term || !String(payload.term).trim()) && !targetTerms.size) return '请先确认预设学期（可由任务自动带出）';
         if (!payload.batchCode || !payload.batchCode.trim()) return '请填写默认批次代码（或目标中至少含一个批次号）';
-        if (!payload.targets || !payload.targets.length) return '请先从当前任务导入目标，或在课程目录勾选教学班后点「投入预设」。';
         if (termMismatch(payload.targets, payload.term)) return '目标学期与预设不一致，请按学期分开保存';
         for (let i = 0; i < payload.targets.length; i++) {
           const t = payload.targets[i];
@@ -6867,7 +6925,6 @@
         if (!d) return;
         const profileId = this.state?.activeProfileId;
         if (!profileId) { this.toast('请先激活个人档案再保存预设', true); return; }
-        if (d._catalogKeys && !normalizeTerm(d.term)) return this.showPresetMsg('请填写预设学期', true);
         const payload = this.buildPresetPayload(d);
         if (saveAsCopy || !d.presetId || !this.getPresetsList().some(p => p.presetId === d.presetId)) {
           delete payload.presetId;

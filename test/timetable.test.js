@@ -479,7 +479,7 @@ test('workspace 双页 API 与独立课表页：七页顺序、相邻页、退�
     .map(id => `<section class="workspace-page" id="${id}" hidden>${id}</section>`).join('');
   const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/timetable.css"></head><body>
   <div id="appShell"><button id="toggleSidebarButton" aria-controls="workspaceNav"></button><div class="sidebar-pane-actions"><button id="splitViewButton"></button><button id="closeSplitButton" hidden></button><button id="swapPanesButton" hidden></button></div><nav id="workspaceNav">${pageButtons}</nav>
-  <div id="workspacePanes"><section id="pane1"><button class="pane-title" id="pane1Title"></button>${pages.replace('<section class="workspace-page" id="timetablePage" hidden>timetablePage</section>', `<section class="workspace-page" id="timetablePage" hidden><header class="schedule-head"><h2 id="timetableTitle">我的课表</h2><select id="timetableTerm"></select><select id="timetableWeek"></select><button id="readTimetableCredits"></button><button id="exportTimetableButton"></button><button id="printTimetableButton"></button><button id="closeTimetableButton"></button></header><div class="schedule-filters"><label><input type="checkbox" value="selected">本期已选</label><label><input type="checkbox" value="tasks">活动已选</label><label><input type="checkbox" id="timetablePrimaryOnly">只看首选</label><label><input type="checkbox" value="preset">选课预设</label><select id="timetablePreset"></select><label><input type="checkbox" value="past">过往学期</label><span id="timetableStatus"></span></div><div class="schedule-scroll"><h2 id="timetablePrintTitle"></h2><div class="timetable-view" id="timetableView"></div><div id="timetableUnscheduled" class="timetable-unscheduled"></div></div></section></section>`)}
+  <div id="workspacePanes"><section id="pane1"><button class="pane-title" id="pane1Title"></button>${pages.replace('<section class="workspace-page" id="timetablePage" hidden>timetablePage</section>', `<section class="workspace-page" id="timetablePage" hidden><header class="schedule-head"><h2 id="timetableTitle">我的课表</h2><label><input type="checkbox" value="selected">本期已选</label><button class="btn" id="localTimetableButton" type="button">本地本期课表</button><button class="btn" id="readSelectionTimetableButton" type="button">读取本期课表</button><select id="timetablePreset"></select><label class="schedule-primary-only" title="隐藏纯备选课程，只统计首选"><input type="checkbox" id="timetablePrimaryOnly" checked>只看首选</label><select id="timetableWeek"></select><span id="timetableStatus"></span><button id="exportTimetableImageButton"></button><button id="exportTimetableButton"></button><button id="printTimetableButton"></button><button id="closeTimetableButton"></button></header><div class="schedule-scroll"><h2 id="timetablePrintTitle"></h2><div class="timetable-view" id="timetableView"></div><div id="timetableUnscheduled" class="timetable-unscheduled"></div></div></section></section>`)}
   <section id="pane2" hidden><button class="pane-title" id="pane2Title"></button></section></div></div>
   <script src="/lib/workspace.js"></script><script src="/course-rules.js"></script><script src="/lib/timetable.js"></script><script src="/timetable-panel.js"></script></body></html>`;
   const server = http.createServer((req, res) => {
@@ -519,16 +519,8 @@ test('workspace 双页 API 与独立课表页：七页顺序、相邻页、退�
       const course = { courseNumber: 'C100', courseName: '虚构课表课', teachingClassId: 'T100', term: '2026-2027-2', batchCode: 'B1', credit: 2, teachingPlace: '1-8周 星期一 第1节-第2节 A101' };
       const workbench = {
         workspace: window.workspace,
-        state: { activeProfileId: 'p-sim', presets: [], settings: { creditTerm: '2026-2027-2', termCredits: 2, termCreditLimit: 22 }, selectedCourses: [course], timetableSelectedCourses: [course], pastTermCourses: [], courses: [], catalogs: [] },
+        state: { activeProfileId: 'p-sim', presets: [], settings: { creditTerm: '2026-2027-2', termCredits: 2, termCreditLimit: 22 }, selectedCourses: [course], timetableSelectedCourses: [course], courses: [{ courseNumber: 'U100', courseName: '任务待排课', credits: 2, term: '2026-2027-2', batchCode: 'B1', teachingClassId: '', teachingPlace: '', scheduleMissing: true }], catalogs: [] },
         loadedCatalogs: new Map(),
-        readTermCredits: async () => ({ creditTerm: '2026-2027-2' }),
-        pastTermCourses: [],
-      };
-      window.__pastWorkbench = workbench;
-      window.__pastLoadCount = 0;
-      workbench.loadPastTermCourses = async () => {
-        window.__pastLoadCount += 1;
-        workbench.pastTermCourses = [{ term: '2025-2026-1', courseNumber: 'P100', courseName: '过往待排课', credits: 2, teachingClassId: '', teachingPlace: '', scheduleMissing: true }];
       };
       window.__panel = window.createTimetablePanel(workbench, { api: async () => ({ catalog: {} }), downloadFn: async () => {} });
       window.__panel.open('selected');
@@ -550,18 +542,11 @@ test('workspace 双页 API 与独立课表页：七页顺序、相邻页、退�
     await page.waitForFunction(() => !document.getElementById('timetablePage').hidden && document.querySelectorAll('#timetableView .tt-block').length === 1, null, { timeout: 8000 });
     const opened = await page.evaluate(() => ({ visible: !document.getElementById('timetablePage').hidden, blocks: document.querySelectorAll('#timetableView .tt-block').length, roots: document.querySelectorAll('#timetableView .tt-root').length, active: document.querySelector('#workspaceNav [aria-current]')?.getAttribute('aria-controls') }));
     assert.deepEqual(opened, { visible: true, blocks: 1, roots: 1, active: 'timetablePage' });
-    const defaultFilters = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#timetablePage .schedule-filters input[value]')].map(input => [input.value, input.checked])));
-    assert.deepEqual(defaultFilters, { selected: true, tasks: false, preset: false, past: false }, '默认只勾本期已选');
-    await page.check('#timetablePage input[value="past"]');
-    await page.waitForFunction(() => document.querySelectorAll('#timetableUnscheduled li').length === 1);
-    assert.match(await page.innerText('#timetableUnscheduled'), /过往待排课.*班号待核对.*上课时间待核对/);
-    assert.equal(await page.evaluate(() => window.__pastLoadCount), 1, '首次勾选过往学期读取一次');
-    await page.uncheck('#timetablePage input[value="past"]');
-    await page.evaluate(() => { window.__pastWorkbench.pastTermCourses = []; });
-    await page.check('#timetablePage input[value="past"]');
-    await page.waitForFunction(() => window.__pastLoadCount === 2 && document.querySelectorAll('#timetableUnscheduled li').length === 1, null, { timeout: 8000 });
-    assert.equal(await page.evaluate(() => window.__pastLoadCount), 2, '重勾过往学期可再次读取');
-    assert.match(await page.innerText('#timetableUnscheduled'), /未排课/);
+    const defaultFilters = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#timetablePage .schedule-head input[value]')].map(input => [input.value, input.checked])));
+    assert.deepEqual(defaultFilters, { selected: true }, '默认只勾本期已选');
+    assert.equal(await page.locator('#timetableTerm, #readSchoolTimetable, #timetablePage input[value="past"], #timetablePage .schedule-filters').count(), 0, '已移除学校读取、学期下拉与过往学期控件');
+    assert.equal(await page.locator('#timetablePage .schedule-head label').count(), 2, '本期已选与只看首选两个勾选在标题行');
+    assert.equal(await page.locator('#timetablePage input[value="tasks"], #timetablePage input[value="preset"]').count(), 0);
     await page.evaluate(() => { document.getElementById('catalogPage').dataset.keep = 'yes'; });
     const splitStart = await page.evaluate(() => {
       const left = document.getElementById('pane1').getBoundingClientRect().width;
@@ -703,15 +688,13 @@ test('timetable-panel 学期中英文混合时仍按单学期分组、补时间�
     '/timetable.css': path.join(rootDir, 'public/timetable.css'),
   };
   const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><link rel="stylesheet" href="/timetable.css"></head><body>
-  <dialog id="timetableDialog"><header><select id="timetableTerm"></select><select id="timetableWeek"></select>
-  <button id="readTimetableCredits" type="button">读取学分</button><button id="exportTimetableButton" type="button">导出</button>
+  <dialog id="timetableDialog"><header class="schedule-head">
+  <label><input type="checkbox" value="selected">已选</label>
+    <label><input type="checkbox" id="timetablePrimaryOnly" checked>只看首选</label>
+  <select id="timetablePreset"></select><select id="timetableWeek"></select>
+  <span id="timetableStatus"></span><button id="exportTimetableImageButton" type="button">导出图片</button><button id="exportTimetableButton" type="button">导出</button>
   <button id="printTimetableButton" type="button">打印</button><button id="closeTimetableButton" type="button">关闭</button></header>
-  <div class="schedule-filters">
-    <label><input type="checkbox" value="selected">已选</label>
-    <label><input type="checkbox" value="tasks">任务</label><label><input type="checkbox" value="preset">预设</label>
-    <select id="timetablePreset"></select><input type="checkbox" id="timetablePrimaryOnly">
-    <span id="timetableStatus"></span></div>
-  <div class="schedule-scroll"><h2 id="timetablePrintTitle"></h2><div id="timetableView"></div></div></dialog>
+  <div class="schedule-scroll"><h2 id="timetablePrintTitle"></h2><div id="timetableView"></div><div id="timetableUnscheduled"></div></div></dialog>
   <script src="/course-rules.js"></script><script src="/timetable.js"></script><script src="/timetable-panel.js"></script></body></html>`;
 
   const server = http.createServer((req, res) => {
@@ -746,8 +729,10 @@ test('timetable-panel 学期中英文混合时仍按单学期分组、补时间�
       const workbench = {
         state: {
           activeProfileId: 'prof-sim', presets: [], settings: { creditTerm: codeTerm, termCredits: 4, termCreditLimit: 22 },
-          selectedCourses: [{ courseNumber: 'CA001', courseName: '目录补全课', teachingClassId: 'TC-A', term: cnTerm, batchCode: 'B1' }],
-          courses: [{ courseNumber: 'CB002', courseName: '代码学期课', teachingClassId: 'TC-B', term: codeTerm, batchCode: 'B1', credit: 1.5, teachingPlace: '1-16周 星期三 第3节-第4节 虚构B202' }],
+          selectedCourses: [
+            { courseNumber: 'CA001', courseName: '目录补全课', teachingClassId: 'TC-A', term: cnTerm, batchCode: 'B1' },
+            { courseNumber: 'CB002', courseName: '代码学期课', teachingClassId: 'TC-B', term: codeTerm, batchCode: 'B1', credit: 1.5, teachingPlace: '1-16周 星期三 第3节-第4节 虚构B202' },
+          ],
           catalogs: [{ catalogId: 'cat-sim', term: codeTerm, batchCode: 'B1', complete: true }],
         },
         loadedCatalogs: new Map([['cat-sim', catalog]]),
@@ -755,31 +740,27 @@ test('timetable-panel 学期中英文混合时仍按单学期分组、补时间�
       };
       window.__panel = window.createTimetablePanel(workbench, { api: async () => ({ catalog }), downloadFn: async () => {}, knownTerm: t => String(t || '').trim() });
       window.__panel.open('selected');
-      const tasksInput = document.querySelector('.schedule-filters input[value="tasks"]');
-      tasksInput.checked = true;
-      tasksInput.dispatchEvent(new Event('change'));
     });
     await page.waitForFunction(() => {
-      const termSel = document.getElementById('timetableTerm');
-      return termSel.options.length > 0 && !!termSel.options[0].value && document.getElementById('timetableStatus').textContent !== '正在核对本地目录…';
+      return document.querySelectorAll('#timetableView .tt-block').length === 2 && document.getElementById('timetableStatus').textContent !== '正在核对本地目录…';
     }, null, { timeout: 8000 });
 
     const info = await page.evaluate(() => {
-      const opts = Array.from(document.getElementById('timetableTerm').options).map(o => o.value);
+      const printTitle = document.getElementById('timetablePrintTitle').textContent;
       const blocks = Array.from(document.querySelectorAll('#timetableView .tt-block')).map(b => ({
         text: b.textContent, credit: b.querySelector('.tt-b-credit')?.textContent || '',
       }));
-      return { opts, blocks, status: document.getElementById('timetableStatus').textContent };
+      return { printTitle, blocks, status: document.getElementById('timetableStatus').textContent };
     });
 
-    assert.deepEqual(info.opts, ['2026-2027-2'], '中文与代码同一学期只生成一个课表学期分组');
-    assert.equal(info.blocks.length, 2, '学校已选（中文期）与任务（代码期）两块都排入课表');
+    assert.ok(info.printTitle.includes('2026-2027-2'), '中文与代码同一学期只生成一个课表学期分组: ' + info.printTitle);
+    assert.equal(info.blocks.length, 2, '已选中中文期与代码期两块按同一学期排入课表');
     const aBlock = info.blocks.find(b => b.text.includes('目录补全课'));
     assert.ok(aBlock, '缺时间的已选课从匹配学期目录补出排课');
     assert.match(aBlock.text, /虚构A101/);
     assert.equal(aBlock.credit, '2.5 学分', '跨中文/代码学期从目录补全课程学分');
+    await page.reload({ waitUntil: 'load' });
     const afterDrop = await page.evaluate(async () => {
-      window.__panel.close();
       const a = { term: '2026-2027-2', batchCode: 'B1', courseNumber: 'C1', courseName: '示例物流',
         teachingClassId: 'F1', credit: 2, teachingPlace: '1-16周 星期五 第6-8节' };
       const b = { ...a, teachingClassId: 'F2', teachingPlace: '1-16周 星期五 第10-12节' };
@@ -788,18 +769,26 @@ test('timetable-panel 学期中英文混合时仍按单学期分组、补时间�
         presets: [{ presetId: 'plan', name: '周五', targets: [b] }] };
       const panel = window.createTimetablePanel({ state }, {});
       panel.open('selected');
-      const preset = document.querySelector('input[value="preset"]');
-      preset.checked = true;
-      await panel.refresh({ target: preset });
+      const until = async fn => { for (let i = 0; i < 100; i++) { if (fn()) return; await new Promise(r => setTimeout(r, 20)); } throw new Error('等待课表刷新超时'); };
+      const presetSelect = document.getElementById('timetablePreset');
+      presetSelect.value = 'plan';
+      presetSelect.dispatchEvent(new Event('change'));
+      await until(() => document.querySelectorAll('#timetableView .tt-block').length === 1 && !document.getElementById('timetableWeek').disabled && document.querySelector('.tt-b-name')?.textContent === '示例物流');
+      const presetOnlyCount = document.querySelectorAll('#timetableView .tt-block').length;
+      const selectedToggle = document.querySelector('input[value="selected"]');
+      selectedToggle.checked = true;
+      selectedToggle.dispatchEvent(new Event('change'));
+      await until(() => document.querySelectorAll('#timetableView .tt-block').length === 2 && !!document.querySelector('[data-role="multi-class"]'));
       const warning = document.querySelector('[data-role="multi-class"]')?.textContent;
       state.selectedCourses = [];
       await panel.refresh();
-      return { warning, count: document.querySelectorAll('.tt-block').length,
+      return { warning, presetOnlyCount, count: document.querySelectorAll('.tt-block').length,
         budget: document.querySelector('[data-stat="budget"]').textContent };
     });
+    assert.equal(afterDrop.presetOnlyCount, 1, '下拉选定预设后直接替换显示该预设课表');
     assert.match(afterDrop.warning, /重复首选/);
     assert.equal(afterDrop.count, 1);
-    assert.equal(afterDrop.budget, '预计 6 / 5 · 超出 1', '已退课程的完成历史不抵扣预设学分');
+    assert.equal(afterDrop.budget, '至少 4 / 5 · 已选重叠待核对', '无已选明细时不把已选与新增直接相加，已退课程历史也不抵扣');
     assert.deepEqual(errors, [], '页面零未捕获异常');
   } finally {
     if (browser) await browser.close().catch(() => {});
@@ -881,7 +870,7 @@ test('我的课表左侧节次标签居中不贴边，与节次表头、课表�
   }
 });
 
-test('课表切换学期读取本地存档时保留原视图，更新视图后取消旧导出', { timeout: 60_000 }, async t => {
+test('课表页移除学校读取与学期/过往/活动已选/预设勾选控件，本期已选与只看首选在标题行且宽屏一行窄屏自适应、切换来源取消旧导出', { timeout: 60_000 }, async t => {
   const exe = findEdge();
   if (!exe) { t.skip('未找到本机 Edge'); return; }
   const rootDir = path.join(__dirname, '..');
@@ -892,10 +881,7 @@ test('课表切换学期读取本地存档时保留原视图，更新视图后�
     '/timetable.css': path.join(rootDir, 'public/timetable.css'),
   };
   const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:"><link rel="stylesheet" href="/timetable.css"></head><body>
-  <dialog id="timetableDialog"><div class="schedule-filters"><label><input type="checkbox" value="selected" checked>本期已选</label><label><input type="checkbox" value="tasks">活动已选</label><label><input type="checkbox" value="preset">选课预设</label><label><input type="checkbox" value="past">过往学期</label><input type="checkbox" id="timetablePrimaryOnly"></div>
-  <select id="timetableTerm"></select><select id="timetableWeek"></select><select id="timetablePreset"></select>
-  <button id="readTimetableCredits"></button><button id="readSchoolTimetable"></button><button id="exportTimetableButton"></button><button id="printTimetableButton"></button><button id="closeTimetableButton"></button>
-  <span id="timetableStatus"></span><div class="schedule-scroll"><h2 id="timetablePrintTitle"></h2><div id="timetableView"></div><div id="timetableUnscheduled"></div></div></dialog>
+  <section class="workspace-page" id="timetablePage"><header class="schedule-head"><h2 id="timetableTitle">我的课表</h2><label><input type="checkbox" value="selected" checked>本期已选</label><button class="btn" id="localTimetableButton" type="button">本地本期课表</button><button class="btn" id="readSelectionTimetableButton" type="button">读取本期课表</button><select id="timetablePreset"></select><label class="schedule-primary-only" title="隐藏纯备选课程，只统计首选"><input type="checkbox" id="timetablePrimaryOnly" checked>只看首选</label><select id="timetableWeek" aria-label="课表周次"></select><span id="timetableStatus" role="status"></span><button class="btn primary-soft btn-icon-export" id="exportTimetableImageButton" type="button">导出图片</button><button class="btn primary-soft btn-icon-export" id="exportTimetableButton" type="button">导出离线 HTML</button><button class="btn primary" id="printTimetableButton" type="button">打印课表</button><button class="btn" id="closeTimetableButton" type="button">返回选课台</button></header><div class="schedule-scroll"><h2 id="timetablePrintTitle"></h2><div class="timetable-view" id="timetableView"></div><div id="timetableUnscheduled" class="timetable-unscheduled" role="status"></div></div></section>
   <script src="/course-rules.js"></script><script src="/lib/timetable.js"></script><script src="/timetable-panel.js"></script></body></html>`;
   const server = http.createServer((req, res) => {
     if (req.url === '/' || req.url.startsWith('/?')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(html); return; }
@@ -903,9 +889,8 @@ test('课表切换学期读取本地存档时保留原视图，更新视图后�
     res.writeHead(404); res.end('not found');
   });
   await listenBrowserSafe(server);
-  const year = new Date().getFullYear();
-  const termA = `${year}-${year + 1}-1`;
-  const termB = `${year}-${year + 1}-2`;
+  const termA = '2026-2027-1';
+  const termB = '2026-2027-2';
   const rowA = { courseNumber: '01001', teachingClassId: 'TC-A', term: termA, batchCode: 'B1', courseName: '甲学期课', credits: 2, teachingPlace: '1-16周 星期一 第1-2节 A101' };
   const rowB = { courseNumber: '02002', teachingClassId: 'TC-B', term: termB, batchCode: 'B1', courseName: '乙学期课', credits: 3, teachingPlace: '1-16周 星期二 第3-4节 B202' };
   let browser = null;
@@ -913,99 +898,482 @@ test('课表切换学期读取本地存档时保留原视图，更新视图后�
     browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
     const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
     page.setDefaultTimeout(6000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
     await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: 'load' });
-    await page.evaluate(({ termA, rowA, rowB }) => {
-      window.__schoolCalls = [];
-      window.__holdNext = false;
-      window.__releaseHold = null;
-      const responseFor = term => ({
-        ok: true,
-        source: 'local',
-        term: term || termA,
-        courses: [rowA, rowB].filter(r => r.term === (term || termA)),
-        terms: [termA, rowB.term, '2019-2020-1'],
-      });
-      const api = (url, method, body) => {
-        if (url !== '/api/school-timetable') return Promise.resolve({ catalog: {} });
-        window.__schoolCalls.push(body);
-        if (window.__holdNext) {
-          window.__holdNext = false;
-          return new Promise(resolve => { window.__releaseHold = () => { window.__releaseHold = null; resolve(responseFor(body.term)); }; });
-        }
-        return Promise.resolve(responseFor(body.term));
-      };
+    await page.evaluate(({ termA, termB, rowA, rowB }) => {
+      window.__apiUrls = [];
+      window.__downloads = 0;
+      const api = (url) => { window.__apiUrls.push(url); return Promise.resolve({ catalog: { rows: [] } }); };
       const workbench = {
-        state: { activeProfileId: 'p1', profile: { accountId: String(Number(termA.slice(0, 4)) - 2) + '000001' }, runtime: { login: 'ok' }, presets: [], settings: {}, timetableSelectedCourses: [rowA, rowB], courses: [rowA, rowB], catalogs: [] },
+        state: {
+          activeProfileId: 'p1', settings: { creditTerm: termA, termCredits: 2, termCreditLimit: 22 },
+          timetableSelectedCourses: [rowA], courses: [rowB], catalogs: [],
+          presets: [{ presetId: 'p-b', name: '乙期', term: termB, targets: [{ ...rowB, courseName: '预设乙期课' }] }],
+        },
         loadedCatalogs: new Map(),
       };
-      window.__downloads = 0;
       window.__panel = window.createTimetablePanel(workbench, { api, downloadFn: () => { window.__downloads++; } });
       window.__panel.open('selected');
-    }, { termA, rowA, rowB });
+    }, { termA, termB, rowA, rowB });
 
-    await page.waitForFunction(() => document.querySelector('#timetableView')?.textContent.includes('乙学期课'));
-    const initialTerm = await page.inputValue('#timetableTerm');
-    assert.equal(initialTerm, termB, '初始默认落到本地最新学期');
-    const options = await page.locator('#timetableTerm option').evaluateAll(items => items.map(item => item.value));
-    assert.equal(options.length, 10, '入学至当年共三学年，另有教务当前学期');
-    assert.equal(options[0], year + '-' + (year + 1) + '-3');
-    assert.equal(options.at(-2), (year - 2) + '-' + (year - 1) + '-1');
-    assert.equal(options.at(-1), '');
-    const nextTerm = termA;
-    await page.evaluate(() => { window.__holdNext = true; });
-    await page.selectOption('#timetableTerm', nextTerm);
-    await page.waitForFunction(() => typeof window.__releaseHold === 'function');
+    await page.locator('.tt-b-name', { hasText: '甲学期课' }).waitFor();
+    assert.equal(await page.locator('#timetableTerm, #readSchoolTimetable, #readTimetableCredits, input[value="past"], .schedule-filters').count(), 0);
+    assert.equal(await page.locator('.schedule-head label').count(), 2);
+    assert.equal(await page.locator('#timetablePage input[value="preset"], #timetablePage input[value="tasks"]').count(), 0);
 
-    const duringLocalLoad = await page.evaluate(() => ({
-      text: document.querySelector('#timetableView').textContent,
-      slots: document.querySelectorAll('#timetableView .tt-period-slot').length,
-      termDisabled: document.getElementById('timetableTerm').disabled,
-      lastCall: window.__schoolCalls[window.__schoolCalls.length - 1],
-    }));
-    assert.equal(duringLocalLoad.lastCall.preferSaved, true);
-    assert.equal(duringLocalLoad.lastCall.term, nextTerm);
-    assert.ok(duringLocalLoad.text.includes('乙学期课'), '本地存档尚未返回时旧课表仍保留，不被清空');
-    assert.equal(duringLocalLoad.slots, 12, '本地存档读取中节次表不消失');
-    assert.equal(duringLocalLoad.termDisabled, false, '本地存档预读不锁死学期下拉框');
-
-    await page.evaluate(() => window.__releaseHold());
-    await page.waitForFunction(() => document.querySelector('#timetableView')?.textContent.includes('甲学期课'));
-    assert.equal(await page.inputValue('#timetableTerm'), nextTerm);
-    assert.equal(await page.locator('#timetableView .tt-block').count(), 1);
-
-    await page.evaluate(() => { window.__holdNext = true; });
-    await page.selectOption('#timetableTerm', termB);
-    await page.selectOption('#timetableTerm', termA);
-    await page.waitForFunction(() => !document.getElementById('exportTimetableButton').disabled);
-    await page.evaluate(() => window.__releaseHold());
-    assert.equal(await page.inputValue('#timetableTerm'), termA);
-    assert.equal(await page.innerText('.tt-b-name'), '甲学期课', '迟到响应不能覆盖最后选择');
-
-    await page.evaluate(() => { window.__holdNext = true; });
-    await page.selectOption('#timetableTerm', termB);
-    await page.evaluate(() => {
-      window.__panel.reset();
-      window.__releaseHold();
+    const wide = await page.evaluate(() => {
+      const h2 = document.getElementById('timetableTitle').getBoundingClientRect();
+      const labels = [...document.querySelectorAll('.schedule-head label')].map(l => l.getBoundingClientRect());
+      const h2Center = h2.top + h2.height / 2;
+      return {
+        maxCenterDiff: Math.max(...labels.map(r => Math.abs(r.top + r.height / 2 - h2Center))),
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
     });
-    assert.equal(await page.locator('#timetableView .tt-block').count(), 0);
-    assert.equal(await page.isDisabled('#exportTimetableButton'), true);
+    assert.ok(wide.maxCenterDiff < 4, '1280 宽屏下两个勾选与标题同一行: ' + JSON.stringify(wide));
+    assert.equal(wide.overflow, false, '宽屏无横向溢出');
 
-    await page.evaluate(() => window.__panel.open('tasks'));
-    assert.equal(await page.inputValue('#timetableTerm'), termB);
-    for (const [id, value] of [['timetableTerm', termA], ['timetableWeek', '2'], ['timetablePrimaryOnly', false]]) {
-      // 同一事件循环内重绘，确保导出资源仍在加载。
-      await page.evaluate(({ id, value }) => {
+    await page.setViewportSize({ width: 280, height: 720 });
+    await page.waitForTimeout(60);
+    const narrow = await page.evaluate(() => {
+      const tops = [...document.querySelectorAll('.schedule-head label')].map(l => l.getBoundingClientRect().top);
+      return { span: Math.max(...tops) - Math.min(...tops), overflow: document.documentElement.scrollWidth > window.innerWidth };
+    });
+    assert.ok(narrow.span > 10, '窄屏标题行自适应换行: ' + JSON.stringify(narrow));
+    assert.equal(narrow.overflow, false, '窄屏无横向溢出');
+    await page.setViewportSize({ width: 1280, height: 860 });
+
+    await page.selectOption('#timetablePreset', 'p-b');
+    await page.locator('.tt-b-name', { hasText: '预设乙期课' }).waitFor();
+    assert.ok((await page.textContent('#timetablePrintTitle')).includes(termB));
+    assert.deepEqual(await page.locator('.tt-b-name').allTextContents(), ['预设乙期课'], '下拉选中预设替换而非叠加');
+    await page.selectOption('#timetablePreset', '');
+    await page.locator('.tt-b-name', { hasText: '甲学期课' }).waitFor();
+
+    for (const [selector, value] of [['#timetableWeek', '2'], ['#timetablePrimaryOnly', false], ['#timetablePreset', 'p-b']]) {
+      await page.evaluate(({ selector, value }) => {
         document.getElementById('exportTimetableButton').click();
-        const input = document.getElementById(id);
+        const input = document.querySelector(selector);
         if (input.type === 'checkbox') input.checked = value;
         else input.value = value;
         input.dispatchEvent(new Event('change'));
-      }, { id, value });
+      }, { selector, value });
       await page.waitForFunction(() => !document.getElementById('exportTimetableButton').disabled);
-      assert.equal(await page.evaluate(() => window.__downloads), 0, id + ' 改变后取消旧课表下载');
+      assert.equal(await page.evaluate(() => window.__downloads), 0, selector + ' 改变后取消旧课表下载');
     }
     await page.click('#exportTimetableButton');
     await page.waitForFunction(() => window.__downloads === 1);
+    assert.ok((await page.evaluate(() => window.__apiUrls)).every(url => !url.includes('school-timetable')), '全程不请求教务课表接口');
+    assert.deepEqual(errors, [], '页面零未捕获异常');
+  } finally {
+    await browser?.close().catch(() => {});
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('周次上限 25、PNG 场景文本与 creditBudget 去重/重叠下界纯函数校验', () => {
+  assert.equal(Timetable.analyze([], 25).week, 25);
+  assert.equal(Timetable.analyze([], 26).week, 0);
+  assert.equal(Timetable.analyze([], 30).week, 0);
+  const weekCourse = {
+    courseNumber: 'W25', teachingClassId: 'W25-1', courseName: '第25周专属课虚构', credits: 2,
+    meetings: [{ day: 1, weeks: [25], periods: [1, 2], room: 'W101' }],
+  };
+  const wk1Only = {
+    courseNumber: 'W01', teachingClassId: 'W01-1', courseName: '第1周专属课虚构', credits: 1,
+    meetings: [{ day: 2, weeks: [1], periods: [1, 2], room: 'W102' }],
+  };
+  const fallbackCourse = {
+    courseNumber: 'FB9', teachingClassId: 'FB9-1', courseName: '纯备选图片过滤课虚构', credits: 2, fallbackOnly: true,
+    meetings: [{ day: 3, weeks: [25], periods: [3, 4], room: 'F101' }],
+  };
+  assert.equal(Timetable.analyze([weekCourse, wk1Only], 25).allBlocks.length, 1, '第25周只排入第25周课');
+  const scene = Timetable.planPngScene(Timetable.primaryOnly([weekCourse, wk1Only, fallbackCourse]), '2026-2027-2', 25, { termCreditLimit: 22, termCredits: 4 });
+  assert.equal(scene.width, 1360);
+  assert.equal(scene.blockCount, 1);
+  assert.ok(scene.texts.some(t => t.includes('第25周专属课虚构')));
+  assert.ok(!scene.texts.some(t => t.includes('纯备选图片过滤课虚构')), '只看首选过滤的备选课不进入图片');
+  assert.ok(scene.texts.some(t => /预算|剩余|待核对/.test(t)) || scene.texts.some(t => t.includes(' / 22')), '图片包含学分预算文字');
+
+  const eqBudget = (stats, budget, expectedText, expectedLevel) => {
+    const [textOut, level] = Timetable.creditBudget(stats, budget);
+    assert.equal(textOut, expectedText);
+    assert.equal(level, expectedLevel);
+  };
+  eqBudget({ dedupCredits: 17, newCredits: 0, unknownNewCount: 0 }, { termCreditLimit: 22, termCredits: 17 }, '预计 17 / 22 · 剩余 5', 'available');
+  eqBudget({ dedupCredits: 23, newCredits: 6, unknownNewCount: 0 }, { termCreditLimit: 22, termCredits: 17 }, '预计 23 / 22 · 超出 1', 'over');
+  eqBudget({ dedupCredits: 23, newCredits: 6, unknownNewCount: 0 }, { termCreditLimit: 22, termCredits: 17, overlapUnknown: true }, '至少 23 / 22 · 已选重叠待核对', 'unknown');
+  eqBudget({ dedupCredits: 2, newCredits: 2, unknownNewCount: 0 }, { termCreditLimit: 5, termCredits: 4, overlapUnknown: true }, '至少 4 / 5 · 已选重叠待核对', 'unknown');
+  eqBudget({ dedupCredits: 17, newCredits: 0, unknownNewCount: 0 }, { termCreditLimit: 22, termCredits: 17, overlapUnknown: true }, '预计 17 / 22 · 剩余 5', 'available');
+});
+
+function decodePngRgba(buf) {
+  const zlib = require('node:zlib');
+  assert.deepEqual(Array.from(buf.subarray(0, 8)), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 'PNG 文件魔数正确');
+  let offset = 8;
+  let width = 0, height = 0, bitDepth = 0, colorType = 0;
+  const idat = [];
+  while (offset < buf.length) {
+    const len = buf.readUInt32BE(offset);
+    const type = buf.toString('ascii', offset + 4, offset + 8);
+    const data = buf.subarray(offset + 8, offset + 8 + len);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0); height = data.readUInt32BE(4);
+      bitDepth = data[8]; colorType = data[9];
+    } else if (type === 'IDAT') idat.push(data);
+    else if (type === 'IEND') break;
+    offset += 12 + len;
+  }
+  assert.equal(bitDepth, 8, 'PNG 8bit 色深');
+  assert.ok(colorType === 6 || colorType === 2, 'PNG RGBA/RGB 格式: ' + colorType);
+  const bpp = colorType === 6 ? 4 : 3;
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = width * bpp;
+  const rgba = new Uint8Array(width * height * 4);
+  let prev = new Uint8Array(stride);
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * (stride + 1);
+    const filter = raw[rowStart];
+    const cur = new Uint8Array(stride);
+    for (let x = 0; x < stride; x++) {
+      const left = x >= bpp ? cur[x - bpp] : 0;
+      const up = prev[x] || 0;
+      const upLeft = x >= bpp ? (prev[x - bpp] || 0) : 0;
+      let val = raw[rowStart + 1 + x];
+      if (filter === 1) val += left;
+      else if (filter === 2) val += up;
+      else if (filter === 3) val += Math.floor((left + up) / 2);
+      else if (filter === 4) {
+        const p = left + up - upLeft;
+        const pa = Math.abs(p - left), pb = Math.abs(p - up), pc = Math.abs(p - upLeft);
+        val += (pa <= pb && pa <= pc) ? left : (pb <= pc ? up : upLeft);
+      }
+      cur[x] = val & 0xff;
+    }
+    for (let x = 0; x < width; x++) {
+      const si = x * bpp, di = (y * width + x) * 4;
+      rgba[di] = cur[si]; rgba[di + 1] = cur[si + 1]; rgba[di + 2] = cur[si + 2]; rgba[di + 3] = 255;
+    }
+    prev = cur;
+  }
+  return { width, height, rgba };
+}
+
+function assertPngHasBlocksAndText(buf, minWidth = 2000) {
+  const { width, height, rgba } = decodePngRgba(buf);
+  assert.ok(width >= minWidth && height >= 1000, '导出图片尺寸足够: ' + width + 'x' + height);
+  const fills = new Set(['#e0f2fe', '#dcfce7', '#ede9fe', '#fef3c7', '#ccfbf1', '#fce7f3', '#e0e7ff', '#ffedd5'].map(hex =>
+    [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)].join(',')));
+  let blockPixels = 0, darkTextPixels = 0;
+  for (let i = 0; i < rgba.length; i += 4) {
+    const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+    if (fills.has(r + ',' + g + ',' + b)) blockPixels++;
+    if (r < 60 && g < 60 && b < 60) darkTextPixels++;
+  }
+  assert.ok(blockPixels > 5000, '图片中包含足量课块配色像素: ' + blockPixels);
+  assert.ok(darkTextPixels > 500, '图片中包含足量深色文字像素: ' + darkTextPixels);
+  return { width, height, blockPixels, darkTextPixels };
+}
+
+test('electron-main 原生保存处理器支持 PNG base64 写盘、取消不写、JSON 文本保持', async () => {
+  const vm = require('node:vm');
+  const os = require('node:os');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-electron-save-'));
+  const handlers = new Map();
+  const electronMock = {
+    app: {
+      setName() {}, setAppUserModelId() {}, getPath: () => tmp, setPath() {},
+      requestSingleInstanceLock: () => true, whenReady: () => ({ then() {} }),
+      on() {}, quit() {}, exit() {},
+    },
+    BrowserWindow: Object.assign(function () {}, { fromWebContents: () => null }),
+    screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1920, height: 1080 } }) },
+    shell: { openExternal: async () => {} },
+    dialog: { showErrorBox() {}, showSaveDialog: null },
+    ipcMain: { on() {}, handle: (channel, fn) => handlers.set(channel, fn) },
+  };
+  electronMock.dialog.showSaveDialog = async () => ({ canceled: true });
+  const code = fs.readFileSync(path.join(__dirname, '../electron-main.js'), 'utf8');
+  const sandbox = {
+    require: id => id === 'electron' ? electronMock : require(id),
+    __dirname: path.join(__dirname, '..'),
+    process: { ...process, env: { ...process.env }, platform: process.platform },
+    console, Buffer, setTimeout, clearTimeout,
+  };
+  try {
+    vm.runInNewContext(code + '\n; globalThis.__reg = registerDesktopHandlers;', sandbox);
+    sandbox.__reg();
+    const save = handlers.get('jnu:save-text-file');
+    assert.equal(typeof save, 'function', '已注册 jnu:save-text-file');
+
+    let shownOptions = null;
+    electronMock.dialog.showSaveDialog = async (win, opts) => { shownOptions = opts; return { canceled: true }; };
+    const pngBytes = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+    await save({ sender: {} }, { defaultName: '课表.png', mime: 'image/png', base64: pngBytes.toString('base64') });
+    assert.ok(shownOptions.filters.some(f => f.name === 'PNG 图片'), 'PNG 保存对话框过滤项正确');
+
+    const outPng = path.join(tmp, 'out.png');
+    electronMock.dialog.showSaveDialog = async () => ({ canceled: false, filePath: outPng });
+    const savedRes = await save({ sender: {} }, { defaultName: '课表.png', mime: 'image/png', base64: pngBytes.toString('base64') });
+    assert.equal(savedRes.canceled, false);
+    assert.deepEqual(fs.readFileSync(outPng), pngBytes, 'PNG 二进制按 base64 原样写盘，未做 UTF-8 字符串化');
+
+    const outJson = path.join(tmp, 'out.json');
+    electronMock.dialog.showSaveDialog = async () => ({ canceled: false, filePath: outJson });
+    await save({ sender: {} }, { defaultName: 'preset.json', mime: 'application/json', text: '{"a":1}' });
+    assert.equal(fs.readFileSync(outJson, 'utf8'), '{"a":1}', '文本 JSON 保存不受影响');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('主界面与离线课表导出 PNG：窄屏完整、周次25筛选、课块与文字像素、Electron 下载桥', { timeout: 90_000 }, async t => {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge'); return; }
+  const os = require('node:os');
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-tt-png-'));
+  process.env.JNU_RUNTIME_DIR = runtimeDir;
+  const { startServer } = require('../src/server');
+  const service = await startServer(0);
+  const base = 'http://127.0.0.1:' + service.port;
+  const httpJson = async (pathname, method = 'GET', body) => {
+    const res = await fetch(base + pathname, {
+      method, headers: { 'Content-Type': 'application/json', Connection: 'close' },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    return { status: res.status, json: text ? JSON.parse(text) : {} };
+  };
+  let browser = null;
+  try {
+    await httpJson('/api/profiles', 'POST', { displayName: 'PNG导出虚构人', accountId: '009955' });
+    const term = '2026-2027-2';
+    service.agent.knownSelectedRows = [
+      { courseNumber: 'PN001', teachingClassId: 'PN-TC1', courseName: '第25周验证课虚构', credit: 2, term, batchCode: 'B-PNG', teachingPlace: '25周 星期一 第1节-第2节 图101' },
+      { courseNumber: 'PN002', teachingClassId: 'PN-TC2', courseName: '全周基础课虚构', credit: 3, term, batchCode: 'B-PNG', teachingPlace: '1-16周 星期二 第3节-第4节 图202' },
+    ];
+    browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(10000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto(base);
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.timetableSelectedCourses?.length === 2);
+    await page.click('#openTimetableNavButton');
+    await page.locator('#timetableView .tt-block').first().waitFor();
+
+    const domCheck = await page.evaluate(() => {
+      const localBtn = document.getElementById('localTimetableButton');
+      const readBtn = document.getElementById('readSelectionTimetableButton');
+      const prev = localBtn?.previousElementSibling;
+      const next = readBtn?.nextElementSibling;
+      const primaryLabel = document.getElementById('timetablePrimaryOnly')?.closest('label');
+      const weekOptions = Array.from(document.getElementById('timetableWeek').options).map(o => o.value);
+      return {
+        localAfterSelected: prev?.tagName === 'LABEL' && !!prev.querySelector('input[value="selected"]') && prev.textContent.includes('本期已选'),
+        readNextToLocal: readBtn?.previousElementSibling === localBtn,
+        presetAfterRead: next?.tagName === 'SELECT' && next.id === 'timetablePreset',
+        primaryRightOfPreset: primaryLabel?.previousElementSibling === document.getElementById('timetablePreset'),
+        localText: localBtn?.textContent,
+        readText: readBtn?.textContent,
+        weekCount: weekOptions.length,
+        lastWeek: weekOptions[weekOptions.length - 1],
+        labelCount: document.querySelectorAll('#timetablePage .schedule-head label').length,
+        presetCheckboxCount: document.querySelectorAll('#timetablePage input[value="preset"]').length,
+      };
+    });
+    assert.deepEqual(domCheck, {
+      localAfterSelected: true, readNextToLocal: true, presetAfterRead: true, primaryRightOfPreset: true,
+      localText: '本地本期课表', readText: '读取本期课表', weekCount: 26, lastWeek: '25', labelCount: 2, presetCheckboxCount: 0,
+    });
+
+    await page.selectOption('#timetableWeek', '25');
+    await page.waitForFunction(() => document.querySelectorAll('#timetableView .tt-block').length === 1);
+    assert.equal(await page.textContent('#timetableView .tt-b-name'), '第25周验证课虚构');
+
+    // 窄屏 420px 下导出图片仍是完整固定逻辑宽度 2x（2720px）且只含第 25 周课块
+    await page.setViewportSize({ width: 420, height: 720 });
+    await page.waitForTimeout(80);
+    const dlPromise = page.waitForEvent('download');
+    await page.click('#exportTimetableImageButton');
+    const dl = await dlPromise;
+    assert.ok(dl.suggestedFilename().endsWith('.png'));
+    const narrowPngPath = path.join(runtimeDir, 'narrow.png');
+    await dl.saveAs(narrowPngPath);
+    const narrowInfo = assertPngHasBlocksAndText(fs.readFileSync(narrowPngPath));
+    assert.ok(narrowInfo.width >= 2720, '窄屏导出图片宽度不随视口压缩: ' + narrowInfo.width);
+
+    // 模拟 Electron jnuDesktop.saveTextFile：走原生 base64 写盘桥，PNG 字节与网页端一致结构
+    await page.evaluate(() => {
+      window.__savedFiles = [];
+      Object.defineProperty(window, 'jnuDesktop', {
+        configurable: true,
+        value: { saveTextFile: async opts => { window.__savedFiles.push(opts); return { canceled: false, path: 'C:/mock/' + opts.defaultName }; } },
+      });
+    });
+    await page.click('#exportTimetableImageButton');
+    await page.waitForFunction(() => window.__savedFiles.length === 1);
+    const savedPng = await page.evaluate(() => window.__savedFiles[0]);
+    assert.equal(savedPng.mime, 'image/png');
+    assert.ok(savedPng.defaultName.endsWith('.png') && savedPng.defaultName.includes('第25周'));
+    assert.equal(typeof savedPng.text, 'undefined');
+    assertPngHasBlocksAndText(Buffer.from(savedPng.base64, 'base64'), 2720);
+
+    await page.click('#exportTimetableButton');
+    await page.waitForFunction(() => window.__savedFiles.length === 2);
+    const savedHtml = await page.evaluate(() => window.__savedFiles[1]);
+    assert.ok(savedHtml.text && savedHtml.text.includes('<!doctype html>') && savedHtml.base64 === undefined, '文本导出仍走 text 字段');
+
+    // 离线 HTML：25 周上限、第25周筛选与导出图片下载在严格 CSP 下可用
+    const offline = await browser.newPage({ offline: true, viewport: { width: 420, height: 720 } });
+    offline.setDefaultTimeout(10000);
+    offline.on('pageerror', e => errors.push(e.message));
+    const offHtmlPath = path.join(runtimeDir, 'offline.html');
+    fs.writeFileSync(offHtmlPath, savedHtml.text, 'utf8');
+    await offline.goto(require('node:url').pathToFileURL(offHtmlPath).href, { waitUntil: 'load' });
+    assert.equal(await offline.locator('select[aria-label="课表周次"] option').count(), 26);
+    await offline.selectOption('select[aria-label="课表周次"]', '25');
+    assert.equal(await offline.locator('.tt-block').count(), 1);
+    const offDlPromise = offline.waitForEvent('download');
+    await offline.locator('[data-action="png"]').click();
+    const offDl = await offDlPromise;
+    assert.ok(offDl.suggestedFilename().endsWith('.png'));
+    const offPngPath = path.join(runtimeDir, 'offline.png');
+    await offDl.saveAs(offPngPath);
+    assertPngHasBlocksAndText(fs.readFileSync(offPngPath), 2720);
+    assert.deepEqual(errors, [], '页面与离线页均无未捕获异常');
+  } finally {
+    await browser?.close().catch(() => {});
+    await service.shutdown();
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test('课表读取按钮调用当前课表接口、失败保留旧视图；批次闸跳过已同步批次的旧目录 selected 标记', { timeout: 60_000 }, async t => {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge'); return; }
+  const rootDir = path.join(__dirname, '..');
+  const files = {
+    '/course-rules.js': path.join(rootDir, 'public/lib/course-rules.js'),
+    '/lib/timetable.js': path.join(rootDir, 'public/lib/timetable.js'),
+    '/timetable-panel.js': path.join(rootDir, 'public/lib/timetable-panel.js'),
+    '/timetable.css': path.join(rootDir, 'public/timetable.css'),
+  };
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:"><link rel="stylesheet" href="/timetable.css"></head><body>
+  <section class="workspace-page" id="timetablePage"><header class="schedule-head"><h2 id="timetableTitle">我的课表</h2><label><input type="checkbox" value="selected" checked>本期已选</label><button class="btn" id="localTimetableButton" type="button">本地本期课表</button><button class="btn" id="readSelectionTimetableButton" type="button">读取本期课表</button><select id="timetablePreset"></select><label class="schedule-primary-only"><input type="checkbox" id="timetablePrimaryOnly" checked>只看首选</label><select id="timetableWeek"></select><span id="timetableStatus" role="status"></span><button id="exportTimetableImageButton" type="button">导出图片</button><button id="exportTimetableButton" type="button">导出离线 HTML</button><button id="printTimetableButton" type="button">打印课表</button><button id="closeTimetableButton" type="button">返回</button></header><div class="schedule-scroll"><h2 id="timetablePrintTitle"></h2><div id="timetableView"></div><div id="timetableUnscheduled"></div></div></section>
+  <script src="/course-rules.js"></script><script src="/lib/timetable.js"></script><script src="/timetable-panel.js"></script></body></html>`;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/' || req.url.startsWith('/?')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(html); return; }
+    if (files[req.url]) { res.writeHead(200, { 'Content-Type': req.url.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8' }); res.end(fs.readFileSync(files[req.url])); return; }
+    res.writeHead(404); res.end('not found');
+  });
+  await listenBrowserSafe(server);
+  let browser = null;
+  try {
+    browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto('http://127.0.0.1:' + server.address().port + '/');
+
+    await page.evaluate(() => {
+      window.__readMode = 'ok';
+      window.__readCalls = [];
+      const rowX = { courseNumber: 'RX001', teachingClassId: 'RX-TC1', courseName: '读取回来的课虚构', credit: 2, term: '2026-2027-2', batchCode: 'B-RX', teachingPlace: '1-16周 星期四 第1节-第2节 R101' };
+      const state = { activeProfileId: 'p1', settings: { creditTerm: '2026-2027-2', termCredits: 2, termCreditLimit: 22 }, timetableSelectedCourses: [], presets: [], courses: [], catalogs: [], runtime: { login: 'ok' } };
+      const workbench = {
+        state,
+        renderState(next) { this.state = Object.assign({}, this.state, next, { activeProfileId: 'p1' }); },
+      };
+      const api = async (url, method, body) => {
+        window.__readCalls.push({ url, method, body });
+        if (url === '/api/selection-timetable') {
+          if (window.__readMode === 'fail') throw new Error('当前课表字段未适配，未写入');
+          return { ok: true, count: 1, activeProfileId: 'p1', settings: state.settings, timetableSelectedCourses: [rowX], courses: [], presets: [] };
+        }
+        if (url === '/api/state') return { activeProfileId: 'p1', settings: state.settings, timetableSelectedCourses: [rowX], courses: [], presets: [] };
+        return { catalog: { rows: [] } };
+      };
+      window.__panel = window.createTimetablePanel(workbench, { api, downloadFn: async () => {} });
+      window.__panel.open('selected');
+    });
+    await page.evaluate(() => {
+      const primary = document.getElementById('timetablePrimaryOnly');
+      primary.checked = true;
+      document.getElementById('timetableWeek').value = '5';
+    });
+    await page.click('#readSelectionTimetableButton');
+    await page.locator('.tt-b-name', { hasText: '读取回来的课虚构' }).waitFor();
+    await page.waitForFunction(() => document.getElementById('timetableStatus').textContent.includes('本次读取 1 门'));
+    assert.deepEqual(await page.evaluate(() => window.__readCalls.filter(c => c.url === '/api/selection-timetable')), [{ url: '/api/selection-timetable', method: 'POST', body: { profileId: 'p1' } }]);
+    assert.deepEqual(await page.evaluate(() => ({
+      selected: document.querySelector('input[value="selected"]').checked,
+      primary: document.getElementById('timetablePrimaryOnly').checked,
+      week: document.getElementById('timetableWeek').value,
+      tasksCount: document.querySelectorAll('input[value="tasks"]').length,
+    })), { selected: true, primary: false, week: '0', tasksCount: 0 }, '读取成功覆盖视图并取消只看首选');
+    assert.equal(await page.inputValue('#timetablePreset'), '');
+
+    // 本地本期课表按钮：不发学校读取接口，立即覆盖为本期已选并取消只看首选
+    await page.evaluate(() => {
+      document.getElementById('timetablePrimaryOnly').checked = true;
+      document.getElementById('timetableWeek').value = '3';
+    });
+    await page.click('#localTimetableButton');
+    await page.waitForFunction(() => !document.getElementById('timetableWeek').disabled && document.getElementById('timetableWeek').value === '0');
+    assert.equal(await page.evaluate(() => window.__readCalls.filter(c => c.url === '/api/selection-timetable').length), 1, '本地本期课表按钮不调用学校读取接口');
+    assert.equal(await page.isChecked('input[value="selected"]'), true);
+    assert.equal(await page.isChecked('#timetablePrimaryOnly'), false);
+
+    // 读取失败：保留旧课表视图与当前勾选，不清空不覆盖
+    await page.evaluate(() => {
+      window.__readMode = 'fail';
+      document.getElementById('timetablePrimaryOnly').checked = true;
+      document.querySelector('input[value="selected"]').checked = false;
+    });
+    await page.click('#readSelectionTimetableButton');
+    await page.waitForFunction(() => document.getElementById('timetableStatus').classList.contains('red') && document.getElementById('timetableStatus').textContent.includes('字段未适配'));
+    assert.equal(await page.textContent('.tt-b-name'), '读取回来的课虚构', '读取失败保留旧课表视图不清空');
+    assert.equal(await page.isChecked('#timetablePrimaryOnly'), true, '读取失败保留只看首选勾选');
+    assert.equal(await page.isChecked('input[value="selected"]'), false, '读取失败保留本期已选勾选');
+    assert.equal(await page.isEnabled('#readSelectionTimetableButton'), true, '失败后按钮恢复可点击');
+
+    // 批次闸：B-SYNC 已完整同步且结果为空（用户已退课），目录里的 selected:true 不得复活；B-UNSYNC 未同步可恢复
+    await page.evaluate(() => {
+      window.__panel.close();
+      const term = '2026-2027-2';
+      const catSync = { catalogId: 'c-sync', term, batchCode: 'B-SYNC', complete: true, rows: [
+        { courseNumber: 'DROP1', teachingClassId: 'DROP-TC', courseName: '已退旧目录课虚构', credit: 3, selected: true, batchCode: 'B-SYNC', teachingPlace: '1-16周 星期一 第1节-第2节 A101' },
+      ] };
+      const catUnsync = { catalogId: 'c-unsync', term, batchCode: 'B-UNSYNC', complete: true, rows: [
+        { courseNumber: 'KEEP1', teachingClassId: 'KEEP-TC', courseName: '未同步目录已选课虚构', credit: 2, selected: true, batchCode: 'B-UNSYNC', teachingPlace: '1-16周 星期二 第1节-第2节 B201' },
+      ] };
+      const state = {
+        activeProfileId: 'p1', settings: { creditTerm: term, termCredits: 2, termCreditLimit: 22 },
+        timetableSelectedCourses: [], timetableSyncedBatches: ['B-SYNC'], syncedSelectionBatches: [],
+        courses: [], presets: [], catalogs: [],
+      };
+      const workbench = { state };
+      const api = async url => {
+        if (url === '/api/catalogs') return { items: [
+          { catalogId: 'c-sync', term, batchCode: 'B-SYNC' },
+          { catalogId: 'c-unsync', term, batchCode: 'B-UNSYNC' },
+        ] };
+        if (url.includes('c-sync')) return { catalog: catSync };
+        if (url.includes('c-unsync')) return { catalog: catUnsync };
+        return {};
+      };
+      window.__panel2 = window.createTimetablePanel(workbench, { api, downloadFn: async () => {} });
+      window.__panel2.open('selected');
+    });
+    await page.locator('.tt-b-name', { hasText: '未同步目录已选课虚构' }).waitFor();
+    await page.waitForFunction(() => document.getElementById('timetableStatus').textContent !== '正在核对本地目录…');
+    assert.deepEqual(await page.locator('.tt-b-name').allTextContents(), ['未同步目录已选课虚构'], '已同步批次的旧目录 selected 标记不复活');
+    assert.equal(await page.locator('[data-stat="budget"]').textContent(), '预计 2 / 22 · 剩余 20');
+    assert.deepEqual(errors, [], '全程零未捕获异常');
   } finally {
     await browser?.close().catch(() => {});
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();

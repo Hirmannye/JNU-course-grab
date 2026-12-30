@@ -8,7 +8,6 @@ const gradesEntry = 'https://jw.jnu.edu.cn/jwapp/sys/cjcx/*default/index.do';
 const academicTargets = {
   grades: gradesEntry + '#/cjcx',
   academic: academicEntry + '#/xywccx',
-  timetable: 'https://jw.jnu.edu.cn/jwapp/sys/wdkb/*default/index.do#/xskcb',
 };
 
 function isAcademicLogin(url) {
@@ -326,4 +325,42 @@ async function readAcademicProgress(context, studentCode, includeDetails = false
   }
 }
 
-module.exports = { readAcademicProgress, readGrades, academicPages, academicHome, academicTargets, isAcademicLogin, verifyAcademicAccount };
+
+// 学业进度存档保护：只有「本人档案 + 学号一致 + 计算时间更新」的结果才允许覆盖上一次成功存档。
+// 读取失败、切档或写入异常都不污染旧存档；原实现随 past-term-courses.js 一起物理删除，这里保留同等行为。
+function progressText(value) {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '';
+}
+
+function progressIsObj(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function progressStudentId(obj) {
+  if (!progressIsObj(obj)) return '';
+  return progressText(obj.accountId || obj.studentCode || obj.XH);
+}
+
+function shouldReplaceSavedProgress({ saved = null, incoming = null, profileId = '', accountId = '' } = {}) {
+  if (!progressIsObj(incoming)) return false;
+  const expectedProfile = progressText(profileId);
+  const expectedAccount = progressText(accountId);
+  if (expectedProfile && progressText(incoming.profileId) && progressText(incoming.profileId) !== expectedProfile) return false;
+  const inAccount = progressStudentId(incoming.progress) || progressText(incoming.accountId);
+  if (expectedAccount && inAccount && inAccount !== expectedAccount) return false;
+  if (saved && progressIsObj(saved)) {
+    if (expectedProfile && progressText(saved.profileId) && progressText(saved.profileId) !== expectedProfile) return false;
+    const savedAccount = progressText(saved.accountId) || progressStudentId(saved.progress);
+    if (expectedAccount && savedAccount && savedAccount !== expectedAccount) return false;
+  }
+  if (!saved || !progressIsObj(saved.progress)) return true;
+  const inTime = progressIsObj(incoming.progress) ? progressText(incoming.progress.calculatedAt) : '';
+  const savedTime = progressText(saved.progress.calculatedAt);
+  if (!savedTime) return true;
+  const timestamp = value => Date.parse(value.replace(/[./]/g, '-').replace('T', ' '));
+  return timestamp(inTime) > timestamp(savedTime);
+}
+
+module.exports = { readAcademicProgress, readGrades, academicPages, academicHome, academicTargets, isAcademicLogin, verifyAcademicAccount, shouldReplaceSavedProgress };

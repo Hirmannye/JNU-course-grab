@@ -514,4 +514,113 @@ function buildCatalogFromPages(raw) {
   return { ok: true, catalog, batches: raw.context?.batches };
 }
 
-module.exports = { PAGE_SIZE, MAX_PAGES, MAX_ROWS, CONCURRENCY, KNOWN_TYPES, TYPE_LABELS, readContextInPage, readCatalogInPage, fetchCatalogPagesInPage, buildCatalogFromPages, snipFullMatches };
+module.exports = { PAGE_SIZE, MAX_PAGES, MAX_ROWS, CONCURRENCY, KNOWN_TYPES, TYPE_LABELS, readContextInPage, readCatalogInPage, fetchCatalogPagesInPage, buildCatalogFromPages, snipFullMatches, readSelectionTimetableInPage, findTimetableRows, buildSelectionTimetableRows };
+
+// 在已打开的「我的课表」里读可见内容。按表头横坐标定位星期，兼容跨行的节次和课程格。
+function readSelectionTimetableInPage() {
+  const text = document.body.innerText.trim();
+  if (/^[{\[]/.test(text)) return { json: JSON.parse(text) };
+  const term = text.match(/\d{4}\s*-\s*\d{4}\s*学年\s*第\s*[一二三123]\s*学期/)?.[0].replace(/\s/g, '');
+  if (!term || !text.includes('课表')) return null;
+  const days = new Map();
+  const cells = [...document.querySelectorAll('th,td')].filter(cell => cell.getClientRects().length && !cell.querySelector('table'));
+  for (const cell of cells) {
+    const day = cell.innerText.trim().match(/^(?:星期|周)([一二三四五六日天])/);
+    if (day) days.set(day[1], cell);
+  }
+  if (days.size !== 7) return null;
+  const headers = [...days].map(([day, cell]) => [day, cell.getBoundingClientRect()]);
+  const table = days.get('一')?.closest('table');
+  const courses = new Map();
+  for (const cell of cells) {
+    if (cell.closest('table') !== table || cell.colSpan > 1) continue;
+    const rect = cell.getBoundingClientRect();
+    const center = rect.left + rect.width / 2;
+    const day = headers.find(([, header]) => center >= header.left && center < header.right && rect.top >= header.bottom);
+    const lines = cell.innerText.split(/\n+/).map(line => line.trim()).filter(Boolean);
+    if (!day || !lines.length) continue;
+    const times = [];
+    for (const [index, line] of lines.entries()) {
+      const time = line.match(/^(\d[\d,，、\-\s]*周(?:[（(][单双]周?[)）])?)\s*第?(\d+)(?:\s*-\s*(\d+))?节$/);
+      if (time) times.push({ index, time });
+    }
+    if (!times.length || times[0].index !== 1) return null;
+    for (const [i, { index, time }] of times.entries()) {
+      const label = lines[index - 1];
+      const details = lines.slice(index + 1, times[i + 1] ? times[i + 1].index - 1 : lines.length);
+      if (!label || details.length > 2) return null;
+      const row = courses.get(label) || {
+        courseName: label.replace(/[-－]\d+(?:\[.*\])?$/, ''), teacherName: details[1] || '', term, places: [],
+      };
+      const periods = '第' + time[2] + '节' + (time[3] ? '-第' + time[3] + '节' : '');
+      row.places.push([time[1], '星期' + day[0], periods, details[0]].filter(Boolean).join(' '));
+      courses.set(label, row);
+    }
+  }
+  const pending = text.split(/未安排时间课程/)[1]?.trim();
+  if (pending && !/^没有未安排时间的课表数据/.test(pending)) {
+    for (const label of pending.split(/\n+/)) {
+      const name = label.trim().match(/^(.+?)[-－]\d+(?:\[.*\])?$/);
+      if (!name) return null;
+      if (!courses.has(label)) courses.set(label, { courseName: name[1], term, places: [] });
+    }
+  }
+  return { rows: [...courses.values()].map(({ places, ...row }) => ({ ...row, teachingPlace: places.join('；') })) };
+}
+
+const TIMETABLE_FIELDS = {
+  batchCode: ['batchCode', 'electiveBatchCode'],
+  courseNumber: ['courseNumber', 'courseCode', 'courseNo', 'kch', 'KCH'],
+  teachingClassId: ['teachingClassId', 'teachingClassCode', 'jxbid', 'JXBID', 'classId', 'bhid'],
+  testTeachingClassId: ['testTeachingClassId', 'sydbh', 'SYDBH'],
+  courseName: ['courseName', 'kcm', 'KCM', 'name'],
+  teacherName: ['teacherName', 'teacher', 'skjs', 'SKJS'],
+  credits: ['credits', 'credit', 'xf', 'XF'],
+  teachingPlace: ['teachingPlace', 'place', 'sksj', 'SKDD', 'skdd', 'classTime', 'time'],
+  term: ['term', 'termCode', 'xnxq', 'XNXQ', 'xq', 'semester'],
+};
+
+function timetableField(row, keys) {
+  for (const key of keys) {
+    const value = row[key];
+    if (value === null || value === undefined) continue;
+    if (typeof value !== 'string' && typeof value !== 'number') continue;
+    const text = String(value).trim();
+    if (text) return text;
+  }
+  return '';
+}
+
+// 只有一份完整的课程数组才能替换快照，拒绝分页残片和错误响应。
+function findTimetableRows(value, depth = 0) {
+  if (depth > 6 || value === null || typeof value !== 'object') return null;
+  if (value.success === false || value.ok === false || value.hasMore === true || value.complete === false || value.error) return null;
+  if (Array.isArray(value)) {
+    return value.length && value.every(row => row && typeof row === 'object' &&
+      (timetableField(row, TIMETABLE_FIELDS.courseNumber) || timetableField(row, TIMETABLE_FIELDS.teachingClassId))) ? value : null;
+  }
+  let rows = null;
+  for (const item of Object.values(value)) {
+    const found = findTimetableRows(item, depth + 1);
+    if (!found) continue;
+    if (rows || (value.total != null && Number(value.total) !== found.length)) return null;
+    rows = found;
+  }
+  return rows;
+}
+
+function buildSelectionTimetableRows(rawRows, fallbackTerm = '') {
+  const looks = (row) => Boolean(row) && typeof row === 'object' && !Array.isArray(row) &&
+    Boolean(timetableField(row, TIMETABLE_FIELDS.courseNumber) || timetableField(row, TIMETABLE_FIELDS.courseName));
+  return (Array.isArray(rawRows) ? rawRows : []).filter(looks).map((row) => ({
+    ...(timetableField(row, TIMETABLE_FIELDS.batchCode) ? { batchCode: timetableField(row, TIMETABLE_FIELDS.batchCode) } : {}),
+    courseNumber: timetableField(row, TIMETABLE_FIELDS.courseNumber),
+    teachingClassId: timetableField(row, TIMETABLE_FIELDS.teachingClassId),
+    testTeachingClassId: timetableField(row, TIMETABLE_FIELDS.testTeachingClassId),
+    courseName: timetableField(row, TIMETABLE_FIELDS.courseName),
+    teacherName: timetableField(row, TIMETABLE_FIELDS.teacherName),
+    credits: timetableField(row, TIMETABLE_FIELDS.credits),
+    teachingPlace: timetableField(row, TIMETABLE_FIELDS.teachingPlace),
+    term: timetableField(row, TIMETABLE_FIELDS.term) || fallbackTerm || '',
+  })).filter((row) => row.courseNumber || row.courseName);
+}

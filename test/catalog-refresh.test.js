@@ -89,55 +89,7 @@ const noticeState = (page) => page.evaluate(() => {
   return { source: n?.dataset.source || '', kind: n ? (n.classList.contains('is-error') ? 'error' : (n.classList.contains('is-ok') ? 'ok' : 'info')) : '', text: n?.textContent || '', title: n?.title || '' };
 });
 
-async function openSchoolTimetable(t, read, prepare) {
-  const service = await startServer(0);
-  const { agent } = service;
-  let launched;
-  t.after(async () => {
-    await launched?.browser.close();
-    agent.keepBrowserOpen = false;
-    await service.shutdown();
-  });
-  launched = await bootPage(t, service, '009957', '教务课表切学期');
-  if (!launched) return null;
-  const { page, base } = launched;
-  agent.runtime.login = 'ok';
-  agent.knownSelectedRows = [];
-  if (prepare) await prepare(base, agent);
-  await page.route('**/api/school-timetable', async route => {
-    const body = route.request().postDataJSON();
-    const result = await read(body);
-    await route.fulfill({ status: result.status || 200, json: result });
-  });
-  await page.goto(base);
-  await page.click('#openTimetableNavButton');
-  await page.locator('.tt-b-name', { hasText: '第一学期课' }).waitFor();
-  assert.equal(await page.inputValue('#timetableTerm'), firstTerm);
-  return page;
-}
 
-const firstTerm = '2025-2026-1';
-const secondTerm = '2025-2026-2';
-function schoolResult({ term = '', preferSaved }, courses) {
-  term = term || firstTerm;
-  const row = makeMockCatalog('B-PRE', '01', 'M').rows[0];
-  const courseName = term === firstTerm ? '第一学期课' : '第二学期课';
-  return {
-    ok: true, source: preferSaved ? 'local' : 'school', term, terms: [firstTerm, secondTerm],
-    courses: courses || [{ ...row, term, courseName }],
-  };
-}
-
-async function assertSwitchPending(page) {
-  assert.equal(await page.inputValue('#timetableTerm'), secondTerm);
-  assert.equal(await page.innerText('.tt-b-name'), '第一学期课');
-  assert.equal(await page.locator('#timetableView .tt-period-slot').count(), 12);
-  assert.equal(await page.isDisabled('#timetableTerm'), false);
-  assert.equal(await page.isDisabled('#timetableWeek'), true);
-  assert.equal(await page.isDisabled('#timetablePrimaryOnly'), true);
-  assert.equal(await page.isDisabled('#exportTimetableButton'), true);
-  assert.equal(await page.isDisabled('#printTimetableButton'), true);
-}
 
 async function exportedCourses(page) {
   const download = page.waitForEvent('download');
@@ -150,101 +102,210 @@ async function exportedCourses(page) {
   return { term, names: courses.map(course => course.courseName) };
 }
 
-for (const refreshFromSchool of [false, true]) {
-  const source = refreshFromSchool ? '主动读取教务后' : '仅有本地存档';
-  test('课表切学期：' + source + '，延迟存档时保留旧视图，导出不混学期', async t => {
-    let release;
-    const pending = new Promise(resolve => { release = resolve; });
-    const page = await openSchoolTimetable(t, async body => {
-      if (body.term === secondTerm) await pending;
-      return schoolResult(body);
-    });
-    if (!page) return;
-    if (refreshFromSchool) {
-      await page.click('#readSchoolTimetable');
-      await page.waitForFunction(() => !document.getElementById('readSchoolTimetable').disabled);
-    }
-    try {
-      const request = page.waitForRequest(req => req.url().endsWith('/api/school-timetable') && req.postDataJSON().term === secondTerm);
-      await page.selectOption('#timetableTerm', secondTerm);
-      assert.equal((await request).postDataJSON().preferSaved, true);
-      await assertSwitchPending(page);
-    } finally {
-      release();
-    }
-    await page.locator('.tt-b-name', { hasText: '第二学期课' }).waitFor();
-    assert.deepEqual(await exportedCourses(page), { term: secondTerm, names: ['第二学期课'] });
-  });
-
-  test('课表切学期：' + source + '，预读失败保留旧学期旧课，成功空课表清空', async t => {
-    let fail = true;
-    const page = await openSchoolTimetable(t, body => {
-      if (body.term !== secondTerm) return schoolResult(body);
-      if (fail) return { status: refreshFromSchool ? 403 : 500, error: '模拟本地存档读取失败' };
-      return schoolResult(body, []);
-    });
-    if (!page) return;
-    if (refreshFromSchool) {
-      await page.click('#readSchoolTimetable');
-      await page.waitForFunction(() => !document.getElementById('readSchoolTimetable').disabled);
-    }
-    await page.selectOption('#timetableTerm', secondTerm);
-    await page.getByText('模拟本地存档读取失败').waitFor();
-    assert.equal(await page.inputValue('#timetableTerm'), firstTerm);
-    assert.equal(await page.innerText('.tt-b-name'), '第一学期课');
-    assert.equal(await page.isDisabled('#printTimetableButton'), false);
-    assert.deepEqual(await exportedCourses(page), { term: firstTerm, names: ['第一学期课'] });
-    fail = false;
-    await page.selectOption('#timetableTerm', secondTerm);
-    await page.waitForFunction(() => document.querySelector('#timetableStatus').textContent.includes('0 门'));
-    assert.equal(await page.inputValue('#timetableTerm'), secondTerm);
-    assert.equal(await page.locator('.tt-block').count(), 0);
-    assert.equal(await page.isDisabled('#exportTimetableButton'), true);
-  });
-}
-
-test('课表切学期：双页返回选课台时保留旧视图并继续补查缺学分课程目录', async t => {
-  const catalog = makeMockCatalog('B-PRE', '01', 'M');
-  catalog.term = secondTerm;
-  const { courseNumber, teachingClassId, batchCode, courseName } = catalog.rows[0];
-  const bareCourse = { courseNumber, teachingClassId, batchCode, courseName };
-  let catalogUrl;
-  const page = await openSchoolTimetable(t, body => {
-    return schoolResult(body, body.term === secondTerm ? [bareCourse] : undefined);
-  }, async (base, agent) => {
-    agent.readCatalog = async () => ({ ok: true, batches: BATCHES_FULL, catalog });
-    const { activeProfileId } = (await httpJson(base, '/api/state')).body;
-    const saved = await httpJson(base, '/api/catalogs/read', 'POST', { profileId: activeProfileId, batchCode, teachingClassType: '01' });
-    assert.equal(saved.status, 200, saved.body.error);
-    assert.ok(saved.body.catalogId);
-    catalogUrl = '**/api/catalogs/' + encodeURIComponent(saved.body.catalogId);
-  });
-  if (!page) return;
-  let release;
-  const pending = new Promise(resolve => { release = resolve; });
-  await page.route(catalogUrl, async route => {
-    await pending;
-    await route.continue();
-  });
-  await page.click('#splitViewButton');
-  await page.click('#pane2Title');
-  await page.click('#workspaceNav [aria-controls="grabTasksPage"]');
+test('课表直接打开时从本地目录找回已选，已选 17 分与预设 23 分重合只计 23 分', async t => {
+  const service = await startServer(0);
+  let browser;
   try {
-    const request = page.waitForRequest(catalogUrl);
-    await page.selectOption('#timetableTerm', secondTerm);
-    await request;
-    await assertSwitchPending(page);
-    await page.click('#closeTimetableButton');
-    await assertSwitchPending(page);
-    assert.equal(await page.getAttribute('#workspaceNav [aria-current]', 'aria-controls'), 'grabTasksPage');
+    const launched = await bootPage(t, service, '009959', '课表学分去重测试');
+    if (!launched) return;
+    browser = launched.browser;
+    const { page, base } = launched;
+    const profileId = service.agent.store.activeProfileId;
+    const catalog = makeMockCatalog('B-PRE', 'TJKC', 'TT');
+    const { term, batchCode } = catalog;
+    catalog.rows = [3, 1, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2].map((credit, i) => ({
+      ...catalog.rows[0], credit, selected: i < 9, courseNumber: 'CR-' + i,
+      teachingClassId: 'TC-' + i, courseName: '模拟课' + i,
+      teachingPlace: '1-16周 星期' + '一二三四五六'[i % 6] + (i < 6 ? ' 第1节-第2节' : ' 第3节-第4节'),
+    }));
+    catalog.total = catalog.rows.length;
+    const imported = await httpJson(base, '/api/catalogs/import', 'POST', { profileId, payload: catalog, confirm: true });
+    assert.equal(imported.status, 200);
+    const settings = await httpJson(base, '/api/settings', 'PATCH', {
+      profileId, creditTerm: term, termCredits: 17, termCreditLimit: 22, snipMinSeconds: 15, snipMaxSeconds: 30,
+    });
+    assert.equal(settings.status, 200);
+    const preset = {
+      kind: 'selection-preset', schemaVersion: 1, name: '含已选的预设', term, batchCode,
+      targets: catalog.rows.map(row => ({ ...row, selected: false, term, mode: 'grab' })),
+    };
+    assert.equal((await httpJson(base, '/api/presets', 'POST', { profileId, preset })).status, 200);
+    await page.goto(base);
+    await page.click('#openTimetableNavButton');
+    const blocks = page.locator('#timetableView .tt-block');
+    const budget = page.locator('#timetableView [data-stat="budget"]');
+    await blocks.first().waitFor();
+    assert.equal(await blocks.count(), 9);
+    assert.equal(await budget.textContent(), '预计 17 / 22 · 剩余 5');
+    await page.selectOption('#timetablePreset', { index: 1 });
+    await blocks.nth(11).waitFor();
+    assert.equal(await blocks.count(), 12);
+    assert.equal(await budget.textContent(), '预计 23 / 22 · 超出 1');
+    assert.equal(await page.isChecked('#timetablePage input[value="selected"]'), false);
+    await page.check('#timetablePage input[value="selected"]');
+    await page.waitForFunction(() => !document.querySelector('#timetableWeek').disabled);
+    assert.equal(await blocks.count(), 12);
+    assert.equal(await budget.textContent(), '预计 23 / 22 · 超出 1');
   } finally {
-    release();
+    await browser?.close();
+    await service.shutdown();
   }
-  await page.locator('.tt-b-name', { hasText: courseName }).waitFor();
-  assert.equal(await page.innerText('.tt-b-credit'), '2 学分');
-  assert.match(await page.innerText('.tt-b-sub'), /1-101/);
-  assert.deepEqual(await exportedCourses(page), { term: secondTerm, names: [courseName] });
 });
+
+test('读取本期课表从学校页面保存跨节课和未排课，异常、换号及保存失败保留快照', async t => {
+  const service = await startServer(0);
+  const { agent } = service;
+  const { store } = agent;
+  let browser;
+  try {
+    const launched = await bootPage(t, service, '009960', '本期课表读取测试');
+    if (!launched) return;
+    browser = launched.browser;
+    const { page, base } = launched;
+    const profileId = store.activeProfileId;
+    const endpoint = '/api/selection-timetable';
+    const read = () => httpJson(base, endpoint, 'POST', { profileId });
+    assert.equal((await httpJson(base, endpoint, 'POST', {})).status, 409);
+    const school = await browser.newContext();
+    const url = 'https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/*default/curriculum.do';
+    const grid =
+      '<h1>我的课表</h1>2026-2027学年 第2学期 1-17周<table><tr><th colspan="2">节次</th>' +
+      [...'一二三四五六日'].map(d => '<th>周' + d + '</th>').join('') +
+      '</tr><tr><td rowspan="2">上午</td><td>1</td><td></td>' +
+      '<td rowspan="2">示例课-02<br>1-17周 1-2节<br>模拟楼<br>教师甲</td><td></td>' +
+      '<td>示例课-02<br>1-17周 1节<br>实验楼<br>教师甲</td><td></td><td></td><td></td></tr>' +
+      '<tr><td>2</td><td></td><td></td><td></td><td></td><td></td><td></td></tr></table>' +
+      '<div>未安排时间课程</div><div>模拟实习-01</div>';
+    let body = grid;
+    let status = 200;
+    let beforeReply;
+    await school.route('**/*', async route => {
+      if (route.request().url() !== url) return route.abort();
+      await beforeReply?.();
+      await route.fulfill({ status, contentType: 'text/html; charset=utf-8', body });
+    });
+    agent.context = school;
+    agent.page = await school.newPage();
+    agent.keepBrowserOpen = true;
+    agent.runtime.login = 'ok';
+    const frame = agent.page;
+    const oldFrame = agent.catalogFrame;
+    const oldCode = agent.getSessionStudentCode;
+    t.after(() => {
+      agent.catalogFrame = oldFrame;
+      agent.getSessionStudentCode = oldCode;
+    });
+    agent.catalogFrame = async () => ({ frame });
+    agent.getSessionStudentCode = async () => '009960';
+    const catalog = makeMockCatalog('B-PRE', '01', 'S');
+    Object.assign(catalog.rows[0], { courseName: '示例课', teacherName: '教师甲', teachingPlace: '1-17周 星期二 第1节-第2节 模拟楼' });
+    catalog.rows[1].selected = true;
+    assert.equal((await httpJson(base, '/api/catalogs/import', 'POST', { profileId, payload: catalog, confirm: true })).status, 200);
+    await page.goto(base);
+    await page.click('#openTimetableNavButton');
+    const response = page.waitForResponse(res => res.url() === base + endpoint);
+    await page.click('#readSelectionTimetableButton');
+    const result = await (await response).json();
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.count, 2);
+    assert.equal(result.timetableCompleteTerm, '2026-2027-2');
+    assert.equal(result.selectedCourses.length, 0);
+    const saved = store.state.timetableSelectedCourses;
+    const reopened = new (require('../src/store').Store)(store.filePath);
+    assert.deepEqual(reopened.state.timetableSelectedCourses, saved);
+    assert.equal(reopened.state.timetableCompleteTerm, '2026-2027-2');
+    assert.match(saved[0].teachingPlace, /星期二 第1节-第2节 模拟楼.*星期四 第1节 实验楼/);
+    await page.locator('#timetableView .tt-block').nth(1).waitFor();
+    assert.equal(await page.locator('#timetableView .tt-block').count(), 2);
+    assert.match(await page.textContent('#timetableUnscheduled'), /模拟实习/);
+    assert.match(await page.locator('.tt-block').first().innerText(), /2 学分/);
+    assert.equal(school.pages().length, 2);
+    assert.equal(school.pages()[1].url(), url);
+    status = 403;
+    assert.equal((await read()).status, 409);
+    status = 200;
+    for (body of ['我的课表 未安排时间课程', grid.replace('1-17周 1-2节', '未知时段'), '{"rows":[]}',
+      '{"menu":[{"name":"首页"}]}', '{"total":2,"rows":[{"courseNumber":"C1"}]}']) {
+      assert.equal((await read()).status, 409);
+      assert.equal(store.state.timetableSelectedCourses, saved);
+    }
+    body = grid.replaceAll('示例课', '更新课');
+    const save = store.save;
+    store.save = () => { throw Error('模拟写失败'); };
+    try { assert.match((await read()).body.error, /保存失败/); } finally { store.save = save; }
+    assert.equal(store.state.timetableSelectedCourses, saved);
+    body = body.replace('模拟实习-01', '没有未安排时间的课表数据。。');
+    const updated = await read();
+    assert.equal(updated.body.count, 1);
+    assert.equal(updated.body.timetableSelectedCourses[0].courseName, '更新课');
+    const latest = store.state.timetableSelectedCourses;
+    beforeReply = async () => {
+      const concurrent = await read();
+      assert.equal(concurrent.status, 409);
+      store.profile.accountId = '009961';
+    };
+    assert.equal((await read()).status, 409);
+    assert.equal(store.state.timetableSelectedCourses, latest);
+    assert.deepEqual(agent.publicState().timetableSelectedCourses, []);
+    assert.equal(school.pages().length, 2);
+  } finally {
+    await browser?.close();
+    await service.shutdown();
+  }
+});
+
+test('我的课表仅读本地已选快照与本地目录，不请求教务课表，支持切换与双页往返', async t => {
+  const service = await startServer(0);
+  const { agent } = service;
+  const row = makeMockCatalog('B-PRE', '01', 'M').rows[0];
+  const term = '2026-2027-2';
+  let schoolReadCalls = 0;
+  agent.readSchoolTimetable = async () => { schoolReadCalls += 1; return { ok: true, term, courses: agent.knownSelectedRows }; };
+  const schoolRequests = [];
+  let browser = null;
+  try {
+    const launched = await bootPage(t, service, '009958', '本地课表页测试');
+    if (!launched) { await service.shutdown(); return; }
+    browser = launched.browser;
+    const { page, base } = launched;
+    page.on('request', req => { if (req.url().includes('/api/school-timetable')) schoolRequests.push(req.url()); });
+    const profileId = agent.store.activeProfileId;
+    const imported = await httpJson(base, '/api/catalogs/import', 'POST', { profileId, payload: makeMockCatalog('B-PRE', '01', 'M'), confirm: true });
+    assert.equal(imported.status, 200, '虚构目录导入成功');
+    const snapshotRow = { ...row, courseName: '本地已选快照课', teachingPlace: '1-16周 星期一 第1节-第2节 1-101' };
+    delete snapshotRow.term;
+    agent.knownSelectedRows = [snapshotRow];
+    await page.goto(base);
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.timetableSelectedCourses?.length === 1);
+    await page.click('#openTimetableNavButton');
+    await page.locator('.tt-b-name', { hasText: '本地已选快照课' }).waitFor();
+    assert.ok((await page.textContent('#timetablePrintTitle')).includes(term), '缺 term 的已选快照按 batchCode 唯一对应目录补出学期');
+    assert.equal(await page.locator('#timetableTerm, #readSchoolTimetable, #timetablePage input[value="past"], #timetablePage .schedule-filters').count(), 0, '移除学校读取、历史学期下拉和过往学期勾选');
+    assert.equal(await page.locator('#timetablePage .schedule-head label').count(), 2, '本期已选与只看首选在标题行');
+    assert.equal(await page.locator('#timetablePage input[value="tasks"], #timetablePage input[value="preset"]').count(), 0);
+    assert.equal(await page.isChecked('#timetablePage input[value="selected"]'), true);
+
+    await page.evaluate(() => window.jnuWorkbench.workspace.openPair('timetablePage', 'catalogPage'));
+    await page.waitForFunction(() => {
+      const s = window.jnuWorkbench.workspace.getState();
+      return s.split && s.pane1PageId === 'timetablePage' && !document.getElementById('timetablePage').hidden && document.querySelectorAll('#timetableView .tt-block').length === 1;
+    });
+    await page.evaluate(() => window.jnuWorkbench.workspace.openPage('timetablePage'));
+    await page.locator('.tt-b-name', { hasText: '本地已选快照课' }).waitFor();
+
+    const exported = await exportedCourses(page);
+    assert.equal(exported.term, term);
+    assert.deepEqual(exported.names, ['本地已选快照课']);
+    assert.equal(schoolReadCalls, 0, '未调用 agent.readSchoolTimetable');
+    assert.deepEqual(schoolRequests, [], '未发出 /api/school-timetable 请求');
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    service.agent.runtime.running = false;
+    service.agent.keepBrowserOpen = false;
+    await service.shutdown();
+  }
+});
+
 
 test('目录、学业重读和成绩先等统一认证，成功续读一次，取消后丢弃', async t => {
   const service = await startServer(0);
@@ -376,61 +437,6 @@ test('目录、学业重读和成绩先等统一认证，成功续读一次，�
   }
 });
 
-test('我的课表按学期读教务，重开复用存档，退选清空，失败和切档隔离', async t => {
-  const service = await startServer(0);
-  const { agent } = service;
-  const launched = await bootPage(t, service, '009954', '课表读取测试');
-  if (!launched) { await service.shutdown(); return; }
-  const { page, browser, base } = launched;
-  const term = '2025-2026-1';
-  const row = { ...makeMockCatalog('B', 'T', 'SIM').rows[0], term };
-  agent.knownSelectedRows = [row];
-  const login = t.mock.method(agent, 'login', async () => {
-    agent.keepBrowserOpen = true;
-    agent.updateRuntime({ login: 'manual', browser: 'open' });
-  });
-  let result = { ok: true, term, courses: [{ ...row, courseName: '教务课程', localClassId: true, teachingClassId: 'TT-LOCAL-SIM' }] };
-  const read = t.mock.method(agent, 'readSchoolTimetable', async () => result);
-  try {
-    await page.goto(base);
-    await page.click('#openTimetableNavButton');
-    await page.locator('.tt-b-name', { hasText: row.courseName }).waitFor();
-    assert.equal(read.mock.callCount(), 0);
-    await page.click('#readSchoolTimetable');
-    await page.waitForSelector('#timetableStatus.login-pending');
-    assert.equal(login.mock.calls[0].arguments[0], 'timetable');
-    agent.updateRuntime({ login: 'ok' });
-    await page.locator('.tt-b-name', { hasText: '教务课程' }).waitFor();
-    assert.deepEqual(read.mock.calls[0].arguments, [term, { allowLogin: true }]);
-    assert.doesNotMatch(await page.innerText('#timetableView'), /TT-LOCAL/);
-    await page.selectOption('#timetableTerm', '2025-2026-2');
-    await page.waitForFunction(() => !document.querySelector('.tt-block'));
-    assert.equal(await page.isDisabled('#exportTimetableButton'), true);
-    await page.selectOption('#timetableTerm', term);
-    await page.locator('.tt-b-name', { hasText: '教务课程' }).waitFor();
-    assert.equal(read.mock.callCount(), 1);
-    result = { ok: false, error: '模拟教务失败' };
-    await page.click('#readSchoolTimetable');
-    await page.getByText('模拟教务失败').waitFor();
-    assert.equal(await page.innerText('.tt-b-name'), '教务课程');
-    result = { ok: true, term, courses: [] };
-    await page.click('#readSchoolTimetable');
-    await page.waitForFunction(() => document.querySelector('#timetableStatus').textContent.includes('0 门'));
-    await page.reload();
-    await page.click('#openTimetableNavButton');
-    await page.waitForFunction(() => document.querySelector('#timetableStatus').textContent.includes('0 门'));
-    assert.equal(await page.locator('.tt-block').count(), 0);
-    assert.equal(read.mock.callCount(), 3);
-    const next = await httpJson(base, '/api/profiles', 'POST', { displayName: '课表新档案', accountId: '009955' });
-    await page.waitForFunction(id => window.jnuWorkbench.state.activeProfileId === id, next.body.activeProfileId);
-    await page.waitForFunction(() => document.querySelector('#timetableTerm').value === '');
-    assert.doesNotMatch(await page.innerText('#timetableStatus'), /0 门/);
-  } finally {
-    await browser.close();
-    agent.keepBrowserOpen = false;
-    await service.shutdown();
-  }
-});
 
 test('目录批次修复①：同一窗口两批连续读取保存，保存/刷新后保留有效批次和课型且不隐式多存', async t => {
   const service = await startServer(0);

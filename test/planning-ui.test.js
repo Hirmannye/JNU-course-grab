@@ -34,6 +34,7 @@ async function startStubServer() {
     catalogs: [],
     creditSettings: {},
     byProfile: {},
+    schoolTimetableCalls: [],
   };
   const sseClients = new Set();
 
@@ -93,6 +94,7 @@ async function startStubServer() {
     }
     if (p === '/api/school-timetable') {
       const body = req.method === 'POST' ? await readBody() : {};
+      state.schoolTimetableCalls.push(body);
       return sendJson(200, { ok: true, source: 'empty', term: body.term || '', courses: [] });
     }
     if (p.startsWith('/api/')) {
@@ -388,14 +390,10 @@ test('学业规划前端接管：真实 TJKC 联动、切目录不丢本期开�
     assert.equal(await page.evaluate(() => window.jnuWorkbench._planningUi.profileId), profileB);
 
     await page.evaluate(() => window.jnuWorkbench.workspace.openPage('timetablePage'));
-    await page.check('#timetablePage input[value="selected"]');
-    await page.waitForFunction(() => document.querySelectorAll('#timetableTerm option').length > 3);
-    const termOpts = await page.locator('#timetableTerm option').evaluateAll(opts => opts.map(o => o.value).filter(Boolean));
-    assert.deepEqual(termOpts.slice().sort(), [
-      '2024-2025-1', '2024-2025-2', '2024-2025-3',
-      '2025-2026-1', '2025-2026-2', '2025-2026-3',
-      '2026-2027-1', '2026-2027-2', '2026-2027-3',
-    ], '2024 级在 2026 年学期范围为入学年至当年（含 2026-2027-3 暑期），无 2019 与未来学年');
+    await page.locator('#timetablePage:not([hidden])').waitFor();
+    assert.equal(await page.locator('#timetableTerm, #readSchoolTimetable, #timetablePage input[value="past"], #timetablePage .schedule-filters').count(), 0, '课表页已移除读取课表、历史学期下拉与过往学期勾选');
+    assert.equal(await page.locator('#timetablePage .schedule-head label').count(), 2, '本期已选与只看首选两个勾选位于标题行');
+    assert.deepEqual(stub.state.schoolTimetableCalls, [], '进入课表页不请求教务课表接口');
 
     // 6) 面板反复重建与双页往返后 DOM 规模稳定、无重复 ID 根节点堆积
     await page.evaluate(() => window.jnuWorkbench.workspace.openPage('planningPage'));
@@ -774,10 +772,10 @@ test('#2140/#2160 学业情况三按钮五表、二维三行与无历史群、�
 
     const tcBeforeTimetable = termCreditCalls.length;
     await page.click('#workspaceNav [aria-controls="timetablePage"]');
-    assert.equal(await page.locator('#timetablePage #readTimetableCredits').count(), 0);
-    await page.selectOption('#timetableTerm', selTerm);
+    assert.equal(await page.locator('#timetablePage #readTimetableCredits, #timetableTerm, #readSchoolTimetable, #timetablePage input[value="past"]').count(), 0);
     await page.locator('[data-stat="budget"]', { hasText: '6 / 22' }).waitFor();
     assert.equal(termCreditCalls.length, tcBeforeTimetable, '进入课表页不触发学分接口请求');
+    assert.deepEqual(stub.state.schoolTimetableCalls, [], '进入课表页不触发教务课表接口请求');
 
     assert.deepEqual(errors, [], '全程无 pageerror / CSP 报错: ' + errors.join('\n'));
   } finally {

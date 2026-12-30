@@ -222,6 +222,49 @@ test('selected courses sync by batch, count credits once, and discard partial or
   assert.deepEqual(agent.publicState().selectedCourses, []);
 });
 
+test('timetableSyncedBatches：随完整同步落盘、保存失败回滚、切学号失效', async () => {
+  const { agent, store } = setupAgent([]);
+  agent.running = true;
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [{ batchCode: 'B', courseNumber: 'C', teachingClassId: '1', credit: '2' }] });
+  assert.equal((await agent.syncSelectedCourses('B')).ok, true);
+  assert.deepEqual(store.state.timetableSyncedBatches, ['B'], '完整同步后写入持久批次');
+  assert.deepEqual(agent.publicState().timetableSyncedBatches, ['B'], 'publicState 输出持久批次');
+  assert.deepEqual(JSON.parse(JSON.stringify(store.state)).timetableSyncedBatches, ['B'], '批次已随档案状态持久化');
+  assert.deepEqual(agent.publicState().syncedSelectionBatches, ['B'], '实时核验批次与本字段各自独立存在');
+  const before = [...store.state.timetableSyncedBatches];
+  const originalSave = store.save;
+  store.save = () => { throw new Error('disk'); };
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [{ batchCode: 'C', courseNumber: 'D', teachingClassId: '9', credit: '1' }] });
+  await assert.rejects(() => agent.syncSelectedCourses('C'));
+  store.save = originalSave;
+  assert.deepEqual(store.state.timetableSyncedBatches, before, '保存失败回滚，不写入新批次');
+  store.profile.accountId = '2024999999';
+  store.state.profile = { accountId: '2024999999' };
+  agent.store.profile.accountId = '2024999999';
+  agent.store.state.profile = { accountId: '2024999999' };
+  assert.deepEqual(agent.publicState().timetableSyncedBatches, [], '切学号后旧批次失效');
+});
+
+test('切学号后新同步只记新账号批次，旧批次不复活；rememberSelection 换号前清空', async () => {
+  const { agent, store } = setupAgent([]);
+  agent.running = true;
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [{ batchCode: 'B', courseNumber: 'C', teachingClassId: '1', credit: '2' }] });
+  assert.equal((await agent.syncSelectedCourses('B')).ok, true);
+  assert.deepEqual(store.state.timetableSyncedBatches, ['B']);
+  store.profile.accountId = '2024999999';
+  store.state.profile = { accountId: '2024999999' };
+  agent.page.evaluate = async () => '2024999999';
+  assert.deepEqual(agent.publicState().timetableSyncedBatches, [], '旧学号批次失效');
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [{ batchCode: 'C', courseNumber: 'D', teachingClassId: '9', credit: '1' }] });
+  assert.equal((await agent.syncSelectedCourses('C')).ok, true);
+  assert.deepEqual(store.state.timetableSyncedBatches, ['C'], '新账号同步不会把旧账号的 B 带回来');
+  store.profile.accountId = '2024888888';
+  store.state.profile = { accountId: '2024888888' };
+  agent.rememberSelection({ teachingClassId: '7', batchCode: 'B', courseNumber: 'X' }, { selectionOrder: 999 });
+  assert.deepEqual(store.state.timetableSyncedBatches, [], '换学号记住新行前清空旧批次');
+  assert.equal(store.state.timetableAccountId, '2024888888', '快照归属已更新到新学号');
+});
+
 test('课表只合并本次核验成功的班级，完整同步覆盖，其他任务与档案独立', async () => {
   const a = grabChoice('A', '五', { courseName: '虚构物流', testTeachingClassId: 'L1' });
   const b = grabChoice('B', '一', { teachingPlace: '' });

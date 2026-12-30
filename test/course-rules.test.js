@@ -1390,3 +1390,45 @@ test('a24 成绩与学业计划禁止布尔/数组/对象冒充课号或通过�
   assert.deepEqual(n2.picked.map(t => t.courseNumber), ['P1'], "数组 ['已通过'] 不得冒充 '已通过' 而排除抵扣");
   assert.equal(n2.pickedCredits, 2);
 });
+
+test('课表学分去重：同一学期同一教学班即使 batchCode 不同也只算一门', () => {
+  const rows = [
+    { courseNumber: 'K1', teachingClassId: '01', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B-A', courseName: '会计学', credits: 3, teachingPlace: '1-16周 星期一 第1-2节 A101' },
+    { courseNumber: 'K1', teachingClassId: '01', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B-B', courseName: '会计学', credits: 3, teachingPlace: '1-16周 星期一 第1-2节 A101' },
+  ];
+  const built = R.buildTimetableCourses(rows, []);
+  assert.equal(built.length, 1, '同班不同批次合并成一门');
+  const total = built.reduce((sum, course) => sum + (Number(course.credits) || 0), 0);
+  assert.equal(total, 3, '学分只算一次，不是 6');
+  const crossTerm = R.buildTimetableCourses([...rows, { ...rows[0], term: '2025-2026-2' }], []);
+  assert.equal(crossTerm.length, 2, '跨学期的同名班仍然分开');
+});
+
+test('课表跨批合并收紧：同学期同班才合并，异号/本地编号/无学期证据都不合并', () => {
+  const base = { courseNumber: 'K1', teachingClassId: '01', testTeachingClassId: '', courseName: '会计学', credits: 3, teachingPlace: '1-16周 星期一 第1-2节 A101' };
+  const merged = R.buildTimetableCourses([
+    { ...base, term: '2026-2027-2', batchCode: 'B-A' },
+    { ...base, term: '2026-2027-2', batchCode: 'B-B' },
+  ], []);
+  assert.equal(merged.length, 1, '同学期同班跨批合并成一门');
+  const differentTerm = R.buildTimetableCourses([
+    { ...base, term: '2026-2027-2', batchCode: 'B-A' },
+    { ...base, term: '2025-2026-2', batchCode: 'B-B' },
+  ], []);
+  assert.equal(differentTerm.length, 2, '跨学期不合并');
+  const differentNumber = R.buildTimetableCourses([
+    { ...base, term: '2026-2027-2', batchCode: 'B-A' },
+    { ...base, courseNumber: 'K2', term: '2026-2027-2', batchCode: 'B-B' },
+  ], []);
+  assert.equal(differentNumber.length, 2, '同班不同课程号不合并，避免串课');
+  const noTermDifferentBatch = R.buildTimetableCourses([
+    { ...base, batchCode: 'B-A' },
+    { ...base, batchCode: 'B-B' },
+  ], []);
+  assert.equal(noTermDifferentBatch.length, 2, '双方都没有学期且批次不同时不合并');
+  const local = R.buildTimetableCourses([
+    { ...base, term: '2026-2027-2', batchCode: 'B-A' },
+    { ...base, term: '2026-2027-2', batchCode: 'B-B', localClassId: true },
+  ], []);
+  assert.equal(local.length, 2, '本地编号的行不参与跨批合并');
+});

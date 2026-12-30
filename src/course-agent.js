@@ -7,8 +7,8 @@ const CourseRules = require('../public/lib/course-rules');
 const { validCredits } = require('./store');
 const { traceGrab } = require('./grab-trace');
 const CatalogReader = require('./catalog-reader');
+const TIMETABLE_URL = 'https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/*default/curriculum.do';
 const { readAcademicProgress, readGrades, academicPages, academicHome, academicTargets, isAcademicLogin } = require('./academic-progress');
-const { readSchoolTimetable } = require('./school-timetable');
 const EnrollApi = require('./enroll-api');
 const TaskGroups = require('./task-groups');
 
@@ -478,12 +478,17 @@ class CourseAgent {
     const lateResults = this.lateResults.filter(item => item.profileId === (this.store.activeProfileId || null));
     const knownSelectedRows = Array.isArray(this.knownSelectedRows) ? [...this.knownSelectedRows] : [];
     const { synced, verified } = this.selectionSession();
+    // 已选只用当前会话结果：重启后的课表快照仅用于课表显示，不参与实时核验/预检。
     const selectedCourses = knownSelectedRows.filter(row => !verified.has(selectionKey(row)));
     for (const { row } of verified.values()) selectedCourses.push({ ...row });
-    // 历史快照只用于课表，执行预检仍依赖当前会话。
     const timetable = new Map(this.timetableRows(snapshot).map(row => [selectionKey(row), row]));
+    // timetableAccountId 下面会被删掉（不发给前端），课表批次要在这之前判定是否属于当前学号。
+    const timetableBatches = this.timetableSyncedBatches(snapshot);
+    if (snapshot.timetableAccountId !== this.activeProfileInfo()?.accountId) delete snapshot.timetableCompleteTerm;
     delete snapshot.timetableAccountId;
-    for (const row of selectedCourses) timetable.set(selectionKey(row), row);
+    if (!snapshot.timetableCompleteTerm) {
+      for (const row of selectedCourses) timetable.set(selectionKey(row), row);
+    }
     const activeModes = this.runningModesList();
     const running = activeModes.length > 0 || this.running || this.runtime.running;
     const runningState = this.runningModesPatch(activeModes.length || !running ? activeModes : ['snip', 'grab']);
@@ -492,6 +497,7 @@ class CourseAgent {
       ...snapshot,
       pendingReplacementConfirm: pending?.prompt || null,
       timetableSelectedCourses: [...timetable.values()],
+      timetableSyncedBatches: timetableBatches,
       runtime: { ...this.runtime, running, loginOnly: this.keepBrowserOpen && !running, ...runningState },
       runningModes: runningState.runningModes,
       snipRunning: runningState.snipRunning,
@@ -1659,10 +1665,6 @@ class CourseAgent {
     return result;
   }
 
-  async readSchoolTimetable(term, options = {}) {
-    const read = () => this.readAcademicRecord((context, accountId) => readSchoolTimetable(context, accountId, term));
-    return this.retryAfterLogin(read, await read(), options);
-  }
 
   async readAcademicProgress(includeDetails = false, options = {}) {
     const read = () => this.readAcademicRecord((context, accountId) => readAcademicProgress(context, accountId, includeDetails));
@@ -1763,9 +1765,87 @@ class CourseAgent {
     });
   }
 
+  // 课表专用的「完整同步过的批次」：与实时核验的 syncedSelectionBatches 分开。
+  // 只有当前档案学号与快照记录一致时才有效；切学号后自然返回空，旧目录不会复活。
+  timetableSyncedBatches(state) {
+    if (state.timetableAccountId !== this.activeProfileInfo()?.accountId) return [];
+    const list = Array.isArray(state.timetableSyncedBatches) ? state.timetableSyncedBatches : [];
+    return list.filter(code => typeof code === 'string' && code);
+  }
+
   timetableRows(state) {
     return state.timetableAccountId === this.activeProfileInfo()?.accountId && Array.isArray(state.timetableSelectedCourses)
       ? state.timetableSelectedCourses : [];
+  }
+
+  async readSelectionTimetable() {
+    if (this.readingTimetable) return { ok: false, error: '正在读取本期课表，请稍候' };
+    const state = this.store.state;
+    const profileId = this.store.activeProfileId;
+    const accountId = this.activeProfileInfo()?.accountId;
+    const previous = state.timetableSelectedCourses;
+    this.readingTimetable = true;
+    try {
+      const result = await this.readForCurrentProfile(async (frame, context) => {
+        const page = context.pages().find(p => academicPages.has(p) && p.url() === TIMETABLE_URL) || await context.newPage();
+        academicPages.add(page);
+        await page.bringToFront();
+        const response = await page.goto(TIMETABLE_URL, { timeout: 20000 });
+        if (!response?.ok() || page.url() !== TIMETABLE_URL) {
+          return { ok: false, error: '无法打开本期课表，请确认选课系统登录状态后重试' };
+        }
+        await page.waitForFunction(() => /周\s*第?\d+.*节|未安排时间课程|^[{\[]/.test(document.body.innerText.trim()), null,
+          { timeout: 5000 }).catch(() => {});
+        if (page.url() !== TIMETABLE_URL) return { ok: false, error: '课表页面已跳转，请重新登录' };
+        const data = await page.evaluate(CatalogReader.readSelectionTimetableInPage);
+        const raw = data?.rows || CatalogReader.findTimetableRows(data?.json);
+        const rows = CatalogReader.buildSelectionTimetableRows(raw, CourseRules.normalizeTerm(state.settings.creditTerm));
+        if (!rows.length || rows.length !== raw.length || rows.length > CatalogReader.MAX_ROWS) {
+          return { ok: false, error: '课表为空或页面字段未识别，已保留本地课表' };
+        }
+        const keys = new Set();
+        for (const [index, row] of rows.entries()) {
+          row.term = CourseRules.normalizeTerm(row.term);
+          if (data.rows && row.teachingPlace) {
+            const parsed = CourseRules.parseTeachingPlace(row.teachingPlace);
+            if (!parsed.ok || parsed.partial) return { ok: false, error: '课程时段未识别，已保留本地课表' };
+          }
+          if (!row.teachingClassId) {
+            row.teachingClassId = 'local-' + (index + 1);
+            row.localClassId = true;
+          }
+          const key = selectionKey(row);
+          if (keys.has(key) || row.term !== rows[0].term) return { ok: false, error: '课表班号重复或学期不一致，已保留本地课表' };
+          keys.add(key);
+        }
+        return { ok: true, rows };
+      });
+      if (!result.ok) return result;
+      if (!accountId || this.activeProfileInfo()?.accountId !== accountId || profileId !== this.store.activeProfileId ||
+          state !== this.store.state || state.timetableSelectedCourses !== previous) {
+        return { ok: false, error: '档案或本地课表已变化，请重新读取' };
+      }
+      const { rows } = result;
+      const batches = new Set(rows.map(row => row.batchCode || ''));
+      const completeTerm = batches.size === 1 && batches.has('') ? rows[0].term : '';
+      const retained = this.timetableRows(state).filter(row => !batches.has(row.batchCode || '') &&
+        !(completeTerm && (!row.term || CourseRules.sameTerm(row.term, completeTerm))));
+      const updates = {
+        timetableSelectedCourses: retained.concat(rows), timetableAccountId: accountId, timetableCompleteTerm: completeTerm,
+        timetableSyncedBatches: [...new Set([...this.timetableSyncedBatches(state), ...batches])].filter(Boolean),
+      };
+      const before = Object.fromEntries(Object.keys(updates).map(key => [key, state[key]]));
+      Object.assign(state, updates);
+      try { this.store.save(); } catch {
+        Object.assign(state, before);
+        return { ok: false, error: '本期课表保存失败，已保留原记录' };
+      }
+      return { ok: true, count: rows.length };
+    } catch {
+      return { ok: false, error: '本期课表读取失败，请核对选课系统页面后重试' };
+    } finally {
+      this.readingTimetable = false;
+    }
   }
 
   async syncSelectedCourses(batchCode, teachingClassType = '') {
@@ -1788,14 +1868,24 @@ class CourseAgent {
     const rows = result.rows.filter(row => row.batchCode === batchCode);
     const previous = state.timetableSelectedCourses;
     const previousAccount = state.timetableAccountId;
+    const previousBatches = Array.isArray(state.timetableSyncedBatches) ? [...state.timetableSyncedBatches] : [];
+    // 归属当前学号的批次（切学号后这里就是空），必须在下面改写 timetableAccountId 之前取。
+    const currentBatches = this.timetableSyncedBatches(state);
     const newer = [...verified.values()].filter(entry => entry.row.batchCode === batchCode && entry.order > order);
     const batch = new Map(rows.map(row => [selectionKey(row), row]));
     for (const { row } of newer) batch.set(selectionKey(row), row);
     state.timetableSelectedCourses = this.timetableRows(state).filter(row => row.batchCode !== batchCode).concat([...batch.values()]);
+    const previousTerm = state.timetableCompleteTerm;
+    if (previousAccount !== profile.accountId) state.timetableCompleteTerm = '';
     state.timetableAccountId = profile.accountId;
+    // 课表专用：记录「做过完整同步」的批次，重开应用后据此判断本机目录里的 selected 是否还有效；
+    // 与实时核验用的 syncedSelectionBatches（内存会话）完全分开，切学号时随 timetableAccountId 一起失效。
+    state.timetableSyncedBatches = [...new Set([...currentBatches, batchCode])].filter(Boolean);
     try { this.store.save(); } catch (error) {
       state.timetableSelectedCourses = previous;
       state.timetableAccountId = previousAccount;
+      state.timetableCompleteTerm = previousTerm;
+      state.timetableSyncedBatches = previousBatches;
       throw error;
     }
     synced.set(batchCode, order);
@@ -2265,9 +2355,8 @@ class CourseAgent {
         this.updateRuntime({ browserTabs: this.context.pages().filter(page => !page.isClosed()).length });
       }).catch(() => {});
     });
-    // 课表模块的裸深链在实站会 403，必须从教务首页经「我的课表」菜单进入（参数由学校生成）。
-    const timetableHome = require('./school-timetable').PORTAL_HOME;
-    const academicStart = this.loginTarget === 'timetable' ? timetableHome : academicTargets[this.loginTarget];
+    // 教务目标（成绩/学业）各有自己的入口；选课目标仍走门户。
+    const academicStart = academicTargets[this.loginTarget];
     const startUrl = this.running || this.loginTarget === 'selection' ? portal.startUrl : academicStart || LOGIN_URL;
     this.log('info', `使用${browser.source}：${browser.label}`, { executablePath, startUrl });
     this.updateRuntime({ browser: 'open', browserName: browser.label, portal: portal.id, portalLabel: portal.label, browserTabs: 1, message: `${browser.label} 已打开` });
@@ -2345,26 +2434,14 @@ class CourseAgent {
   }
 
   async waitForAcademicLogin(target) {
-    // 课表可能被学校开在新标签：页面引用必须可变，否则切页后 current() 恒为 false 直接退出等待。
+    // 教务页可能被学校开在新标签：页面引用保持可变，切页后仍能正确判断是否还在等待。
     let page = this.page;
     const run = this.runSeq;
     const current = () => this.browserActive && this.runSeq === run && this.page === page && !page.isClosed() && !this.running;
     const loginDeadline = Date.now() + (this.academicLoginTimeoutMs || 120_000);
     academicPages.add(page);
     this.updateRuntime({ login: 'manual', page: 'cas', message: '请在浏览器中完成统一认证，完成后自动读取' });
-    // 课表：门户首页 → 「我的课表」菜单（学校可能新开标签），让学校自己生成参数；其它入口保持原样。
-    const timetableModule = target.includes('/jwapp/sys/wdkb/');
-    const openTarget = async () => {
-      if (!timetableModule) return page.goto(target, { waitUntil: 'commit', timeout: 30000 }).catch(() => {});
-      const opened = await require('./school-timetable').openTimetableEntry(page, { menuTimeoutMs: 6000, menuNavTimeoutMs: 10000 }).catch(() => null);
-      if (!opened || opened === page) return;
-      // 只有本轮仍然有效时才接管新标签；接管后同步更新闭包里的页面引用。
-      if (!current()) return;
-      page = opened;
-      this.page = opened;
-      academicPages.add(opened);
-    };
-    await openTarget();
+    await page.goto(target, { waitUntil: 'commit', timeout: 30000 }).catch(() => {});
     const entry = target.split('#')[0];
     let redirected = false;
     while (current() && Date.now() < loginDeadline) {
@@ -2374,7 +2451,7 @@ class CourseAgent {
         const signedIn = isAcademicLogin(url) ? await page.evaluate(browserCasSucceeded).catch(() => false) : true;
         if (signedIn && current()) {
           redirected = true;
-          await openTarget();
+          await page.goto(target, { waitUntil: 'commit', timeout: 30000 }).catch(() => {});
           continue;
         }
       }
@@ -2967,6 +3044,11 @@ class CourseAgent {
     verified.set(key, { order, row });
     const state = this.store.state;
     state.timetableSelectedCourses = this.timetableRows(state).filter(item => selectionKey(item) !== key).concat(row);
+    // 学号变了：旧批次不属于当前档案，先清空再记新行，避免旧目录里的 selected 复活。
+    if (state.timetableAccountId !== this.activeProfileInfo()?.accountId) {
+      state.timetableSyncedBatches = [];
+      state.timetableCompleteTerm = '';
+    }
     state.timetableAccountId = this.activeProfileInfo()?.accountId;
   }
 

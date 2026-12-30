@@ -87,16 +87,24 @@ function registerDesktopHandlers() {
     const rawName = typeof options.defaultName === 'string' && options.defaultName ? options.defaultName : 'export.json';
     const safeName = path.basename(rawName).replace(/[\\/:*?"<>|]/g, '_') || 'export.json';
     const isJson = /\.json$/i.test(safeName) || /json/i.test(String(options.mime || ''));
-    const filters = isJson
-      ? [{ name: 'JSON 文件', extensions: ['json'] }, { name: '所有文件', extensions: ['*'] }]
-      : [{ name: '所有文件', extensions: ['*'] }];
+    const isImage = /\.png$/i.test(safeName) || /^image\//i.test(String(options.mime || ''));
+    const filters = isImage
+      ? [{ name: 'PNG 图片', extensions: ['png'] }, { name: '所有文件', extensions: ['*'] }]
+      : (isJson
+        ? [{ name: 'JSON 文件', extensions: ['json'] }, { name: '所有文件', extensions: ['*'] }]
+        : [{ name: '所有文件', extensions: ['*'] }]);
     const result = await dialog.showSaveDialog(win, {
       title: typeof options.title === 'string' && options.title ? options.title : '保存文件',
       defaultPath: path.join(familyDir, safeName),
       filters,
     });
     if (result.canceled || !result.filePath) return { canceled: true };
-    fs.writeFileSync(result.filePath, String(options.text == null ? '' : options.text), 'utf8');
+    if (typeof options.base64 === 'string') {
+      if (options.base64.length > 40 * 1024 * 1024) throw new Error('图片文件过大');
+      fs.writeFileSync(result.filePath, Buffer.from(options.base64, 'base64'));
+    } else {
+      fs.writeFileSync(result.filePath, String(options.text == null ? '' : options.text), 'utf8');
+    }
     return { canceled: false, path: result.filePath, name: path.basename(result.filePath) };
   });
 }
