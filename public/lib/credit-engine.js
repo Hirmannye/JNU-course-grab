@@ -153,7 +153,7 @@
 
   // 与 114 引擎一致：有课程号按课程号归并，没有才退回课程名。
   function courseKey(attempt) {
-    return attempt.courseCode ? 'code:' + attempt.courseCode : 'name:' + attempt.courseName;
+    return attempt.courseCode ? 'code:' + JSON.stringify([attempt.courseCode, String(attempt.courseName || '').normalize('NFKC').toLowerCase().replace(/\s+/g, '')]) : 'name:' + attempt.courseName;
   }
 
   function matchesRequirement(attempt, requirement) {

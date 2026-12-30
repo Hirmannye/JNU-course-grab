@@ -233,6 +233,17 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     }
   });
 
+  function schoolTerms() {
+    const year = new Date().getFullYear();
+    const enrolled = Number(String(workbench.state.profile?.accountId || '').slice(0, 4));
+    const first = enrolled >= 2000 && enrolled <= year ? enrolled : year - 3;
+    const options = new Set(['']);
+    for (let start = first; start <= Math.min(first + 3, year); start++) {
+      for (const part of [1, 2, 3]) options.add(start + '-' + (start + 1) + '-' + part);
+    }
+    return options;
+  }
+
   async function loadSchool(preferSaved, wanted = term.value) {
     const { activeProfileId: profileId, profile, runtime } = workbench.state;
     const accountId = profile?.accountId;
@@ -255,9 +266,12 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
       if (!live()) return;
       let nextSchool = result;
       if (preferSaved && !wanted) {
+        const allowed = schoolTerms();
         const latest = (workbench.state.timetableSelectedCourses || [])
-          .map(row => window.CourseRules.normalizeTerm(row.term)).filter(Boolean).sort().pop();
-        if (latest && latest > (result.term || '')) nextSchool = { source: 'empty', term: latest, terms: result.terms };
+          .map(row => window.CourseRules.normalizeTerm(row.term)).filter(value => allowed.has(value)).sort().pop();
+        if (!allowed.has(result.term || '') || latest > (result.term || '')) {
+          nextSchool = { source: 'empty', term: latest || '' };
+        }
       }
       if (!preferSaved) selectedInput.checked = true;
       lastRows = '';
@@ -327,7 +341,9 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     const showSchool = schoolButton && selectedInput.checked && workbench.state?.profile?.accountId;
     let groups = sources(nextSchool);
     const showPreset = event?.target === preset || (event?.target?.value === 'preset' && event.target.checked);
-    const preferredTerm = showPreset ? window.CourseRules.normalizeTerm(groups.preset[0]?.term) : schoolTerm ?? term.value;
+    const allowed = showSchool ? schoolTerms() : null;
+    const requested = showPreset ? window.CourseRules.normalizeTerm(groups.preset[0]?.term) : schoolTerm ?? term.value;
+    const preferredTerm = allowed && !allowed.has(requested) ? '' : requested;
     if (schoolButton?.disabled && schoolTerm === undefined) {
       if (!event) return;
       schoolRequest++;
@@ -407,22 +423,10 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     }
     const terms = [...new Set(rows.map(row => row.term))].sort().reverse();
     const keepTerm = showPreset || schoolTerm || term.options.length > 0;
-    const options = new Set(terms);
-    if (showSchool) {
-      if (preferredTerm) options.add(preferredTerm);
-      for (const saved of school?.terms || []) options.add(saved);
-      for (const row of workbench.state.timetableSelectedCourses || []) {
-        if (row.term) options.add(window.CourseRules.normalizeTerm(row.term));
-      }
-      const year = new Date().getFullYear();
-      for (let start = year + 1; start >= year - 8; start--) {
-        for (const part of [1, 2, 3]) options.add(start + '-' + (start + 1) + '-' + part);
-      }
-      options.add('');
-    }
+    const options = allowed || new Set(terms);
     term.replaceChildren(...[...options].sort().reverse().map(value => new Option(value || (showSchool ? '教务当前学期' : '未识别学期'), value)));
     if (!options.size) term.add(new Option('暂无学期', ''));
-    term.value = keepTerm && options.has(preferredTerm) ? preferredTerm : terms[0] || '';
+    term.value = keepTerm && options.has(preferredTerm) ? preferredTerm : terms.find(value => options.has(value)) || '';
     term.disabled = options.size < 2;
     week.disabled = false;
     courses = terms.flatMap(value => window.CourseRules.buildTimetableCourses(rows.filter(row => row.term === value), catalogs));

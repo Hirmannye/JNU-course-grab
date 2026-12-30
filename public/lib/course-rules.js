@@ -42,9 +42,11 @@
   function normalizeTerm(value) {
     const text = typeof value === 'string' ? value.trim() : (typeof value === 'number' && Number.isFinite(value) ? String(value) : '');
     if (!text || text === '未识别学期') return '';
-    const cn = /^(\d{4})年?\s*-\s*(\d{4})\s*(?:学年|年)\s*第?\s*(一|二|[0-9]+)\s*学期$/.exec(text);
+    const summer = /^(\d{4})(?:年?\s*-\s*\d{4})?\s*(?:学年|年)?\s*暑(?:假|期)(?:学期)?$/.exec(text);
+    if (summer) return summer[1] + '-' + (Number(summer[1]) + 1) + '-3';
+    const cn = /^(\d{4})年?\s*-\s*(\d{4})\s*(?:学年|年)\s*第?\s*(一|二|三|[0-9]+)\s*学期$/.exec(text);
     if (cn) {
-      const idx = cn[3] === '一' ? '1' : (cn[3] === '二' ? '2' : String(Number(cn[3])));
+      const idx = { 一: '1', 二: '2', 三: '3' }[cn[3]] || String(Number(cn[3]));
       return cn[1] + '-' + cn[2] + '-' + idx;
     }
     const code = /^(\d{4}-\d{4})-0*([1-9]\d*)$/.exec(text);
@@ -1228,7 +1230,7 @@
   // courses===null 视为明细失败（池不可核实）；status 仅 '已通过'/'已选' 视为已在已修/本学期已选不重复抵扣，'未通过' 不当在读。
   function buildAcademicPlan(nodes, targets, currentCodes) {
     const DONE_STATUS = new Set(['已通过', '已选']);
-    const RETAKE_STATUS = new Set(['不及格', '需重修', '待重修']);
+    const RETAKE_STATUS = new Set(['不及格', '需重修', '待重修', '未通过', '未及格']);
     const statusText = (s) => (typeof s === 'string' ? s.trim() : '');
     const isDoneStatus = (s) => DONE_STATUS.has(statusText(s));
     const isRetakeStatus = (s) => RETAKE_STATUS.has(statusText(s));
@@ -1246,7 +1248,8 @@
       }
       return null;
     };
-    const codeOf = (item) => (isObj(item) && typeof item.courseNumber === 'string' ? item.courseNumber.trim() : '');
+    const linked = Array.isArray(nodes) && nodes.some(n => n?.courses?.some?.(c => c?.courseKey));
+    const codeOf = linked ? academicKey : item => typeof item?.courseNumber === 'string' ? item.courseNumber.trim() : '';
     const isFallback = (t) => (t.fallbackForOrder !== undefined && t.fallbackForOrder !== null)
       || (t.fallbackFor !== undefined && t.fallbackFor !== null && t.fallbackFor !== '');
     const cents = (n) => Math.round(n * 100);
@@ -1468,7 +1471,204 @@
     return { picked, pickedCredits, unmatched, rows };
   }
 
-  // 有课号按 courseCode 去重，无课号逐行保留供本人参考。
+  // 学校可能复用课号及班号，同号异名分开核算。
+  function academicKey(item) {
+    const raw = item?.courseNumber ?? item?.courseCode;
+    const code = typeof raw === 'string' || Number.isFinite(raw) ? String(raw).trim() : '';
+    const name = normalizeName(item?.courseName || item?.name);
+    return code && name ? JSON.stringify([code, name]) : code;
+  }
+
+  // 未通过判定：学校明确 passed:false 或「未通过」类状态即算挂科；
+  // 缓考/缺考/未知这类结果不可判定，不推断挂科，留待核对。
+  const UNDECIDED_SCORE = /^(缓考|缺考|未考|待考|待定|未知|未出分|免修|免听|申请中|无成绩|-|—)$/;
+  function failedAttempt(a) {
+    const score = sstr(a.score).trim();
+    const zeroGpa = /^0(?:\.0+)?$/.test(sstr(a.gpa).trim());
+    // 结果不可判定（缓考/缺考/未知…）：不推断挂科，留给待核对。
+    if (UNDECIDED_SCORE.test(score) && !zeroGpa) return false;
+    if (a.passed === true) return false;
+    // 学校明确给 passed:false 就是未通过，哪怕没有数字分数。
+    if (a.passed === false) return true;
+    // 没有布尔标志时，只认文字结论或 0 绩点，不靠数字分数自行推断。
+    return zeroGpa || ['不及格', '不合格', '未通过', '未及格'].includes(score);
+  }
+
+  // 课程身份跨学期复用，班号只描述一次开班。缺号的成绩保留原行，不据此抵扣学校课程。
+  function linkAcademicCourses({ progress, attempts = [], program, recommended = [], planned = [] }) {
+    const nodes = progress?.nodes || [];
+    const byId = new Map(nodes.map(n => [n.id, n]));
+    const courses = new Map();
+    const groupLabel = name => /(?:必修|选修)(?:课程|课)?$/.test(name) && !/^(必修|选修)$/.test(name) ? name : '';
+    function include(item) {
+      const courseName = sstr(item.courseName || item.name).trim();
+      const courseNumber = sstr(item.courseNumber || item.courseCode).trim();
+      const key = academicKey(item) || 'plan:' + courseKey(courseName, item.credits);
+      if (!courses.has(key)) courses.set(key, {
+        courseKey: key, courseName, courseNumber, courseCode: courseNumber, credits: null,
+        category: '', group: '', knowledgeGroup: '', kind: '', status: '', nodeIds: [], planTerm: '',
+      });
+      const c = courses.get(key);
+      c.credits ??= item.credits ?? item.credit ?? null;
+      c.category ||= item.category || '';
+      c.group ||= groupLabel(item.group) || groupLabel(item.category);
+      if (item.group && !groupLabel(item.group)) c.knowledgeGroup ||= item.group;
+      if (item.status === '已通过' || item.passed === true) c.status = '已通过';
+      else if (c.status !== '已通过' && item.status === '已选') c.status = '已选';
+      else if (!c.status && (/^(不及格|需重修|待重修|未通过|未及格)$/.test(item.status) || failedAttempt(item))) c.status = '需重修';
+      return c;
+    }
+    for (const node of nodes) {
+      const path = [];
+      for (let p = node; p && path.length < nodes.length; p = byId.get(p.parentId)) path.push(p);
+      for (const item of node.courses || []) {
+        const c = include(item);
+        c.nodeIds.push(node.id);
+        c.kind ||= path.find(p => p.kind)?.kind || '';
+        c.group ||= path.find(p => groupLabel(p.name))?.name || '';
+        if (node.name !== c.group && (node.parentId || node.name?.includes('知识群'))) c.knowledgeGroup ||= node.name;
+        c.category ||= c.group || node.name;
+      }
+    }
+    for (const item of Array.isArray(program?.courses) ? program.courses : []) {
+      if (!item || item.placeholder || !(item.courseName || item.name) || /补足/.test(item.courseName || item.name)) continue;
+      const c = include(item);
+      c.planTerm = item.planTerm || item.term || '';
+      c.kind ||= item.kind || '';
+      c.inProgram = true;
+    }
+    for (const item of recommended) {
+      if (!item.courseNumber || !item.courseName) continue;
+      const c = include(item);
+      c.offered = true;
+      c.planTerm = progress?.selectionTerm || c.planTerm;
+      c.category ||= item.courseNatureName || '';
+      c.group ||= groupLabel(c.category);
+      // 目录「已选」只代表本期选了这门（可能还在选课系统里），不等于学校已计入在读；
+      // 两者必须分开：已在读由 status=已选 承接（不再进第六表），目录已选保留行并打标记。
+      if (item.selected === true && c.status !== '已通过') c.status = '已选';
+      if (item.alreadySelected === true || item.isChoose === true) c.alreadySelected = true;
+    }
+    const byName = new Map();
+    for (const c of courses.values()) {
+      const key = courseKey(c.courseName, c.credits);
+      byName.set(key, byName.has(key) ? null : c);
+    }
+    for (const term of planned || []) for (const item of term.courses || []) {
+      if (item.placeholder) continue;
+      const c = academicKey(item) ? courses.get(academicKey(item)) : byName.get(courseKey(item.courseName, item.credits));
+      if (c) c.planTerm ||= term.term;
+    }
+    for (const item of attempts) {
+      if (!academicKey(item)) continue;
+      let c = courses.get(academicKey(item));
+      const verdict = sstr(item.status).trim();
+      const undecided = /^(缓考|缺考|未考|待考|待定|未知|未出分|申请中|无成绩)$/.test(sstr(item.score).trim());
+      if (!c && (failedAttempt(item) || item.passed === true || undecided)) {
+        // 方案池外的成绩：仍建行以免丢失。有明确必修/选修类别才定性，缺归属证据的标待核对。
+        const label = sstr(item.category || item.group || item.kind);
+        const failed = failedAttempt(item) || /^(未通过|未及格|不及格|需重修|待重修)$/.test(verdict);
+        // 有课程性质（必修/选修）才定性；缺归属证据的标待核对，避免把无关失败课硬列为必修重修。
+        const status = failed ? (/必修|选修/.test(label) ? '需重修' : '待核对') : (undecided ? '待核对' : '');
+        c = {
+          courseKey: academicKey(item), courseName: sstr(item.courseName || item.name).trim(),
+          courseNumber: sstr(item.courseNumber || item.courseCode).trim(), courseCode: sstr(item.courseNumber || item.courseCode).trim(),
+          credits: item.credits ?? item.credit ?? null, category: label,
+          group: groupLabel(item.group) || groupLabel(item.category) || '', knowledgeGroup: '', kind: '',
+          status, nodeIds: [], planTerm: '', inProgram: false, unlinked: true, undecided,
+        };
+        courses.set(c.courseKey, c);
+      }
+      if (!c) continue;
+      if (undecided) c.undecided = true;
+      include(item);
+      c.group = groupLabel(item.group) || groupLabel(item.category) || c.group;
+    }
+    // 成绩可能新到旧排列：只要出现过通过，就以已通过为准（只对池外行有影响，正常行 include 时已处理）。
+    if ([...courses.values()].some(c => c.unlinked)) {
+      const passedKeys = new Set();
+      for (const item of attempts) if (item && item.passed === true) passedKeys.add(academicKey(item));
+      for (const key of passedKeys) {
+        const c = courses.get(key);
+        if (c && c.status !== '已通过') c.status = '已通过';
+      }
+    }
+    const linked = attempts.map(item => {
+      const key = academicKey(item);
+      const c = courses.get(key);
+      const group = groupLabel(item.group) || groupLabel(item.category) || c?.group || '';
+      const knowledgeGroup = item.knowledgeGroup || (item.group !== group && item.group) || c?.knowledgeGroup || '';
+      return { ...item, courseKey: key, group, knowledgeGroup, category: item.category || c?.category || '' };
+    });
+    const requirements = nodes.filter(n => n.requiredCredits > 0).map(n => ({
+      id: n.id, name: n.name, minCredits: n.requiredCredits, match: { group: [n.name] },
+    }));
+    const list = [...courses.values()];
+    return {
+      attempts: linked,
+      nodes: nodes.map(n => ({ ...n, courses: n.courses?.map(item => {
+        const c = courses.get(academicKey(item));
+        return c ? { ...item, courseKey: c.courseKey, status: c.status || item.status } : item;
+      }) ?? null })),
+      program: program || list.length || requirements.length ? {
+        programId: '学校学业完成 · 已知课程', totalCredits: progress?.requiredCredits, requirements, ...program, courses: list,
+      } : null,
+    };
+  }
+
+  // 第六表：只回答「离毕业还差什么」，行上带足够标记供前端显示，不做任何推断。
+  // - 必修缺口：即使已列首选也保留行（含首选已把缺口补齐的情况），用 picked 标注；
+  // - 纯选修失败：不进第六表（历史记录仍保留在成绩/学业页）；
+  // - 学校已计入在读（selected/已选）与目录已选（alreadySelected）区分；
+  // - 缓考等「有明确待出分证据」的课列待核对，不当欠修。
+  function futureCourses(data, plan, selected) {
+    const pickedKeys = new Set();
+    for (const item of plan.picked || []) {
+      pickedKeys.add(academicKey(item));
+      if (item && item.courseKey) pickedKeys.add(item.courseKey);
+    }
+    const selectedKeys = new Set();
+    for (const item of selected || []) {
+      selectedKeys.add(academicKey(item));
+      if (item && item.courseKey) selectedKeys.add(item.courseKey);
+    }
+    const gaps = new Map();
+    for (const row of plan.rows) {
+      gaps.set(row.id, row.requiredCredits === 0 ? gaps.get(row.parentId) : row.remaining);
+    }
+    const all = data.program && Array.isArray(data.program.courses) ? data.program.courses : [];
+    const labelOf = c => c.kind || c.group || c.category || '';
+    const isRequired = c => /必修/.test(labelOf(c));
+    const isElective = c => /选修/.test(labelOf(c));
+    const knownStatus = c => c.status === '已通过' || c.status === '已选';
+    const result = [];
+    const priority = ['需重修', '待修必修', '推荐选修', '待核对'];
+    for (const c of all) {
+      const key = c.courseKey || academicKey(c);
+      if (knownStatus(c) || selectedKeys.has(key)) continue;
+      const nodes = Array.isArray(c.nodeIds) ? c.nodeIds : [];
+      const remainings = nodes.map(id => Number(gaps.get(id)) || 0);
+      const remaining = remainings.reduce((sum, n) => sum + Math.max(0, n), 0);
+      const short = remainings.some(n => n > 0);
+      const picked = pickedKeys.has(key) || pickedKeys.has(academicKey(c));
+      let status = c.status;
+      // 缓考/缺考等：有明确待出分证据，列待核对，不按欠修处理。
+      if (!status && c.undecided === true) status = '待核对';
+      if (!status && (nodes.length || c.inProgram) && isRequired(c)) status = '待修必修';
+      if (status === '需重修' && isElective(c)) continue;
+      if (!status && isElective(c) && !short) continue;
+      if (!status && isElective(c) && short) status = '推荐选修';
+      // 必修缺口已被首选补齐（remaining 全 0）时仍要保留，交给前端显示「待修必修 · 已列首选」。
+      if (!status && remainings.length && !short) continue;
+      if (!status && !c.offered && !c.planTerm) continue;
+      // 已列首选的推荐/待核对行不再重复列；必修与需重修仍保留。
+      if (picked && status !== '待修必修' && status !== '需重修' && status !== '待核对') continue;
+      result.push({ ...c, status: status || '待核对', picked, remaining: Math.round(remaining * 100) / 100 });
+    }
+    return result.sort((a, b) => Number(!!b.offered) - Number(!!a.offered)
+      || priority.indexOf(a.status) - priority.indexOf(b.status)
+      || Number(!!a.picked) - Number(!!b.picked));
+  }
   function academicRecordCourses(record) {
     if (!Array.isArray(record)) {
       if (!isObj(record) || record.schemaVersion !== 1 || record.kind !== 'student-academic-record') {
@@ -1490,10 +1690,11 @@
     for (const a of record) {
       const rawCode = a.courseCode;
       const code = typeof rawCode === 'string' ? rawCode.trim() : (typeof rawCode === 'number' && Number.isFinite(rawCode) ? String(rawCode) : '');
-      let slot = code ? byCode.get(code) : null;
+      const key = academicKey(a);
+      let slot = code ? byCode.get(key) : null;
       if (!slot) {
         slot = { row: { courseNumber: code, courseName: '', credits: null, category: '', group: '', status: '' }, passed: false, failed: false };
-        if (code) byCode.set(code, slot);
+        if (code) byCode.set(key, slot);
         slots.push(slot);
       }
       const r = slot.row;
@@ -1502,7 +1703,7 @@
       if (!r.category) r.category = sstr(a.category).trim();
       if (!r.group) r.group = sstr(a.group).trim();
       if (a.passed === true) slot.passed = true;
-      if (a.passed === false && typeof a.score === 'number' && Number.isFinite(a.score)) slot.failed = true;
+      if (failedAttempt(a)) slot.failed = true;
     }
     return slots
       .filter(s => s.passed || s.failed)
@@ -1556,6 +1757,9 @@
     isQueueBusyMessage,
     scheduleRelation,
     planSnipRotation,
+    academicKey,
+    linkAcademicCourses,
+    futureCourses,
     buildAcademicPlan,
     academicRecordCourses,
   };

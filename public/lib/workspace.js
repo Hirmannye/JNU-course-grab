@@ -421,6 +421,7 @@
       splitButton.addEventListener('click', () => {
         if (state.split) return;
         let secondId = state.pane1PageId === 'creditsPage' ? 'grabTasksPage' : 'creditsPage';
+        if (state.pane1PageId === 'catalogPage') secondId = 'planningPage';
         if (!pages.has(secondId) || secondId === state.pane1PageId) {
           secondId = pageOrder.find(id => id !== state.pane1PageId) || null;
         }

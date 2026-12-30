@@ -1,10 +1,12 @@
 /*
- * 成绩五视图（#1904 / #1905 定稿）：
- *   已通过学分表、历次成绩（默认）、学生最好成绩表（按历次成绩推算）、学期 × 课程群已修学分、培养方案
+ * 学业历史五视图（#1904 / #1905 五表切换，#2039 历史与规划分离、真实课程群口径）：
+ *   已通过学分表、历次成绩（默认）、学生最好成绩表（按历次成绩推算）、学期 × 课程群已修学分、培养方案（历史修读对照）
  * 浏览器全局：window.GradeViews；Node：require('./lib/grade-views.js')
- * 口径来源：任务 114《REPORT-114》《XLSX-114》——已通过按课程去重、首次通过学期计一次、补考/重修去重、
- * 绩点规则校验、未通过只标四格（#FFC7CE/#9C0006）、有方案关联/无方案明确缺项。
- * 学分计划视图按 #1904 延至「未来规划」再做，本模块不含总览或学分计划入口。
+ * 口径：
+ * - 课程身份：优先 item.courseKey（同一课程重修共用），缺失时按 课程号+课程名；选课系统复用课号/班号但课名或 courseKey 不同的课程绝不合并。
+ * - 课程群：item.group 为真实课程群（如基础必修课、基础选修课），二维表与已通过课程群汇总均按此分列。
+ * - 已通过按课程去重、首次通过学期计一次、补考/重修去重、绩点按 max(0,成绩/10−5) 校验、未通过只标四格（#FFC7CE/#9C0006）。
+ * - 第五表只展示培养方案内课程的历史修读结果；逐课程群学分要求与选课缺口转交「未来规划」，数据与纯函数经 summarizeProgramRequirements 提供。
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -65,9 +67,30 @@
     return ka.label.localeCompare(kb.label, 'zh-CN');
   }
 
+  function codeOf(item) {
+    if (!item) return '';
+    return text(item.courseCode) || text(item.courseNumber);
+  }
+
   function courseKeyOf(item) {
-    const code = text(item && item.courseCode);
-    return code ? 'code:' + code : 'name:' + text(item && item.courseName);
+    const explicit = text(item && item.courseKey);
+    if (explicit) return 'key:' + explicit;
+    const code = codeOf(item);
+    const name = text(item && item.courseName);
+    if (code) return 'cc:' + code + '|n:' + name;
+    return 'name:' + name;
+  }
+
+  function sameCourseIdentity(a, b) {
+    const ka = text(a && a.courseKey);
+    const kb = text(b && b.courseKey);
+    if (ka && kb) return ka === kb;
+    const na = text(a && a.courseName);
+    const nb = text(b && b.courseName);
+    if (!na || na !== nb) return false;
+    const ca = codeOf(a), cb = codeOf(b);
+    if (ca && cb) return ca === cb;
+    return true;
   }
 
   function numericScoreOf(item) {
@@ -117,7 +140,34 @@
 
   function categoryOf(item) { return text(item && item.category); }
   function groupOf(item) { return text(item && item.group); }
+  function displayGroupOf(item) {
+    const g = groupOf(item);
+    if (g) return g;
+    const c = categoryOf(item);
+    return STANDARD_CATEGORIES.includes(c) ? c : '';
+  }
   function termLabelOf(item) { return normalizeTerm(item && item.term) || text(item && item.term) || '未标注学期'; }
+
+  function normalizeCourse(item) {
+    const src = item && typeof item === 'object' ? item : {};
+    return {
+      courseKey: courseKeyOf(src),
+      courseCode: codeOf(src),
+      courseName: text(src.courseName) || '未命名课程',
+      credits: displayNum(src.credits) ?? 0,
+      group: groupOf(src),
+      knowledgeGroup: text(src.knowledgeGroup),
+      category: categoryOf(src),
+      term: normalizeTerm(src.term) || text(src.term),
+      teachingClassId: text(src.teachingClassId),
+      teacherName: text(src.teacherName || src.teacher),
+      teachingPlace: text(src.teachingPlace || src.place),
+      score: src.score === undefined || src.score === null ? '' : src.score,
+      gpa: displayNum(src.gpa),
+      passed: passStateOf(src),
+      retake: retakeLabelOf(src),
+    };
+  }
 
   function requirementMatch(item, req) {
     const match = (req && req.match) || {};
@@ -126,7 +176,11 @@
     const codes = Array.isArray(match.courseCode) ? match.courseCode.map(text).filter(Boolean) : [];
     if (!cats.length && !groups.length && !codes.length) return false;
     if (cats.length && !cats.includes(categoryOf(item))) return false;
-    if (groups.length && !groups.includes(groupOf(item))) return false;
+    if (groups.length) {
+      const g = groupOf(item);
+      const kg = text(item && item.knowledgeGroup);
+      if (!groups.includes(g) && !(kg && groups.includes(kg))) return false;
+    }
     if (codes.length && !codes.includes(text(item && item.courseCode))) return false;
     return true;
   }
@@ -201,13 +255,13 @@
     return groups;
   }
 
-  // 学期 × 课程群已修学分：只统计已获得学分，每门通过课在首次通过学期计一次，群缺失单列「未标注课程群」。
+  // 学期 × 真实课程群已修学分：只统计已获得学分，每门通过课在首次通过学期计一次，群缺失回退标准课程群类别后单列「未标注课程群」。
   function buildMatrix(passedRowsInput) {
     const passedRows = Array.isArray(passedRowsInput) ? passedRowsInput : [];
     const weights = new Map();
     const termMap = new Map();
     for (const row of passedRows) {
-      const g = groupOf(row.attempt) || UNLABELED_GROUP;
+      const g = groupOf(row.attempt) || row.group || displayGroupOf(row.attempt) || UNLABELED_GROUP;
       const credits = creditsOf(row.attempt);
       weights.set(g, round2((weights.get(g) || 0) + credits));
       const term = termLabelOf(row.attempt);
@@ -242,7 +296,8 @@
       return item;
     });
     const program = options.program && typeof options.program === 'object' ? options.program : null;
-    const hasProgram = Boolean(program && Array.isArray(program.requirements) && program.requirements.length > 0);
+    const hasProgram = Boolean(program && (Array.isArray(program.requirements) && program.requirements.length ||
+      Array.isArray(program.courses) && program.courses.some(isRealPlanCourse)));
     const totalRequired = hasProgram && displayNum(program.totalCredits) !== null ? displayNum(program.totalCredits) : null;
 
     const byCourse = new Map();
@@ -252,50 +307,56 @@
       byCourse.get(key).push({ item, index });
     });
 
+    const compareBest = (a, b) => {
+      const pa = passStateOf(a.item) === true ? 1 : 0, pb = passStateOf(b.item) === true ? 1 : 0;
+      if (pa !== pb) return pb - pa;
+      const ga = gpaInfoOf(a.item).value, gb = gpaInfoOf(b.item).value;
+      const na = ga === null ? -1 : ga, nb = gb === null ? -1 : gb;
+      if (na !== nb) return nb - na;
+      const sa = numericScoreOf(a.item) ?? -1, sb = numericScoreOf(b.item) ?? -1;
+      if (sa !== sb) return sb - sa;
+      return a.index - b.index;
+    };
+
     const passedRows = [];
     const bestRows = [];
     const retakeList = [];
     for (const [key, list] of byCourse.entries()) {
       const passedItems = list.filter(({ item }) => passStateOf(item) === true);
       const status = passedItems.length ? '已通过' : (list.every(({ item }) => passStateOf(item) === false) ? '待重修' : '待核对');
-      const bestItem = list.slice().sort((a, b) => {
-        const pa = passStateOf(a.item) === true ? 1 : 0, pb = passStateOf(b.item) === true ? 1 : 0;
-        if (pa !== pb) return pb - pa;
-        const ga = gpaInfoOf(a.item).value, gb = gpaInfoOf(b.item).value;
-        const na = ga === null ? -1 : ga, nb = gb === null ? -1 : gb;
-        if (na !== nb) return nb - na;
-        const sa = numericScoreOf(a.item) ?? -1, sb = numericScoreOf(b.item) ?? -1;
-        if (sa !== sb) return sb - sa;
-        return a.index - b.index;
-      })[0].item;
+      const bestItem = list.slice().sort(compareBest)[0].item;
       const base = {
         key,
         name: text(bestItem.courseName) || '未命名课程',
-        courseCode: text(bestItem.courseCode),
+        courseCode: codeOf(bestItem),
         credits: creditsOf(bestItem) || round2(Math.max(...list.map(({ item }) => creditsOf(item)), 0)),
         status,
         attemptCount: list.length,
       };
-      bestRows.push({ ...base, attempt: bestItem, gpaInfo: gpaInfoOf(bestItem) });
+      bestRows.push({
+        ...base, attempt: bestItem, course: normalizeCourse(bestItem),
+        group: displayGroupOf(bestItem), category: categoryOf(bestItem), gpaInfo: gpaInfoOf(bestItem),
+      });
       if (passedItems.length) {
         // 首次通过学期计一次：按时间升序取最早一次通过的尝试
         const firstPass = passedItems.slice().sort((a, b) => compareTerms(a.item.term, b.item.term) || a.index - b.index)[0].item;
         passedRows.push({
           ...base,
           attempt: firstPass,
+          course: normalizeCourse(firstPass),
           term: termLabelOf(firstPass),
           credits: creditsOf(firstPass) || base.credits,
-          group: groupOf(firstPass),
+          group: displayGroupOf(firstPass),
           category: categoryOf(firstPass),
           gpaInfo: gpaInfoOf(firstPass),
         });
       } else if (status === '待重修') {
-        retakeList.push(base);
+        retakeList.push({ ...base, course: normalizeCourse(bestItem) });
       }
     }
-    passedRows.sort((a, b) => compareTerms(a.term, b.term) || a.name.localeCompare(b.name, 'zh-CN'));
-    bestRows.sort((a, b) => compareTerms(a.attempt.term, b.attempt.term) || a.name.localeCompare(b.name, 'zh-CN'));
-    retakeList.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+    passedRows.sort((a, b) => compareTerms(a.term, b.term) || a.name.localeCompare(b.name, 'zh-CN') || a.key.localeCompare(b.key));
+    bestRows.sort((a, b) => compareTerms(a.attempt.term, b.attempt.term) || a.name.localeCompare(b.name, 'zh-CN') || a.key.localeCompare(b.key));
+    retakeList.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.key.localeCompare(b.key));
 
     const passedCredits = round2(passedRows.reduce((sum, row) => sum + row.credits, 0));
 
@@ -308,55 +369,95 @@
     }
     const byTermPassed = [...termGroups.values()].sort((a, b) => compareTerms(a.term, b.term));
 
-    const catGroups = new Map();
-    for (const row of passedRows) {
-      const c = row.category || UNLABELED_CATEGORY;
-      if (!catGroups.has(c)) catGroups.set(c, { name: c, courses: 0, credits: 0 });
-      const entry = catGroups.get(c);
-      entry.courses += 1;
-      entry.credits = round2(entry.credits + row.credits);
-    }
-    const byCategoryPassed = [...catGroups.values()].sort((a, b) => {
-      const ia = STANDARD_CATEGORIES.indexOf(a.name), ib = STANDARD_CATEGORIES.indexOf(b.name);
-      if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-      return b.credits - a.credits || a.name.localeCompare(b.name, 'zh-CN');
-    });
+    const groupSummary = (nameOf) => {
+      const map = new Map();
+      for (const row of passedRows) {
+        const name = nameOf(row);
+        if (!map.has(name)) map.set(name, { name, courses: 0, credits: 0 });
+        const entry = map.get(name);
+        entry.courses += 1;
+        entry.credits = round2(entry.credits + row.credits);
+      }
+      return [...map.values()].sort((a, b) => {
+        const ia = STANDARD_CATEGORIES.indexOf(a.name), ib = STANDARD_CATEGORIES.indexOf(b.name);
+        if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+        return b.credits - a.credits || a.name.localeCompare(b.name, 'zh-CN');
+      });
+    };
+    const byCategoryPassed = groupSummary(row => row.category || UNLABELED_CATEGORY);
+    const byGroupPassed = groupSummary(row => row.group || UNLABELED_GROUP);
 
-    // 培养方案视图：类别/模块要求、知识群要求、方案课程派生状态
+    // 培养方案数据：类别/课程群要求汇总供未来规划复用；本组件第五表只展示方案课程的历史修读结果。
     let categoryModules = [];
     let groupModules = [];
     let planCourses = null;
     if (hasProgram) {
-      const flat = flattenRequirementNodes(program.requirements, passedRows);
+      const flat = flattenRequirementNodes(Array.isArray(program.requirements) ? program.requirements.filter(Boolean) : [], passedRows);
       for (const node of flat) {
         if (moduleGroupNames(program, node.id).length) groupModules.push(node);
         else categoryModules.push(node);
       }
       if (Array.isArray(program.courses) && program.courses.some(isRealPlanCourse)) {
         planCourses = [];
-        const seenPlan = new Set();
+        const seenRefs = [];
         for (const pc of program.courses) {
           if (!isRealPlanCourse(pc)) continue;
           const name = text(pc.courseName || pc.name);
-          if (seenPlan.has(name)) continue;
-          seenPlan.add(name);
-          const code = text(pc.courseCode);
-          const related = rawAttempts.filter(a =>
-            (code && text(a.courseCode) === code) || text(a.courseName) === name);
-          let status = '待修';
+          const code = text(pc.courseCode) || text(pc.courseNumber);
+          const ref = { courseKey: text(pc.courseKey), courseCode: code, courseName: name };
+          if (seenRefs.some(prev => sameCourseIdentity(prev, ref))) continue;
+          seenRefs.push(ref);
+          const schoolStatus = text(pc.status);
+          const related = rawAttempts
+            .map((item, index) => ({ item, index }))
+            .filter(({ item }) => sameCourseIdentity(ref, item));
+          let derivedStatus = '待修';
           if (related.length) {
-            const anyPass = related.some(a => passStateOf(a) === true);
-            const allFalse = related.every(a => passStateOf(a) === false);
-            status = anyPass ? '已通过' : (allFalse ? '待重修' : '待核对');
+            const anyPass = related.some(({ item }) => passStateOf(item) === true);
+            const allFalse = related.every(({ item }) => passStateOf(item) === false);
+            derivedStatus = anyPass ? '已通过' : (allFalse ? '待重修' : '待核对');
+          }
+          // 学校学业记录给出的 status（已通过/已选/需重修等）优先；成绩缺失时不把已通过或已选误写成待修。
+          const status = schoolStatus || derivedStatus;
+          const passedAttempts = related.filter(({ item }) => passStateOf(item) === true)
+            .sort((a, b) => compareTerms(a.item.term, b.item.term) || a.index - b.index);
+          const firstPassItem = passedAttempts.length ? passedAttempts[0].item : null;
+          const bestRel = related.length ? related.slice().sort(compareBest)[0].item : null;
+          const scoreText = bestRel ? text(bestRel.score) : '';
+          const gpaVal = bestRel ? gpaInfoOf(bestRel).value : null;
+          const passTerm = firstPassItem ? termLabelOf(firstPassItem) : '';
+          let historySummary = '';
+          if (status === '已通过') {
+            historySummary = firstPassItem
+              ? ('首次通过 ' + passTerm
+                + (scoreText ? ' · 成绩 ' + scoreText : (gpaVal !== null ? ' · 绩点 ' + gpaVal : ''))
+                + (related.length > 1 ? ' · 共修读 ' + related.length + ' 次' : ''))
+              : (schoolStatus ? '学校学业记录已通过（历次成绩未匹配到明细）' : '已通过');
+          } else if (status === '已选') {
+            historySummary = schoolStatus && !related.length ? '学校学业记录已选（历次成绩尚无成绩）' : (related.length ? '当前已选/在读 · 修读记录 ' + related.length + ' 次' : '当前已选');
+          } else if (status === '需重修' || status === '待重修') {
+            historySummary = related.length ? '修读 ' + related.length + ' 次均未通过' : '学校学业记录需重修（历次成绩未匹配到明细）';
+          } else if (status === '待核对') {
+            historySummary = '修读 ' + related.length + ' 次，通过情况待核对';
+          } else {
+            historySummary = schoolStatus ? '学校学业记录待修' : '暂无修读记录';
           }
           planCourses.push({
+            key: courseKeyOf(ref),
+            courseKey: text(pc.courseKey),
             name,
+            courseName: name,
             courseCode: code,
-            credits: displayNum(pc.credits) !== null ? displayNum(pc.credits) : 0,
+            credits: displayNum(pc.credits) !== null ? displayNum(pc.credits) : (firstPassItem ? creditsOf(firstPassItem) : 0),
             term: text(pc.term) || '',
-            category: text(pc.category),
-            group: text(pc.group),
+            category: text(pc.category) || (firstPassItem ? categoryOf(firstPassItem) : ''),
+            group: text(pc.group) || (firstPassItem ? displayGroupOf(firstPassItem) : ''),
+            knowledgeGroup: text(pc.knowledgeGroup),
             status,
+            schoolStatus: Boolean(schoolStatus),
+            attemptCount: related.length,
+            passTerm,
+            historySummary,
           });
         }
       }
@@ -372,6 +473,7 @@
       passedCredits,
       byTermPassed,
       byCategoryPassed,
+      byGroupPassed,
       matrix: buildMatrix(passedRows),
       programInfo: {
         programId: program ? text(program.programId) : '',
@@ -382,6 +484,20 @@
         groupModules,
         planCourses,
       },
+    };
+  }
+
+  // 供「未来规划」逐课程群要求与未来选课缺口复用：与五表共享同一已通过去重口径。
+  function summarizeProgramRequirements(program, attempts) {
+    const model = buildViewModel({ program, attempts });
+    return {
+      hasProgram: model.hasProgram,
+      totalRequired: model.programInfo.totalRequired,
+      earnedCredits: model.programInfo.earnedCredits,
+      graduationGap: model.programInfo.graduationGap,
+      categoryModules: model.programInfo.categoryModules,
+      groupModules: model.programInfo.groupModules,
+      planCourses: model.programInfo.planCourses,
     };
   }
 
@@ -460,33 +576,24 @@
     return el(doc, 'td', { className: mark ? 'gv-fail-cell' : '', text: value === null || value === undefined || value === '' ? '—' : String(value) });
   }
 
-  function requirementTable(doc, nodes, id, emptyText) {
-    const rows = (nodes || []).map(node => el(doc, 'tr', { className: node.isSub ? 'gv-sub-req' : '' }, [
-      el(doc, 'td', { text: (node.isSub ? '↳ ' : '') + node.name }),
-      el(doc, 'td', { text: node.required === null ? '缺项' : formatCredits(node.required) }),
-      el(doc, 'td', { text: formatCredits(node.earned) }),
-      el(doc, 'td', { text: node.remaining === null ? '缺项' : formatCredits(node.remaining) }),
-      el(doc, 'td', {
-        text: node.sufficient === null ? '待核对' : (node.sufficient ? '已达标' : '缺 ' + formatCredits(node.remaining) + ' 学分'),
-        className: node.sufficient ? 'gv-ok-text' : 'gv-warn-text',
-      }),
-    ]));
-    return makeTable(doc, ['要求项', '要求学分', '已通过学分', '缺口学分', '状态'], rows, { id, emptyText });
-  }
-
   function renderPassed(doc, model) {
     const frag = doc.createDocumentFragment();
+    const hasAttempts = model.attempts.length > 0;
+    if (!hasAttempts) {
+      frag.appendChild(el(doc, 'p', { className: 'gv-note gv-warn-text', attrs: { 'data-attempts-missing': '1' },
+        text: '尚未载入历次成绩明细，已通过门数与学分暂不以 0 冒充；学校学业完成已修总学分请见上方「学业完成情况」汇总，点「历次成绩查询」或「本地学业存档」读取成绩后本表自动更新。' }));
+    }
     frag.appendChild(statChips(doc, [
-      { label: '已通过课程（去重）', value: model.passedRows.length + ' 门' },
-      { label: '已通过学分（去重）', value: formatCredits(model.passedCredits) + ' 学分' },
-      { label: '原始修读记录', value: model.attempts.length + ' 条' },
+      { label: '已通过课程（去重）', value: hasAttempts ? model.passedRows.length + ' 门' : '待读成绩' },
+      { label: '已通过学分（去重）', value: hasAttempts ? formatCredits(model.passedCredits) + ' 学分' : '待读成绩' },
+      { label: '原始修读记录', value: hasAttempts ? model.attempts.length + ' 条' : '未载入' },
     ]));
     const heads = ['课程名', '学分', '通过学期', '课程号', '课程类别', '课程群', '成绩', '绩点', '修读标记'];
     const rows = model.passedRows.map(row => el(doc, 'tr', {}, [
       el(doc, 'td', { text: row.name }),
       el(doc, 'td', { text: formatCredits(row.credits) }),
       el(doc, 'td', { text: row.term }),
-      el(doc, 'td', { text: text(row.attempt.courseCode) || '—' }),
+      el(doc, 'td', { text: row.courseCode || '—' }),
       el(doc, 'td', { text: row.category || '—', attrs: row.category ? { title: row.category } : {} }),
       el(doc, 'td', { text: row.group || '—', attrs: row.group ? { title: row.group } : {} }),
       el(doc, 'td', { text: formatScore(row.attempt.score) }),
@@ -496,31 +603,33 @@
       }),
       el(doc, 'td', { text: retakeLabelOf(row.attempt) }),
     ]));
-    frag.appendChild(makeTable(doc, heads, rows, { id: 'gradePassedTable', emptyText: '暂无已通过课程' }));
+    frag.appendChild(makeTable(doc, heads, rows, { id: 'gradePassedTable', emptyText: hasAttempts ? '暂无已通过课程' : '尚未载入历次成绩，读取后显示已通过课程' }));
 
-    const termFoot = el(doc, 'tfoot', {}, [el(doc, 'tr', {}, [
+    const summaryFoot = () => el(doc, 'tfoot', {}, [el(doc, 'tr', {}, [
       el(doc, 'th', { text: '合计', attrs: { scope: 'row' } }),
       el(doc, 'td', { text: String(model.passedRows.length) }),
       el(doc, 'td', { text: formatCredits(model.passedCredits) }),
     ])]);
-    const catFoot = el(doc, 'tfoot', {}, [el(doc, 'tr', {}, [
-      el(doc, 'th', { text: '合计', attrs: { scope: 'row' } }),
-      el(doc, 'td', { text: String(model.passedRows.length) }),
-      el(doc, 'td', { text: formatCredits(model.passedCredits) }),
-    ])]);
-    frag.appendChild(el(doc, 'p', { className: 'gv-note', text: '下表为同一批去重已通过课程的两种分组视角，各自合计均等于去重已通过总学分（' + formatCredits(model.passedCredits) + ' 学分），请勿把两张表再次相加。' }));
-    frag.appendChild(el(doc, 'div', { className: 'gv-two-col' }, [
+    if (!hasAttempts) return frag;
+    frag.appendChild(el(doc, 'p', { className: 'gv-note', text: '下列三表为同一批去重已通过课程的不同分组视角，各自合计均等于去重已通过总学分（' + formatCredits(model.passedCredits) + ' 学分），请勿把三张表再次相加。' }));
+    frag.appendChild(el(doc, 'div', { className: 'gv-summary-grid' }, [
       el(doc, 'section', { className: 'gv-subcard' }, [
         el(doc, 'h4', { text: '分学期已通过汇总' }),
         makeTable(doc, ['学期', '已通过门数', '已通过学分'], model.byTermPassed.map(t => el(doc, 'tr', {}, [
           el(doc, 'td', { text: t.term }), el(doc, 'td', { text: String(t.courses) }), el(doc, 'td', { text: formatCredits(t.credits) }),
-        ])), { id: 'gradeTermSummaryTable', emptyText: '暂无数据', foot: model.byTermPassed.length ? termFoot : null }),
+        ])), { id: 'gradeTermSummaryTable', emptyText: '暂无数据', foot: model.byTermPassed.length ? summaryFoot() : null }),
+      ]),
+      el(doc, 'section', { className: 'gv-subcard' }, [
+        el(doc, 'h4', { text: '课程群已通过汇总' }),
+        makeTable(doc, ['课程群', '已通过门数', '已通过学分'], model.byGroupPassed.map(c => el(doc, 'tr', {}, [
+          el(doc, 'td', { text: c.name }), el(doc, 'td', { text: String(c.courses) }), el(doc, 'td', { text: formatCredits(c.credits) }),
+        ])), { id: 'gradeGroupSummaryTable', emptyText: '暂无数据', foot: model.byGroupPassed.length ? summaryFoot() : null }),
       ]),
       el(doc, 'section', { className: 'gv-subcard' }, [
         el(doc, 'h4', { text: '课程类别已通过汇总' }),
         makeTable(doc, ['课程类别', '已通过门数', '已通过学分'], model.byCategoryPassed.map(c => el(doc, 'tr', {}, [
           el(doc, 'td', { text: c.name }), el(doc, 'td', { text: String(c.courses) }), el(doc, 'td', { text: formatCredits(c.credits) }),
-        ])), { id: 'gradeCategorySummaryTable', emptyText: '暂无数据', foot: model.byCategoryPassed.length ? catFoot : null }),
+        ])), { id: 'gradeCategorySummaryTable', emptyText: '暂无数据', foot: model.byCategoryPassed.length ? summaryFoot() : null }),
       ]),
     ]));
     return frag;
@@ -532,12 +641,12 @@
     const heads = ['学期', '课程号', '课程', '类别', '学分', '成绩', '通过情况'];
     const rows = model.attempts.map(item => {
       const values = [
-        normalizeTerm(item.term) || item.term, item.courseCode, item.courseName, item.category,
+        normalizeTerm(item.term) || item.term, codeOf(item), item.courseName, item.category || displayGroupOf(item),
         item.credits, text(item.score) || (text(item.gpa) ? '绩点 ' + item.gpa : '—'), passTextOf(item),
       ];
-      return el(doc, 'tr', { className: 'gv-detail-row' }, values.map(value => el(doc, 'td', { text: value ?? '—' })));
+      return el(doc, 'tr', { className: 'gv-detail-row' }, values.map(value => el(doc, 'td', { text: value === '' || value === undefined || value === null ? '—' : value })));
     });
-    frag.appendChild(makeTable(doc, heads, rows, { id: 'gradeHistoryTable', emptyText: '暂无成绩记录' }));
+    frag.appendChild(makeTable(doc, heads, rows, { id: 'gradeHistoryTable', emptyText: model.attempts.length ? '暂无成绩记录' : '尚未载入历次成绩，点上方「历次成绩查询」或「本地学业存档」读取' }));
     return frag;
   }
 
@@ -550,7 +659,7 @@
     ]));
     frag.appendChild(el(doc, 'p', {
       className: 'gv-note',
-      text: '每门课程取最好一次成绩（已通过优先，再按绩点/成绩高低）；绩点按规则 max(0, 成绩/10−5)（<60 记 0）校验' +
+      text: '每门课程（按课程身份区分，复用课号的不同课程不合并）取最好一次成绩（已通过优先，再按绩点/成绩高低）；绩点按规则 max(0, 成绩/10−5)（<60 记 0）校验' +
         (correctedCount ? '，已修正 ' + correctedCount + ' 处与规则不符的派生绩点' : '，未发现派生绩点偏差') + '；未通过标红只落在课程名/学分/成绩/绩点四格。',
     }));
     const heads = ['课程名', '学分', '学期', '课程类别', '课程群', '成绩', '绩点', '修读标记', '通过情况'];
@@ -561,14 +670,14 @@
         failAwareTd(doc, formatCredits(row.credits), mark),
         el(doc, 'td', { text: termLabelOf(row.attempt) }),
         el(doc, 'td', { text: categoryOf(row.attempt) || '—' }),
-        el(doc, 'td', { text: groupOf(row.attempt) || '—' }),
+        el(doc, 'td', { text: displayGroupOf(row.attempt) || '—' }),
         failAwareTd(doc, formatScore(row.attempt.score), mark),
         failAwareTd(doc, gpaTextOf(row.gpaInfo), mark),
         el(doc, 'td', { text: retakeLabelOf(row.attempt) }),
         el(doc, 'td', { text: row.status, className: row.status === '已通过' ? 'gv-ok-text' : (mark ? 'gv-bad-text' : '') }),
       ]);
     });
-    frag.appendChild(makeTable(doc, heads, rows, { id: 'gradeBestTable', emptyText: '暂无成绩记录' }));
+    frag.appendChild(makeTable(doc, heads, rows, { id: 'gradeBestTable', emptyText: model.attempts.length ? '暂无成绩记录' : '尚未载入历次成绩，读取后按课程身份推算最好成绩' }));
     return frag;
   }
 
@@ -577,7 +686,7 @@
     const mat = model.matrix;
     frag.appendChild(el(doc, 'p', {
       className: 'gv-note',
-      text: '同一课程只在首次通过的学期计入学分。',
+      text: '同一课程身份只在首次通过的学期计入学分；列按真实课程群（如基础必修课、基础选修课）统计。',
     }));
 
     const heads = [{ label: '学期 ＼ 课程群' }, ...mat.columns.map(c => ({ label: c })), { label: '合计' }];
@@ -596,7 +705,7 @@
     frag.appendChild(makeTable(doc, heads, rows, {
       id: 'gradeMatrixTable',
       attrs: { 'data-dim': 'group', 'data-basis': 'earned' },
-      emptyText: '暂无已获得学分数据',
+      emptyText: model.attempts.length ? '暂无已获得学分数据' : '尚未载入历次成绩，读取后统计各学期与课程群已修学分',
       foot: mat.rows.length ? tfoot : null,
     }));
     return frag;
@@ -606,18 +715,16 @@
     const frag = doc.createDocumentFragment();
     const p = model.programInfo;
     if (!model.hasProgram) {
-      frag.appendChild(missingBanner(doc, '当前未提供培养方案：毕业学分要求、各课程类别要求、知识群要求与方案课程全部缺项（不以 0 或推测值冒充）。取得培养方案后本视图自动关联。'));
+      frag.appendChild(missingBanner(doc, '当前未关联培养方案：方案课程历史修读对照缺项（不以 0 或推测值冒充）。取得培养方案后本表自动关联；各课程群学分要求与选课缺口在「未来规划」页核对。'));
       frag.appendChild(statChips(doc, [
-        { label: '毕业计划总学分', value: MISSING_TEXT, missing: true },
-        { label: '课程类别要求', value: MISSING_TEXT, missing: true },
-        { label: '知识群要求', value: MISSING_TEXT, missing: true },
-        { label: '方案课程', value: MISSING_TEXT, missing: true },
+        { label: '方案内课程', value: MISSING_TEXT, missing: true },
+        { label: '已通过', value: MISSING_TEXT, missing: true },
+        { label: '待重修', value: MISSING_TEXT, missing: true },
+        { label: '待修', value: MISSING_TEXT, missing: true },
       ]));
       frag.appendChild(makeTable(doc, ['项目', '内容'], [
-        ['毕业学分要求', MISSING_TEXT],
-        ['各课程类别要求', MISSING_TEXT],
-        ['知识群要求', MISSING_TEXT],
-        ['方案课程清单', MISSING_TEXT],
+        ['方案课程历史修读对照', MISSING_TEXT],
+        ['逐课程群学分要求与选课缺口', '已移至「未来规划」页核对'],
       ].map(([k, v]) => el(doc, 'tr', {}, [
         el(doc, 'td', { text: k }), el(doc, 'td', { className: 'gv-missing-cell', text: v }),
       ])), { id: 'gradeProgramSummaryTable' }));
@@ -625,38 +732,42 @@
     }
 
     const planCourses = p.planCourses;
-    frag.appendChild(statChips(doc, [
-      { label: '毕业计划总学分', value: p.totalRequired !== null ? formatCredits(p.totalRequired) + ' 学分' : MISSING_TEXT, missing: p.totalRequired === null },
-      { label: '已通过学分（去重）', value: formatCredits(p.earnedCredits) + ' 学分' },
-      { label: '距毕业计划差额', value: p.graduationGap !== null ? formatCredits(p.graduationGap) + ' 学分' : MISSING_TEXT, missing: p.graduationGap === null },
+    const countStatus = status => planCourses ? planCourses.filter(c => c.status === status).length : null;
+    const statusClass = s => s === '已通过' ? 'gv-ok-text'
+      : (s === '需重修' || s === '待重修' ? 'gv-bad-text' : (s === '已选' ? 'gv-info-text' : 'gv-warn-text'));
+    const chips = [
       { label: '方案内课程', value: planCourses ? planCourses.length + ' 门' : '缺项（未附课程清单）', missing: !planCourses },
-    ]));
+      { label: '已通过', value: planCourses ? countStatus('已通过') + ' 门' : MISSING_TEXT, missing: !planCourses },
+      { label: '已选', value: planCourses ? countStatus('已选') + ' 门' : MISSING_TEXT, missing: !planCourses },
+      { label: '需重修', value: planCourses ? (countStatus('需重修') + countStatus('待重修')) + ' 门' : MISSING_TEXT, missing: !planCourses },
+      { label: '待修', value: planCourses ? countStatus('待修') + ' 门' : MISSING_TEXT, missing: !planCourses },
+    ];
+    if (planCourses && countStatus('待核对') > 0) chips.push({ label: '待核对', value: countStatus('待核对') + ' 门' });
+    frag.appendChild(statChips(doc, chips));
     if (p.programId) frag.appendChild(el(doc, 'p', { className: 'gv-note', text: '当前关联培养方案：' + p.programId }));
+    frag.appendChild(el(doc, 'p', {
+      className: 'gv-note',
+      attrs: { 'data-history-scope': 'program-courses' },
+      text: '本表仅展示培养方案内课程的修读状态与历史结果（优先采用学校学业记录的已通过/已选/需重修状态，缺失时按历次成绩派生）。逐课程群学分要求与未来选课缺口在「未来规划」页核对。',
+    }));
 
-    frag.appendChild(el(doc, 'h4', { className: 'gv-section-title', text: '各课程类别要求' }));
-    frag.appendChild(requirementTable(doc, p.categoryModules, 'gradeProgramCategoryTable', '方案未单列课程类别要求'));
-
-    frag.appendChild(el(doc, 'h4', { className: 'gv-section-title', text: '知识群要求（与课程类别分开核对）' }));
-    frag.appendChild(requirementTable(doc, p.groupModules, 'gradeProgramGroupTable', '方案未单列知识群（课程群）要求'));
-
-    frag.appendChild(el(doc, 'h4', { className: 'gv-section-title', text: '方案课程（修读状态由历次成绩派生：任一尝试通过=已通过；修过未过=待重修；未考过=待修）' }));
+    frag.appendChild(el(doc, 'h4', { className: 'gv-section-title', text: '方案课程修读状态与历史结果' }));
+    const courseHeads = ['课程名称', '课程号', '学分', '计划学期', '课程群', '修读状态', '历史修读情况'];
     if (planCourses) {
       const courseRows = planCourses.map(item => el(doc, 'tr', { className: 'gv-plan-course', attrs: { 'data-plan-status': item.status } }, [
         el(doc, 'td', { text: item.name }),
+        el(doc, 'td', { text: item.courseCode || '—' }),
         el(doc, 'td', { text: formatCredits(item.credits) }),
         el(doc, 'td', { text: item.term || '—' }),
-        el(doc, 'td', { text: item.category || '—' }),
         el(doc, 'td', { text: item.group || '—' }),
-        el(doc, 'td', {
-          text: item.status,
-          className: item.status === '已通过' ? 'gv-ok-text' : (item.status === '待重修' ? 'gv-bad-text' : 'gv-warn-text'),
-        }),
+        el(doc, 'td', { text: item.status, className: statusClass(item.status) }),
+        el(doc, 'td', { text: item.historySummary }),
       ]));
-      frag.appendChild(makeTable(doc, ['课程名称', '学分', '计划学期', '课程类别', '课程群', '修读状态'], courseRows, { id: 'gradeProgramCourseTable', emptyText: '方案无课程记录' }));
+      frag.appendChild(makeTable(doc, courseHeads, courseRows, { id: 'gradeProgramCourseTable', emptyText: '方案无课程记录' }));
     } else {
-      frag.appendChild(makeTable(doc, ['课程名称', '学分', '计划学期', '课程类别', '课程群', '修读状态'], [], {
+      frag.appendChild(makeTable(doc, courseHeads, [], {
         id: 'gradeProgramCourseTable',
-        emptyText: '缺项：当前培养方案数据未附逐门课程清单（仅含模块学分要求），方案课程明细缺项；上方类别与知识群要求及缺口已按成绩关联计算',
+        emptyText: '缺项：当前培养方案数据未附逐门课程清单，无法展示方案课程历史修读明细；逐课程群要求请在未来规划查看',
       }));
     }
     return frag;
@@ -775,9 +886,13 @@
   return {
     VIEW_DEFS,
     normalizeTerm,
+    normalizeCourse,
+    courseKeyOf,
+    sameCourseIdentity,
     buildViewModel,
     buildMatrix,
+    summarizeProgramRequirements,
     render,
-    _internal: { passStateOf, gpaInfoOf, requirementMatch, courseKeyOf },
+    _internal: { passStateOf, gpaInfoOf, requirementMatch, courseKeyOf, sameCourseIdentity, normalizeCourse, displayGroupOf },
   };
 });

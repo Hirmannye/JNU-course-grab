@@ -161,6 +161,7 @@ async function startStubServer() {
     if (p === '/api/grade-history' && req.method === 'POST') {
       const body = await readBody();
       if (body.profileId !== state.activeProfileId) return sendJson(409, { error: '请核对当前档案' });
+      if (body.preferSaved) return sendJson(200, { source: 'empty', attempts: [] });
       return sendJson(200, state.gradeResult);
     }
     const activate = /^\/api\/profiles\/([^/]+)\/activate$/.exec(p);
@@ -228,7 +229,7 @@ test('学业情况页三方核算区块：学校读取、方案联动、二选�
 
     await page.click('#workspaceNav [aria-controls="creditsPage"]');
     assert.ok(await page.isVisible('#threeWayBlock'));
-    await page.waitForFunction(() => document.getElementById('threeWayStatus')?.textContent.includes('开始核算时自动读取本机存档'));
+    await page.waitForFunction(() => document.getElementById('threeWayStatus')?.textContent.includes('学业存档：本机已载入'));
     assert.equal(await page.inputValue('#threeWayGradeYear'), '2026', '学号前四位 2026 自动填入入学年份');
     assert.equal(await page.locator('#threeWayBlock .btn-fill, #threeWayBlock .btn-fill-green').count(), 0);
 

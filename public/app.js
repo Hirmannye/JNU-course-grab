@@ -822,6 +822,7 @@
       term_all_failed: '学期全未通过',
       planner_warning: '方案引擎提示',
       plan_term_mismatch: '学期口径不一致',
+      grade_record_missing: '成绩未读取',
     });
 
     let returnToModal = null;
@@ -943,31 +944,37 @@
           const host = $(key + 'Preview');
           const hint = $('auditHint');
           const initialHint = hint.textContent;
-          let program;
           let currentRead;
           if (key === 'audit') {
             const showAudit = data => {
               currentRead = null;
               renderPlannerPreview(host, data);
               this._lastAuditPreview = data && data.kind === 'credit-audit' ? data : null;
-              resetProgram();
               this.refreshThreeWayStatus?.();
               hint.textContent = '按历次成绩核算，切换档案后清除';
               clear.hidden = false;
             };
-            $('gradeHistoryButton').addEventListener('click', () => this.openGradeHistory(program, showAudit));
+            $('auditCalculate').onclick = () => {
+              const program = this._auditProgram;
+              const attempts = this._threeWayRecord?.attempts;
+              if (!program || !attempts?.length) return;
+              try {
+                const record = { kind: 'student-academic-record', schemaVersion: 1, programId: program.programId, attempts };
+                showAudit(win.PlannerPreview.parsePreview(win.CreditEngine.evaluateCreditAudit(program, record)));
+              } catch (error) { this.toast(error.message, true); }
+            };
+            $('gradeHistoryButton').addEventListener('click', () => this.openGradeHistory());
             $('gradeImportButton').addEventListener('click', () => $('gradeWorkbook').click());
             $('gradeWorkbook').addEventListener('change', async event => {
               const file = event.target.files[0];
               event.target.value = '';
               if (!file) return;
               const result = await this.importGradeWorkbook(file);
-              if (result) this.openGradeHistory(program, showAudit, result);
+              if (result) this.openGradeHistory(result);
             });
           }
           const resetProgram = () => {
             if (key !== 'audit') return;
-            program = null;
             this._auditProgram = null;
             hint.textContent = initialHint;
           };
@@ -997,11 +1004,11 @@
                     typeof source.programId !== 'string' || !source.programId.trim() || source.programId.length > 100) {
                   throw new Error('请选择含方案编号的 curriculum-plan v1 文件');
                 }
-                program = source;
                 this._auditProgram = source;
+                this.refreshThreeWayStatus();
                 this._lastAuditPreview = null;
                 host.replaceChildren();
-                hint.textContent = '已选方案 ' + program.programId + '，请查询历次成绩或导入学校 XLSX';
+                hint.textContent = '已选方案 ' + source.programId;
                 clear.hidden = false;
                 return;
               }
@@ -1036,7 +1043,8 @@
       renderWorkspace() {
         if (!this.state) return;
         this.renderCatalogPresets();
-        if (!$('creditsPage').hidden) $('academicPreset')?.syncPresets();
+        if (!$('creditsPage').hidden || !$('planningPage').hidden) this.loadAcademicSources();
+        if (!$('planningPage').hidden || !$('creditsPage').hidden) $('academicPreset')?.syncPresets();
         if (!$('catalogPage').hidden && !$('catalogRowsBody')) this.renderCatalogPage();
         const group = $('catAcademicGroup');
         if (group && (this._plannedOnlyKeys || group.recommend?.selected)) {
@@ -1367,7 +1375,6 @@
           this.hideAcademicPanel();
           if (this.state) {
             this.timetable?.reset();
-            if ($('gradeHistoryStatus')) this.closeModal();
             this.clearCatalogPage();
             this.clearPlannerPreviews();
             $('planningCompareBlock')?.remove();
@@ -3739,7 +3746,7 @@
         const gaps = el('details', { id: 'catalogGaps', className: 'workspace-block', attrs: { hidden: '' } }, [
           el('summary', {}, [el('strong', { text: '按培养方案缺口选课' }), budget]), gapGrid,
         ]);
-        $('academicProgressButton').closest('.workspace-block').after(gaps);
+        $('planningGroups').after(gaps);
         const clearGroup = el('button', { type: 'button', className: 'btn small', text: '取消分类筛选' });
         const scope = el('div', { id: 'catalogScope', attrs: { hidden: '' } }, [el('strong'), clearGroup]);
         clearGroup.onclick = () => {
@@ -3766,18 +3773,22 @@
             group.title = '先查询学业完成情况，取得选课学期和课程群';
             return;
           }
+          const previous = group.value;
+          group.replaceChildren(option('', '全部课程群'));
+          gapGrid.replaceChildren();
+          progress = { ...progress, nodes: this.academicData(progress).nodes };
           group.progress = progress;
           group.dataset.term = progress.selectionTerm;
           group.historical = academic?.historical || [];
           const current = this.getSelectedCoursesFor().filter(c => Rules.sameTerm(c.term, progress.currentTerm));
-          const { rows } = Rules.buildAcademicPlan(progress.nodes, group.picked, new Set(current.map(c => c.courseNumber)));
+          const { rows } = Rules.buildAcademicPlan(progress.nodes, group.picked, new Set(current.map(Rules.academicKey)));
           const all = option('*', '全部方案课程');
-          all.codes = new Set(rows.flatMap(r => r.pool.map(c => c.courseNumber)));
+          all.codes = new Set(rows.flatMap(r => r.pool.map(Rules.academicKey)));
           group.append(all);
           let column;
           for (const row of rows) {
             const item = option(row.id, '　'.repeat(row.depth) + row.name, row.id === academic?.groupId);
-            item.codes = new Set(row.pool.map(c => c.courseNumber));
+            item.codes = new Set(row.pool.map(Rules.academicKey));
             group.append(item);
             if (!row.depth) {
               column = el('section');
@@ -3800,15 +3811,17 @@
           }
           group.disabled = false;
           gaps.hidden = !rows.length;
-          if (!academic) this.renderCatalogRows();
+          if (previous && [...group.options].some(o => o.value === previous)) group.value = previous;
+        };
+        group.updateProgress = progress => {
+          setGroups(progress);
+          this.renderCatalogRows();
         };
         if (academic) {
           setGroups(academic.progress);
           this.selectedCatalogIds = academic.catalogId ? [academic.catalogId] : null;
-        } else if (profileId) {
-          api('/api/academic-progress?profileId=' + encodeURIComponent(profileId))
-            .then(result => setGroups(result.progress)).catch(() => { group.title = '读取本档案的课程群失败'; });
-        }
+        } else if (this._threeWayProgress) setGroups(this._threeWayProgress.progress);
+        if (profileId) this.loadAcademicSources();
         $('catalogMaximize').textContent = '最大化';
         this.renderCatalogSourceList();
         this.renderCatalogRows();
@@ -3833,15 +3846,95 @@
           '　未考试课程可能计入学校已选。预计缺口按本学期已选全部通过计算。';
       },
 
-      academicNodes(nodes, record) {
-        if (!record) return nodes;
-        // 本地成绩仅按课号补充明细。汇总学分始终取学校值，未通过只提示本人核对重修。
-        const passed = new Set(record.filter(c => c.courseNumber && c.status === '已通过').map(c => c.courseNumber));
-        return nodes.map(node => ({ ...node, courses: node.courses?.map(c =>
-          passed.has(c.courseNumber) ? { ...c, status: '已通过' } : c) ?? null }));
+      loadAcademicSources() {
+        const profileId = this.state.activeProfileId;
+        if (!profileId || this._academicLoaded) return;
+        this._academicLoaded = true;
+        const accountId = this.state.profile?.accountId;
+        const token = this._threeWayToken;
+        const live = () => !lifecycle.signal.aborted && token === this._threeWayToken;
+        const panelToken = this._academicPanelToken;
+        const recordToken = this._threeWayRecordToken;
+        if (!this._threeWayProgressKnown) {
+          api('/api/academic-progress?profileId=' + encodeURIComponent(profileId)).then(saved => {
+            if (!live() || this._threeWayProgressKnown || panelToken !== this._academicPanelToken) return;
+            this._threeWayProgressKnown = true;
+            this._threeWayProgress = saved.progress ? saved : null;
+            this.refreshThreeWayStatus();
+          }).catch(() => {
+            if (live() && !this._threeWayProgressKnown) $('planSourceStatus').textContent = '读取学业存档失败，请在学业情况重试';
+          });
+        }
+        if (!this._threeWayRecord) {
+          api('/api/grade-history', 'POST', { profileId, accountId, preferSaved: true }).then(result => {
+            if (!live() || recordToken !== this._threeWayRecordToken || !result.attempts?.length) return;
+            this.useGradeHistory(result);
+          }).catch(() => {
+            if (live() && recordToken === this._threeWayRecordToken) $('gradeHistoryActions').textContent = '本地成绩读取失败，请重新查询';
+          });
+        }
       },
 
-      renderAcademicCategory(detail, passed, row, { plan, byId, candidates, selected, maxCredits, newPicks, describe, failedCodes, unmatchedPassed }) {
+      academicData(progress, recommended = []) {
+        return Rules.linkAcademicCourses({ progress, recommended, attempts: this._threeWayRecord?.attempts,
+          program: this._threeWayProgram?.data || this._auditProgram, planned: this.planningTerms });
+      },
+
+      renderAcademicViews() {
+        const progress = this._threeWayProgress?.progress;
+        if (progress) $('catAcademicGroup')?.updateProgress?.(progress);
+        const panel = $('planningGroups');
+        panel.hidden = !progress?.nodes?.length;
+        if (!panel.hidden) {
+          if (panel.progress === progress) panel.redraw();
+          else this.renderPlanningGroups(progress);
+          return;
+        }
+        panel.replaceChildren();
+        panel.progress = null;
+        panel.redraw = null;
+        const data = this.academicData(progress);
+        this.showAcademicTables(data, Rules.buildAcademicPlan([], []), []);
+      },
+
+      showAcademicTables(data, plan, selected) {
+        const host = $('academicHistory');
+        if (this._gradeViews) this._gradeViews.setData(data);
+        else this._gradeViews = win.GradeViews.render(host, data);
+        const progress = this._threeWayProgress?.progress;
+        const rows = Rules.futureCourses(data, plan, selected);
+        const term = progress?.selectionTerm;
+        $('planSourceStatus').textContent = [term && '选课学期 ' + term,
+          '本期 TJKC 开课 ' + rows.filter(c => c.offered).length + ' 门',
+          data.nodes.length ? '按已知课程池核对' : '请在学业情况读取学业完成记录',
+          data.attempts.length ? '历次成绩 ' + data.attempts.length + ' 条' : '待补历次成绩',
+          '计划表共 ' + rows.length + ' 门'].filter(Boolean).join(' · ');
+        const pickedKeys = new Set((plan?.picked || []).map(Rules.academicKey).filter(Boolean));
+        const table = overviewTable('学分计划表',
+          ['课程名称', '学分', '计划学期', '课程类别', '课程组', '修读状态'], rows.map(c => {
+            const isPicked = c.picked === true || pickedKeys.has(c.courseKey || Rules.academicKey(c));
+            return [
+              c.courseName, c.credits, c.planTerm || '待定', c.group || c.category || '未标注', c.knowledgeGroup || '—',
+              (c.status || '') + (isPicked ? ' · 已列首选' : ''),
+            ];
+          }));
+        const bodyRows = table.querySelectorAll('tbody tr');
+        rows.forEach((c, i) => {
+          const tr = bodyRows[i];
+          if (!tr) return;
+          const isPicked = c.picked === true || pickedKeys.has(c.courseKey || Rules.academicKey(c));
+          tr.dataset.status = c.status || '';
+          tr.dataset.offered = c.offered ? '1' : '0';
+          tr.dataset.picked = isPicked ? '1' : '0';
+          tr.dataset.unlinked = c.unlinked === true ? '1' : '0';
+          tr.title = [c.unlinked === true ? '方案归属待核对（未关联培养方案课程模块）' : '',
+            c.offered ? '本期推荐班（TJKC）有开课' : '本期推荐班未标开课',
+            isPicked ? '已在预设首选' : '', c.alreadySelected ? '目录本期已选' : '', c.courseNumber && '课号 ' + c.courseNumber].filter(Boolean).join(' · ');
+        });
+        $('creditPlan').replaceChildren(table);
+      },
+
+      renderAcademicCategory(detail, passed, row, { plan, byId, candidates, selected, maxCredits, newPicks, describe, unmatchedPassed, catalogSelected = false }) {
         const fmt = this._fmtAcademicCredit;
         const name = row.name || '未命名分类';
         let goal = row;
@@ -3860,7 +3953,29 @@
         if (row.kind === '必修' && goal.remaining > 0 && row.poolCredits != null && goal === row) {
           const delta = Math.round((row.poolCredits - goal.remaining) * 100) / 100;
           const check = delta === 0 ? '刚好补齐' : delta < 0 ? '仍差 ' + (-delta) + ' 分' : '多出 ' + delta + ' 分，请核对必修范围';
-          note('选课学期剩余必修候选 ' + fmt(row.poolCredits) + ' 分，' + check, delta === 0 ? 'ap-met' : 'ap-warn');
+          note('方案剩余必修候选 ' + fmt(row.poolCredits) + ' 分（方案池合计，含非本期开课）：' + check, delta === 0 ? 'ap-met' : 'ap-warn');
+          if (catalogSelected) {
+            const poolKeys = new Set(row.pool.map(Rules.academicKey));
+            const offeredMap = new Map();
+            for (const c of candidates || []) {
+              const k = Rules.academicKey(c);
+              if (poolKeys.has(k) && !offeredMap.has(k)) offeredMap.set(k, c);
+            }
+            let offeredCredits = 0;
+            let offeredKnown = true;
+            for (const c of offeredMap.values()) {
+              const v = Number(c.credits ?? c.credit);
+              if (!Number.isFinite(v)) { offeredKnown = false; break; }
+              offeredCredits += v;
+            }
+            offeredCredits = Math.round(offeredCredits * 100) / 100;
+            if (!offeredKnown) note('本期所选目录内匹配到的必修候选学分不完整，待核对', 'ap-warn');
+            else {
+              const openDelta = Math.round((offeredCredits - goal.remaining) * 100) / 100;
+              const openCheck = openDelta === 0 ? '刚好补齐' : openDelta < 0 ? '仍差 ' + (-openDelta) + ' 分' : '多出 ' + openDelta + ' 分';
+              note('本期所选目录已开必修候选 ' + fmt(offeredCredits) + ' 分（仅计当前目录已开班次）：' + openCheck, openDelta >= 0 ? 'ap-met' : 'ap-warn');
+            }
+          }
         }
         const list = (label, items, render = describe, target = detail) => {
           if (!items.length) return;
@@ -3870,12 +3985,12 @@
         passed.scrollTop = 0;
         passed.replaceChildren(el('h4', { text: '已修课程 · ' + name }),
           el('p', { className: 'ap-met', text: '学校已修 ' + fmt(row.earnedCredits) + ' 分 · 已核对 ' + row.passed.length + ' 门' }));
-        if (!row.passed.length) passed.append(el('p', { className: 'muted', text: '暂无明确通过的课程明细，可用「核对本地成绩」按课程号补充。' }));
+        if (!row.passed.length) passed.append(el('p', { className: 'muted', text: '暂无明确通过的课程明细，可用「核对本地成绩」补充课程明细。' }));
         if (goal.remaining > 0 && candidates.length) {
-          const codes = new Set(row.pool.map(c => c.courseNumber));
+          const codes = new Set(row.pool.map(Rules.academicKey));
           const limited = maxCredits !== null;
           const { added } = Rules.quickPickCategory({ remaining: goal.remaining, picked: newPicks, currentTermSelected: selected, maxCredits,
-            candidates: limited && maxCredits <= 0 ? [] : candidates.filter(c => codes.has(c.courseNumber)) });
+            candidates: limited && maxCredits <= 0 ? [] : candidates.filter(c => codes.has(Rules.academicKey(c))) });
           list('目录推荐', added, c => describe(c) + ' · ' + c.teachingClassId + ' ' + (c.teacherName || '') + ' ' + (c.teachingPlace || ''));
           if (!added.length) note('此目录未匹配到可推荐的班次');
           else note('按目录快照、首选和已知时间筛选。' + (limited ? '已核对本地上限。' : '选课学期上限尚未设置。'));
@@ -3886,8 +4001,8 @@
         if (children.length) {
           const own = { name: '本级课程' };
           for (const field of ['pool', 'picked', 'passed', 'enrolled', 'retakes']) {
-            const childCodes = new Set(children.flatMap(child => child[field].map(c => c.courseNumber)));
-            own[field] = row[field].filter(c => !childCodes.has(c.courseNumber));
+            const childCodes = new Set(children.flatMap(child => child[field].map(Rules.academicKey)));
+            own[field] = row[field].filter(c => !childCodes.has(Rules.academicKey(c)));
           }
           if (own.pool.length || own.picked.length || own.passed.length || own.enrolled.length || own.retakes.length) sections.push(own);
         } else sections.push(row);
@@ -3900,7 +4015,6 @@
             }
           }
           list('需重修', section.retakes);
-          list('未通过，核对重修', [...section.pool, ...section.picked].filter(c => failedCodes.has(c.courseNumber)));
           list('在读已选', section.enrolled);
           list('预设首选', section.picked);
           list('培养方案候选（含下级）', section.pool);
@@ -3982,17 +4096,24 @@
         return label;
       },
 
-      async openGradeHistory(program, showAudit, imported = null, refreshSchool = false) {
+      async openGradeHistory(imported = null, refreshSchool = false) {
         const profileId = this.state?.activeProfileId;
         if (!profileId) return this.toast('请先新建或选择个人档案', true);
         const accountId = this.state.profile?.accountId;
         const status = el('p', { attrs: { id: 'gradeHistoryStatus', role: 'status' }, text: '正在读取历次成绩…' });
         const refresh = el('button', { className: 'btn', type: 'button', text: '重新读取', disabled: true });
-        refresh.onclick = () => this.openGradeHistory(program, showAudit, null, true);
-        const upload = el('button', { className: 'btn btn-icon-import', type: 'button', text: '导入学校 XLSX' });
-        upload.onclick = () => { this.closeModal(); $('gradeImportButton').click(); };
-        this.openModal('历次成绩', [status], [upload, refresh]);
-        const live = () => status.isConnected && this.state.activeProfileId === profileId && this.state.profile?.accountId === accountId;
+        refresh.onclick = () => this.openGradeHistory(null, true);
+        const actions = $('gradeHistoryActions');
+        const cancel = el('button', { className: 'btn', type: 'button', text: '取消读取' });
+        cancel.onclick = () => {
+          actions.replaceChildren();
+          checkLoginWaiters();
+        };
+        actions.replaceChildren(status, refresh, cancel);
+        checkLoginWaiters();
+        const token = ++this._threeWayRecordToken;
+        const live = () => token === this._threeWayRecordToken && status.isConnected && !lifecycle.signal.aborted &&
+          this.state.activeProfileId === profileId && this.state.profile?.accountId === accountId;
         try {
           let result = imported;
           if (!result && !refreshSchool) result = await api('/api/grade-history', 'POST', { profileId, accountId, preferSaved: true });
@@ -4008,37 +4129,26 @@
           status.textContent = [scope, '共 ' + attempts.length + ' 条成绩', savedAt && formatBeijingFull(savedAt), hint, saveError].filter(Boolean).join(' · ');
           if (!attempts.length) return;
           status.textContent = this.useGradeHistory(result) + ' · ' + status.textContent;
-          const views = el('div');
-          status.after(views);
-          win.GradeViews.render(views, { attempts, program });
-          if (!program) {
-            status.textContent += '。如需核算，先在学分页选择培养方案再查询。';
-            return;
-          }
-          if (attempts.some(item => typeof item.passed !== 'boolean' || !(item.credits > 0))) {
+          this._gradeViews.showView('detail');
+          $('academicHistory').scrollIntoView({ block: 'nearest' });
+          if (this._auditProgram && $('auditCalculate').hidden) {
             status.textContent += '。部分成绩的通过情况或学分待核对，请补齐后再核算。';
-            return;
           }
-          const calculate = el('button', { type: 'button', className: 'btn primary', text: '按方案 ' + program.programId + ' 核算' });
-          calculate.onclick = () => {
-            try {
-              const record = { kind: 'student-academic-record', schemaVersion: 1, programId: program.programId, attempts };
-              showAudit(win.PlannerPreview.parsePreview(win.CreditEngine.evaluateCreditAudit(program, record)));
-              this.closeModal();
-            } catch (error) { this.toast(error.message, true); }
-          };
-          refresh.after(calculate);
         } catch (error) {
           if (live()) {
             status.classList.add('red');
             status.textContent = error.message;
           }
-        } finally { refresh.disabled = false; }
+        } finally {
+          refresh.disabled = false;
+          cancel.remove();
+        }
       },
 
       // ---------- 当前档案跨功能联动：规划对比本期预设、目录按培养方案推荐、档案概览 ----------
       setPlanningTerms(terms) {
         this.planningTerms = terms;
+        if (this.state) this.renderAcademicViews();
         const current = this.state?.settings?.creditTerm || this.getPresetsList().find(p => p.presetId === this.catalogPresetId)?.term;
         const index = terms.findIndex(item => Rules.sameTerm(item.term, current));
         this.planningSource = terms.length ? String(Math.max(0, index)) : '';
@@ -4266,6 +4376,11 @@
         this._threeWayProgram = null;
         this._threeWayProgress = null;
         this._threeWayProgressKnown = false;
+        this._academicLoaded = false;
+        this._planningUi = null;
+        $('gradeHistoryActions').replaceChildren();
+        this._gradeViews?.destroy();
+        this._gradeViews = null;
         if ($('threeWayResult')) $('threeWayResult').replaceChildren();
         if ($('threeWayGradeYear')) $('threeWayGradeYear').value = this.threeWayGradeYearDefault();
         this.refreshThreeWayStatus();
@@ -4296,6 +4411,12 @@
       },
 
       refreshThreeWayStatus() {
+        this.renderAcademicViews();
+        const calculate = $('auditCalculate');
+        const attempts = this._threeWayRecord?.attempts;
+        calculate.hidden = !this._auditProgram || !attempts?.length ||
+          attempts.some(item => typeof item.passed !== 'boolean' || !(item.credits > 0));
+        calculate.textContent = this._auditProgram ? '按方案 ' + this._auditProgram.programId + ' 核算' : '按方案核算';
         const status = $('threeWayStatus');
         if (!status || this._threeWayBusy) return;
         status.classList.remove('red');
@@ -4407,6 +4528,7 @@
         const progress = saved?.progress || null;
         this._threeWayProgress = progress ? { progress, savedAt: saved.savedAt || null } : null;
         this._threeWayProgressKnown = true;
+        this.renderAcademicViews();
 
         let audit = null;
         let program = null;
@@ -4449,7 +4571,8 @@
         let result;
         try {
           result = win.ThreeWayReconcile.reconcileFromSources({
-            attempts, progress: progress || {}, audit: audit || null, program: !audit ? program : null, gradeYear,
+            attempts, record: this._threeWayRecord ? { attempts, ok: this._threeWayRecord.ok, error: this._threeWayRecord.error } : undefined,
+            progress: progress || {}, audit: audit || null, program: !audit ? program : null, gradeYear,
           });
         } catch (error) {
           status.classList.add('red');
@@ -4476,35 +4599,43 @@
         const totals = result.totals || {};
         const fmt = value => (value === null || value === undefined || value === '' || Number.isNaN(Number(value))) ? '—' : String(value);
         const signed = value => (Number(value) > 0 ? '+' : '') + value;
+        const recordUnknown = result.recordKnown === false;
+        const recFmt = value => (recordUnknown ? '未知' : fmt(value));
         const frag = doc.createDocumentFragment();
+        if (recordUnknown) {
+          frag.append(el('p', { className: 'preview-warning', attrs: { 'data-record-unknown': '1' },
+            text: '成绩明细未读取成功：明细已修、明细尚缺与明细差额均按「未知」显示，不按 0 学分推断欠修；学校学业已修列不受影响。' }));
+        }
         let metrics;
         if (result.source === 'credit-audit') {
           metrics = [
             ['方案总学分', totals.planCredits],
             ['方案引擎已修', totals.plannerEarned],
-            ['明细核算已修（二选一后）', totals.recordEarned],
+            ['明细核算已修（二选一后）', recFmt(totals.recordEarned)],
             ['学校学业已修', totals.schoolEarned],
           ];
         } else {
           metrics = [
             [result.source === 'program' ? '方案总学分' : '方案总学分（未选方案）', result.source === 'program' ? totals.planCredits : null],
-            ['明细核算已修（二选一后）', totals.recordEarned],
+            ['明细核算已修（二选一后）', recFmt(totals.recordEarned)],
             ['学校学业已修', totals.schoolEarned],
-            [result.source === 'program' ? '距方案还差' : '学校要求总学分', result.source === 'program' ? totals.remainingToGraduate : totals.schoolRequired],
+            [result.source === 'program' ? '距方案还差' : '学校要求总学分', recordUnknown && result.source === 'program' ? '未知' : (result.source === 'program' ? totals.remainingToGraduate : totals.schoolRequired)],
           ];
         }
         frag.append(el('div', { className: 'stat-row' }, metrics.map(([label, value]) =>
           el('div', { className: 'stat-box' }, [el('b', { text: fmt(value) }), el('small', { text: label })]))));
 
         const diffLines = [];
-        if (totals.schoolVsRecord !== null && totals.schoolVsRecord !== undefined) {
+        if (recordUnknown) {
+          diffLines.push('成绩明细未读取成功，涉及明细的差额暂不计算');
+        } else if (totals.schoolVsRecord !== null && totals.schoolVsRecord !== undefined) {
           diffLines.push('学校学业 − 明细核算 = ' + signed(totals.schoolVsRecord) + ' 学分');
         } else if (totals.difference !== null && totals.difference !== undefined && result.source === 'program') {
           diffLines.push('学校学业 − 明细核算 = ' + signed(totals.difference) + ' 学分');
         } else if (totals.schoolEarned === null || totals.schoolEarned === undefined) {
           diffLines.push('未载入本机学业存档，学校口径差额未知（—）');
         }
-        if (totals.plannerVsRecord !== null && totals.plannerVsRecord !== undefined) {
+        if (!recordUnknown && totals.plannerVsRecord !== null && totals.plannerVsRecord !== undefined) {
           diffLines.push('方案引擎 − 明细核算 = ' + signed(totals.plannerVsRecord) + ' 学分');
         }
         if (totals.schoolCurrent !== null && totals.schoolCurrent !== undefined) {
@@ -4523,9 +4654,12 @@
             if (auditMode) {
               rows.push([mod.name, fmt(mod.required), fmt(mod.plannerEarned), fmt(mod.schoolEarned), mod.difference === null || mod.difference === undefined ? '—' : signed(mod.difference), fmt(mod.plannerRemaining)]);
             } else {
-              rows.push([mod.name, fmt(mod.required), fmt(mod.earned), fmt(mod.remaining), fmt(mod.schoolEarned), mod.difference === null || mod.difference === undefined ? '—' : signed(mod.difference)]);
+              const modUnknown = recordUnknown || mod.earnedKnown === false;
+              const mf = value => (modUnknown ? '未知' : fmt(value));
+              rows.push([mod.name, fmt(mod.required), mf(mod.earned), mf(mod.remaining), fmt(mod.schoolEarned), !modUnknown && mod.difference !== null && mod.difference !== undefined ? signed(mod.difference) : '—']);
               for (const sub of mod.subRequirements || []) {
-                rows.push(['↳ ' + sub.name + (sub.mandatory === false ? '（可选）' : ''), fmt(sub.required), fmt(sub.earned), fmt(sub.remaining), '—', '—']);
+                const sf = value => (modUnknown || sub.earnedKnown === false ? '未知' : fmt(value));
+                rows.push(['↳ ' + sub.name + (sub.mandatory === false ? '（可选）' : ''), fmt(sub.required), sf(sub.earned), sf(sub.remaining), '—', '—']);
               }
             }
           }
@@ -4584,7 +4718,7 @@
           if (this._academicPanelToken === token) this.hideAcademicPanel();
         });
         host.replaceChildren(
-          el('div', { className: 'academic-workspace-head' }, [el('h2', { text: '学业完成与修读建议' }), collapse]),
+          el('div', { className: 'academic-workspace-head' }, [el('h2', { text: '学业完成情况' }), collapse]),
           el('div', { className: 'ap-options' }, [refresh, status]),
           panel,
         );
@@ -4617,7 +4751,7 @@
           const { progress, savedAt, saveError } = result;
           this._threeWayProgress = progress ? { progress, savedAt: savedAt || null } : null;
           this._threeWayProgressKnown = true;
-          this.refreshThreeWayStatus?.();
+          this.refreshThreeWayStatus();
           if (savedAt && !$('profilesPage').hidden) {
             const stamp = $('profileCurrentSummary')?.querySelector('.muted');
             if (stamp) stamp.textContent = '本地学业存档：保存于 ' + formatBeijingFull(savedAt);
@@ -4644,184 +4778,9 @@
             panel.append(el('div', { text: '学校未返回分类明细，请核对学业查询详情页' }));
             return;
           }
-          const matches = term => Rules.sameTerm(term, progress.selectionTerm);
-          let presets = [];
-          const preset = el('select', { id: 'academicPreset', attrs: { 'aria-label': '选课学期预设' } });
-          const catalog = el('select', { id: 'academicCatalog', attrs: { 'aria-label': '推荐教学班的目录' } }, [option('', '仅看培养方案')]);
-          const complete = c => c?.complete === true && !c.truncated && !c.incompleteReasons?.length && matches(c.term);
-          for (const c of (this.state.catalogs || []).filter(complete)) {
-            catalog.append(option(c.catalogId, [batchLabel(c.batchName, c.batchCode), c.typeName || c.teachingClassType, c.fetchedAt?.slice(0, 10)].filter(Boolean).join(' · ')));
-          }
-          const filter = el('select', { id: 'academicFilter', attrs: { 'aria-label': '筛选分类' } }, [
-            option('', '全部分类'), option('必修', '必修'), option('知识群', '知识群'), option('已达标', '已达标'), option('缺口', '还有缺口'),
-          ]);
-          const read = el('button', { type: 'button', className: 'btn small', text: '核对本地成绩', title: '用当前档案的历次成绩补充已修课程和重修信息' });
-          const browse = el('button', { type: 'button', id: 'academicBrowseButton', className: 'btn primary', text: '去目录选班' });
-          const info = el('div', { className: 'ap-plan-info' });
-          const table = el('div', { className: 'ap-scroll' });
-          const detail = el('div', { className: 'ap-detail' });
-          const passed = el('div', { className: 'ap-passed' });
-          const notice = el('span', { className: 'muted', attrs: { role: 'status' } });
-          panel.replaceChildren(info, el('div', { className: 'muted', text: this.academicTerms(progress) }),
-            el('div', { className: 'ap-options' }, [filter, el('label', { text: '预设 ' }, [preset]), el('label', { text: '推荐班次 ' }, [catalog]), read, browse, notice]),
-            el('div', { className: 'ap-columns' }, [table, detail, passed]));
-          let candidates = [];
-          let record = null;
-          let activeId;
-          const describe = c => (c.courseName || c.courseNumber) + '（' + fmt(c.credits ?? c.credit) + ' 分）';
-          const redraw = () => {
-            const activePreset = presets.find(p => p.presetId === preset.value);
-            const targets = activePreset?.targets || [];
-            const failedCodes = new Set((record || []).filter(c => c.courseNumber && c.status === '未通过').map(c => c.courseNumber));
-            const known = this.getSelectedCoursesFor();
-            // 目录和预设已按选课学期筛选。完整同步后即使结果为空，也优先采用同步清单。
-            const synced = new Set(this.state.syncedSelectionBatches || []);
-            const catalogBatch = this.state.catalogs?.find(c => c.catalogId === catalog.value)?.batchCode;
-            const isSelected = c => c.selected === true || c.alreadySelected === true;
-            const historical = targets.filter(t => isSelected(t) && !synced.has(t.batchCode || activePreset.batchCode));
-            const availableRows = candidates.map(c => isSelected(c) && synced.has(c.batchCode || catalogBatch)
-              ? { ...c, selected: false, alreadySelected: false } : c);
-            const selected = known.filter(c => matches(c.term)).concat(historical, availableRows.filter(isSelected));
-            const selectedCodes = new Set(selected.map(c => c.courseNumber).filter(Boolean));
-            const settings = this.state.settings;
-            const maxCredits = matches(settings.creditTerm) ? settings.termCreditLimit - settings.termCredits : null;
-            // 学校汇总已含在读课程。下学期已选只免扣选课额度，仍可作为预设首选抵扣缺口。
-            const sameSemester = matches(progress.currentTerm);
-            const currentCodes = sameSemester ? selectedCodes : new Set(known
-              .filter(c => Rules.sameTerm(c.term, progress.currentTerm)).map(c => c.courseNumber).filter(Boolean));
-            const nodes = this.academicNodes(progress.nodes, record);
-            const plan = Rules.buildAcademicPlan(nodes, targets, currentCodes);
-            if (sameSemester) {
-              for (const row of plan.rows) {
-                for (const c of row.enrolled) selectedCodes.add(c.courseNumber);
-              }
-            }
-            const newPicks = plan.picked.filter(t => !selectedCodes.has(t.courseNumber));
-            const picked = el('details', {}, [el('summary', { text: '预选首选 ' + plan.picked.length + ' 门 · ' + fmt(plan.pickedCredits) + ' 分（去重，不含备选）' }),
-              el('div', { text: plan.picked.map(describe).join('、') || '未选择预设' })]);
-            info.replaceChildren(summary, picked);
-            if (!normalizeTerm(progress.currentTerm) || !normalizeTerm(progress.selectionTerm) || known.some(c => !c.term || !c.courseNumber)) {
-              info.append(el('div', { className: 'ap-warn', text: '学期或已选课号不完整，已选明细与预估学分待核对' }));
-            }
-            if (maxCredits !== null && preset.value) {
-              const left = Math.round((maxCredits - newPicks.reduce((sum, t) => sum + t.credits, 0)) * 100) / 100;
-              const amount = left < 0 ? '超出 ' + -left : '剩余 ' + left;
-              info.append(el('span', { className: left < 0 ? 'ap-warn' : '', text: '选课学期 ' + amount + ' 分' }));
-            }
-            if (record) {
-              const items = record.map(c => [c.category, c.group, describe(c), c.status === '未通过' ? '未通过，核对重修' : c.status, c.courseNumber || '缺课号'].filter(Boolean).join(' · '));
-              info.append(el('details', {}, [el('summary', { text: '本地成绩参考 · ' + items.length + ' 条' }),
-                el('ul', {}, items.map(text => el('li', { text }))) ]));
-            }
-            if (plan.unmatched.length) info.append(el('div', { className: 'ap-warn', text: '归类待核对，暂未抵扣分类缺口 · ' + plan.unmatched.map(describe).join('、') }));
-            const head = ['分类与知识群', '要求', '已修', '已选', '首选', '预计还差'];
-            const body = el('tbody');
-            table.replaceChildren(el('table', {}, [el('thead', {}, [el('tr', {}, head.map(text => el('th', { text })))]), body]));
-            const byId = new Map(plan.rows.map(r => [r.id, r]));
-            const matched = new Set(plan.rows.flatMap(r => r.passed.map(c => c.courseNumber)));
-            const unmatchedPassed = (record || []).filter(c => c.status === '已通过' && !matched.has(c.courseNumber));
-            const rows = plan.rows.filter(r => {
-              if (filter.value === '已达标') return r.requiredCredits > 0 && r.earnedCredits >= r.requiredCredits;
-              if (filter.value === '缺口') return r.remaining > 0;
-              if (filter.value === '知识群') return r.name?.includes('知识群');
-              return !filter.value || r.kind === filter.value;
-            });
-            const initial = rows.find(r => r.id === activeId) || rows.find(r => r.kind === '必修' && r.remaining > 0) || rows[0];
-            browse.disabled = !initial || !normalizeTerm(progress.selectionTerm);
-            browse.title = browse.disabled ? '请核对选课学期和分类' : '在目录筛选当前分类和下级课程';
-            browse.onclick = () => this.openCatalogPage(false, {
-              progress: { ...progress, nodes }, groupId: activeId, catalogId: catalog.value, presetId: preset.value,
-              historical: historical.map(t => ({ ...t, term: progress.selectionTerm, batchCode: t.batchCode || activePreset.batchCode })),
-            });
-            if (!initial) {
-              detail.textContent = '此筛选下没有分类';
-              passed.replaceChildren();
-            }
-            const levels = [];
-            for (const row of plan.rows) {
-              levels.length = row.depth + 1;
-              levels[row.depth] = (levels[row.depth] || 0) + 1;
-              row.sectionNumber = levels.join('.');
-            }
-            for (const row of rows) {
-              const name = row.name || '未命名分类';
-              const button = el('button', { type: 'button', text: name, attrs: { 'aria-pressed': 'false' } });
-              button.prepend(el('span', { className: 'ap-level', text: row.sectionNumber, attrs: { 'aria-hidden': 'true' } }));
-              const met = row.requiredCredits > 0 && row.earnedCredits >= row.requiredCredits;
-              const gap = row.requiredCredits === 0 ? '按上级' : met ? '已达标' : fmt(row.remaining);
-              const tr = el('tr', { className: row.depth === 0 ? 'ap-root' : row.depth === 1 ? 'ap-branch' : '' }, [el('td', {}, [button]),
-                ...[row.requiredCredits, row.earnedCredits, row.currentCredits, row.pickedCredits].map(value => el('td', { text: fmt(value) })),
-                el('td', { className: met ? 'ap-met' : row.remaining > 0 ? 'ap-warn' : '', text: gap })]);
-              body.append(tr);
-              tr.addEventListener('click', () => {
-                activeId = row.id;
-                browse.textContent = '去目录选班 · ' + row.pool.length + ' 门候选';
-                table.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
-                button.setAttribute('aria-pressed', 'true');
-                this.renderAcademicCategory(detail, passed, row, { plan, byId, candidates: availableRows, selected, maxCredits, newPicks, describe, failedCodes, unmatchedPassed });
-              });
-              if (row === initial) button.click();
-            }
-          };
-          filter.addEventListener('change', redraw);
-          read.addEventListener('click', async () => {
-            if (record) {
-              record = null;
-              read.textContent = '核对本地成绩';
-              redraw();
-              return;
-            }
-            read.disabled = true;
-            try {
-              const saved = await api('/api/grade-history', 'POST', { profileId, accountId, preferSaved: true });
-              if (!live()) return;
-              if (!saved.attempts?.length) throw new Error('暂无本地成绩，请先查询或导入学校 XLSX');
-              record = Rules.academicRecordCourses(saved.attempts);
-              read.textContent = '移除成绩参考';
-              redraw();
-            } catch (error) {
-              if (live()) this.toast(error.message, true);
-            } finally { read.disabled = false; }
-          });
-          let previousState;
-          preset.syncPresets = (selectionChanged = false) => {
-            const items = this.getPresetsList().filter(p => matches(p.term));
-            const versions = items.map(p => [p.presetId, p.name, p.updatedAt || p.targets]);
-            const signature = JSON.stringify([versions, this.getSelectedCoursesFor(), this.state.syncedSelectionBatches,
-              this.state.settings.creditTerm, this.state.settings.termCredits, this.state.settings.termCreditLimit]);
-            if (!selectionChanged && signature === previousState) return;
-            const selected = selectionChanged || !previousState ? this.catalogPresetId : preset.value;
-            const autoSelect = !previousState || !presets.length;
-            previousState = signature;
-            presets = items;
-            preset.replaceChildren(option('', presets.length ? '仅看学校进度' : '选课学期暂无匹配预设'),
-              ...presets.map(p => option(p.presetId, p.name)));
-            if (presets.some(p => p.presetId === selected)) preset.value = selected;
-            else if (autoSelect && presets.length === 1) preset.value = presets[0].presetId;
-            redraw();
-          };
-          preset.addEventListener('change', () => {
-            if (preset.value) this.selectCatalogPreset(preset.value, false);
-            else redraw();
-          });
-          catalog.addEventListener('change', async () => {
-            const id = catalog.value;
-            candidates = [];
-            notice.textContent = id ? '读取目录…' : '';
-            redraw();
-            if (!id) return;
-            try {
-              const source = this.loadedCatalogs.get(id) || (await api('/api/catalogs/' + encodeURIComponent(id))).catalog;
-              if (!live() || id !== catalog.value) return;
-              if (!complete(source)) throw new Error('目录不完整或学期不符');
-              candidates = source.rows;
-              notice.textContent = '快照 ' + (source.fetchedAt || '').slice(0, 10);
-              redraw();
-            } catch (error) {
-              if (live() && id === catalog.value) notice.textContent = error.message;
-            }
-          });
-          preset.syncPresets();
+          const planning = el('button', { type: 'button', className: 'btn', text: '查看学分计划' });
+          planning.onclick = () => this.workspace.openPage('planningPage');
+          panel.append(summary, planning);
         } catch (error) {
           if (live()) {
             status.className = 'red';
@@ -4830,6 +4789,349 @@
         } finally {
           if (live()) refresh.disabled = false;
         }
+      },
+
+      renderPlanningGroups(progress) {
+        const host = $('planningGroups');
+        host.progress = progress;
+        const panel = el('section', { className: 'ap-plan' });
+        host.replaceChildren(el('h2', { text: '逐课程群规划' }), panel);
+        const live = () => panel.isConnected && !lifecycle.signal.aborted;
+        const fmt = this._fmtAcademicCredit;
+        const selTerm = normalizeTerm(progress.selectionTerm) || normalizeTerm(progress.currentTerm) || '';
+        const matches = term => Rules.sameTerm(term, selTerm);
+        const progressForData = !progress.selectionTerm && selTerm ? { ...progress, selectionTerm: selTerm } : progress;
+        const profileId = this.state?.activeProfileId || null;
+        const savedUi = this._planningUi && this._planningUi.profileId === profileId ? this._planningUi : null;
+        const ui = this._planningUi = {
+          profileId,
+          presetId: savedUi ? savedUi.presetId : undefined,
+          presetTouched: Boolean(savedUi?.presetTouched),
+          catalogId: savedUi && typeof savedUi.catalogId === 'string' ? savedUi.catalogId : '',
+          catalogTouched: Boolean(savedUi?.catalogTouched),
+          filter: savedUi && typeof savedUi.filter === 'string' ? savedUi.filter : '',
+          activeId: savedUi ? savedUi.activeId : undefined,
+        };
+        let presets = [];
+        const preset = el('select', { id: 'academicPreset', attrs: { 'aria-label': '选课学期预设' } });
+        const catalog = el('select', { id: 'academicCatalog', attrs: { 'aria-label': '推荐教学班的目录' } }, [option('', '仅看培养方案')]);
+        const complete = c => c?.complete === true && !c.truncated && !c.incompleteReasons?.length && matches(c.term);
+        const completeCatalogs = () => (this.state.catalogs || []).filter(complete);
+        const autoTjkSummary = () => completeCatalogs().filter(c => c.teachingClassType === 'TJKC')
+          .sort((a, b) => String(b.fetchedAt).localeCompare(String(a.fetchedAt)))[0] || null;
+        const summaryKey = s => (s ? String(s.catalogId) + '|' + String(s.fetchedAt || '') : '');
+        const filter = el('select', { id: 'academicFilter', attrs: { 'aria-label': '筛选分类' } }, [
+          option('', '全部分类'), option('必修', '必修'), option('知识群', '知识群'), option('已达标', '已达标'), option('缺口', '还有缺口'),
+        ]);
+        const read = el('button', { type: 'button', className: 'btn small', text: '核对本地成绩', title: '用当前档案的历次成绩补充已修课程和重修信息' });
+        const browse = el('button', { type: 'button', id: 'academicBrowseButton', className: 'btn primary', text: '去目录选班' });
+        const info = el('div', { className: 'ap-plan-info' });
+        const table = el('div', { className: 'ap-scroll' });
+        const detail = el('div', { className: 'ap-detail' });
+        const passed = el('div', { className: 'ap-passed' });
+        const notice = el('span', { className: 'muted', attrs: { role: 'status' } });
+        panel.replaceChildren(info, el('div', { className: 'muted', text: this.academicTerms(progress) }),
+          el('div', { className: 'ap-options' }, [filter, el('label', { text: '预设 ' }, [preset]), el('label', { text: '推荐班次 ' }, [catalog]), read, browse, notice]),
+          el('div', { className: 'ap-columns' }, [table, detail, passed]));
+
+        let candidates = [];
+        let loadedCandidateKey = '';
+        let loadingCandidateKey = '';
+        let candidateRequest = 0;
+        let tjkRows = [];
+        let tjkLoadedId = '';
+        let tjkLoadingId = '';
+        let activeId = ui.activeId;
+
+        const readCatalogRows = id => {
+          const inline = (this.state.catalogs || []).find(c => c.catalogId === id && Array.isArray(c.rows));
+          if (inline) return Promise.resolve(inline);
+          const summary = (this.state.catalogs || []).find(c => c.catalogId === id);
+          const cached = this.loadedCatalogs.get(id);
+          if (cached && Array.isArray(cached.rows) && (!summary?.fetchedAt || cached.fetchedAt === summary.fetchedAt)) return Promise.resolve(cached);
+          if (!this._catalogReadPromises) this._catalogReadPromises = new Map();
+          let pending = this._catalogReadPromises.get(id);
+          if (!pending) {
+            const reqProfileId = this.state?.activeProfileId;
+            pending = api('/api/catalogs/' + encodeURIComponent(id)).then(res => {
+              const source = res.catalog;
+              if (source && Array.isArray(source.rows) && this.state?.activeProfileId === reqProfileId) this.loadedCatalogs.set(id, source);
+              return source;
+            }).finally(() => { this._catalogReadPromises?.delete(id); });
+            this._catalogReadPromises.set(id, pending);
+          }
+          return pending;
+        };
+
+        // 原地同步目录下拉：保留用户手选（含「仅看培养方案」），未手选时自动跟随最新完整 TJKC 推荐班目录。
+        const syncCatalogOptions = () => {
+          const items = completeCatalogs();
+          const optsChanged = catalog.options.length !== items.length + 1 ||
+            Array.from(catalog.options).some((o, i) => o.value !== (i === 0 ? '' : items[i - 1].catalogId));
+          if (optsChanged) {
+            catalog.replaceChildren(option('', '仅看培养方案'),
+              ...items.map(c => option(c.catalogId, [batchLabel(c.batchName, c.batchCode), c.typeName || c.teachingClassType, c.fetchedAt?.slice(0, 10)].filter(Boolean).join(' · '))));
+          }
+          const auto = autoTjkSummary();
+          if (ui.catalogTouched) {
+            if (ui.catalogId !== '' && !items.some(c => c.catalogId === ui.catalogId)) {
+              ui.catalogTouched = false;
+              ui.catalogId = auto ? auto.catalogId : '';
+            }
+          } else {
+            ui.catalogId = auto ? auto.catalogId : (items.some(c => c.catalogId === ui.catalogId) ? ui.catalogId : '');
+          }
+          catalog.value = ui.catalogId;
+          if (catalog.value !== ui.catalogId) { ui.catalogId = ''; catalog.value = ''; }
+        };
+
+        const describe = c => (c.courseName || c.courseNumber) + '（' + fmt(c.credits ?? c.credit) + ' 分）';
+        const redraw = () => {
+          const activePreset = presets.find(p => p.presetId === preset.value);
+          const targets = activePreset?.targets || [];
+          const known = this.getSelectedCoursesFor([], true);
+          // 目录和预设已按选课学期筛选。完整同步后即使结果为空，也优先采用同步清单。
+          const synced = new Set(this.state.syncedSelectionBatches || []);
+          const catalogBatch = this.state.catalogs?.find(c => c.catalogId === catalog.value)?.batchCode;
+          const isSelected = c => c.selected === true || c.alreadySelected === true;
+          const historical = targets.filter(t => isSelected(t) && !synced.has(t.batchCode || activePreset.batchCode));
+          const availableRows = candidates.map(c => isSelected(c) && synced.has(c.batchCode || catalogBatch)
+            ? { ...c, selected: false, alreadySelected: false } : c);
+          const knownSelected = known.filter(c => matches(c.term)).concat(historical);
+          const selected = knownSelected.concat(availableRows.filter(isSelected));
+          const selectedCodes = new Set(selected.map(Rules.academicKey).filter(Boolean));
+          const settings = this.state.settings;
+          const maxCredits = matches(settings.creditTerm) ? settings.termCreditLimit - settings.termCredits : null;
+          // 学校汇总已含在读课程。下学期已选只免扣选课额度，仍可作为预设首选抵扣缺口；目录 alreadySelected 只打标不进在读/已选抵扣。
+          const sameSemester = matches(progress.currentTerm);
+          const currentCodes = sameSemester ? new Set(knownSelected.map(Rules.academicKey).filter(Boolean)) : new Set(known
+            .filter(c => Rules.sameTerm(c.term, progress.currentTerm)).map(Rules.academicKey).filter(Boolean));
+          // 本期开课（offered）始终关联本期 TJKC 推荐班快照；切换候选目录或「仅看培养方案」只影响选班候选，不丢本期开课信息。
+          const tjkBatch = autoTjkSummary()?.batchCode;
+          const cleanTjk = tjkRows.map(c => isSelected(c) && synced.has(c.batchCode || tjkBatch)
+            ? { ...c, selected: false, alreadySelected: false } : c);
+          const selectedIsTjk = this.state.catalogs?.find(c => c.catalogId === catalog.value)?.teachingClassType === 'TJKC';
+          const offeredMap = new Map();
+          for (const r of [...cleanTjk, ...(selectedIsTjk ? availableRows : [])]) {
+            const k = JSON.stringify([r.courseNumber || '', r.teachingClassId || '', r.courseName || r.name || '']);
+            if (!offeredMap.has(k)) offeredMap.set(k, r);
+          }
+          const data = this.academicData(progressForData, [...offeredMap.values()]);
+          const record = data.attempts.length ? Rules.academicRecordCourses(data.attempts) : null;
+          const nodes = data.nodes;
+          const plan = Rules.buildAcademicPlan(nodes, targets, currentCodes);
+          if (sameSemester) {
+            for (const row of plan.rows) {
+              for (const c of row.enrolled) selectedCodes.add(Rules.academicKey(c));
+            }
+          }
+          const newPicks = plan.picked.filter(t => !selectedCodes.has(Rules.academicKey(t)));
+          const picked = el('details', {}, [el('summary', { text: '预选首选 ' + plan.picked.length + ' 门 · ' + fmt(plan.pickedCredits) + ' 分（去重，不含备选）' }),
+            el('div', { text: plan.picked.map(describe).join('、') || '未选择预设' })]);
+          this.showAcademicTables(data, plan, knownSelected.concat(availableRows.filter(c => c.selected === true)));
+          info.replaceChildren(picked);
+          if (!normalizeTerm(progress.currentTerm) || !normalizeTerm(progress.selectionTerm) || known.some(c => !c.term || !c.courseNumber)) {
+            info.append(el('div', { className: 'ap-warn', text: '学期或已选课号不完整，已选明细与预估学分待核对' }));
+          }
+          if (maxCredits !== null && preset.value) {
+            const left = Math.round((maxCredits - newPicks.reduce((sum, t) => sum + t.credits, 0)) * 100) / 100;
+            const amount = left < 0 ? '超出 ' + -left : '剩余 ' + left;
+            info.append(el('span', { className: left < 0 ? 'ap-warn' : '', text: '选课学期 ' + amount + ' 分' }));
+          }
+          if (record) {
+            const items = record.map(c => [c.category, c.group, describe(c), c.status === '未通过' ? '未通过，核对重修' : c.status, c.courseNumber || '缺课号'].filter(Boolean).join(' · '));
+            info.append(el('details', {}, [el('summary', { text: '本地成绩参考 · ' + items.length + ' 条' }),
+              el('ul', {}, items.map(text => el('li', { text }))) ]));
+          }
+          if (plan.unmatched.length) info.append(el('div', { className: 'ap-warn', text: '归类待核对，暂未抵扣分类缺口 · ' + plan.unmatched.map(describe).join('、') }));
+          const head = ['分类与知识群', '要求', '已修', '已选', '首选', '预计还差'];
+          const body = el('tbody');
+          table.replaceChildren(el('table', {}, [el('thead', {}, [el('tr', {}, head.map(text => el('th', { text })))]), body]));
+          const byId = new Map(plan.rows.map(r => [r.id, r]));
+          const matched = new Set(plan.rows.flatMap(r => r.passed.map(Rules.academicKey)));
+          const unmatchedPassed = (record || []).filter(c => c.status === '已通过' && !matched.has(Rules.academicKey(c)));
+          const rows = plan.rows.filter(r => {
+            if (filter.value === '已达标') return r.requiredCredits > 0 && r.earnedCredits >= r.requiredCredits;
+            if (filter.value === '缺口') return r.remaining > 0;
+            if (filter.value === '知识群') return r.name?.includes('知识群');
+            return !filter.value || r.kind === filter.value;
+          });
+          const initial = rows.find(r => r.id === activeId) || rows.find(r => r.kind === '必修' && r.remaining > 0) || rows[0];
+          browse.disabled = !initial || !normalizeTerm(progress.selectionTerm);
+          browse.title = browse.disabled ? '请核对选课学期和分类' : '在目录筛选当前分类和下级课程';
+          browse.onclick = () => this.openCatalogPage(false, {
+            progress: { ...progress, nodes }, groupId: activeId, catalogId: catalog.value, presetId: preset.value,
+            historical: historical.map(t => ({ ...t, term: progress.selectionTerm, batchCode: t.batchCode || activePreset.batchCode })),
+          });
+          if (!initial) {
+            detail.textContent = '此筛选下没有分类';
+            passed.replaceChildren();
+          }
+          const levels = [];
+          for (const row of plan.rows) {
+            levels.length = row.depth + 1;
+            levels[row.depth] = (levels[row.depth] || 0) + 1;
+            row.sectionNumber = levels.join('.');
+          }
+          const detailTop = detail.scrollTop;
+          const passedTop = passed.scrollTop;
+          for (const row of rows) {
+            const name = row.name || '未命名分类';
+            const button = el('button', { type: 'button', text: name, attrs: { 'aria-pressed': 'false' } });
+            button.prepend(el('span', { className: 'ap-level', text: row.sectionNumber, attrs: { 'aria-hidden': 'true' } }));
+            const met = row.requiredCredits > 0 && row.earnedCredits >= row.requiredCredits;
+            const gap = row.requiredCredits === 0 ? '按上级' : met ? '已达标' : fmt(row.remaining);
+            const tr = el('tr', { className: row.depth === 0 ? 'ap-root' : row.depth === 1 ? 'ap-branch' : '' }, [el('td', {}, [button]),
+              ...[row.requiredCredits, row.earnedCredits, row.currentCredits, row.pickedCredits].map(value => el('td', { text: fmt(value) })),
+              el('td', { className: met ? 'ap-met' : row.remaining > 0 ? 'ap-warn' : '', text: gap })]);
+            body.append(tr);
+            tr.addEventListener('click', () => {
+              activeId = ui.activeId = row.id;
+              browse.textContent = '去目录选班 · ' + row.pool.length + ' 门候选';
+              table.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
+              button.setAttribute('aria-pressed', 'true');
+              this.renderAcademicCategory(detail, passed, row, { plan, byId, candidates: availableRows, selected, maxCredits, newPicks, describe, unmatchedPassed, catalogSelected: Boolean(catalog.value) });
+            });
+            if (row === initial) button.click();
+          }
+          detail.scrollTop = detailTop;
+          passed.scrollTop = passedTop;
+        };
+
+        const ensureSelectedCatalog = () => {
+          const id = catalog.value;
+          if (!id) {
+            candidates = [];
+            loadedCandidateKey = '';
+            notice.textContent = '';
+            redraw();
+            return;
+          }
+          const key = summaryKey(this.state.catalogs?.find(c => c.catalogId === id) || { catalogId: id });
+          if (loadedCandidateKey === key) return;
+          if (loadingCandidateKey === key) return;
+          loadingCandidateKey = key;
+          const request = ++candidateRequest;
+          notice.textContent = '读取目录…';
+          if (!candidates.length || loadedCandidateKey.split('|')[0] !== id) candidates = [];
+          redraw();
+          readCatalogRows(id).then(source => {
+            if (!live() || request !== candidateRequest) return;
+            loadingCandidateKey = '';
+            if (id !== catalog.value) return;
+            if (!complete(source)) throw new Error('目录不完整或学期不符');
+            candidates = source.rows;
+            loadedCandidateKey = key;
+            notice.textContent = '快照 ' + (source.fetchedAt || '').slice(0, 10);
+            redraw();
+          }).catch(error => {
+            if (!live() || request !== candidateRequest) return;
+            loadingCandidateKey = '';
+            if (id === catalog.value) {
+              notice.textContent = error.message;
+              redraw();
+            }
+          });
+        };
+
+        const ensureTjkRows = () => {
+          const auto = autoTjkSummary();
+          const id = auto?.catalogId || '';
+          if (!id) {
+            if (tjkRows.length || tjkLoadedId !== '') { tjkRows = []; tjkLoadedId = ''; redraw(); }
+            return;
+          }
+          if (tjkLoadedId === id || tjkLoadingId === id) return;
+          tjkLoadingId = id;
+          readCatalogRows(id).then(source => {
+            tjkLoadingId = '';
+            if (!live()) return;
+            tjkRows = source && Array.isArray(source.rows) && complete(source) ? source.rows : [];
+            tjkLoadedId = autoTjkSummary()?.catalogId === id ? id : '';
+            redraw();
+          }).catch(() => {
+            tjkLoadingId = '';
+            if (!live()) return;
+            tjkRows = [];
+            tjkLoadedId = id;
+            redraw();
+          });
+        };
+
+        filter.addEventListener('change', () => {
+          ui.filter = filter.value;
+          redraw();
+        });
+        read.addEventListener('click', async () => {
+          read.disabled = true;
+          try { await this.readThreeWayGrades(true); }
+          finally { read.disabled = false; }
+        });
+        catalog.addEventListener('change', () => {
+          ui.catalogTouched = true;
+          ui.catalogId = catalog.value;
+          ensureSelectedCatalog();
+        });
+        preset.addEventListener('change', () => {
+          ui.presetTouched = true;
+          ui.presetId = preset.value;
+          if (preset.value) this.selectCatalogPreset(preset.value, false);
+          else redraw();
+        });
+
+        host.redraw = redraw;
+        let previousState;
+        preset.syncPresets = (selectionChanged = false) => {
+          syncCatalogOptions();
+          ensureSelectedCatalog();
+          ensureTjkRows();
+          const items = this.getPresetsList().filter(p => matches(p.term));
+          const versions = items.map(p => [p.presetId, p.name, p.updatedAt || p.targets]);
+          const signature = JSON.stringify([versions, this.getSelectedCoursesFor(), this.state.syncedSelectionBatches,
+            this.state.settings.creditTerm, this.state.settings.termCredits, this.state.settings.termCreditLimit]);
+          if (!selectionChanged && signature === previousState) return;
+          let selected;
+          if (selectionChanged) { selected = this.catalogPresetId; ui.presetTouched = true; }
+          else if (ui.presetTouched) selected = ui.presetId;
+          else if (!previousState) selected = this.catalogPresetId;
+          else selected = preset.value;
+          const autoSelect = !previousState || !presets.length;
+          previousState = signature;
+          presets = items;
+          preset.replaceChildren(option('', presets.length ? '仅看学校进度' : '选课学期暂无匹配预设'),
+            ...presets.map(p => option(p.presetId, p.name)));
+          if (presets.some(p => p.presetId === selected)) preset.value = selected;
+          else if (autoSelect && presets.length === 1) preset.value = presets[0].presetId;
+          else preset.value = '';
+          ui.presetId = preset.value;
+          redraw();
+        };
+
+        // 先用内联/缓存目录预填，避免重建面板时先闪一次空候选或丢失本期开课标记。
+        syncCatalogOptions();
+        if (ui.filter && Array.from(filter.options).some(o => o.value === ui.filter)) filter.value = ui.filter;
+        if (catalog.value) {
+          const inlineOrCached = (this.state.catalogs || []).find(c => c.catalogId === catalog.value && Array.isArray(c.rows)) || this.loadedCatalogs.get(catalog.value);
+          const summary = (this.state.catalogs || []).find(c => c.catalogId === catalog.value);
+          if (inlineOrCached && Array.isArray(inlineOrCached.rows) && complete(inlineOrCached) &&
+              (!summary?.fetchedAt || inlineOrCached.fetchedAt === summary.fetchedAt)) {
+            candidates = inlineOrCached.rows;
+            loadedCandidateKey = summaryKey(summary || inlineOrCached);
+            notice.textContent = '快照 ' + (inlineOrCached.fetchedAt || '').slice(0, 10);
+          }
+        }
+        const autoInit = autoTjkSummary();
+        if (autoInit) {
+          const inlineOrCached = (this.state.catalogs || []).find(c => c.catalogId === autoInit.catalogId && Array.isArray(c.rows)) || this.loadedCatalogs.get(autoInit.catalogId);
+          if (inlineOrCached && Array.isArray(inlineOrCached.rows) && complete(inlineOrCached) &&
+              (!autoInit.fetchedAt || inlineOrCached.fetchedAt === autoInit.fetchedAt)) {
+            tjkRows = inlineOrCached.rows;
+            tjkLoadedId = autoInit.catalogId;
+          }
+        }
+        preset.syncPresets();
+        ensureSelectedCatalog();
+        ensureTjkRows();
       },
 
       _setCatalogNotice({ source, label, text, kind = 'info', title = '' }) {
@@ -5418,10 +5720,10 @@
         if (progress) selected.push(...academic.historical.filter(t => !synced.has(t.batchCode)));
         const preset = this.getPresetsList().find(p => p.presetId === this.catalogPresetId);
         const targets = preset ? preset.targets.filter(c => c.fallbackForOrder == null && !c.fallbackFor).map(c => ({ ...c, term: c.term || preset.term })) : [];
-        const currentCodes = new Set(selected.filter(c => Rules.sameTerm(c.term, progress?.currentTerm)).map(c => c.courseNumber));
+        const currentCodes = new Set(selected.filter(c => Rules.sameTerm(c.term, progress?.currentTerm)).map(Rules.academicKey));
         const plan = progress && Rules.buildAcademicPlan(progress.nodes,
           targets.filter(c => Rules.sameTerm(c.term || progress.selectionTerm, progress.selectionTerm)), currentCodes);
-        const done = new Set(plan?.rows.flatMap(r => [...r.passed, ...r.enrolled].map(c => c.courseNumber)));
+        const done = new Set(plan?.rows.flatMap(r => [...r.passed, ...r.enrolled].map(Rules.academicKey)));
         if (academic.recommend?.selected) {
           codes = new Set();
           const gaps = [];
@@ -5429,10 +5731,10 @@
             // 子分类缺少学分要求时沿用上级缺口，已达标子分类不从上级汇总池重复推荐。
             gaps[row.depth] = row.requiredCredits === 0 ? gaps[row.depth - 1] : row.remaining ?? gaps[row.depth - 1];
             if (!(gaps[row.depth] > 0)) continue;
-            const direct = new Set(row.courses?.map(c => c.courseNumber));
-            for (const c of row.pool) if (direct.has(c.courseNumber)) codes.add(c.courseNumber);
+            const direct = new Set(row.courses?.map(Rules.academicKey));
+            for (const c of row.pool) if (direct.has(Rules.academicKey(c))) codes.add(Rules.academicKey(c));
           }
-          for (const c of selected) if (Rules.sameTerm(c.term, progress.selectionTerm)) codes.delete(c.courseNumber);
+          for (const c of selected) if (Rules.sameTerm(c.term, progress.selectionTerm)) codes.delete(Rules.academicKey(c));
         }
         const classes = new Map();
         const settings = this.state.settings;
@@ -5440,9 +5742,9 @@
         if (settings.creditTerm) {
           for (const c of targets) {
             if (!Rules.sameTerm(c.term || academic.dataset.term, settings.creditTerm)) continue;
-            if (selected.some(s => s.courseNumber === c.courseNumber && Rules.sameTerm(s.term, settings.creditTerm))) continue;
+            if (selected.some(s => Rules.academicKey(s) === Rules.academicKey(c) && Rules.sameTerm(s.term, settings.creditTerm))) continue;
             const credits = Number(c.credits ?? c.credit);
-            plannedCredits.set(c.courseNumber || c.teachingClassId, credits > 0 ? credits : NaN);
+            plannedCredits.set(Rules.academicKey(c) || c.teachingClassId, credits > 0 ? credits : NaN);
           }
         }
         const left = settings.termCreditLimit > 0 && Number.isFinite(settings.termCredits)
@@ -5450,11 +5752,11 @@
         // 同一轮筛选只解析一次已选与预设首选时间。
         const occupied = [...selected, ...targets].map(c => ({
           term: normalizeTerm(c.term),
-          courseNumber: c.courseNumber, meetings: Rules.meetingsOfTarget(c).meetings,
+          courseKey: Rules.academicKey(c), meetings: Rules.meetingsOfTarget(c).meetings,
         }));
         const unavailable = (cand, term, inTerm) => {
           if (cand.alreadySelected) return '已选';
-          if (inTerm && done.has(cand.courseNumber)) return '已修或已选';
+          if (inTerm && done.has(Rules.academicKey(cand))) return '已修或已选';
           if (cand.isFull) return '已满';
           if (cand.isConflict) return '冲突';
           if (cand.hasTest && !cand.testClasses.length) return '缺实验班';
@@ -5463,7 +5765,7 @@
           const semester = normalizeTerm(term);
           for (const c of occupied) {
             if (!semester || c.term !== semester) continue;
-            if (c.courseNumber && c.courseNumber === cand.courseNumber) return '同课';
+            if (c.courseKey && c.courseKey === Rules.academicKey(cand)) return '同课';
             if (Rules.findTimeConflict(cand.meetings, c.meetings)) return '时间冲突';
           }
           return '';
@@ -5502,9 +5804,11 @@
             if (cand.capacityKnown && cand.peopleKnown && Number(cand.people) >= Number(cand.capacity)) cand.isFull = true;
             if (synced.has(cand.batchCode)) {
               cand.alreadySelected = selected.some(c => c.batchCode === cand.batchCode && c.teachingClassId === cand.id &&
+                (!c.courseNumber || c.courseNumber === cand.courseNumber) &&
+                (!c.courseName || Rules.normalizeName(c.courseName) === Rules.normalizeName(cand.courseName)) &&
                 (!normalizeTerm(c.term) || Rules.sameTerm(c.term, ctxTerm)));
             }
-            const key = `${ctxTerm}|${cand.batchCode}|${cand.id}|${source.id}|${cand.testTeachingClassId}`;
+            const key = `${ctxTerm}|${cand.batchCode}|${cand.id}|${source.id}|${cand.testTeachingClassId}|${Rules.academicKey(cand)}`;
             const testId = this._catKnownRows.get(key)?.testId || '';
             const signature = catalogCourseKey(cand, ctxTerm, source._local);
             const index = occurrences.get(signature) || 0;
@@ -5519,10 +5823,10 @@
             const inTerm = Rules.sameTerm(ctxTerm, academic.dataset.term);
             const reason = unavailable(cand, ctxTerm, inTerm);
             if (plan && inTerm && !reason) {
-              if (!classes.has(cand.courseNumber)) classes.set(cand.courseNumber, new Set());
-              classes.get(cand.courseNumber).add(group);
+              if (!classes.has(Rules.academicKey(cand))) classes.set(Rules.academicKey(cand), new Set());
+              classes.get(Rules.academicKey(cand)).add(group);
             }
-            if (codes && (!inTerm || !codes.has(cand.courseNumber))) continue;
+            if (codes && (!inTerm || !codes.has(Rules.academicKey(cand)))) continue;
             if (availableOnly && reason) continue;
             if (plannedKeys && this._plannedOnlyTerm && !Rules.sameTerm(ctxTerm, this._plannedOnlyTerm)) continue;
             if (plannedKeys && !plannedKeys.has(Rules.courseKey(cand.courseName, cand.creditNum))) continue;
@@ -5873,7 +6177,7 @@
         }
       },
 
-      getSelectedCoursesFor(targets = []) {
+      getSelectedCoursesFor(targets = [], excludeCatalogFlags = false) {
         const out = [];
         const seen = new Set();
         const add = (raw) => {
@@ -5910,24 +6214,26 @@
             teachingPlace: c.teachingPlace || c.place || (c.result && c.result.teachingPlace) || '',
           });
         }
-        const catalogs = [];
-        if (this.loadedCatalogs && typeof this.loadedCatalogs.values === 'function') catalogs.push(...this.loadedCatalogs.values());
-        if (Array.isArray(this.localCatalogs)) catalogs.push(...this.localCatalogs);
-        for (const cat of catalogs) {
-          for (const row of (cat && Array.isArray(cat.rows) ? cat.rows : [])) {
-            if (row && (row.selected || row.alreadySelected)) addHistorical(row, cat);
+        if (!excludeCatalogFlags) {
+          const catalogs = [];
+          if (this.loadedCatalogs && typeof this.loadedCatalogs.values === 'function') catalogs.push(...this.loadedCatalogs.values());
+          if (Array.isArray(this.localCatalogs)) catalogs.push(...this.localCatalogs);
+          for (const cat of catalogs) {
+            for (const row of (cat && Array.isArray(cat.rows) ? cat.rows : [])) {
+              if (row && (row.selected || row.alreadySelected)) addHistorical(row, cat);
+            }
           }
-        }
-        if (this._catKnownRows && typeof this._catKnownRows.values === 'function') {
-          for (const m of this._catKnownRows.values()) {
-            if (m?.cand?.alreadySelected) addHistorical(m.cand, m.cat);
+          if (this._catKnownRows && typeof this._catKnownRows.values === 'function') {
+            for (const m of this._catKnownRows.values()) {
+              if (m?.cand?.alreadySelected) addHistorical(m.cand, m.cat);
+            }
           }
-        }
-        for (const row of (Array.isArray(this.catalogCandidates) ? this.catalogCandidates : [])) {
-          if (row?.alreadySelected) addHistorical(row);
-        }
-        for (const row of (Array.isArray(st.catalogCandidates) ? st.catalogCandidates : [])) {
-          if (row?.alreadySelected) addHistorical(row);
+          for (const row of (Array.isArray(this.catalogCandidates) ? this.catalogCandidates : [])) {
+            if (row?.alreadySelected) addHistorical(row);
+          }
+          for (const row of (Array.isArray(st.catalogCandidates) ? st.catalogCandidates : [])) {
+            if (row?.alreadySelected) addHistorical(row);
+          }
         }
         for (const t of (Array.isArray(targets) ? targets : [])) {
           if (t && (t.alreadySelected === true || t.selected === true)) addHistorical(t);

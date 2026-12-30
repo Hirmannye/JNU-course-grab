@@ -251,9 +251,10 @@ async function queryProgress({ studentCode, entry, includeDetails }) {
             const result = fieldText(row.SFTG_DISPLAY) || fieldText(row.SFTG);
             const status = result === '通过' || result === '是' ? '已通过' : result;
             const candidate = { courseNumber, courseName: courseName || null, credits: credit(row.XF), status: status || null };
-            const previous = byCourse.get(courseNumber);
+            const key = JSON.stringify([courseNumber, courseName.normalize('NFKC').toLowerCase().replace(/\s+/g, '')]);
+            const previous = byCourse.get(key);
             if (!previous) {
-              byCourse.set(courseNumber, candidate);
+              byCourse.set(key, candidate);
               continue;
             }
             previous.courseName ??= candidate.courseName;

@@ -448,7 +448,7 @@ function buildCatalogFromPages(raw) {
     if (!ID_RE.test(courseNumber) || !ID_RE.test(teachingClassId) || (testTeachingClassId && !ID_RE.test(testTeachingClassId))) { skipped++; return; }
     const testClasses = normalizeTestClasses(r);
     const hasTest = truthy(r.hasTest) || !!testTeachingClassId || testClasses.length > 0;
-    const key = teachingClassId + '|' + testTeachingClassId;
+    const key = JSON.stringify([courseNumber, idText(r.courseName), teachingClassId, testTeachingClassId]);
     if (seen.has(key)) { duplicates++; return; }
     seen.add(key);
     const qtype = idText(r.queryType) || type || 'TJKC';
@@ -459,6 +459,7 @@ function buildCatalogFromPages(raw) {
     rows.push({
       courseNumber,
       courseName: idText(r.courseName) || courseNumber,
+      ...(idText(r.courseNatureName) ? { courseNatureName: idText(r.courseNatureName) } : {}),
       teachingClassId,
       testTeachingClassId,
       batchCode,

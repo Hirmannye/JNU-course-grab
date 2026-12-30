@@ -1123,9 +1123,10 @@ test('buildAcademicPlan retakes 仅明确不及格/需重修/待重修且排除�
   ];
   const res = R.buildAcademicPlan(nodes, []);
   const [rootR, sub1, sub2] = res.rows;
-  assert.deepEqual(sub1.retakes.map(c => c.courseNumber), ['R1', 'R2'], '仅不及格/需重修/待重修，R3 后续已通过排除，未通过与代码3不误列');
+// #2094：学校「未通过」也属于明确需重修，R4 计入；R5 的 status 是代码不是结论，仍不列。
+assert.deepEqual(sub1.retakes.map(c => c.courseNumber), ['R1', 'R2', 'R4'], '不及格/需重修/待重修/未通过都算；R3 后续已通过排除');
   assert.deepEqual(sub2.retakes.map(c => c.courseNumber), ['R6', 'R1']);
-  assert.deepEqual(rootR.retakes.map(c => c.courseNumber), ['R1', 'R2', 'R6'], '父行取本节点+后代并集按课程号去重、不含后续已通过 R3');
+assert.deepEqual(rootR.retakes.map(c => c.courseNumber).sort(), ['R1', 'R2', 'R4', 'R6'], '父行取本节点+后代并集按课程号去重、不含后续已通过 R3');
 });
 
 test('buildAcademicPlan positiveCredit 忽略布尔学分', () => {
@@ -1202,6 +1203,35 @@ test('buildAcademicPlan passed 与 enrolled 含子级去重且已通过优先已
   for (const k of ['depth', 'pickedCredits', 'remaining', 'picked', 'pool', 'poolCredits', 'retakes']) assert.ok(k in top, '保留已有字段 ' + k);
 });
 
+test('学业三源按课程关联，沿父级补课程群，本期优先，复用课号和班号互不抵扣', () => {
+  const course = (courseNumber, courseName, status) => ({ courseNumber, courseName, status, credits: 2 });
+  const a = course('1', '甲'), b = course('1', '乙'), c = course('2', '丙'), d = course('3', '丁');
+  const progress = { selectionTerm: '2026-2027-3', nodes: [
+    { id: 'p', name: '基础必修课', kind: '必修', requiredCredits: 8, earnedCredits: 2, currentCredits: 0 },
+    { id: 'k', parentId: 'p', name: '知识群一', requiredCredits: 0, courses: [a, b, c, d] },
+    { id: 'f', name: '基础选修课', kind: '选修', requiredCredits: 2, earnedCredits: 2, currentCredits: 0, courses: [course('4', '戊')] },
+    { id: 'e', name: '专业选修课', kind: '选修', requiredCredits: 2, earnedCredits: 0, currentCredits: 0, courses: [course('5', '己')] },
+  ] };
+  const attempts = [
+    { courseCode: '1', courseName: '甲', passed: false, score: 42 },
+    { courseCode: '1', courseName: '甲', passed: true, score: 82 },
+    { courseCode: '2', courseName: '丙', passed: false, score: '50', gpa: '0.00' },
+  ];
+  const data = R.linkAcademicCourses({ progress, attempts, recommended: [a, b].map(t => ({ ...t, teachingClassId: 'A' })) });
+  assert.equal(data.attempts[0].group, '基础必修课');
+  assert.equal(data.attempts[0].knowledgeGroup, '知识群一');
+  assert.equal(data.attempts[0].courseKey, data.attempts[1].courseKey);
+  const plan = R.buildAcademicPlan(data.nodes, [d]);
+  assert.deepEqual(plan.rows[0].passed.map(c => c.courseName), ['甲']);
+// 第六表新口径：必修缺口即使已列首选也保留行，用 picked 标注（AS #2096 / #2105）。
+assert.deepEqual(R.futureCourses(data, plan, []).map(c => [c.courseName, c.planTerm, c.status]), [
+['乙', '2026-2027-3', '待修必修'], ['丙', '', '需重修'], ['丁', '', '待修必修'], ['己', '', '推荐选修'],
+]);
+const pickedDing = R.futureCourses(data, plan, []).find(c => c.courseName === '丁');
+assert.equal(pickedDing.picked, true, '已列首选的必修仍需显示，并带 picked');
+assert.deepEqual(R.futureCourses(data, plan, [b]).map(c => c.courseName), ['丙', '丁', '己']);
+});
+
 test('academicRecordCourses 按 courseCode 去重与曾通过优先、空分跳过、无号逐行保留不按名合并或抵扣', () => {
   const record = {
     schemaVersion: 1, kind: 'student-academic-record', recordId: 'rec-sim-1', studentLabel: '虚构学生甲',
@@ -1221,8 +1251,8 @@ test('academicRecordCourses 按 courseCode 去重与曾通过优先、空分跳�
   };
   const list = R.academicRecordCourses(record);
   assert.deepEqual(list.map(c => [c.courseNumber, c.status]), [
-    ['A001', '已通过'], ['B002', '未通过'], ['', '未通过'], ['', '已通过'], ['', '未通过'],
-  ], '有课号曾通过优先、空分跳过、enrollments 不混入；无课号同名两条逐行不合并');
+['A001', '已通过'], ['B002', '未通过'], ['C003', '未通过'], ['', '未通过'], ['', '已通过'], ['', '未通过'],
+], '有课号曾通过优先；passed:false 时即使无数字分也算未通过；既无 passed 也无明确结论才跳过；无课号同名逐行不合并');
   const a1 = list[0];
   assert.deepEqual(Object.keys(a1).sort(), ['category', 'courseName', 'courseNumber', 'credits', 'group', 'status']);
   assert.equal(a1.courseName, '会计学');
@@ -1230,18 +1260,19 @@ test('academicRecordCourses 按 courseCode 去重与曾通过优先、空分跳�
   assert.equal(a1.category, '专业必修');
   assert.equal(a1.group, '组A');
   assert.equal(list[1].credits, 3);
-  assert.equal(list[2].courseName, '无号重修课');
-  assert.equal(list[3].courseName, '无号重修课');
-  assert.equal(list[4].category, '选修');
+  assert.equal(list.find(c => !c.courseNumber && c.courseName === '无号重修课').status, '未通过');
+  assert.equal(list.find(c => !c.courseNumber && c.courseName === '无号重修课' && c.status === '已通过').courseName, '无号重修课');
+  const unnumbered = list.filter(c => !c.courseNumber && c.status === '未通过' && c.category === '选修');
+assert.equal(unnumbered.length, 1);
 
   // 缺课号条目绝不按课程名抵扣：池里有同名但不同课号的课程也不匹配
   const sim = R.buildAcademicPlan([
     { id: 'N', parentId: '-1', name: '池', requiredCredits: 2, earnedCredits: 0, currentCredits: 0, courses: [
       { courseNumber: 'REAL9', courseName: '无号未过课', credits: 1.5, status: '方案池' },
     ] },
-  ], [list[4]]);
+  ], [unnumbered[0]]);
   assert.equal(sim.rows[0].picked.length, 0, 'courseNumber 为空绝不按 courseName 抵扣');
-  assert.deepEqual(sim.unmatched, [list[4]]);
+  assert.deepEqual(sim.unmatched, [unnumbered[0]]);
 });
 
 test('academicRecordCourses 非法结构抛简明中文错误且不泄露个人标签', () => {
@@ -1260,6 +1291,9 @@ test('academicRecordCourses 非法结构抛简明中文错误且不泄露个人�
 test('a24 学期归一：中文与代码同一学期等价且目录行学期不误拒', () => {
   assert.equal(typeof R.normalizeTerm, 'function', '导出统一学期归一函数');
   assert.equal(R.normalizeTerm('2026-2027学年 第2学期'), '2026-2027-2');
+  assert.equal(R.normalizeTerm('2026暑期'), '2026-2027-3');
+  assert.equal(R.normalizeTerm('2026-2027学年暑假学期'), '2026-2027-3');
+  assert.equal(R.normalizeTerm('2026-2027学年第三学期'), '2026-2027-3');
   assert.equal(R.normalizeTerm('2026年-2027年第二学期'), '2026-2027-2');
   assert.equal(R.normalizeTerm('2026-2027学年第二学期'), '2026-2027-2');
   assert.equal(R.normalizeTerm('2026-2027学年第1学期'), '2026-2027-1');

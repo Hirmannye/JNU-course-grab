@@ -229,7 +229,7 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
     assert.equal(await page.isHidden('#modalBackdrop'), true);
     await page.setInputFiles('#gradeWorkbook', sheet);
     await page.click('.kc-pc-confirm');
-    await page.waitForSelector('#gradeHistoryTable');
+    await page.locator('#gradeHistoryStatus').filter({ hasText: '学校 XLSX' }).waitFor();
     assert.deepEqual(imports.map(item => item.confirm), [false, false, true]);
     assert.ok(imports.every(item => item.accountId === '009965' && item.xlsxBase64 === sheet.buffer.toString('base64')));
     assert.match(await page.textContent('#threeWayStatus'), /学校 XLSX 1 条/);
@@ -240,7 +240,7 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
     assert.deepEqual(await page.locator('#auditPreview .stat-box b').allTextContents(), ['100', '3', '3', '97']);
     assert.match(await page.textContent('#auditPreview'), /基础必修/);
     assert.doesNotMatch(await page.textContent('#auditPreview'), /private-id/);
-    assert.deepEqual(posts.map(url => new URL(url).pathname), Array(3).fill('/api/grade-history/import'));
+    assert.deepEqual(posts.map(url => new URL(url).pathname).filter(path => path !== '/api/grade-history'), Array(3).fill('/api/grade-history/import'));
     posts.length = 0;
     await nav.nth(2).press('Space');
     await page.setInputFiles('#planFile', file(plan));
@@ -281,7 +281,7 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
     await page.setInputFiles('#programFile', file(program));
     await page.getByText(/已选方案 mock/).waitFor();
     await page.click('#gradeHistoryButton');
-    await page.waitForSelector('#gradeHistoryTable');
+    await page.locator('#gradeHistoryTable tbody tr').nth(1).waitFor();
     assert.equal(await page.locator('#gradeHistoryTable tbody tr').count(), 2);
     assert.match(await page.innerText('#gradeHistoryTable'), /2025-2026-1.*高数.*85.*通过/);
     await page.getByRole('button', { name: '按方案 mock 核算' }).click();
@@ -388,10 +388,14 @@ test('学业完成查询 UI①：单次直达明细、整行选择与分组已�
     await page.click('[aria-controls="creditsPage"]');
     assert.equal(stub.state.academicCalls.length, 0);
     await page.click('#academicProgressButton');
-    await page.waitForSelector('#academicPanel .ap-scroll tbody');
+    await page.getByRole('button', { name: '查看学分计划' }).click();
+    await page.waitForSelector('#planningGroups .ap-scroll tbody');
+    assert.equal(await page.locator('#academicPanel .ap-scroll').count(), 0);
+    assert.deepEqual(await page.locator('#creditPlan th').allTextContents(), ['课程名称', '学分', '计划学期', '课程类别', '课程组', '修读状态']);
+    assert.match(await page.innerText('#creditPlan'), /虚构乙.*需重修/s);
     assert.deepEqual(stub.state.academicCalls, [{ method: 'POST', body: { profileId, preferSaved: true, includeDetails: true } }]);
     assert.match(await page.textContent('#academicProgressStatus'), /已保存.*2026-12-20 12:00:00/);
-    assert.match(await page.innerText('.ap-plan-info'), /总要求\s*160.*已修\s*95.5.*本学期已选\s*12/s);
+    assert.match(await page.textContent('#academicPanel'), /总要求\s*160.*已修\s*95.5.*本学期已选\s*12/s);
     const boxText = await page.textContent('#academicPanel');
     assert.ok(!boxText.includes('不应显示的学生姓名XYZ') && !boxText.includes('999888777666') && !boxText.includes('secret-should-never-show'), '非白名单身份/凭据字段不渲染');
     assert.equal(await page.locator('#academicPanel script, #academicPanel style, #academicDetailsButton').count(), 0);
@@ -430,15 +434,12 @@ test('学业完成查询 UI①：单次直达明细、整行选择与分组已�
       ],
     } }));
     await page.getByText('核对本地成绩', { exact: true }).click();
-    await page.getByText('移除成绩参考').waitFor();
+    await page.locator('.ap-passed').filter({ hasText: '虚构乙' }).waitFor();
     assert.match(await page.innerText('.ap-passed'), /虚构乙.*分类待核对.*虚构丁/s);
-    assert.match(await page.innerText('.ap-detail'), /未通过，核对重修.*虚构甲/s);
-    assert.doesNotMatch(await page.innerText('.ap-detail'), /需重修/);
+    assert.match(await page.innerText('#creditPlan'), /虚构甲.*需重修/s);
+    assert.doesNotMatch(await page.innerText('#creditPlan'), /虚构乙/);
     assert.match(await page.textContent('.ap-plan-info'), /虚构丙.*核对重修.*缺课号/);
-    await page.getByText('移除成绩参考').click();
-    assert.match(await page.innerText('.ap-detail'), /需重修/);
-    assert.doesNotMatch(await page.innerText('.ap-passed'), /虚构乙|虚构丁/);
-    assert.equal(stub.state.academicCalls.length, 1);
+    await page.click('[aria-controls="creditsPage"]');
     await page.click('#academicPanelClose');
     assert.equal(await page.locator('#academicPanel').isHidden(), true);
     assert.deepEqual(jsErrors, []);
@@ -484,6 +485,7 @@ test('学业分类联动目录：下级、同学期可选班、关键词与本�
     await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
     await page.click('[aria-controls="creditsPage"]');
     await page.click('#academicProgressButton');
+    await page.getByRole('button', { name: '查看学分计划' }).click();
     await page.locator('.ap-scroll button').filter({ hasText: '第一知识群' }).click();
     await page.click('#academicBrowseButton');
     const group = page.locator('#catAcademicGroup');
@@ -494,7 +496,7 @@ test('学业分类联动目录：下级、同学期可选班、关键词与本�
     assert.equal(await group.inputValue(), 'one');
     assert.ok(await available.isChecked());
     assert.deepEqual(await classIds(), ['B1']);
-    const gaps = page.locator('#creditsPage #catalogGaps');
+    const gaps = page.locator('#planningPage #catalogGaps');
     await page.click('#splitViewButton');
     assert.ok(await page.isVisible('#pane1 #catalogPage'));
     assert.equal(await gaps.evaluate(el => el.open), false);
@@ -622,7 +624,7 @@ test('同档案按计划学期对比预设，联动学业与缺课目录，换�
     await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
     await page.click('[aria-controls="profilesPage"]');
     await page.getByRole('button', { name: '学业完成', exact: true }).click();
-    await page.waitForSelector('#academicPreset');
+    await page.waitForSelector('#academicPreset', { state: 'attached' });
     await page.evaluate(() => window.jnuWorkbench.workspace.openPair('creditsPage', 'planningPage'));
     await page.setInputFiles('#planFile', { name: 'plan.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(plan)) });
     await page.waitForSelector('#planningPresetCompare table');
@@ -636,7 +638,7 @@ test('同档案按计划学期对比预设，联动学业与缺课目录，换�
     stub.state.presets[2].targets.push(course('A'));
     stub.broadcastState();
     await page.waitForFunction(() => document.querySelector('#planningCompareMatchButton').disabled);
-    const cells = await page.locator('#academicPanel .ap-scroll tbody tr').first().locator('td').allTextContents();
+    const cells = await page.locator('#planningGroups .ap-scroll tbody tr').first().locator('td').allTextContents();
     assert.deepEqual(cells.slice(-2), ['4', '0']);
     await page.selectOption('#academicPreset', 'a');
     assert.equal(await page.inputValue('#planningComparePreset'), 'a');
@@ -705,6 +707,7 @@ test('学业明细按学期分开核对已选与首选，切换预设不重复�
       await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
       await page.click('[aria-controls="creditsPage"]');
       await page.click('#academicProgressButton');
+      await page.evaluate(() => window.jnuWorkbench.workspace.openPair('creditsPage', 'planningPage'));
       await page.waitForSelector('.ap-scroll tbody');
     };
     await open();
@@ -825,7 +828,7 @@ test('学业完成查询 UI②：失败读取本档案存档，空值与切档�
     await status.filter({ hasText: '学业完成查询页未就绪（模拟）' }).waitFor();
     await page.locator('#academicRefreshButton:enabled').waitFor();
     assert.deepEqual(stub.state.academicCalls, [{ method: 'POST', body: { profileId, preferSaved: true, includeDetails: true } }]);
-    assert.deepEqual(stub.state.savedReads, [profileId]);
+    assert.deepEqual(stub.state.savedReads, [profileId, profileId]);
     stub.state.saved = { savedAt: '2026-12-21T02:00:00.000Z', progress: {
       requiredCredits: 40, earnedCredits: 35, currentCredits: 4,
       categories: [{ name: '通识<实验>选修', requiredCredits: 20, earnedCredits: null, currentCredits: null }],
@@ -836,7 +839,7 @@ test('学业完成查询 UI②：失败读取本档案存档，空值与切档�
     assert.match(await status.innerText(), /code=0/);
     assert.match(await status.innerText(), /本地|上次|存档/);
     assert.match(await page.innerText('#academicPanel'), /通识<实验>选修.*20.*未知.*未知/s);
-    assert.deepEqual(stub.state.savedReads, [profileId, profileId]);
+    assert.deepEqual(stub.state.savedReads, [profileId, profileId, profileId]);
 
     stub.state.responder = () => ({ body: { ok: true, saveError: '保存档案失败', progress: {
       requiredCredits: null, earnedCredits: null, currentCredits: null, categories: [],
@@ -846,7 +849,7 @@ test('学业完成查询 UI②：失败读取本档案存档，空值与切档�
     assert.match(await status.innerText(), /保存档案失败/);
     assert.match(await page.innerText('.ap-plan-info'), /总要求\s*未知.*已修\s*未知.*本学期已选\s*未知/s);
     assert.doesNotMatch(await page.innerText('#academicPanel'), /通识<实验>选修/);
-    assert.equal(stub.state.savedReads.length, 2);
+    assert.equal(stub.state.savedReads.length, 3);
 
     // 保持请求在途，直到关窗或切档完成。
     async function delayProgress(button, name) {
@@ -940,8 +943,9 @@ test('学业完成查询 UI③：三档视口下目录独立、明细三栏与�
       const before = await page.locator('#grabTaskTableScroll').boundingBox();
       await page.click('[aria-controls="creditsPage"]');
       await page.click('#academicProgressButton');
+      await page.getByRole('button', { name: '查看学分计划' }).click();
       await page.waitForSelector('.ap-passed');
-      const inlinePanel = await page.locator('#academicPanel').boundingBox();
+      const inlinePanel = await page.locator('#planningGroups').boundingBox();
       assert.ok(inlinePanel.width >= 300 && inlinePanel.height >= 200, JSON.stringify(inlinePanel));
       const [table, detail, passed] = await Promise.all(['.ap-scroll', '.ap-detail', '.ap-passed'].map(s => page.locator(s).boundingBox()));
       if (width <= 1200) {
@@ -952,6 +956,7 @@ test('学业完成查询 UI③：三档视口下目录独立、明细三栏与�
         assert.ok(passed.width >= 150, JSON.stringify(passed));
       }
       assert.ok(passed.width >= 200 && passed.x + passed.width <= width, '明细在面板内不越界 ' + JSON.stringify(passed));
+      await page.click('[aria-controls="creditsPage"]');
       const close = await page.locator('#academicPanelClose').boundingBox();
       assert.ok(close.y >= 0 && close.x + close.width <= width);
       await page.click('#academicPanelClose');

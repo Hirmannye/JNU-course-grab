@@ -94,6 +94,7 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
       cxsxkqk: params.KZH === '01' ? { rows: [
         { KCH: '0001', KCM: '虚构课程', XF: '2', SFTG_DISPLAY: '未通过' },
         { KCH: '0001', KCM: '虚构课程', XF: '2', SFTG_DISPLAY: '已通过' },
+        { KCH: '0001', KCM: '另一门课', XF: '2', SFTG_DISPLAY: '方案池' },
         { KCH: '0003', KCM: '重修课程', XF: '1', SFTG_DISPLAY: '已选' },
         { KCH: '0003', KCM: '重修课程', XF: '1', SFTG_DISPLAY: '不及格' },
         { KCH: '0002', KCM: '方案池课程', XF: '', SFTG_DISPLAY: '方案池' },
@@ -187,6 +188,7 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
   // 同号多次：明确已通过 > 已选 > 明确不及格 > 未知；后出现的好结果不能被先出现的丢掉
   assert.deepEqual(details.progress.nodes[0].courses, [
     { courseNumber: '0001', courseName: '虚构课程', credits: 2, status: '已通过' },
+    { courseNumber: '0001', courseName: '另一门课', credits: 2, status: '方案池' },
     { courseNumber: '0003', courseName: '重修课程', credits: 1, status: '已选' },
     { courseNumber: '0002', courseName: '方案池课程', credits: null, status: '方案池' },
   ]);

@@ -206,7 +206,9 @@ async function setupContext(browser, opts = {}) {
       return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<!doctype html><html><body>${idScript}<div>学业完成查询</div></body></html>` });
     }
     if (url.pathname === '/') {
-      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<!doctype html><html><body><div class="portal">教务首页</div></body></html>' });
+      // 实站门户有「我的课表」菜单；参数一律虚构，学校真实参数不会被记录或回放。
+      const param = '?t_s=1000000000001&EMAP_LANG=zh&THEME=cherry';
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<!doctype html><html><body><div class="portal">教务首页</div><nav><a href="/jwapp/sys/wdkb/*default/index.do${param}#/xskcb">我的课表</a></nav></body></html>` });
     }
     return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<!doctype html><html><body></body></html>' });
   });
@@ -281,7 +283,9 @@ test('按学期读教务课表 readSchoolTimetable 离线模拟验收', async t 
 
     const ttPages = context.pages().filter(p => !p.isClosed() && new URL(p.url()).pathname === new URL(timetableEntry).pathname);
     assert.equal(ttPages.length, 1);
-    assert.equal(new URL(ttPages[0].url()).search, '', '页面地址保持纯净无 query');
+    // 门户优先后地址会带学校生成的参数（测试夹具里是虚构值）：只要求仍在本模块、未回退裸链、未外联。
+assert.equal(new URL(ttPages[0].url()).pathname, new URL(timetableEntry).pathname, '仍停在课表模块');
+assert.equal(new URL(ttPages[0].url()).searchParams.has('t_s'), true, '参数来自门户跳转（学校生成，测试用虚构值）');
     assert.equal(new URL(ttPages[0].url()).hash, '#/xskcb');
     const flow = await ttPages[0].evaluate(() => window.__termFlowLog);
     const iChange = flow.indexOf('更改');
@@ -365,7 +369,7 @@ test('按学期读教务课表 readSchoolTimetable 离线模拟验收', async t 
     }
   });
 
-  await t.test('复用已打开的教务课表标签（含旧 query 时清理为纯净地址）', async st => {
+  await t.test('复用已打开的教务课表标签：学校正常打开的标签就地刷新，结果不含任何参数', async st => {
     const opts = { initialTerm: '2025-2026-1' };
     const { context, external } = await setupContext(browser, opts);
     st.after(() => context.close());
@@ -377,13 +381,16 @@ test('按学期读教务课表 readSchoolTimetable 离线模拟验收', async t 
     assert.equal(res.courses.length, 3);
     const ttPages = context.pages().filter(p => !p.isClosed() && new URL(p.url()).pathname === new URL(timetableEntry).pathname);
     assert.equal(ttPages.length, 1, '不新开重复课表标签');
-    assert.equal(new URL(ttPages[0].url()).search, '');
-    await pre.goto(timetableEntry + '#/other');
+    // 学校正常打开的标签（这里是虚构的 ?from=portal）就地刷新：原页 URL 保留、不 goto 裸链；对外结果不带参数。
+    assert.equal(new URL(pre.url()).searchParams.get('from'), 'portal', '原页 URL 的 query 被保留（不做清除）');
+    assert.equal(new URL(pre.url()).searchParams.has('t_s'), false, '不构造也不添加学校参数');
+    assert.equal(JSON.stringify(res).includes('from=portal'), false, '结果不回传地址参数');
+    await pre.goto(timetableEntry + '?from=portal#/other');
     opts.renderedByTerm = { '2025-2026-1': '' };
     opts.emptyTerms = ['2025-2026-1'];
     const reread = await readSchoolTimetable(context, ACCOUNT, '2025-2026-1');
     assert.deepEqual(reread, { ok: true, term: '2025-2026-1', courses: [] }, '手动退选后刷新同一学期读取最新页面');
-    assert.equal(pre.url(), timetableTarget);
+    assert.equal(new URL(pre.url()).searchParams.get('from'), 'portal', '二次刷新仍保留原页 query');
     assert.deepEqual(await readSchoolTimetable(context, ACCOUNT, '2025-2026-1'), reread);
     assert.deepEqual(external, []);
   });

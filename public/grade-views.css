@@ -1,4 +1,4 @@
-/* 历次成绩六视图与学期×课程群二维表（taf2h4）
+/* 学业历史五视图与学期×真实课程群二维表（#1905 五表切换、#2039 历史修读对照）
    口径样式沿用 114 用户定稿：表头无色；未通过只标课程名/学分/成绩/绩点四格（#FFC7CE 底 + #9C0006 字）。 */
 
 .modal-box:has(.grade-views) { width: min(1240px, 97vw); max-height: 94vh; }
@@ -148,39 +148,19 @@
 .grade-views .gv-ok-text { color: #167344; font-weight: 600; }
 .grade-views .gv-bad-text { color: #b91c1c; font-weight: 600; }
 .grade-views .gv-warn-text { color: #b45309; font-weight: 600; }
+.grade-views .gv-info-text { color: #1d4ed8; font-weight: 600; }
 
-.grade-views .gv-two-col {
+/* 页内并排（含窄双页）自适应：宽时多列、窄时自动单列，子项 min-width:0 保证表格内部横向滚动而不撑破页面 */
+.grade-views .gv-summary-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
   gap: 10px;
-}
-@media (max-width: 900px) {
-  .grade-views .gv-two-col { grid-template-columns: minmax(0, 1fr); }
+  min-width: 0;
 }
 .grade-views .gv-subcard { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .grade-views .gv-subcard h4 { margin: 0; font-size: 12.5px; color: #334155; }
 
-.grade-views .gv-sub-req td:first-child { padding-left: 22px; color: #334155; }
-
-/* 二维表（学期 × 课程群/课程类别） */
-.grade-views .gv-matrix-controls {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 14px;
-  align-items: center;
-  font-size: 12.5px;
-  color: #334155;
-}
-.grade-views .gv-matrix-controls label { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
-.grade-views .gv-matrix-controls select {
-  padding: 4px 8px;
-  border: 1px solid #cfd6e0;
-  border-radius: 6px;
-  background: #ffffff;
-  color: #1f2937;
-  font: inherit;
-  font-size: 12.5px;
-}
+/* 二维表（学期 × 真实课程群） */
 .grade-views #gradeMatrixTable { font-variant-numeric: tabular-nums; }
 .grade-views #gradeMatrixTable tbody th.gv-row-head {
   background: #ffffff;

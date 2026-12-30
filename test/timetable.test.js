@@ -923,7 +923,7 @@ test('课表切换学期读取本地存档时保留原视图，更新视图后�
         source: 'local',
         term: term || termA,
         courses: [rowA, rowB].filter(r => r.term === (term || termA)),
-        terms: [termA, rowB.term],
+        terms: [termA, rowB.term, '2019-2020-1'],
       });
       const api = (url, method, body) => {
         if (url !== '/api/school-timetable') return Promise.resolve({ catalog: {} });
@@ -935,7 +935,7 @@ test('课表切换学期读取本地存档时保留原视图，更新视图后�
         return Promise.resolve(responseFor(body.term));
       };
       const workbench = {
-        state: { activeProfileId: 'p1', profile: { accountId: '009955' }, runtime: { login: 'ok' }, presets: [], settings: {}, timetableSelectedCourses: [rowA, rowB], courses: [rowA, rowB], catalogs: [] },
+        state: { activeProfileId: 'p1', profile: { accountId: String(Number(termA.slice(0, 4)) - 2) + '000001' }, runtime: { login: 'ok' }, presets: [], settings: {}, timetableSelectedCourses: [rowA, rowB], courses: [rowA, rowB], catalogs: [] },
         loadedCatalogs: new Map(),
       };
       window.__downloads = 0;
@@ -946,6 +946,11 @@ test('课表切换学期读取本地存档时保留原视图，更新视图后�
     await page.waitForFunction(() => document.querySelector('#timetableView')?.textContent.includes('乙学期课'));
     const initialTerm = await page.inputValue('#timetableTerm');
     assert.equal(initialTerm, termB, '初始默认落到本地最新学期');
+    const options = await page.locator('#timetableTerm option').evaluateAll(items => items.map(item => item.value));
+    assert.equal(options.length, 10, '入学至当年共三学年，另有教务当前学期');
+    assert.equal(options[0], year + '-' + (year + 1) + '-3');
+    assert.equal(options.at(-2), (year - 2) + '-' + (year - 1) + '-1');
+    assert.equal(options.at(-1), '');
     const nextTerm = termA;
     await page.evaluate(() => { window.__holdNext = true; });
     await page.selectOption('#timetableTerm', nextTerm);

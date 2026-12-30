@@ -1,6 +1,14 @@
 # 暨大选课工作台 · 操作树与接口设计
 
-工作台负责在当前档案中选班、制定预设、调度任务和核验结果。用户在受控浏览器中人工登录，学业、成绩和课表按档案保存在本机。工作台可用 114 培养方案和成绩存档核算。
+学生打开工作台，要能知道离毕业还差什么、本期有哪些课能补上缺口、最终选上了哪些班。用户在受控浏览器中完成登录，学业、成绩和课表按档案保存在本机。
+
+### 一名学生怎样安排本期选课
+
+1. 在「档案管理」选择自己的档案，核对学号。在「学业情况」查学业完成和历次成绩，后续打开先看上次存档。用学期 × 课程群表核对已修学分，点开历次成绩查某门课的重修记录。
+2. 点「查看学分计划」。例如基础选修课要求 8 分、已修 6 分，且没有在读课程，先找本期能补足 2 分的课。必修缺课即使本期没开也要保留，成绩与方案归属不清的课程留给本人核对。
+3. 在「未来规划」选课程群，点「去目录选班」。双页并排查看缺口和本期开班，核对时间、教师、余量及实验班后投入预设。选入一门 2 分的首选课后，预计缺口降到 0，已修仍为 6 分。另加备选班也只算一次。
+4. 在预设中调整首选与备选顺序，用「查看课表」对照已选课和每周冲突，核对本学期上限。选定课程加入抢课或蹲课任务，有明确开放时间时可预约启动。
+5. 执行后核对学校已选结果，再到「我的课表」刷新对应学期。期末重读成绩和学业完成情况，以学校最新认定为下次规划的起点。
 
 从第 3 节定位页面操作，第 4 节追踪弹窗返回路径，第 7 节核对接口，第 9 节处理失败。版本目标和验收记录见 [项目清单](TODO.md)。
 
@@ -37,7 +45,7 @@
 
 - **L1 主页面**：七个侧栏页面之一；双页时两个 L1 并排。
 - **L2 弹窗/对话框**：通用单例 `#modalBackdrop`（`openModal(title, bodyNodes, footNodes, onDismiss = null)` / `closeModal()` / `dismissModal()`）；`dismissModal()` 关闭后触发 `onDismiss` 用于“返回上一层”，`closeModal()` 不触发。
-- **L3 弹窗内折叠**：`<details>`（批次清单、培养方案缺口、学业面板的本地成绩参考等）与弹窗内切换视图（清单导入第 1/2 步）。
+- **L3 弹窗内折叠**：`<details>`（批次清单等）与弹窗内切换视图（清单导入第 1/2 步）。
 - **L4 弹窗内弹窗（例外）**：只允许可返回、可取消、保留上一层草稿的临时层。当前实现通过 `openModal` 第 4 参 `onDismiss` 实现返回（如预设预约、预设导入、取消新建档案）；弹窗替换必须提供返回并保留草稿。
 - **气泡确认（Popconfirm）**：风险确认（关闭默认演练、删除/清空、不完整目录确认、清待核验、模式转抢课、替换蹲课等）统一用 `window.Popconfirm.show`（非模态浮层，一次性确认层，不算新增导航层级），不用原生 `window.confirm`，也不得用它承载主流程。
 
@@ -195,15 +203,15 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 │  └─ 核对学分 → 弹窗“学分核对与编辑”（L2，见下）
 ├─ 学校学业记录
 │  ├─ 本地学业存档 → 读取当前档案及学号的学业完成明细
-│  ├─ 学业完成查询 → 页内「学业完成与修读建议」→ 优先读取本机存档，主动重读时查询学校
-│  ├─ 历次成绩查询 → 弹窗“历次成绩”（L2）→ POST /api/grade-history 先查本地，缺档再查学校
-│  └─ （由目录渲染追加）折叠面板“按培养方案缺口选课” #catalogGaps（L2 折叠，默认 hidden，见 §3.5 说明）
+│  ├─ 学业完成查询 → 页内「学业完成情况」→ 优先读取本机存档，主动重读时查询学校
+│  ├─ 历次成绩查询 → 页内学业历史 #academicHistory→ POST /api/grade-history 先查本地，缺档再查学校
+│  └─ 查看学分计划 → 未来规划（§3.3）
 ├─ 学分核算（全部本地文件，不上传）
-│  ├─ 选择培养方案（curriculum-plan v1）→ 局部变量 program
+│  ├─ 选择培养方案（curriculum-plan v1）→ 当前档案本次会话的 _auditProgram
 │  ├─ 导入学校 XLSX → 预览、确认 → POST /api/grade-history/import → 历次成绩 → 按方案核算
 │  ├─ 打开核算文件（credit-audit v1）→ 仅本地预览
 │  └─ 清除预览 → 清 #auditPreview，重置 program
-└─ 学业完成面板内的折叠：预选首选 details、本地成绩参考 details（L2）
+└─ 三方核算 → 核对学校汇总、成绩明细和方案间的差异（§12）
 ```
 
 **学分核对与编辑（学业情况 → 核对学分 → `openCreditModal`）**
@@ -212,19 +220,18 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 - 任务运行时禁止读取/编辑/保存，并显示“任务运行中，请先停止任务后再读取或修改学分”。
 - 读取结果来自选课系统页面顶部；仅保存到当前档案设置；切档后旧响应丢弃。
 
-**弹窗：历次成绩（`openGradeHistory(program, cb)`）**
+**页内学业历史（`openGradeHistory`）**
 
 - 当前档案优先读取 `grades.json`。缺少存档或点击「重新读取」时，先完成认证，再发 `POST /api/grade-history {profileId, accountId}`。
-- `GradeViews.render` 依次显示已通过学分表、历次成绩（默认，原七列，保留补考重修）、学生最好成绩表（按历次成绩推算）、学期 × 课程群已修学分、培养方案。交叉表只计首次通过，缺课程群的单列，行列合计均为去重学分。培养方案列出毕业学分、类别和知识群要求及课程，缺项明确提示。
-- 若学分页已选培养方案且成绩数据完整：出现 `按方案 <programId> 核算` → 本地生成 student-academic-record 调 `CreditEngine`/`PlannerPreview`，渲染到 `#auditPreview` 并关弹窗。
+- `GradeViews.render` 依次显示已通过学分表、历次成绩（默认，原七列，保留补考重修）、学生最好成绩表（按历次成绩推算）、学期 × 课程群已修学分、培养方案。交叉表只计首次通过，缺课程群的单列，行列合计均为去重学分。培养方案表对照历史修读结果。
+- 若学业页已选培养方案且成绩数据完整：出现 `按方案 <programId> 核算` → 本地生成 student-academic-record 调 `CreditEngine`/`PlannerPreview`，渲染到 `#auditPreview`。
 - 查询失败时显示红色错误提示，可点「重新读取」重试。
 
-**页内面板「学业完成与修读建议」（`openAcademicDetails`、`#academicPanel`）**
+**页内面板「学业完成情况」（`openAcademicDetails`、`#academicPanel`）**
 
 - `POST /api/academic-progress {profileId, includeDetails:true}` 主动重读。学校计算时间更新后原子写入 `profiles/<profileId>/academic-progress.json`。失败时用 `GET /api/academic-progress?profileId=` 回退本机存档并显示红色错误。
-- 内容：总要求/已修/本学期已选/待修 totals；分类行；有节点明细时：分类筛选、预设筛选、推荐班次目录、`核对本地成绩`、`去目录选班`；明细表选择行更新 detail/passed。
+- 展示学校的学分要求、已修、在读与分类汇总。点击「查看学分计划」进入未来规划。
 - 顶部操作区的 `#academicRefreshButton` 标为「重新读取学业完成情况」：绿色实心（`.btn-fill-green`）+ 16px 转向箭头图标文字按钮，内边距 9/16、字号 13.5px 比常规按钮大一档；点击以 `{profileId, includeDetails:true}` 主动向学校查询，只有学校上次计算时间更新才替换本地存档。
-- `去目录选班` → `openCatalogPage(false, {progress, groupId, catalogId, presetId, historical})`：带学业分类与预设进入目录页；可选默认“只看可选”。
 - 无档案：提示先新建档案。
 
 **失败与恢复**。查询学校数据前先完成学校统一认证。切档或关窗后丢弃旧响应。学业查询失败时显示红色错误并回退本机存档。成绩查询失败时保留上次存档。本地预览文件超过 2 MiB 或格式错误时保留已有预览（见 §9）。
@@ -233,6 +240,10 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 ```text
 未来规划（L1）
+├─ 学分计划 #creditPlan → 课程名称、学分、计划学期、课程类别、课程组、修读状态
+├─ 逐课程群规划 #planningGroups → 筛选分类、预设和目录 → 对照候选、已修和剩余学分
+│  └─ 去目录选班 → 携带学期、课程群、目录、预设和已选记录 → 只看可选
+├─ 按培养方案缺口选课 #catalogGaps → 展开后点击分类筛选目录
 ├─ 理想学习计划
 │  ├─ 选择 planFile（ideal-study-plan v1）→ 仅本地解析预览 #planPreview
 │  ├─ 本期预设对比 → 选计划学期或候选清单 → 同学期首选、缺课、学分差异、额外课程
@@ -245,7 +256,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 ```
 
 - 计划预览仅驻留在本次工作台内存。优先匹配选课学期，待定占位单独计数，备选班不抵扣缺课。同名但学分不同的课程单列核对。
-- 学业、规划和目录共用当前档案的预设。选择预设时沿用 `PUT /api/presets/selection/current` 保存选择，学业页只显示学校选课学期的预设，也可切到“仅看学校进度”。
+- 学业、规划和目录共用当前档案的预设。选择预设时沿用 `PUT /api/presets/selection/current` 保存选择，逐课程群规划只显示学校选课学期的预设，也可切到“仅看学校进度”。
 
 ### 3.4 档案管理（`#profilesPage`）
 
@@ -292,7 +303,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 │  │  ├─ 删除全部快照（红 soft，确认）→ POST /api/catalogs/batch-delete
 │  │  └─ 快照列表 #catalogSourceList（勾选 / 导出 / 删除；单个删除有确认 → DELETE /api/catalogs/:id）
 │  ├─ 筛选行
-│  │  ├─ 分类/课程群 #catAcademicGroup（有学业存档或从学业面板带入时启用）
+│  │  ├─ 分类/课程群 #catAcademicGroup（有学业存档或从逐课程群规划带入时启用）
 │  │  ├─ 只看可选 #catAvailableOnly / 只看清单课程 #catPlannedOnly / 隐藏已选 / 隐藏冲突 / 隐藏已满
 │  │  ├─ 关键词 #catKeywordInput，紧接课程群和筛选项
 │  │  ├─ 左侧分页与勾选数：每页 10/20/50/100/全部/自定义（默认 20）、上一页/下一页、#catalogRowCount、已勾选数
@@ -317,7 +328,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 - 显示摘要与完整性警告；按钮：`仅…快照浏览器临时浏览（不落盘）`（本地内存）与 `确认保存到个人快照库` checkbox（不完整目录需勾选确认）→ `POST /api/catalogs/import/preview` / `POST /api/catalogs/import {confirm:true, profileId}`；`返回目录浏览器` 关闭。
 
-**`#catalogGaps` 位置**：`renderCatalogPage` 把“按培养方案缺口选课”折叠面板插到学分页 `#academicProgressButton` 所在块之后（即 `#creditsPage` 内，默认隐藏，有学业 rows 才显示）；按钮会设置目录筛选。从“学业完成 → 去目录选班”跳到目录页后，该面板不在目录页。
+`renderCatalogPage` 在未来规划页提供 `#catalogGaps`。展开后可点课程群筛选目录。课程目录开启双页时，默认与未来规划并排。
 
 ---
 
@@ -399,7 +410,9 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
    └─ 空已选提示“请点击「读取课表」”
 ```
 
+- 教务学期菜单从学号前四位的入学年起，最多四个学年，截止当年。每年含第三学期（暑期），无法判断入学年时按最近四年显示。
 - `timetable-panel.js` 优先读取当前档案中学期最新的数据。同学期优先教务课表，否则用 `/api/state` 中按学号隔离的已选快照。选课核验成功时写入快照，批次完整同步时更新。过往学期合并学业和已加载的成绩，缺时间时单列。课表冲突和学分由 `timetable.js` 计算。
+- 读取课表与认证后续读共用教务入口。优先从教务首页点击「我的课表」，等待原页跳转或学校新开的课表页，使用学校本次生成的入口。已有正常课表页时原地刷新。若仍遭拒绝（403），提示从教务首页打开课表后重试，保留原存档。
 - `readSchoolTimetable` 每次刷新教务课表。指定学期时点击「更改」、选择学期并确认，等待目标学期稳定。前后核对学号和学期，只有学校明确显示无课才允许清空该学期。缺班号的本地标识只用于合并时段。明细模式按列名读取，分页时核对记录范围、总条数、总页数与重复行。页码先于课程行更新时等待新数据，缺页或学期、身份变化时放弃整次结果。
 
 ---
@@ -437,7 +450,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 - **随档案保存**：成功读取后把 `attempts` 整体写入 `<档案目录>/grades.json`（`{ accountId, profileId, savedAt, termScope, attempts }`），原子替换、不做增量合并；读取失败、学号/档案不符、空结果都不改动上次成功存档。`POST /api/grade-history { profileId, preferSaved: true }` 只读本机：有存档返回 `source:'local'`，没有可用存档（含损坏、学号不符）返回 `{ ok:true, source:'empty', attempts:[], savedAt:null }`，**不会自动去学校读**，由前端决定是否登录后重读。
 - **导入学校导出文件**：`POST /api/grade-history/import { profileId, accountId, xlsxBase64, confirm }`。`confirm:false` 只预览（`{ok:true, attempts, termScope:'all'}`，不落盘）；`confirm:true` 必须带与当前档案一致的 `accountId`，解析后原子替换 `grades.json` 并返回 `savedAt`。文件 20MB、解压 64MB 上限，解析失败/超限/学号不符一律不改动旧存档。
 - **成功返回**：`{ok:true, attempts:[{term, courseCode, courseName, category, group, credits, score, gpa, retake, passed}]}`；`score` 保留字符串原样（无成绩列时为空，改由 `gpa` 表示）；`passed` 为 true/false/null（null 显示“待核对”，如缓考/缺考）；保留重修/补考各次尝试，不去重（仅合并相邻页边界重叠）。
-- 历次成绩弹窗可按已选培养方案调用 `CreditEngine` 核算。本次查询的学期、课程号、课程名和学分可供过往课表匹配，改号和切档时清空。成功查询时间按档案单独记录。
+- 学业历史可按已选培养方案调用 `CreditEngine` 核算。本次查询的学期、课程号、课程名和学分可供过往课表匹配，改号和切档时清空。成功查询时间按档案单独记录。
 
 ### 5.3 学业完成与修读建议（`src/academic-progress.js`）
 
@@ -445,7 +458,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 - `CourseAgent.readAcademicProgress` 校验档案身份后调用 `readAcademicProgress(context, studentCode, includeDetails)`：复用/新开教务页 `academicEntry = 'https://jw.jnu.edu.cn/jwapp/sys/xywccx/*default/index.do'`（`#/xywccx`）；异步等待页面就绪、核对身份、点击进入详情、读取分类与节点（含 `currentCredits` 等）。
 - 成功且 `includeDetails`：按档案、学号与学校计算时间比对，仅更新较新结果。服务端原子写 `profiles/<profileId>/academic-progress.json`（`profileId` + `accountId` + `savedAt` + `progress`）；`GET /api/academic-progress?profileId=` 只读当前活动档案的本地存档。
 - 读取失败时面板显示红色错误和本机存档。切档、收起或重开面板后丢弃旧响应。
-- 面板内 `去目录选班`：携带 `{progress, groupId, catalogId, presetId, historical}` 调用 `openCatalogPage(false, academic)`，目录页据此填充分类下拉、默认只看可选、选中预设。
+- 未来规划内 `去目录选班`：携带 `{progress, groupId, catalogId, presetId, historical}` 调用 `openCatalogPage(false, academic)`，目录页据此填充分类下拉、默认只看可选、选中预设。
 - 无节点明细时显示分类列表与“学校未返回分类明细…”说明，不臆造节点。
 
 ### 5.4 学分读取（`POST /api/term-credits`）
@@ -498,7 +511,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | --- | --- | --- |
 | 选课台 | `#tasksPage` | `public/app.js`：`bindEvents`、`renderTasks`、`openCourseListModal`、`openQuickAddModal`、`openFallbackModal`、`openSettingsModal`、`addSelectedTasksToPreset`、`previewSnipRotation`、`openPresetMergeModal` |
 | 学业情况 | `#creditsPage` | `openCreditModal`/`readTermCredits`、`openGradeHistory`、`openAcademicDetails`、本地预览 `renderPlannerPreview`、`CreditEngine`、`PlannerPreview` |
-| 未来规划 | `#planningPage` | 本地 `planFile` 解析、`openCourseListModal`、`openCatalogPage(true)` |
+| 未来规划 | `#planningPage` | `renderPlanningGroups`、`showAcademicTables`、本地 `planFile` 解析、`openCourseListModal`、`openCatalogPage(true)` |
 | 档案管理 | `#profilesPage` | `openNewProfileModal`、`openAccountModal`、`openProfileImportModal`、`exportProfile`/`exportShareProfile` |
 | 课程目录 | `#catalogPage` | `renderCatalogPage`、`renderCatalogRows`、`checkedCatalogTargets`、`addCheckedCatalogRowsToPreset`、`handleCatalogSnapshotImport`、`openCatalogPage`、`selectCatalogPreset` |
 | 选课预设 | `#presetsPage` | `openPresetsPage`、`renderPresetEditor`、`renderPresetSidebar`、`handlePresetImportPreview`、`collectPresetDraftFromDom` |
@@ -764,7 +777,17 @@ git diff --check
 
 ## 12. 三方核算：成绩 × 学业完成 × 培养方案
 
-纯前端模块 `public/lib/three-way-reconcile.js`（UMD，零依赖，`window.ThreeWayReconcile`）。只消费现有读取结果，不新增接口：
+### 学业历史与未来规划共用的数据
+
+学业查询同时给出培养方案的课程池（节点及课程）和完成情况（要求、已修、在读和修读状态）。历次成绩补充逐次结果。本期推荐班补充开课信息，114 方案和理想学习计划可补充课程及计划学期。工作台打开学业、规划或目录时共用当前档案的本地存档，切档或改号后丢弃旧响应。
+
+- `linkAcademicCourses` 按课号与规范化课名关联课程，分开保存课程群、知识群、学分、所属节点、状态和计划学期。班号描述某次开班。同一课跨学期重修保留历次记录，最终通过后移出重修列表。
+- `GradeViews` 展示历史。课程群按基础必修课、基础选修课等分类统计，按首次通过的学期入账，父级和子级学分避免重复累加。
+- `buildAcademicPlan` 逐群计算预计缺口，等于要求减已修、在读和未重复的预设首选，最低为零，缺少计算依据时标为未知。`futureCourses` 按本期开课情况排序，列出重修、待修必修、推荐选修和待核对项。选修群达标后停止推荐该群选修。重修和待修必修列入首选后仍显示「已列首选」。历史未通过且缺少课程性质的课程标为待核对。重修通过后从重修清单移出，历次成绩保留所有尝试。学校认定学分只随学业数据更新。
+
+### 额外的差异核对
+
+学业页也可用 `public/lib/three-way-reconcile.js` 核对学校汇总、成绩明细与导入的方案或审计结果。
 
 | 来源 | 取法 | 关键字段 |
 |---|---|---|

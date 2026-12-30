@@ -325,17 +325,22 @@
                     <span>查询学校数据时自动打开统一认证</span>
                     <button type="button" class="btn primary" id="academicProgressButton" title="读取学业完成情况：本机已有存档优先立即显示，可点「重新读取学业完成情况」向学校刷新">学业完成查询</button>
                     <button type="button" class="btn" id="academicArchiveButton" title="直接读取本机已保存的学业完成情况，不访问学校网站">本地学业存档</button>
-                    <button type="button" class="btn primary" id="gradeHistoryButton" aria-haspopup="dialog" title="优先打开本地成绩存档，可重新读取学校成绩">历次成绩查询</button>
+                    <button type="button" class="btn primary" id="gradeHistoryButton" title="优先打开本地成绩存档，可重新读取学校成绩">历次成绩查询</button>
                     <button type="button" class="btn btn-icon-import" id="gradeImportButton" title="选择学校下载的全部成绩表，确认后替换当前档案的成绩">导入学校 XLSX</button>
                     <input type="file" id="gradeWorkbook" accept=".xlsx" aria-label="学校全部成绩表 XLSX" class="hidden">
                   </div>
                 </div>
-                <section class="workspace-block academic-workspace" id="academicPanel" aria-label="学业完成与修读建议" hidden></section>
+                <section class="workspace-block academic-workspace" id="academicPanel" aria-label="学业完成情况" hidden></section>
+                <section class="workspace-block" aria-label="学业历史">
+                  <div id="gradeHistoryActions" class="workspace-actions"></div>
+                  <div id="academicHistory"></div>
+                </section>
                 <div class="workspace-block">
                   <div class="workspace-actions">
                     <h2>学分核算</h2>
                     <span id="auditHint" role="status" title="选择培养方案，读取或导入学校成绩后在本机核算，也可直接打开已有核算结果文件">选择方案与成绩核算</span>
                     <button type="button" class="btn primary-soft" id="programOpen" title="选择本地培养方案 JSON 文件用于学分核算">选择培养方案</button>
+                    <button type="button" class="btn primary" id="auditCalculate" hidden>按方案核算</button>
                     <input type="file" id="programFile" accept=".json,application/json" aria-label="培养方案 JSON 文件" class="hidden">
                     <button type="button" class="btn" id="auditOpen" title="打开本地已有的学分核算结果 JSON 文件进行预览">打开核算文件</button>
                     <input type="file" id="auditFile" accept=".json,application/json" aria-label="学分核算 JSON 文件" class="hidden">
@@ -345,9 +350,10 @@
                 </div>
                 <div class="workspace-block" id="threeWayBlock">
                   <div class="workspace-actions">
-                    <h2>三方核算</h2>
-                    <span title="联合成绩明细、学校学业完成与培养方案在本机核对，不代替学校学分认定">成绩明细 × 学业完成 × 培养方案 · 本机核对</span>
+                    <h2>三方核算（可选对账）</h2>
+                    <span title="联合成绩明细、学校学业完成与培养方案在本机核对，不代替学校学分认定">进阶口径对照 · 非上方五表前置步骤</span>
                   </div>
+                  <p class="preview-note three-way-hint">上方学业五表与「未来规划」第六表已自动使用本档案的学业完成存档、历次成绩和本期推荐班（TJKC），<strong>不需要另外导入 114 文件</strong>。此处仅在需要额外对照 114 培养方案或 114 核算文件口径时使用；不导入任何文件也可直接读取成绩后点「开始三方核算」。</p>
                   <div class="workspace-actions three-way-sources">
                     <button type="button" class="btn" id="threeWayReadGrades" title="从教务系统读取全部学期有效成绩用于本次核算；需要登录时自动打开统一认证，读取过程在本区块内提示">读取历次成绩</button>
                     <button type="button" class="btn" id="threeWayLocalGrades" title="从当前档案读取已保存或导入的成绩">使用本地成绩</button>
@@ -364,6 +370,11 @@
               </section>
 
               <section class="workspace-page" id="planningPage" aria-label="未来规划" hidden>
+                <section class="workspace-block" aria-label="学分计划">
+                  <div class="workspace-actions"><h2>学分计划</h2><span id="planSourceStatus" role="status"></span></div>
+                  <div id="creditPlan" tabindex="0" role="region" aria-label="学分计划表"></div>
+                </section>
+                <section class="workspace-block academic-workspace" id="planningGroups" aria-label="逐课程群规划" hidden></section>
                 <div class="workspace-block">
                   <div class="workspace-actions">
                     <h2>理想学习计划</h2>

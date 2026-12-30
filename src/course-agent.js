@@ -2265,7 +2265,10 @@ class CourseAgent {
         this.updateRuntime({ browserTabs: this.context.pages().filter(page => !page.isClosed()).length });
       }).catch(() => {});
     });
-    const startUrl = this.running || this.loginTarget === 'selection' ? portal.startUrl : academicTargets[this.loginTarget] || LOGIN_URL;
+    // 课表模块的裸深链在实站会 403，必须从教务首页经「我的课表」菜单进入（参数由学校生成）。
+    const timetableHome = require('./school-timetable').PORTAL_HOME;
+    const academicStart = this.loginTarget === 'timetable' ? timetableHome : academicTargets[this.loginTarget];
+    const startUrl = this.running || this.loginTarget === 'selection' ? portal.startUrl : academicStart || LOGIN_URL;
     this.log('info', `使用${browser.source}：${browser.label}`, { executablePath, startUrl });
     this.updateRuntime({ browser: 'open', browserName: browser.label, portal: portal.id, portalLabel: portal.label, browserTabs: 1, message: `${browser.label} 已打开` });
   }
@@ -2342,16 +2345,29 @@ class CourseAgent {
   }
 
   async waitForAcademicLogin(target) {
-    const page = this.page;
+    // 课表可能被学校开在新标签：页面引用必须可变，否则切页后 current() 恒为 false 直接退出等待。
+    let page = this.page;
     const run = this.runSeq;
     const current = () => this.browserActive && this.runSeq === run && this.page === page && !page.isClosed() && !this.running;
+    const loginDeadline = Date.now() + (this.academicLoginTimeoutMs || 120_000);
     academicPages.add(page);
     this.updateRuntime({ login: 'manual', page: 'cas', message: '请在浏览器中完成统一认证，完成后自动读取' });
-    const openTarget = () => page.goto(target, { waitUntil: 'commit', timeout: 30000 }).catch(() => {});
+    // 课表：门户首页 → 「我的课表」菜单（学校可能新开标签），让学校自己生成参数；其它入口保持原样。
+    const timetableModule = target.includes('/jwapp/sys/wdkb/');
+    const openTarget = async () => {
+      if (!timetableModule) return page.goto(target, { waitUntil: 'commit', timeout: 30000 }).catch(() => {});
+      const opened = await require('./school-timetable').openTimetableEntry(page, { menuTimeoutMs: 6000, menuNavTimeoutMs: 10000 }).catch(() => null);
+      if (!opened || opened === page) return;
+      // 只有本轮仍然有效时才接管新标签；接管后同步更新闭包里的页面引用。
+      if (!current()) return;
+      page = opened;
+      this.page = opened;
+      academicPages.add(opened);
+    };
     await openTarget();
     const entry = target.split('#')[0];
     let redirected = false;
-    while (current()) {
+    while (current() && Date.now() < loginDeadline) {
       // 部分统一认证流程登录后停在成功页或教务首页，补跳一次原业务入口。
       const url = page.url();
       if (!redirected && (isAcademicLogin(url) || (url.startsWith(academicHome) && !url.startsWith(entry)))) {

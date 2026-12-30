@@ -5,6 +5,12 @@ const { academicPages, academicTargets, isAcademicLogin, verifyAcademicAccount }
 
 const timetableTarget = academicTargets.timetable || 'https://jw.jnu.edu.cn/jwapp/sys/wdkb/*default/index.do#/xskcb';
 const timetableEntry = timetableTarget.split('#')[0];
+// 裸深链（.../wdkb/*default/index.do#/xskcb）在实站会直接 403：学校只有在从教务首页点菜单或带上
+// 动态参数（t_s、gid_ 等，由学校生成）时才放行。这里只走「门户首页 → 我的课表」菜单这条官方路径，
+// 不构造、不复用、不回传任何参数；兜底仍保留裸深链，失败时给明确文案。
+const PORTAL_HOME = 'https://jw.jnu.edu.cn/';
+const TIMETABLE_MENU_NAMES = ['我的课表', '学生课表', '我的课程表', '课表查询', '学生课表查询'];
+const TIMETABLE_MODULE_PREFIX = '/jwapp/sys/wdkb/';
 const TIMETABLE_TERM_RE = /^\d{4}-\d{4}-[1-9]\d*$/;
 
 function cleanReason(error) {
@@ -17,6 +23,13 @@ function toTermCode(value) {
   if (!text) return '';
   const normalized = Rules.normalizeTerm(text);
   if (TIMETABLE_TERM_RE.test(normalized)) return normalized;
+  // 学校把第三学期显示成「2025-2026学年 暑期 / 暑假」等中文标签，统一映射为 -3。
+  const summer = /(\d{4})\s*(?:-\s*(\d{4}))?\s*(?:学年|年)?\s*[-\s]*(?:暑(?:假|期)|第\s*三\s*学期\s*\(?\s*暑)/.exec(text);
+  if (summer) {
+    const start = summer[1];
+    const end = summer[2] || String(Number(start) + 1);
+    return `${start}-${end}-3`;
+  }
   const m = /(\d{4})\s*-\s*(\d{4})\s*(?:学年|年)?\s*第?\s*([1-9一二三四])\s*学期/.exec(text);
   if (m) {
     const idx = { 一: '1', 二: '2', 三: '3', 四: '4' }[m[3]] || m[3];
@@ -66,13 +79,16 @@ function browserPageState() {
 }
 
 function browserReadTermRaw() {
-  const pattern = /\d{4}\s*[-－—]\s*\d{4}\s*(?:(?:学年|年)?\s*第?\s*[一二三四1-9]\s*学期|-\s*[1-9])/;
+  // 第三学期在实站显示为「2026-2027学年 暑期 / 暑假」，这里也认这种中文标签。
+  // 学校暑期可能只写一个年份（如「2026 暑期」），也可能写学年区间，两种都要认。
+  const pattern = /(?:\d{4}\s*[-－—]\s*\d{4}\s*(?:学年|年)?\s*[-\s]*暑(?:假|期))|(?:\d{4}\s*(?:学年|年)?\s*暑(?:假|期))|(?:\d{4}\s*[-－—]\s*\d{4}\s*(?:(?:学年|年)?\s*第?\s*[一二三四1-9]\s*学期|-\s*[1-9]))/
   const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
   // 切换后全局变量可能仍指向默认学期，优先核对「更改」旁的实际页头。
   const heading = clean(document.body?.innerText).split('更改', 1)[0].trim().slice(-40);
   const displayed = pattern.exec(heading);
   if (displayed && heading.endsWith(displayed[0])) return displayed[0];
-  if (/\d{4}\s*暑期$/.test(heading)) return '';
+  const summerOnly = /\d{4}\s*(?:学年|年)?\s*暑(?:假|期)/.exec(heading);
+  if (summerOnly) return summerOnly[0];
   for (const key of ['CURRENT_XNXQ', 'CURRENT_DQXNXQ', 'CURRENT_XNXQDM']) {
     const value = window[key];
     if (typeof value === 'string' || typeof value === 'number') {
@@ -119,6 +135,125 @@ function browserReadTermRaw() {
   }
   hits.sort((a, b) => a.len - b.len);
   return hits.length ? hits[0].text : '';
+}
+
+// 页面内执行：按可见菜单文案点击，返回是否命中（只认文案，不依赖学校 DOM 结构）。
+function browserClickTimetableMenu() {
+  const names = ['我的课表', '学生课表', '我的课程表', '课表查询', '学生课表查询'];
+  const clean = value => String(value || '').replace(/\s+/g, '');
+  const visible = node => {
+    if (!node || !node.getClientRects().length) return false;
+    const style = window.getComputedStyle(node);
+    return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+  };
+  const clickableSelector = 'a, button, [role=link], [role=button], [onclick]';
+  const click = node => { try { node.click(); return true; } catch (_) { return false; } };
+  // 1) 可点击元素里文本完全等于菜单名：最可靠，优先命中真正的菜单项。
+  for (const name of names) {
+    for (const node of document.querySelectorAll(clickableSelector)) {
+      if (!visible(node)) continue;
+      if (clean(node.innerText || node.textContent) !== name) continue;
+      if (click(node)) return true;
+    }
+  }
+  // 2) 文本完全等于菜单名的节点：点它最近的可点击祖先（图标+文字的菜单项）。
+  for (const name of names) {
+    for (const node of document.querySelectorAll('span, li, div, p, td')) {
+      if (!visible(node)) continue;
+      if (clean(node.innerText || node.textContent) !== name) continue;
+      const target = node.closest(clickableSelector) || node;
+      if (click(target)) return true;
+    }
+  }
+  // 3) 最后才放宽到「以菜单名结尾」，并取文本最短的那个，避免点到包住整块导航的外层容器。
+  const loose = [];
+  for (const name of names) {
+    for (const node of document.querySelectorAll(clickableSelector)) {
+      if (!visible(node)) continue;
+      const value = clean(node.innerText || node.textContent);
+      if (value.endsWith(name)) loose.push({ node, len: value.length });
+    }
+  }
+  loose.sort((a, b) => a.len - b.len);
+  for (const item of loose) if (click(item.node)) return true;
+  return false;
+}
+// 页面内执行：识别学校返回的 403/无权限页（正常课表页不会命中）。
+function browserIsForbiddenPage() {
+  const text = String(document.body ? document.body.innerText : '').slice(0, 8000);
+  if (!text) return false;
+  if (!/403|Forbidden|无权访问|没有权限|禁止访问|访问被拒绝|未授权/.test(text)) return false;
+  return !document.querySelector('table, [role=grid], [class*=timetable i], [class*=kb-table i]');
+}
+
+function isTimetableModuleUrl(value) {
+  if (!URL.canParse(value)) return false;
+  const url = new URL(value);
+  return url.hostname === 'jw.jnu.edu.cn' && url.pathname.startsWith(TIMETABLE_MODULE_PREFIX);
+}
+
+
+
+function isForbiddenPage(status) {
+  return status === 401 || status === 403;
+}
+
+// 官方路径（优先）：教务首页 → 「我的课表」菜单，让学校自己生成动态参数并跳转。
+// 学校可能用新开标签页打开课表，这里同时兼容「原标签跳转」与「新标签打开」。
+// 菜单可能晚于首帧渲染，点击后也可能延迟弹标签，所以两段都用有界轮询。
+// 返回最终落在课表模块的页面，失败返回 null；不记录、不构造、不回传任何参数。
+async function openTimetableByMenu(page, options = {}) {
+  const timeoutMs = options.menuTimeoutMs || 6000;
+  const navTimeoutMs = options.menuNavTimeoutMs || 10000;
+  await page.goto(PORTAL_HOME, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+  // 门户可能晚一帧才渲染菜单：短暂轮询「课表」字样，确实没有就快速返回走兜底，不空等整段超时。
+  const textDeadline = Date.now() + Math.min(timeoutMs, 1200);
+  let menuVisible = false;
+  while (!menuVisible && Date.now() < textDeadline) {
+    menuVisible = await page.evaluate(() => /课表/.test(document.body ? document.body.innerText : '')).catch(() => true);
+    if (!menuVisible) await page.waitForTimeout(120);
+  }
+  if (!menuVisible) return null;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (page.isClosed()) return null;
+    if (isAcademicLogin(page.url())) throw needLoginError();
+    const known = new Set(page.context().pages());
+    const clicked = await page.evaluate(browserClickTimetableMenu).catch(() => false);
+    if (clicked) {
+      // 点击后同时盯「当前标签」和「新标签」，任何一边进入课表模块就立刻返回，不空等。
+      const navDeadline = Date.now() + navTimeoutMs;
+      while (Date.now() < navDeadline) {
+        const candidates = [page, ...page.context().pages().filter(candidate => !known.has(candidate))];
+        for (const candidate of candidates) {
+          if (!candidate || candidate.isClosed()) continue;
+          if (isAcademicLogin(candidate.url())) throw needLoginError();
+          if (isTimetableModuleUrl(candidate.url())) {
+            if (candidate !== page) {
+              academicPages.add(candidate);
+              await candidate.waitForLoadState('domcontentloaded').catch(() => {});
+            }
+            return candidate;
+          }
+        }
+        await page.waitForTimeout(120);
+      }
+      return null;
+    }
+    await page.waitForTimeout(150);
+  }
+  return null;
+}
+
+// 供登录回跳（course-agent）复用：门户菜单优先，失败再退回裸深链。
+async function openTimetableEntry(page, options = {}) {
+  const viaMenu = await openTimetableByMenu(page, options).catch(error => {
+    if (error && error.code === 'NEED_LOGIN') throw error;
+    return null;
+  });
+  if (viaMenu) return viaMenu;
+  await page.goto(timetableTarget, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+  return page;
 }
 
 function browserReadViewer() {
@@ -658,41 +793,94 @@ function buildCoursesFromBlocks(blocks, targetTerm) {
   return built.map(course => localIds.has(course.teachingClassId) ? { ...course, localClassId: true } : course);
 }
 
-async function openTimetablePage(context) {
-  const pages = context.pages();
-  let page = pages.slice().reverse().find(p => {
+async function openTimetablePage(context, options = {}) {
+  const navOptions = { waitUntil: 'domcontentloaded', timeout: 20000 };
+  // 1) 已有课表标签：先还原成纯净深链并重载（同一文档只改 hash 不触发导航）。
+  const existing = context.pages().slice().reverse().find(p => {
     if (p.isClosed() || !URL.canParse(p.url())) return false;
     const u = new URL(p.url());
     return u.origin + u.pathname === timetableEntry;
   });
-  page ||= pages.slice().reverse().find(p => {
-    if (p.isClosed() || !academicPages.has(p) || !URL.canParse(p.url())) return false;
-    const u = new URL(p.url());
-    return u.origin === 'https://jw.jnu.edu.cn' && u.pathname === '/';
-  });
-  page ||= await context.newPage();
+  if (existing) {
+    academicPages.add(existing);
+    try {
+      // 学校正常打开的标签（可能带 ?from=portal 等 query）：一律原地 reload，保留原地址，
+      // 不再主动清 query、也不 goto 裸深链（实站会 403）。真的被拒时由 403 分支从门户重开。
+      await existing.reload(navOptions);
+      if (await existing.evaluate(browserIsForbiddenPage).catch(() => false)) {
+        const rescued = await openTimetableByMenu(existing, options).catch(error => {
+          if (error && error.code === 'NEED_LOGIN') throw error;
+          return null;
+        });
+        if (rescued && rescued !== existing) return rescued;
+      }
+    } catch (error) {
+      if (isAcademicLogin(existing.url())) throw needLoginError();
+    }
+    const forbiddenExisting = await existing.evaluate(browserIsForbiddenPage).catch(() => false);
+    if (!forbiddenExisting) return existing;
+    const rescued = await openTimetableByMenu(existing, options).catch(error => {
+      if (error && error.code === 'NEED_LOGIN') throw error;
+      return null;
+    });
+    if (rescued) return rescued;
+    throw Object.assign(new Error('教务课表入口被拒绝（403）：请从教务首页的「我的课表」菜单进入后重试'), { code: 'TIMETABLE_FORBIDDEN' });
+  }
+  // 2) 门户优先：新标签打开教务首页 → 点「我的课表」（学校可能新开标签）。
+  const page = await context.newPage();
   academicPages.add(page);
+  const viaMenu = await openTimetableByMenu(page, options).catch(error => {
+    if (error && error.code === 'NEED_LOGIN') throw error;
+    return null;
+  });
+  if (viaMenu) return viaMenu;
+  // 3) 兜底：门户菜单不可用时才走裸深链；仍 403 则给可识别错误。
+  let status = null;
   try {
-    // 同学期重读也要重新加载页面，才能看到用户在其他窗口完成的退选。
-    const options = { waitUntil: 'domcontentloaded', timeout: 20000 };
-    const sameDocument = page.url().split('#')[0] === timetableEntry;
-    if (page.url() !== timetableTarget) await page.goto(timetableTarget, options);
-    if (sameDocument) await page.reload(options);
+    const response = await page.goto(timetableTarget, navOptions);
+    status = response ? response.status() : null;
   } catch (error) {
     if (isAcademicLogin(page.url())) throw needLoginError();
-    throw error;
+    // 导航被取消（ERR_ABORTED）之类不等于 403，交给后面的 403 判定与页面状态检查。
+    status = null;
+  }
+  // 真 403 由状态码判定；页面文案只作为「没进入模块」时的补充信号，避免把正常课表误判成 403。
+  const forbidden = isForbiddenPage(status) ||
+    (!isTimetableModuleUrl(page.url()) && await page.evaluate(browserIsForbiddenPage).catch(() => false));
+  if (forbidden) {
+    throw Object.assign(new Error('教务课表入口被拒绝（403）：请从教务首页的「我的课表」菜单进入后重试'), { code: 'TIMETABLE_FORBIDDEN' });
   }
   return page;
 }
 
-async function waitReady(page, options) {
+async function waitReady(pageRef, options) {
   const timeoutMs = options.readyTimeoutMs || 15000;
   const deadline = Date.now() + timeoutMs;
   let retriedRoot = false;
+  let retriedMenu = false;
   let lastState = null;
+  const active = () => pageRef.page;
   while (Date.now() < deadline) {
+    const page = active();
     if (page.isClosed()) throw new Error('课表标签已关闭');
     if (isAcademicLogin(page.url())) throw needLoginError();
+    // 裸深链在实站会渲染 403：改走门户菜单一次，仍失败则给明确文案。
+    if (!retriedMenu && await page.evaluate(browserIsForbiddenPage).catch(() => false)) {
+      retriedMenu = true;
+      const rescue = await openTimetableByMenu(page, options).catch(error => {
+        if (error && error.code === 'NEED_LOGIN') throw error;
+        return null;
+      });
+      if (!rescue) {
+        throw Object.assign(new Error('教务课表入口被拒绝（403）：请从教务首页的「我的课表」菜单进入后重试'), { code: 'TIMETABLE_FORBIDDEN' });
+      }
+      // 门户可能把课表开在新标签：接住这个引用，后续都在新页上继续。
+      if (rescue !== page) {
+        pageRef.page = rescue;
+        academicPages.add(rescue);
+      }
+      continue;
+    }
     if (URL.canParse(page.url())) {
       const u = new URL(page.url());
       if (u.origin === 'https://jw.jnu.edu.cn' && u.pathname === '/' && !retriedRoot) {
@@ -709,12 +897,11 @@ async function waitReady(page, options) {
     }
     await page.waitForTimeout(250);
   }
-  if (isAcademicLogin(page.url())) throw needLoginError();
+  if (isAcademicLogin(active().url())) throw needLoginError();
   return lastState && !lastState.loading && (lastState.container || lastState.hasChange || lastState.explicitEmpty)
     ? lastState
     : null;
 }
-
 async function readDisplayedTermCode(page) {
   const raw = await page.evaluate(browserReadTermRaw).catch(() => '');
   return toTermCode(raw);
@@ -877,10 +1064,12 @@ async function readSchoolTimetable(context, accountId, term, options = {}) {
       return fail('INVALID_TERM', '学期格式无效，请使用如 2025-2026-1 的学期');
     }
 
-    const page = await openTimetablePage(context);
-    academicPages.add(page);
-    const ready = await waitReady(page, options);
+    const pageRef = { page: await openTimetablePage(context, options) };
+    academicPages.add(pageRef.page);
+    const ready = await waitReady(pageRef, options);
     if (!ready) return fail('TIMETABLE_UNLOADED', '课表页面未加载完成，请确认已进入我的课表后重试');
+    // 门户可能把课表开在新标签：waitReady 会把接管后的引用写回 pageRef，这里统一取最新的那一页。
+    const page = pageRef.page;
     if (isAcademicLogin(page.url())) return needLoginResult();
 
     const beforeIdentity = await verifyPageIdentity(context, page, expectedAccount, options);
@@ -931,6 +1120,8 @@ async function readSchoolTimetable(context, accountId, term, options = {}) {
     return { ok: true, term: targetTerm, courses };
   } catch (error) {
     if ((error && error.code === 'NEED_LOGIN') || (context && isAcademicLogin(safePageUrl(context)))) return needLoginResult();
+    // 入口被学校拒绝（403）属于可识别状态，保留自己的错误码，便于界面给出「从菜单进入」的指引。
+    if (error && error.code === 'TIMETABLE_FORBIDDEN') return fail('TIMETABLE_FORBIDDEN', error.message);
     return fail('TIMETABLE_READ_FAILED', '课表读取失败' + (cleanReason(error) ? '：' + cleanReason(error) : ''));
   }
 }
@@ -944,4 +1135,4 @@ function safePageUrl(context) {
   }
 }
 
-module.exports = { readSchoolTimetable, timetableEntry, timetableTarget };
+module.exports = { readSchoolTimetable, timetableEntry, timetableTarget, openTimetableEntry, PORTAL_HOME, toTermCode };

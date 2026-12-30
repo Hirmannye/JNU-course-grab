@@ -231,8 +231,8 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     assert.deepEqual(await page.evaluate(() => Array.from(document.querySelector('.catalog-filter-row .cat-filter-right').children).map(el => el.id)), ['catalogPresetSelect', 'addCheckedCatalogRowsButton']);
     assert.equal(await page.evaluate(() => document.querySelectorAll('#catalogPage #catalogBasketBox').length), 0, '目录内不再渲染目标篮节点');
     assert.equal(await page.evaluate(() => !!document.querySelector('#catalogPage #catalogGaps')), false);
-    assert.equal(await page.evaluate(() => !!document.querySelector('#creditsPage #catalogGaps')), true, '缺口面板归入 creditsPage');
-    assert.equal(await page.evaluate(() => document.querySelector('#creditsPage #catalogGaps').open), false, '缺口默认折叠');
+    assert.equal(await page.evaluate(() => !!document.querySelector('#planningPage #catalogGaps')), true, '缺口面板归入 planningPage');
+    assert.equal(await page.evaluate(() => document.querySelector('#planningPage #catalogGaps').open), false, '缺口默认折叠');
 
     await page.fill('#catKeywordInput', 'SIM-A-101');
     await page.check('#catalogCheckAll');
@@ -1914,17 +1914,17 @@ test('目录直投预设：按档案记忆与重载恢复、PUT去重与默认�
     await page.click('#openCatalogsButton');
     await page.waitForSelector('#catalogRowsBody');
 
-    // 4) 980×680 目录与学分页双页：两页标题栏可见、目录标题栏预设控件在视口内、缺口在 #creditsPage 下且默认折叠
+    // 4) 980×680 目录与规划页双页：两页标题栏可见、目录标题栏预设控件在视口内、缺口在 #planningPage 下且默认折叠
     await page.setViewportSize({ width: 980, height: 680 });
     await page.click('#splitViewButton');
     await page.waitForFunction(() => {
-      const c = document.querySelector('#catalogPage'), cr = document.querySelector('#creditsPage');
+      const c = document.querySelector('#catalogPage'), cr = document.querySelector('#planningPage');
       return c && cr && !c.hidden && !cr.hidden && c.closest('.workspace-pane') !== cr.closest('.workspace-pane');
     });
     assert.ok(await page.evaluate(() => document.querySelector('#workspacePanes').classList.contains('is-split')));
     const dual = await page.evaluate(() => {
       const catPane = document.querySelector('#catalogPage').closest('.workspace-pane');
-      const crPane = document.querySelector('#creditsPage').closest('.workspace-pane');
+      const crPane = document.querySelector('#planningPage').closest('.workspace-pane');
       const overlap = (a, b) => !(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top);
       const ids = ['catalogPresetSelect', 'addCheckedCatalogRowsButton', 'catalogMaximize'];
       const rects = ids.map(id => { const el = document.getElementById(id); const b = el.getBoundingClientRect(); return { id, left: b.left, right: b.right, top: b.top, bottom: b.bottom, w: b.width, h: b.height }; });
@@ -1934,15 +1934,15 @@ test('目录直投预设：按档案记忆与重载恢复、PUT去重与默认�
         catHeadVisible: catPane.querySelector('.pane-head').getBoundingClientRect().height > 0 && catPane.querySelector('.pane-title').getBoundingClientRect().width > 0,
         crHeadVisible: crPane.querySelector('.pane-head').getBoundingClientRect().height > 0 && crPane.querySelector('.pane-title').getBoundingClientRect().width > 0,
         rects, pairOverlap, winW: innerWidth,
-        gapsInCredits: !!document.querySelector('#creditsPage #catalogGaps'),
+        gapsInPlanning: !!document.querySelector('#planningPage #catalogGaps'),
         gapsInCatalog: !!document.querySelector('#catalogPage #catalogGaps'),
-        gapsOpen: document.querySelector('#creditsPage #catalogGaps')?.open,
+        gapsOpen: document.querySelector('#planningPage #catalogGaps')?.open,
       };
     });
     assert.ok(dual.catHeadVisible && dual.crHeadVisible, '双页两栏标题栏均应可见');
     for (const r of dual.rects) assert.ok(r.w > 20 && r.h > 10 && r.left >= 0 && r.right <= dual.winW + 1, JSON.stringify(r));
     assert.equal(dual.pairOverlap, false, '标题栏控件互不重叠');
-    assert.equal(dual.gapsInCredits, true, '缺口应在 #creditsPage 下');
+    assert.equal(dual.gapsInPlanning, true, '缺口应在 #planningPage 下');
     assert.equal(dual.gapsInCatalog, false, '目录页内不应再有缺口面板');
     assert.equal(dual.gapsOpen, false, '缺口默认折叠');
     assert.deepEqual(errors, []);

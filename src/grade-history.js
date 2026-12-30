@@ -1176,8 +1176,8 @@ function mapApiRow(row) {
     courseName: normText(courseName),
     courseCode: pickField(row, ['KCH', 'kch', '课程号']),
     credits,
-    category: normText(pickField(row, ['KCXZ', 'kcxz', 'KCLB', '课程性质', '课程类别'])),
-    group: '',
+    category: normText(pickField(row, ['KCLB_DISPLAY', '课程类别', 'KCLB', 'KCXZ_DISPLAY', 'KCXZ', 'kcxz', '课程性质'])),
+    group: normText(pickField(row, ['课程群', '课程组', 'KCQ_DISPLAY'])),
     passed: parsePassed(pickField(row, ['SFJG', 'sfjg', '是否及格']), score),
     score,
   };

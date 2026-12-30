@@ -1496,16 +1496,19 @@ html.desktop-shell .sidebar-brand :is(button, a) { -webkit-app-region: no-drag; 
 }
 
 /* ===== 学业完成情况改为页面内嵌（#1711）：不再用弹窗，直接长在学业情况页 ===== */
-#academicPanel { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
-#academicPanel[hidden] { display: none; }
+#creditPlan { max-height: 42vh; overflow: auto; }
+#creditPlan .data-table { min-width: 580px; }
+#creditPlan th { position: sticky; top: 0; background: var(--panel); }
+.academic-workspace { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.academic-workspace[hidden] { display: none; }
 .academic-workspace-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .academic-workspace-head h2 { margin: 0; }
-#academicPanel .ap-plan { min-height: 0; }
+.academic-workspace .ap-plan { min-height: 0; }
 
 /* 窄屏学业内嵌：明细三栏竖向排列、各自限高内滚，避免第三栏被压成窄条或内容超出首屏 */
 @media (max-width: 1200px) {
-  #academicPanel .ap-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
-  #academicPanel .ap-columns > * { height: auto; max-height: 280px; }
+  .academic-workspace .ap-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+  .academic-workspace .ap-columns > * { height: auto; max-height: 280px; }
 }
 
 /* ===== 学业页三方核算区块 ===== */

@@ -13,7 +13,7 @@ function round2(value) { return Math.round(value * 100) / 100; }
 
 function courseKey(attempt) {
   const code = text(attempt.courseCode);
-  return code ? 'code:' + code : 'name:' + text(attempt.courseName);
+  return code ? 'code:' + JSON.stringify([code, String(attempt.courseName || '').normalize('NFKC').toLowerCase().replace(/\s+/g, '')]) : 'name:' + text(attempt.courseName);
 }
 
 function matches(attempt, requirement) {
@@ -97,6 +97,7 @@ function isRecognitionCourse(attempt, gradeYear, rule) {
 
 // 按 requirement（含子要求）汇总：子要求各自统计，父级按“去重后的课程并集”统计，避免同一门课在父子两处重复计分。
 function summarizeRequirementNode(requirement, counted, options) {
+  const recordKnown = !options || options.recordKnown !== false;
   const creditsOf = (list) => round2(list.reduce((sum, attempt) => sum + attempt.credits, 0));
   const subs = Array.isArray(requirement.subRequirements) ? requirement.subRequirements : [];
   if (!subs.length) {
@@ -125,6 +126,7 @@ function summarizeRequirementNode(requirement, counted, options) {
       earned,
       remaining: round2(Math.max(0, required - earned)),
       sufficient: earned >= required,
+      earnedKnown: recordKnown,
       courses: childMatched.length,
     };
   });
@@ -150,7 +152,13 @@ function reconcileThreeWay(input = {}, options = {}) {
   })).filter(attempt => attempt.courseName);
 
   const { all, passed } = dedupePassed(attempts);
+  // 成绩读取失败与「确实没有成绩」必须区分：前者只能报缺失，不能据此判缺学分。
+  const recordKnown = record.ok !== false;
   const items = [];
+  if (!recordKnown) {
+    items.push({ code: 'grade_record_missing', level: 'warn', name: '成绩记录',
+      message: '成绩未读到（' + (text(record.error) || '读取失败') + '），未做学分抵扣与缺学分判断', credits: 0 });
+  }
 
   // 规则一：大学英语高级/中级二选一，同时通过只计一次。
   const english = englishPairOf(attempts, settings.englishExclusive);
@@ -176,7 +184,7 @@ function reconcileThreeWay(input = {}, options = {}) {
   // 模块对账：培养方案要求 vs 成绩明细 vs 学业完成情况。
   const progressCategories = new Map((Array.isArray(progress.categories) ? progress.categories : []).map(category => [text(category.name), category]));
   const modules = (Array.isArray(program.requirements) ? program.requirements : []).map(requirement => {
-    const summary = summarizeRequirementNode(requirement, counted);
+    const summary = summarizeRequirementNode(requirement, counted, { recordKnown });
     const earned = round2(summary.matched.reduce((sum, attempt) => sum + attempt.credits, 0));
     const school = findCategory(progressCategories, requirement.name);
     const required = num(requirement.minCredits);
@@ -189,13 +197,15 @@ function reconcileThreeWay(input = {}, options = {}) {
       earned,
       remaining: round2(Math.max(0, required - earned)),
       sufficient: earned >= required,
+      // 成绩未读到时，学分与欠修都是「未知」，不能当成 0 学分欠修。
+      earnedKnown: recordKnown,
       schoolEarned,
       difference: schoolEarned === null ? null : round2(schoolEarned - earned),
     };
     if (summary.children.length) {
       node.subRequirements = summary.children;
       for (const child of summary.children) {
-        if (child.mandatory && !child.sufficient) {
+        if (recordKnown && child.mandatory && !child.sufficient) {
           items.push({ code: 'missing_required', level: 'warn', name: node.name + ' · ' + child.name,
             message: '子要求「' + child.name + '」还缺 ' + child.remaining + ' 学分（要求 ' + child.required + '）', credits: child.remaining });
         }
@@ -210,7 +220,7 @@ function reconcileThreeWay(input = {}, options = {}) {
         credits: node.difference,
       });
     }
-    if (!node.sufficient) {
+    if (recordKnown && !node.sufficient) {
       items.push({
         code: 'missing_required',
         level: 'warn',
@@ -261,6 +271,7 @@ function reconcileThreeWay(input = {}, options = {}) {
     modules,
     termTotals: termInfo.termTotals,
     items,
+    recordKnown,
     level: items.some(item => item.level === 'warn') ? 'warn' : 'ok',
   };
 }
@@ -430,7 +441,7 @@ function reconcileFromSources(sources = {}, options = {}) {
   const input = {
     audit: sources.audit || null,
     program: sources.program || null,
-    record: { attempts },
+    record: { attempts, ok: sources.record ? sources.record.ok : undefined, error: sources.record ? sources.record.error : undefined },
     progress: sources.progress || null,
     gradeYear: sources.gradeYear,
   };
