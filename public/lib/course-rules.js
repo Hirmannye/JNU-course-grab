@@ -1453,6 +1453,7 @@
       const retakes = Array.from(retakeMap.values());
       const passed = Array.from(passedMap.values());
       const enrolled = Array.from(enrolledMap.values()).filter(item => !passedMap.has(codeOf(item)));
+      // 规划页用全方案候选学分核对必修缺口，含本期未开课。明细或学分未知时用 null，空池为 0。
       let poolCredits = missingPool ? null : 0;
       if (poolCredits !== null) {
         let totalCents = 0;

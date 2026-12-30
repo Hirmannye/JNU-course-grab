@@ -3925,7 +3925,7 @@
         $('creditPlan').replaceChildren(table);
       },
 
-      renderAcademicCategory(detail, passed, row, { plan, byId, candidates, selected, maxCredits, newPicks, describe, unmatchedPassed, catalogSelected = false, data = null }) {
+      renderAcademicCategory(detail, passed, row, { plan, byId, candidates, selected, maxCredits, newPicks, describe, catalogSelected = false, data = null }) {
         const fmt = this._fmtAcademicCredit;
         const name = row.name || '未命名分类';
         let goal = row;
@@ -4700,8 +4700,6 @@
           const body = el('tbody');
           table.replaceChildren(el('table', {}, [el('thead', {}, [el('tr', {}, head.map(text => el('th', { text })))]), body]));
           const byId = new Map(plan.rows.map(r => [r.id, r]));
-          const matched = new Set(plan.rows.flatMap(r => r.passed.map(Rules.academicKey)));
-          const unmatchedPassed = (record || []).filter(c => c.status === '已通过' && !matched.has(Rules.academicKey(c)));
           const rows = plan.rows.filter(r => {
             if (filter.value === '已达标') return r.requiredCredits > 0 && r.earnedCredits >= r.requiredCredits;
             if (filter.value === '缺口') return r.remaining > 0;
@@ -4742,7 +4740,7 @@
               browse.textContent = '去目录选班 · ' + row.pool.length + ' 门候选';
               table.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
               button.setAttribute('aria-pressed', 'true');
-              this.renderAcademicCategory(detail, passed, row, { plan, byId, candidates: availableRows, selected, maxCredits, newPicks, describe, unmatchedPassed, catalogSelected: Boolean(catalog.value), data });
+              this.renderAcademicCategory(detail, passed, row, { plan, byId, candidates: availableRows, selected, maxCredits, newPicks, describe, catalogSelected: Boolean(catalog.value), data });
             });
             if (row === initial) button.click();
           }

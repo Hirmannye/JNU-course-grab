@@ -843,6 +843,7 @@ test('规划右栏长名方案节点 + 短名成绩：方案外已修归并显�
     await page.waitForSelector('#planningGroups .ap-scroll button');
     await page.locator('#planningGroups .ap-scroll button', { hasText: '基础教育必修课' }).first().click();
     const jcPassed = await page.innerText('#planningGroups .ap-passed');
+    assert.match(await page.innerText('#planningGroups .ap-detail'), /方案剩余必修候选 0 分.*仍差 41 分/, '明细齐全且无剩余候选时按零分核对缺口');
     assert.match(jcPassed, /长名组内高数/, '长名方案节点显示组内已通过课');
     assert.match(jcPassed, /方案外短名已修课/, '短名成绩的方案外已修课经规范名 gpMap 查询显示');
     assert.match(jcPassed, /已修明细 2 门/);
@@ -872,7 +873,7 @@ test('规划右栏长名方案节点 + 短名成绩：方案外已修归并显�
         plan: { rows: [row, childRow] },
         byId: new Map([[row.id, row], [childRow.id, childRow]]),
         candidates: [], selected: [], maxCredits: null, newPicks: [],
-        describe: c => c.courseName || '', unmatchedPassed: [], data,
+        describe: c => c.courseName || '', data,
       });
       const strongs = [...passed.querySelectorAll('strong')].map(s => s.textContent);
       const items = [...passed.querySelectorAll('li')].map(li => li.textContent);
