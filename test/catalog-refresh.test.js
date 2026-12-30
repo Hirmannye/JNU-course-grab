@@ -300,15 +300,15 @@ test('目录、学业重读和成绩先等统一认证，成功续读一次，�
 
     await offline();
     await page.click('[aria-controls="creditsPage"]');
-    await page.click('#academicArchiveButton');
-    await page.waitForSelector('#academicRefreshButton:enabled');
+    await page.evaluate(() => window.jnuWorkbench.openAcademicDetails({ mode: 'local' }));
+    await page.waitForSelector('#academicPanel:not([hidden])[data-state="ready"]');
     assert.equal(login.mock.callCount(), 1);
-    await page.click('#academicRefreshButton');
+    await page.click('#academicProgressButton');
     await waitLogin('manual');
     await checkRed('#academicProgressStatus');
     assert.equal(academic.mock.callCount(), 0);
     ready();
-    await page.waitForSelector('#academicRefreshButton:enabled');
+    await page.waitForSelector('#academicPanel:not([hidden])[data-state="ready"]');
     assert.equal(academic.mock.callCount(), 1);
     assert.equal(await page.isVisible('#modalBackdrop'), false);
     await page.click('#academicPanelClose');
@@ -327,7 +327,7 @@ test('目录、学业重读和成绩先等统一认证，成功续读一次，�
     assert.equal(agent.keepBrowserOpen, true);
 
     await offline();
-    await page.click('#gradeHistoryButton');
+    await page.evaluate(() => window.jnuWorkbench.openGradeHistory(null, false));
     await page.waitForSelector('#gradeHistoryTable');
     await page.locator('#gradeHistoryStatus').filter({ hasText: '本地存档' }).waitFor();
     assert.equal(login.mock.callCount(), 3);
@@ -341,7 +341,7 @@ test('目录、学业重读和成绩先等统一认证，成功续读一次，�
     await page.getByRole('button', { name: '取消读取' }).click();
     ready();
     await waitLogin('ok');
-    await page.click('#gradeHistoryButton');
+    await page.evaluate(() => window.jnuWorkbench.openGradeHistory(null, false));
     await page.waitForSelector('#gradeHistoryTable');
     await page.getByRole('button', { name: '重新读取', exact: true }).click();
     await page.waitForSelector('#gradeHistoryTable');
@@ -349,19 +349,19 @@ test('目录、学业重读和成绩先等统一认证，成功续读一次，�
     assert.equal(grades.mock.callCount(), 2);
     assert.equal(login.mock.callCount(), 5);
     await offline();
+    await page.evaluate(() => window.jnuWorkbench.openAcademicDetails({ mode: 'local' }));
+    await page.waitForSelector('#academicPanel:not([hidden])[data-state="ready"]');
+    assert.equal(login.mock.callCount(), 5, '本地学业存档直接显示不登录');
     await page.click('#academicProgressButton');
-    await page.waitForSelector('#academicRefreshButton:enabled');
-    assert.equal(login.mock.callCount(), 5, '已有学业存档时直接显示');
-    await page.click('#academicRefreshButton');
     await waitLogin('manual');
     await page.click('#academicPanelClose');
     ready();
     await waitLogin('ok');
     assert.equal(academic.mock.callCount(), 1, '收起后取消续读');
     await offline();
+    await page.evaluate(() => window.jnuWorkbench.openAcademicDetails({ mode: 'local' }));
+    await page.waitForSelector('#academicPanel:not([hidden])[data-state="ready"]');
     await page.click('#academicProgressButton');
-    await page.waitForSelector('#academicRefreshButton:enabled');
-    await page.click('#academicRefreshButton');
     await waitLogin('manual');
     const switched = await httpJson(base, '/api/profiles', 'POST', { displayName: '新档案', accountId: '009913' });
     await page.waitForFunction(id => window.jnuWorkbench.state.activeProfileId === id, switched.body.activeProfileId);

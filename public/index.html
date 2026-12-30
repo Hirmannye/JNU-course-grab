@@ -311,62 +311,23 @@
               </section>
 
               <section class="workspace-page" id="creditsPage" aria-label="学业情况" hidden>
-                <div class="workspace-block">
+                <div class="workspace-block academic-query-block">
                   <div class="workspace-actions">
-                    <h2>本学期抢课额度</h2>
-                    <button type="button" class="btn primary-soft" id="openCreditsButton" title="核对本学期已选学分与最高可选学分并保存到当前档案（有档案且空闲时会先从选课系统只读查询最新学分）">核对学分</button>
-                    <span id="creditBudget"></span>
-                  </div>
-                  <details id="creditLimitHistory" hidden><summary>各学期最高可选学分</summary><p></p></details>
-                </div>
-                <div class="workspace-block">
-                  <div class="workspace-actions">
-                    <h2>学校学业记录</h2>
-                    <span>查询学校数据时自动打开统一认证</span>
-                    <button type="button" class="btn primary" id="academicProgressButton" title="读取学业完成情况：本机已有存档优先立即显示，可点「重新读取学业完成情况」向学校刷新">学业完成查询</button>
-                    <button type="button" class="btn" id="academicArchiveButton" title="直接读取本机已保存的学业完成情况，不访问学校网站">本地学业存档</button>
-                    <button type="button" class="btn primary" id="gradeHistoryButton" title="优先打开本地成绩存档，可重新读取学校成绩">历次成绩查询</button>
-                    <button type="button" class="btn btn-icon-import" id="gradeImportButton" title="选择学校下载的全部成绩表，确认后替换当前档案的成绩">导入学校 XLSX</button>
+                    <button type="button" class="btn primary" id="academicProgressButton" title="向学校查询最新学业完成情况（需登录时自动打开统一认证），并联动五表与未来规划">查询学业情况</button>
+                    <button type="button" class="btn primary" id="gradeHistoryButton" title="向教务系统查询全部学期历次成绩（需登录时自动打开统一认证）">查询历次成绩</button>
+                    <button type="button" class="btn btn-icon-import" id="gradeImportButton" title="选择教务系统下载的全部成绩 XLSX，确认后替换当前档案的历次成绩">导入教务系统成绩xlsx</button>
                     <input type="file" id="gradeWorkbook" accept=".xlsx" aria-label="学校全部成绩表 XLSX" class="hidden">
                   </div>
                 </div>
-                <section class="workspace-block academic-workspace" id="academicPanel" aria-label="学业完成情况" hidden></section>
-                <section class="workspace-block" aria-label="学业历史">
-                  <div id="gradeHistoryActions" class="workspace-actions"></div>
+                <section class="workspace-block academic-history-block" aria-label="学业历史五表">
                   <div id="academicHistory"></div>
+                  <div class="academic-status-line">
+                    <span id="academicBriefStatus" class="preview-note" role="status"></span>
+                    <span id="gradeSyncStatus" class="preview-note" role="status"></span>
+                  </div>
+                  <div id="gradeHistoryActions" class="workspace-actions"></div>
                 </section>
-                <div class="workspace-block">
-                  <div class="workspace-actions">
-                    <h2>学分核算</h2>
-                    <span id="auditHint" role="status" title="选择培养方案，读取或导入学校成绩后在本机核算，也可直接打开已有核算结果文件">选择方案与成绩核算</span>
-                    <button type="button" class="btn primary-soft" id="programOpen" title="选择本地培养方案 JSON 文件用于学分核算">选择培养方案</button>
-                    <button type="button" class="btn primary" id="auditCalculate" hidden>按方案核算</button>
-                    <input type="file" id="programFile" accept=".json,application/json" aria-label="培养方案 JSON 文件" class="hidden">
-                    <button type="button" class="btn" id="auditOpen" title="打开本地已有的学分核算结果 JSON 文件进行预览">打开核算文件</button>
-                    <input type="file" id="auditFile" accept=".json,application/json" aria-label="学分核算 JSON 文件" class="hidden">
-                    <button type="button" class="btn" id="auditClear" title="清除当前核算预览，不影响已保存的个人档案" hidden>清除预览</button>
-                  </div>
-                  <div id="auditPreview"></div>
-                </div>
-                <div class="workspace-block" id="threeWayBlock">
-                  <div class="workspace-actions">
-                    <h2>三方核算（可选对账）</h2>
-                    <span title="联合成绩明细、学校学业完成与培养方案在本机核对，不代替学校学分认定">进阶口径对照 · 非上方五表前置步骤</span>
-                  </div>
-                  <p class="preview-note three-way-hint">上方学业五表与「未来规划」第六表已自动使用本档案的学业完成存档、历次成绩和本期推荐班（TJKC），<strong>不需要另外导入 114 文件</strong>。此处仅在需要额外对照 114 培养方案或 114 核算文件口径时使用；不导入任何文件也可直接读取成绩后点「开始三方核算」。</p>
-                  <div class="workspace-actions three-way-sources">
-                    <button type="button" class="btn" id="threeWayReadGrades" title="从教务系统读取全部学期有效成绩用于本次核算；需要登录时自动打开统一认证，读取过程在本区块内提示">读取历次成绩</button>
-                    <button type="button" class="btn" id="threeWayLocalGrades" title="从当前档案读取已保存或导入的成绩">使用本地成绩</button>
-                    <button type="button" class="btn btn-icon-import" id="threeWayProgramOpen" title="导入培养方案 curriculum-plan v1 或已有学分核算结果 credit-audit v1；不选时自动沿用上方学分核算的方案或结果">导入方案/核算文件</button>
-                    <input type="file" id="threeWayProgramFile" accept=".json,application/json" aria-label="三方核算培养方案或核算 JSON 文件" class="hidden">
-                    <label for="threeWayGradeYear" class="three-way-year-label">入学年份</label>
-                    <input type="number" id="threeWayGradeYear" min="2000" max="2100" step="1" placeholder="如 2026" aria-label="入学年份" title="用于 26 级起重修通识需课程认定判定；留空则不启用该规则">
-                    <button type="button" class="btn" id="threeWayRunButton" title="在本机联合成绩明细、本机学业存档与培养方案执行三方核算，不访问学校">开始三方核算</button>
-                    <button type="button" class="btn" id="threeWayClearButton" title="清除本区块已选成绩、方案与结果，不影响个人档案和上方学分核算预览">清除三方核算</button>
-                  </div>
-                  <p id="threeWayStatus" class="preview-note" role="status">正在读取本机学业存档…</p>
-                  <div id="threeWayResult"></div>
-                </div>
+                <section class="workspace-block academic-workspace" id="academicPanel" aria-label="学业完成情况" hidden></section>
               </section>
 
               <section class="workspace-page" id="planningPage" aria-label="未来规划" hidden>
@@ -416,6 +377,11 @@
                 <div class="catalog-tools">
                   <select id="catalogPresetSelect" aria-label="目标预设"><option value="">请选择预设</option></select>
                   <button type="button" class="btn small" id="catalogPlanRecommendButton" title="按本档案学业存档和同学期预设筛选缺口课程的可选班次">培养方案推荐</button>
+                  <span class="catalog-credit-bar">
+                    <span id="creditBudget" class="muted"></span>
+                    <button type="button" class="btn small" id="openCreditsButton" title="从选课系统只读查询当期已选学分与上限，核对并确认后保存到当前档案（仅用于当期抢课额度）">读取当期学分</button>
+                    <details id="creditLimitHistory" hidden><summary>各学期上限与估算</summary><p></p></details>
+                  </span>
                   <button type="button" class="btn small" id="catalogMaximize" title="最大化课程目录页面，再次点击还原">最大化</button>
                 </div>
               </section>
@@ -426,7 +392,6 @@
                   <select id="timetableTerm" aria-label="课表学期"></select>
                   <button class="btn primary-soft" id="readSchoolTimetable" type="button" title="从教务系统重新读取所选学期，更新当前档案的课表">读取课表</button>
                   <select id="timetableWeek" aria-label="课表周次"></select>
-                  <button class="btn primary-soft" id="readTimetableCredits" type="button" title="从选课系统网站只读查询本学期学分，仅用于本次课表预览，不保存档案">读取学分</button>
                   <button class="btn primary-soft btn-icon-export" id="exportTimetableButton" type="button">导出离线 HTML</button>
                   <button class="btn primary" id="printTimetableButton" type="button">打印课表</button>
                   <button class="btn" id="closeTimetableButton" type="button">返回选课台</button>

@@ -803,6 +803,14 @@ async function openTimetablePage(context, options = {}) {
   });
   if (existing) {
     academicPages.add(existing);
+    const wantedTerm = toTermCode(options.wantedTerm || '');
+    // 已打开且可用：只有「页面显示的学期明确不同于目标学期」才跳过 reload，
+    // 交给后面的 switchAndWaitTerm 原地切换（历史学期 reload 会被学校打回 403）；
+    // 同学期或未指定学期时仍 reload，保留「退选后刷新取最新」的语义。
+    if (!(await existing.evaluate(browserIsForbiddenPage).catch(() => true)) && wantedTerm) {
+      const displayed = await readDisplayedTermCode(existing);
+      if (displayed && displayed !== wantedTerm) return existing;
+    }
     try {
       // 学校正常打开的标签（可能带 ?from=portal 等 query）：一律原地 reload，保留原地址，
       // 不再主动清 query、也不 goto 裸深链（实站会 403）。真的被拒时由 403 分支从门户重开。
@@ -824,7 +832,7 @@ async function openTimetablePage(context, options = {}) {
       return null;
     });
     if (rescued) return rescued;
-    throw Object.assign(new Error('教务课表入口被拒绝（403）：请从教务首页的「我的课表」菜单进入后重试'), { code: 'TIMETABLE_FORBIDDEN' });
+    throw Object.assign(new Error('教务课表入口被拒绝（403 · 进入课表阶段）：请从教务首页的「我的课表」菜单进入后重试'), { code: 'TIMETABLE_FORBIDDEN' });
   }
   // 2) 门户优先：新标签打开教务首页 → 点「我的课表」（学校可能新开标签）。
   const page = await context.newPage();
@@ -848,7 +856,7 @@ async function openTimetablePage(context, options = {}) {
   const forbidden = isForbiddenPage(status) ||
     (!isTimetableModuleUrl(page.url()) && await page.evaluate(browserIsForbiddenPage).catch(() => false));
   if (forbidden) {
-    throw Object.assign(new Error('教务课表入口被拒绝（403）：请从教务首页的「我的课表」菜单进入后重试'), { code: 'TIMETABLE_FORBIDDEN' });
+    throw Object.assign(new Error('教务课表入口被拒绝（403 · 进入课表阶段）：请从教务首页的「我的课表」菜单进入后重试'), { code: 'TIMETABLE_FORBIDDEN' });
   }
   return page;
 }
@@ -872,7 +880,7 @@ async function waitReady(pageRef, options) {
         return null;
       });
       if (!rescue) {
-        throw Object.assign(new Error('教务课表入口被拒绝（403）：请从教务首页的「我的课表」菜单进入后重试'), { code: 'TIMETABLE_FORBIDDEN' });
+        throw Object.assign(new Error('教务课表入口被拒绝（403 · 进入课表阶段）：请从教务首页的「我的课表」菜单进入后重试'), { code: 'TIMETABLE_FORBIDDEN' });
       }
       // 门户可能把课表开在新标签：接住这个引用，后续都在新页上继续。
       if (rescue !== page) {
@@ -885,7 +893,13 @@ async function waitReady(pageRef, options) {
       const u = new URL(page.url());
       if (u.origin === 'https://jw.jnu.edu.cn' && u.pathname === '/' && !retriedRoot) {
         retriedRoot = true;
-        await page.goto(timetableTarget, { waitUntil: 'commit', timeout: 20000 }).catch(() => {});
+        // 停在教务首页时按正常路径点门户菜单；菜单不可用（老测试/老页面）才退回裸深链。
+        const viaMenu = await openTimetableByMenu(page, options).catch(error => {
+          if (error && error.code === 'NEED_LOGIN') throw error;
+          return null;
+        });
+        if (viaMenu && viaMenu !== page) { pageRef.page = viaMenu; academicPages.add(viaMenu); }
+        else if (!viaMenu) await page.goto(timetableTarget, { waitUntil: 'commit', timeout: 20000 }).catch(() => {});
         if (isAcademicLogin(page.url())) throw needLoginError();
         await page.waitForTimeout(250);
         continue;
@@ -966,6 +980,10 @@ async function switchAndWaitTerm(page, targetTerm, options) {
   while (Date.now() < deadline) {
     if (page.isClosed()) return fail(null, '课表标签已关闭');
     if (isAcademicLogin(page.url())) return needLoginResult();
+    // 切学期后被学校拒绝：明确阶段，交回上层保留上一次存档，不再空等到超时。
+    if (await page.evaluate(browserIsForbiddenPage).catch(() => false)) {
+      return fail('TIMETABLE_FORBIDDEN', '切换到历史学期后被学校拒绝（403 · 切换学期阶段）：已保留上一次课表存档');
+    }
     const [displayed, state] = await Promise.all([
       readDisplayedTermCode(page),
       page.evaluate(browserPageState).catch(() => null),
@@ -1064,7 +1082,7 @@ async function readSchoolTimetable(context, accountId, term, options = {}) {
       return fail('INVALID_TERM', '学期格式无效，请使用如 2025-2026-1 的学期');
     }
 
-    const pageRef = { page: await openTimetablePage(context, options) };
+    const pageRef = { page: await openTimetablePage(context, { ...options, wantedTerm }) };
     academicPages.add(pageRef.page);
     const ready = await waitReady(pageRef, options);
     if (!ready) return fail('TIMETABLE_UNLOADED', '课表页面未加载完成，请确认已进入我的课表后重试');

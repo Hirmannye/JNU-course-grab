@@ -175,6 +175,7 @@ async function setupContext(browser, opts = {}) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
   const external = [];
   const navUrls = [];
+  let timetableNavCount = 0;
   await context.route('**/*', async route => {
     const req = route.request();
     const url = new URL(req.url());
@@ -191,6 +192,11 @@ async function setupContext(browser, opts = {}) {
     }
     if (!req.isNavigationRequest()) return route.fulfill({ status: 204, body: '' });
     if (url.pathname.startsWith('/jwapp/sys/wdkb/')) {
+      timetableNavCount += 1;
+      // 实站现象：历史学期重载课表会被学校打回 403；首次进入正常。
+      if (opts.forbidTimetableReload && timetableNavCount > 1) {
+        return route.fulfill({ status: 403, contentType: 'text/html; charset=utf-8', body: '<h1>403 Forbidden</h1>' });
+      }
       if (opts.casOnOpen) {
         return route.fulfill({
           contentType: 'text/html; charset=utf-8',
@@ -392,6 +398,30 @@ assert.equal(new URL(ttPages[0].url()).searchParams.has('t_s'), true, '参数来
     assert.deepEqual(reread, { ok: true, term: '2025-2026-1', courses: [] }, '手动退选后刷新同一学期读取最新页面');
     assert.equal(new URL(pre.url()).searchParams.get('from'), 'portal', '二次刷新仍保留原页 query');
     assert.deepEqual(await readSchoolTimetable(context, ACCOUNT, '2025-2026-1'), reread);
+    assert.deepEqual(external, []);
+  });
+
+  await t.test('历史学期：已打开可用课表页时跳过 reload（reload 会 403），原地切换成功', async st => {
+    const opts = {
+      initialTerm: '2025-2026-2',
+      forbidTimetableReload: true,
+      terms: ['2025-2026-2', '2024-2025-1'],
+      renderedByTerm: { '2025-2026-2': CARDS_TERM_2, '2024-2025-1': CARDS_TERM_1 },
+      emptyTerms: [],
+    };
+    const { context, external, navUrls } = await setupContext(browser, opts);
+    st.after(() => context.close());
+    const pre = await context.newPage();
+    await pre.goto(timetableEntry + '#/xskcb', { waitUntil: 'commit' });
+    await pre.waitForTimeout(150);
+    const before = navUrls.filter(u => u.includes('/wdkb/')).length;
+    const res = await readSchoolTimetable(context, ACCOUNT, '2024-2025-1');
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.term, '2024-2025-1', '停在学校已打开的页面上原地切到历史学期');
+    assert.ok(res.courses.length > 0, '切换后读到历史学期课程');
+    assert.equal(navUrls.filter(u => u.includes('/wdkb/')).length, before, '没有重载课表（重载会 403）');
+    const pages = context.pages().filter(p => !p.isClosed() && new URL(p.url()).pathname === new URL(timetableEntry).pathname);
+    assert.equal(pages.length, 1, '不新开重复课表标签');
     assert.deepEqual(external, []);
   });
 

@@ -202,7 +202,7 @@ async function startStubServer() {
   };
 }
 
-test('学业情况页三方核算区块：学校读取、方案联动、二选一与认定、CSP 安全、窄屏无溢出、切档隔离与无弹窗', { timeout: 90_000 }, async t => {
+test('学业情况页三方核算栏已删除，五表内部数据关联保留、学校刷新与切档隔离（#2140）', { timeout: 90_000 }, async t => {
   const exe = findEdge();
   if (!exe) { t.skip('未找到本机 Edge'); return; }
 
@@ -228,103 +228,48 @@ test('学业情况页三方核算区块：学校读取、方案联动、二选�
     assert.equal(await page.evaluate(() => typeof window.ThreeWayReconcile?.reconcileFromSources), 'function');
 
     await page.click('#workspaceNav [aria-controls="creditsPage"]');
-    assert.ok(await page.isVisible('#threeWayBlock'));
-    await page.waitForFunction(() => document.getElementById('threeWayStatus')?.textContent.includes('学业存档：本机已载入'));
-    assert.equal(await page.inputValue('#threeWayGradeYear'), '2026', '学号前四位 2026 自动填入入学年份');
-    assert.equal(await page.locator('#threeWayBlock .btn-fill, #threeWayBlock .btn-fill-green').count(), 0);
+    assert.equal(await page.locator('#threeWayBlock, #threeWayStatus, #threeWayResult, #auditPreview, #auditFile, #programOpen, #programFile, #academicArchiveButton').count(), 0, '三方核算与学分核算整栏 DOM 已删除');
+    assert.equal(await page.locator('#creditsPage #openCreditsButton, #creditsPage #creditBudget, #creditsPage #readTimetableCredits').count(), 0, '学业页不再放读取学分控件');
+    assert.equal(await page.locator('#timetablePage #readTimetableCredits').count(), 0, '课表页不再放读取学分按钮');
+    assert.deepEqual(await page.locator('#creditsPage .academic-query-block button').allTextContents(), [
+      '查询学业情况', '查询历次成绩', '导入教务系统成绩xlsx',
+    ]);
 
-    // 未载入成绩时禁止直接算，避免把未读取误报为全缺学分。
-    await page.click('#threeWayRunButton');
-    assert.match(await page.textContent('#threeWayStatus'), /请先点「读取历次成绩」/);
-    assert.equal(await page.textContent('#threeWayResult'), '');
+    // 打开学业页自动本地预载：不弹学业面板，五表与简短状态直接可用
+    await page.waitForFunction(() => document.getElementById('academicBriefStatus')?.textContent.includes('本机已载入'));
+    assert.equal(await page.isHidden('#academicPanel'), true, '自动本地预载不弹额外学校统计面板');
+    assert.equal(await page.locator('#gradeHistoryTable').count(), 1);
 
-    // 从教务读取成绩（桩返回虚构成绩）+ 导入培养方案 curriculum-plan。
-    await page.click('#threeWayReadGrades');
-    await page.waitForFunction(() => document.getElementById('threeWayStatus')?.textContent.includes('教务读取 5 条'));
+    // 顶部「查询历次成绩」直接向学校刷新
+    await page.click('#gradeHistoryButton');
+    await page.locator('#gradeHistoryStatus').filter({ hasText: '教务读取' }).waitFor();
+    assert.equal(await page.locator('#gradeHistoryTable tbody tr:not(.gv-empty-row)').count(), 5);
+    await page.waitForFunction(() => document.getElementById('academicBriefStatus')?.textContent.includes('教务读取 5 条'));
 
-    const upload = (obj, name) => ({ name, mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(obj)) });
-    await page.setInputFiles('#threeWayProgramFile', upload(sampleProgram(), 'mock-program.json'));
-    await page.waitForFunction(() => document.getElementById('threeWayStatus')?.textContent.includes('已导入培养方案 MOCK-PLAN-26'));
+    for (const key of ['passed', 'detail', 'best', 'program']) {
+      await page.click(`[data-grade-view-tab="${key}"]`);
+      assert.ok(await page.locator('#gradeViewPanel .gv-filter-btn').count() > 0, `${key} 表支持列头筛选`);
+    }
+    await page.click('[data-grade-view-tab="matrix"]');
+    assert.equal(await page.locator('#gradeMatrixTable .gv-filter-btn').count(), 0, '二维表无列筛选');
 
-    await page.click('#threeWayRunButton');
-    await page.waitForSelector('#threeWayResult .stat-box b');
-    const statValues = await page.locator('#threeWayResult .stat-box b').allTextContents();
-    // 明细：高数3 + 英语只计一门3 + 思修通过一次2 = 8；114 引擎 totals 去重未做英语二选一 = 3+3+3+2 = 11
-    assert.deepEqual(statValues, ['12', '11', '8', '5']);
-    assert.ok(await page.locator('#threeWayResult [data-code="english_exclusive_pair"]').count() >= 1, '提示大学英语高级中级二选一');
-    assert.ok(await page.locator('#threeWayResult [data-code="needs_recognition"]').count() === 1, '2026 级重修通识需课程认定');
-    assert.ok(await page.locator('#threeWayResult [data-code="school_vs_planner_diff"]').count() >= 1, '学校学业与方案引擎口径差额提示');
-    assert.match(await page.textContent('#threeWayResult'), /学校学业 − 明细核算 = -3 学分/);
-
-    // 导入 credit-audit：剥离 recordId、HTML 警告按纯文本渲染、零 img 节点。
-    const auditFile = {
-      schemaVersion: 1, kind: 'credit-audit', programId: 'MOCK-AUDIT-IMP', recordId: 'private-record-id',
-      totals: { planCredits: 20, selectedCredits: 10, earnedCredits: 8, remainingCredits: 12 },
-      requirements: [{ requirementId: 'r1', name: '通识教育必修课', required: 6, selected: 4, earned: 3, remaining: 3 }],
-      termTotals: [], unclassified: ['<b>不应当解析为HTML</b>'],
-      warnings: ['<img src=x onerror=window.__xss=1>'],
-    };
-    await page.setInputFiles('#threeWayProgramFile', upload(auditFile, 'mock-audit.json'));
-    await page.waitForFunction(() => document.getElementById('threeWayStatus')?.textContent.includes('已导入核算结果 MOCK-AUDIT-IMP'));
-    await page.click('#threeWayRunButton');
-    await page.waitForFunction(() => document.getElementById('threeWayResult')?.textContent.includes('credit-audit'));
-    const auditText = await page.textContent('#threeWayResult');
-    assert.doesNotMatch(auditText, /private-record-id/);
-    assert.equal(await page.locator('#threeWayResult img, #threeWayResult b b').count(), 0);
-    assert.equal(await page.evaluate(() => window.__xss), undefined);
-
-    // 窄屏与宽屏下无整页横向溢出。
     for (const [width, height] of [[980, 680], [1280, 860], [1920, 1080]]) {
       await page.setViewportSize({ width, height });
       const overflow = await page.evaluate(() => ({
         doc: document.documentElement.scrollWidth - innerWidth,
         page: document.getElementById('creditsPage').scrollWidth - document.getElementById('creditsPage').clientWidth,
       }));
-      assert.ok(overflow.doc <= 1 && overflow.page <= 1, `三方核算在 ${width}x${height} 不横向溢出: ${JSON.stringify(overflow)}`);
+      assert.ok(overflow.doc <= 1 && overflow.page <= 1, `学业页 ${width}x${height} 不横向溢出: ${JSON.stringify(overflow)}`);
     }
 
-    // 切档隔离：结果与成绩来源清空、不残留档案 A 数据，入学年份改为 B 的 2025。
+    // 切档隔离：旧档案成绩与学业汇总清空，不残留到档案 B
     await page.selectOption('#profileSelect', 'pb-mock');
     await page.waitForFunction(() => window.jnuWorkbench.state.activeProfileId === 'pb-mock');
-    await page.waitForFunction(() => document.getElementById('threeWayStatus')?.textContent.includes('成绩：未载入'));
-    assert.equal(await page.textContent('#threeWayResult'), '');
-    assert.doesNotMatch(await page.textContent('#threeWayStatus'), /教务读取|b-record/);
-    assert.equal(await page.inputValue('#threeWayGradeYear'), '2025');
-
-    // 档案 B 本地成绩与独立培养方案可同时载入，同课重复修读只计一次。
-    const attempts = ['2025-2026-1', '2025-2026-2'].map(term => ({
-      courseName: '线性代数', courseCode: 'M9', credits: 3, category: '基础必修课', term, passed: true,
-    }));
-    await page.route('**/api/grade-history', route => {
-      const { profileId, preferSaved } = route.request().postDataJSON();
-      assert.equal(profileId, 'pb-mock');
-      assert.equal(preferSaved, true);
-      return route.fulfill({ json: { ok: true, source: 'local', attempts } });
-    });
-    await Promise.all([
-      page.click('#threeWayLocalGrades'),
-      page.setInputFiles('#threeWayProgramFile', upload(sampleProgram(), 'b-program.json')),
-    ]);
-    await page.waitForFunction(() => {
-      const text = document.getElementById('threeWayStatus').textContent;
-      return text.includes('本地存档 2 条') && text.includes('已导入培养方案 MOCK-PLAN-26');
-    });
-    await page.click('#threeWayRunButton');
-    await page.waitForSelector('#threeWayResult .stat-box b');
-    assert.equal((await page.locator('#threeWayResult .stat-box b').allTextContents())[1], '3');
-    assert.equal(await page.locator('#threeWayResult').getByText('↳ 思政类必修', { exact: false }).count(), 0);
-    await page.click('#threeWayClearButton');
-    assert.equal(await page.textContent('#threeWayResult'), '');
-    await page.click('#threeWayLocalGrades');
-    await page.waitForFunction(() => document.getElementById('threeWayStatus').textContent.includes('本地存档 2 条'));
-    await page.click('#threeWayRunButton');
-    await page.waitForSelector('#threeWayResult .stat-box b');
-    assert.equal((await page.locator('#threeWayResult .stat-box b').allTextContents())[1], '3');
-    assert.match(await page.textContent('#threeWayResult'), /未选培养方案，不做模块与方案差额判定/);
-    await page.route('**/api/grade-history', route => route.fulfill({ json: { ok: true, source: 'empty', attempts: [] } }));
-    await page.click('#threeWayLocalGrades');
-    await page.waitForFunction(() => document.getElementById('threeWayStatus').textContent.includes('本地暂无成绩'));
-    assert.ok(await page.evaluate(() => document.getElementById('threeWayStatus').classList.contains('red')));
+    await page.waitForFunction(() => document.getElementById('academicBriefStatus')?.textContent.includes('暂无本机存档'));
+    await page.waitForFunction(() => document.getElementById('academicBriefStatus')?.textContent.includes('成绩：未载入'));
+    await page.click('[data-grade-view-tab="detail"]');
+    assert.doesNotMatch(await page.innerText('#gradeHistoryTable'), /高等数学II|大学英语/);
+    assert.doesNotMatch(await page.innerText('#academicBriefStatus'), /教务读取 5 条/);
 
     assert.equal(dialogs.length, 0, '全程无 alert/confirm 原生弹窗');
     assert.ok(await page.isHidden('#modalBackdrop'), '全程不打开模态框');

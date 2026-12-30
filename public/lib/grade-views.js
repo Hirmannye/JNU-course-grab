@@ -9,9 +9,9 @@
  * - 第五表只展示培养方案内课程的历史修读结果；逐课程群学分要求与选课缺口转交「未来规划」，数据与纯函数经 summarizeProgramRequirements 提供。
  */
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.GradeViews = factory();
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./course-rules.js'));
+  else root.GradeViews = factory(root.CourseRules);
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (CourseRules) {
   'use strict';
 
   const MISSING_TEXT = '缺项（未关联培养方案）';
@@ -255,8 +255,34 @@
     return groups;
   }
 
+  function isCourseGroupName(name) {
+    const n = text(name);
+    return Boolean(n) && /(?:必修|选修)(?:课程|课)?$/.test(n) && !/^(必修|选修)$/.test(n) && !/知识群/.test(n);
+  }
+
+  function extraMatrixGroupNames(progress, program, creditSummary) {
+    const out = [];
+    const add = name => {
+      if (isCourseGroupName(name) && !out.includes(text(name))) out.push(text(name));
+    };
+    for (const node of (progress && Array.isArray(progress.nodes)) ? progress.nodes : []) add(node && node.name);
+    for (const g of (creditSummary && Array.isArray(creditSummary.groups)) ? creditSummary.groups : []) {
+      if (g && g.requiredCredits !== null && g.requiredCredits !== undefined && g.isKnowledge !== true) add(g.name);
+    }
+    const walk = reqs => {
+      for (const req of Array.isArray(reqs) ? reqs : []) {
+        if (!req) continue;
+        for (const g of (req.match && Array.isArray(req.match.group)) ? req.match.group : []) add(g);
+        walk(req.subRequirements);
+      }
+    };
+    walk(program && program.requirements);
+    return out;
+  }
+
   // 学期 × 真实课程群已修学分：只统计已获得学分，每门通过课在首次通过学期计一次，群缺失回退标准课程群类别后单列「未标注课程群」。
-  function buildMatrix(passedRowsInput) {
+  // extraColumns：有学分要求但尚无已通过课程的课程群也保留为列（#2140 含无历史群）。
+  function buildMatrix(passedRowsInput, extraColumns = []) {
     const passedRows = Array.isArray(passedRowsInput) ? passedRowsInput : [];
     const weights = new Map();
     const termMap = new Map();
@@ -269,10 +295,15 @@
       const cells = termMap.get(term);
       cells.set(g, round2((cells.get(g) || 0) + credits));
     }
-    const columns = [...weights.keys()].sort((a, b) => {
+    const extras = Array.isArray(extraColumns) ? extraColumns.map(text).filter(Boolean) : [];
+    const columns = [...new Set([...weights.keys(), ...extras])].sort((a, b) => {
       if (a === UNLABELED_GROUP) return 1;
       if (b === UNLABELED_GROUP) return -1;
-      return (weights.get(b) - weights.get(a)) || a.localeCompare(b, 'zh-CN');
+      const wa = weights.get(a) || 0, wb = weights.get(b) || 0;
+      if (wa !== wb) return wb - wa;
+      const ia = STANDARD_CATEGORIES.indexOf(a), ib = STANDARD_CATEGORIES.indexOf(b);
+      if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      return a.localeCompare(b, 'zh-CN');
     });
     const terms = [...termMap.keys()].sort(compareTerms);
     const rows = terms.map(term => {
@@ -283,6 +314,121 @@
     const columnTotals = columns.map((_, idx) => round2(rows.reduce((sum, row) => sum + row.cells[idx], 0)));
     const grandTotal = round2(columnTotals.reduce((s, v) => s + v, 0));
     return { columns, rows, columnTotals, grandTotal };
+  }
+
+  function knownNumOrNull(v) {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? round2(n) : null;
+  }
+
+  function localGroupSummary(columns, progress, program, attempts, selectedCourses) {
+    const isKnown = col => !/知识群/.test(col);
+    const reqOf = col => {
+      for (const node of (progress && Array.isArray(progress.nodes)) ? progress.nodes : []) {
+        if (node && text(node.name) === col) {
+          const v = knownNumOrNull(node.requiredCredits !== undefined ? node.requiredCredits : node.minCredits);
+          if (v !== null) return v;
+        }
+      }
+      let found = null;
+      const walk = reqs => {
+        for (const req of Array.isArray(reqs) ? reqs : []) {
+          if (!req || found !== null) continue;
+          const groups = req.match && Array.isArray(req.match.group) ? req.match.group.map(text) : [];
+          if (groups.includes(col) || (!groups.length && text(req.name) === col)) found = knownNumOrNull(req.minCredits);
+          walk(req.subRequirements);
+        }
+      };
+      walk(program && program.requirements);
+      return found;
+    };
+    const inCol = (item, col) => groupOf(item) === col || categoryOf(item) === col || text(item && item.knowledgeGroup) === col;
+    const rows = columns.map(col => {
+      const keysSel = new Set(), keysPass = new Set();
+      let sel = 0, pass = 0;
+      const scan = item => {
+        if (!inCol(item, col)) return;
+        const key = courseKeyOf(item);
+        const c = displayNum(item.credits);
+        if (passStateOf(item) === true || item.status === '已通过') {
+          if (!keysPass.has(key)) { keysPass.add(key); pass += c || 0; }
+        }
+        if (keysSel.has(key)) return;
+        keysSel.add(key);
+        sel += c || 0;
+      };
+      for (const item of attempts) scan(item);
+      for (const item of selectedCourses) {
+        if (!inCol(item, col)) continue;
+        const key = courseKeyOf(item);
+        if (!keysSel.has(key)) { keysSel.add(key); sel += displayNum(item.credits) || 0; }
+      }
+      const required = reqOf(col);
+      return {
+        group: col, requiredCredits: required,
+        selectedCredits: keysSel.size ? round2(sel) : null,
+        passedCredits: round2(pass),
+        countsInTotal: isKnown(col), isKnowledge: !isKnown(col),
+      };
+    });
+    const reqVals = rows.filter(r => r.countsInTotal && r.requiredCredits !== null);
+    const selVals = rows.filter(r => r.countsInTotal && r.selectedCredits !== null);
+    return {
+      rows,
+      totalRequired: reqVals.length ? round2(reqVals.reduce((s, r) => s + r.requiredCredits, 0)) : null,
+      totalSelected: selVals.length ? round2(selVals.reduce((s, r) => s + r.selectedCredits, 0)) : null,
+      totalPassed: round2(rows.filter(r => r.countsInTotal).reduce((s, r) => s + r.passedCredits, 0)),
+    };
+  }
+
+  function localTermLimits(attempts, selectedCourses, currentTerm, termCreditLimits) {
+    const explicit = new Map();
+    for (const item of Array.isArray(termCreditLimits) ? termCreditLimits : []) {
+      const t = normalizeTerm(item && item.term);
+      const v = knownNumOrNull(item && item.termCreditLimit);
+      if (t && v !== null && v > 0) explicit.set(t, v);
+    }
+    const buckets = new Map();
+    const bucket = t => {
+      if (!buckets.has(t)) buckets.set(t, { term: t, keys: new Set(), credits: 0, unknown: 0 });
+      return buckets.get(t);
+    };
+    for (const a of attempts) {
+      const t = normalizeTerm(a && a.term) || text(a && a.term);
+      if (!t || t === '未标注学期') continue;
+      const b = bucket(t), key = courseKeyOf(a);
+      if (b.keys.has(key)) continue;
+      b.keys.add(key);
+      const c = displayNum(a && a.credits);
+      if (c === null) b.unknown += 1; else b.credits = round2(b.credits + c);
+    }
+    const cur = normalizeTerm(currentTerm);
+    for (const c of selectedCourses) {
+      const t = normalizeTerm(c && c.term) || cur;
+      if (!t) continue;
+      const b = bucket(t), key = courseKeyOf(c);
+      if (b.keys.has(key)) continue;
+      b.keys.add(key);
+      const v = displayNum(c && (c.credits !== undefined ? c.credits : c.credit));
+      if (v === null) b.unknown += 1; else b.credits = round2(b.credits + v);
+    }
+    const terms = [...buckets.values()].map(b => {
+      const ex = explicit.get(b.term);
+      const isSummer = /-3$/.test(b.term) || /暑/.test(b.term);
+      return {
+        term: b.term, isSummer, courses: b.keys.size, credits: b.keys.size ? b.credits : null,
+        unknownCourses: b.unknown,
+        limit: ex !== undefined ? ex : (b.keys.size ? Math.ceil(b.credits) : null),
+        limitSource: ex !== undefined ? 'explicit' : (b.keys.size ? 'term-total' : 'none'),
+      };
+    }).sort((a, b) => a.term.localeCompare(b.term));
+    const current = cur ? terms.find(t => t.term === cur) : null;
+    return {
+      terms, summerTerms: terms.filter(t => t.isSummer), currentTerm: cur || '',
+      currentLimit: current ? current.limit : null, currentLimitSource: current ? current.limitSource : 'none',
+      source: terms.length ? 'history' : 'none',
+    };
   }
 
   function buildViewModel(options = {}) {
@@ -463,9 +609,59 @@
       }
     }
 
+    const progress = options.progress && typeof options.progress === 'object' ? options.progress : null;
+    const selectedCourses = Array.isArray(options.selectedCourses) ? options.selectedCourses : [];
+    const termCreditLimits = Array.isArray(options.termCreditLimits) ? options.termCreditLimits : [];
+    const creditSummary = options.creditSummary && typeof options.creditSummary === 'object' ? options.creditSummary : null;
+    // 二维表列除已通过群与要求群外，也纳入所有成绩（含方案外未过）的标准化课程群，避免仅未过群丢列、漏已选。
+    const matrixGroupOf = item => groupOf(item) || displayGroupOf(item) || UNLABELED_GROUP;
+    const matrix = buildMatrix(passedRows, [...extraMatrixGroupNames(progress, program, creditSummary), ...rawAttempts.map(matrixGroupOf)]);
+    // 传给 summarizeMatrixGroupCredits 的事实统一按二维表真实归群（含未标注列，未过课也计已选），避免 category/knowledgeGroup 串列或漏列。
+    const normGroupItem = item => ({ ...item, group: matrixGroupOf(item), category: '', knowledgeGroup: '' });
+    const normAttempts = rawAttempts.map(item => ({
+      ...normGroupItem(item),
+      passed: passStateOf(item) === true,
+      status: passStateOf(item) === true ? '已通过' : (item.status || ''),
+    }));
+    const normSelected = selectedCourses.filter(c => c && typeof c === 'object').map(normGroupItem);
+    const factsCourses = (program && Array.isArray(program.courses) ? program.courses : []).filter(c => c && typeof c === 'object').map(c => ({
+      ...normGroupItem(c),
+      status: c.status === '已通过' || c.passed === true || passStateOf(c) === true ? '已通过' : (c.status || ''),
+    }));
+    for (const node of (progress && Array.isArray(progress.nodes)) ? progress.nodes : []) {
+      if (!node || !Array.isArray(node.courses)) continue;
+      for (const nc of node.courses) {
+        if (!nc || typeof nc !== 'object') continue;
+        const nodeGroup = groupOf(nc) || (isCourseGroupName(node.name) ? text(node.name) : '') || displayGroupOf(nc) || UNLABELED_GROUP;
+        const hit = factsCourses.find(c => sameCourseIdentity(c, nc));
+        const ncPassed = nc.status === '已通过' || nc.passed === true || passStateOf(nc) === true;
+        if (hit) {
+          if (hit.group === UNLABELED_GROUP && nodeGroup !== UNLABELED_GROUP) hit.group = nodeGroup;
+          if (ncPassed) hit.status = '已通过';
+        } else {
+          factsCourses.push({ ...normGroupItem(nc), group: nodeGroup, status: ncPassed ? '已通过' : (nc.status || '') });
+        }
+      }
+    }
+    const factsProgram = { ...(program || {}), courses: factsCourses };
+    const matrixSummary = CourseRules && typeof CourseRules.summarizeMatrixGroupCredits === 'function'
+      ? CourseRules.summarizeMatrixGroupCredits({ progress, program: factsProgram, attempts: normAttempts, selectedCourses: normSelected, columns: matrix.columns })
+      : localGroupSummary(matrix.columns, progress, program, rawAttempts, selectedCourses);
+    const creditLimits = options.creditLimits && typeof options.creditLimits === 'object'
+      ? options.creditLimits
+      : (CourseRules && typeof CourseRules.inferTermCreditLimit === 'function'
+        ? CourseRules.inferTermCreditLimit({ attempts: rawAttempts, selectedCourses, currentTerm: options.currentTerm || progress?.currentTerm || progress?.selectionTerm || '', termCreditLimits })
+        : localTermLimits(rawAttempts, selectedCourses, options.currentTerm || progress?.currentTerm || '', termCreditLimits));
+
     return {
       attempts: rawAttempts,
       program,
+      progress,
+      selectedCourses,
+      creditSummary,
+      termCreditLimits,
+      creditLimits,
+      matrixSummary,
       hasProgram,
       passedRows,
       bestRows,
@@ -474,7 +670,7 @@
       byTermPassed,
       byCategoryPassed,
       byGroupPassed,
-      matrix: buildMatrix(passedRows),
+      matrix,
       programInfo: {
         programId: program ? text(program.programId) : '',
         totalRequired,
@@ -534,26 +730,78 @@
     return Number.isInteger(gpaInfo.value) ? String(gpaInfo.value) : String(gpaInfo.value.toFixed(2)).replace(/0$/, '');
   }
 
+  function makeFilterIcon(doc) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = doc.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '12');
+    svg.setAttribute('height', '12');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    svg.setAttribute('class', 'gv-filter-svg');
+    const path = doc.createElementNS(ns, 'path');
+    path.setAttribute('d', 'M4 5h16l-6.2 7.2v4.6l-3.6 1.8v-6.4L4 5z');
+    path.setAttribute('fill', 'currentColor');
+    svg.appendChild(path);
+    return svg;
+  }
+
   function makeTable(doc, heads, rows, options = {}) {
     const wrap = el(doc, 'div', { className: 'gv-table-wrap' });
     const tableAttrs = { className: 'data-table gv-table' };
     if (options.id) tableAttrs.id = options.id;
     if (options.attrs) Object.assign(tableAttrs.attrs || (tableAttrs.attrs = {}), options.attrs);
     const table = el(doc, 'table', tableAttrs);
-    table.appendChild(el(doc, 'thead', {}, [
-      el(doc, 'tr', {}, heads.map(h => el(doc, 'th', { text: h.label || h, attrs: { scope: 'col' } }))),
-    ]));
+    const labels = heads.map(h => h.label || h);
+    const filter = options.filter || null;
+    const allRows = Array.isArray(rows) ? rows : [];
+    const cellText = (tr, i) => (tr && tr.cells && tr.cells[i]) ? tr.cells[i].textContent : '';
+    const active = (filter && filter.active) || {};
+    const activeCols = Object.keys(active).map(Number).filter(ci => active[ci] && typeof active[ci].has === 'function');
+    const shownRows = activeCols.length
+      ? allRows.filter(tr => activeCols.every(ci => active[ci].has(cellText(tr, ci))))
+      : allRows;
+    table.setAttribute('data-total-rows', String(allRows.length));
+    table.setAttribute('data-shown-rows', String(shownRows.length));
+
+    const headCells = labels.map((label, i) => {
+      if (!filter) return el(doc, 'th', { text: label, attrs: { scope: 'col' } });
+      const isFiltered = activeCols.includes(i);
+      const btn = el(doc, 'button', {
+        className: 'gv-filter-btn' + (isFiltered ? ' is-active' : ''),
+        attrs: {
+          type: 'button', 'data-filter-col': String(i), 'data-filter-table': options.id || filter.viewKey,
+          'aria-label': '筛选 ' + label, 'aria-expanded': 'false', 'aria-haspopup': 'dialog',
+          'data-filtered': isFiltered ? 'true' : 'false', title: '筛选：' + label,
+        },
+      }, [makeFilterIcon(doc)]);
+      btn.disabled = !allRows.length;
+      btn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        if (typeof filter.onOpen === 'function') {
+          filter.onOpen({ viewKey: filter.viewKey, colIndex: i, label, rows: allRows, anchor: btn });
+        }
+      });
+      return el(doc, 'th', { attrs: { scope: 'col' } }, [
+        el(doc, 'span', { className: 'gv-th-label', text: label }), btn,
+      ]);
+    });
+    table.appendChild(el(doc, 'thead', {}, [el(doc, 'tr', {}, headCells)]));
     const tbody = el(doc, 'tbody');
-    if (!rows.length) {
+    if (!shownRows.length) {
+      const emptyText = allRows.length
+        ? '筛选后无匹配记录（原 ' + allRows.length + ' 条），可点上方「清除全部筛选」'
+        : (options.emptyText || '暂无记录');
       tbody.appendChild(el(doc, 'tr', { className: 'gv-empty-row' }, [
-        el(doc, 'td', { text: options.emptyText || '暂无记录', attrs: { colspan: String(heads.length) } }),
+        el(doc, 'td', { text: emptyText, attrs: { colspan: String(heads.length) } }),
       ]));
     } else {
-      for (const row of rows) tbody.appendChild(row);
+      for (const row of shownRows) tbody.appendChild(row);
     }
     table.appendChild(tbody);
     if (options.foot) table.appendChild(options.foot);
     wrap.appendChild(table);
+    if (filter && typeof filter.onStats === 'function') filter.onStats(allRows.length, shownRows.length);
     return wrap;
   }
 
@@ -576,12 +824,21 @@
     return el(doc, 'td', { className: mark ? 'gv-fail-cell' : '', text: value === null || value === undefined || value === '' ? '—' : String(value) });
   }
 
-  function renderPassed(doc, model) {
+  function filterOpt(ctx, viewKey) {
+    return {
+      viewKey,
+      active: ctx.filtersFor(viewKey),
+      onOpen: ctx.openFilter,
+      onStats: ctx.reportStats,
+    };
+  }
+
+  function renderPassed(doc, model, ctx) {
     const frag = doc.createDocumentFragment();
     const hasAttempts = model.attempts.length > 0;
     if (!hasAttempts) {
       frag.appendChild(el(doc, 'p', { className: 'gv-note gv-warn-text', attrs: { 'data-attempts-missing': '1' },
-        text: '尚未载入历次成绩明细，已通过门数与学分暂不以 0 冒充；学校学业完成已修总学分请见上方「学业完成情况」汇总，点「历次成绩查询」或「本地学业存档」读取成绩后本表自动更新。' }));
+        text: '尚未载入历次成绩明细，已通过门数与学分暂不以 0 冒充；打开本页会自动载入本地存档，也可点上方「查询历次成绩」向学校读取或导入学校成绩 XLSX，读取后本表自动更新。' }));
     }
     frag.appendChild(statChips(doc, [
       { label: '已通过课程（去重）', value: hasAttempts ? model.passedRows.length + ' 门' : '待读成绩' },
@@ -603,41 +860,17 @@
       }),
       el(doc, 'td', { text: retakeLabelOf(row.attempt) }),
     ]));
-    frag.appendChild(makeTable(doc, heads, rows, { id: 'gradePassedTable', emptyText: hasAttempts ? '暂无已通过课程' : '尚未载入历次成绩，读取后显示已通过课程' }));
-
-    const summaryFoot = () => el(doc, 'tfoot', {}, [el(doc, 'tr', {}, [
-      el(doc, 'th', { text: '合计', attrs: { scope: 'row' } }),
-      el(doc, 'td', { text: String(model.passedRows.length) }),
-      el(doc, 'td', { text: formatCredits(model.passedCredits) }),
-    ])]);
-    if (!hasAttempts) return frag;
-    frag.appendChild(el(doc, 'p', { className: 'gv-note', text: '下列三表为同一批去重已通过课程的不同分组视角，各自合计均等于去重已通过总学分（' + formatCredits(model.passedCredits) + ' 学分），请勿把三张表再次相加。' }));
-    frag.appendChild(el(doc, 'div', { className: 'gv-summary-grid' }, [
-      el(doc, 'section', { className: 'gv-subcard' }, [
-        el(doc, 'h4', { text: '分学期已通过汇总' }),
-        makeTable(doc, ['学期', '已通过门数', '已通过学分'], model.byTermPassed.map(t => el(doc, 'tr', {}, [
-          el(doc, 'td', { text: t.term }), el(doc, 'td', { text: String(t.courses) }), el(doc, 'td', { text: formatCredits(t.credits) }),
-        ])), { id: 'gradeTermSummaryTable', emptyText: '暂无数据', foot: model.byTermPassed.length ? summaryFoot() : null }),
-      ]),
-      el(doc, 'section', { className: 'gv-subcard' }, [
-        el(doc, 'h4', { text: '课程群已通过汇总' }),
-        makeTable(doc, ['课程群', '已通过门数', '已通过学分'], model.byGroupPassed.map(c => el(doc, 'tr', {}, [
-          el(doc, 'td', { text: c.name }), el(doc, 'td', { text: String(c.courses) }), el(doc, 'td', { text: formatCredits(c.credits) }),
-        ])), { id: 'gradeGroupSummaryTable', emptyText: '暂无数据', foot: model.byGroupPassed.length ? summaryFoot() : null }),
-      ]),
-      el(doc, 'section', { className: 'gv-subcard' }, [
-        el(doc, 'h4', { text: '课程类别已通过汇总' }),
-        makeTable(doc, ['课程类别', '已通过门数', '已通过学分'], model.byCategoryPassed.map(c => el(doc, 'tr', {}, [
-          el(doc, 'td', { text: c.name }), el(doc, 'td', { text: String(c.courses) }), el(doc, 'td', { text: formatCredits(c.credits) }),
-        ])), { id: 'gradeCategorySummaryTable', emptyText: '暂无数据', foot: model.byCategoryPassed.length ? summaryFoot() : null }),
-      ]),
-    ]));
+    frag.appendChild(makeTable(doc, heads, rows, {
+      id: 'gradePassedTable',
+      emptyText: hasAttempts ? '暂无已通过课程' : '尚未载入历次成绩，读取后显示已通过课程',
+      filter: filterOpt(ctx, 'passed'),
+    }));
     return frag;
   }
 
-  function renderDetail(doc, model) {
+  function renderDetail(doc, model, ctx) {
     const frag = doc.createDocumentFragment();
-    frag.appendChild(el(doc, 'p', { className: 'gv-note', text: '全部原始成绩记录（保留正常考试、补考、重修及未通过记录，逐行展示不去重）。' }));
+    frag.appendChild(el(doc, 'p', { className: 'gv-note', text: '全部原始成绩记录（保留正常考试、补考、重修及未通过记录，逐行展示不去重）。点表头漏斗按钮可按列筛选。' }));
     const heads = ['学期', '课程号', '课程', '类别', '学分', '成绩', '通过情况'];
     const rows = model.attempts.map(item => {
       const values = [
@@ -646,11 +879,15 @@
       ];
       return el(doc, 'tr', { className: 'gv-detail-row' }, values.map(value => el(doc, 'td', { text: value === '' || value === undefined || value === null ? '—' : value })));
     });
-    frag.appendChild(makeTable(doc, heads, rows, { id: 'gradeHistoryTable', emptyText: model.attempts.length ? '暂无成绩记录' : '尚未载入历次成绩，点上方「历次成绩查询」或「本地学业存档」读取' }));
+    frag.appendChild(makeTable(doc, heads, rows, {
+      id: 'gradeHistoryTable',
+      emptyText: model.attempts.length ? '暂无成绩记录' : '尚未载入历次成绩，点上方「查询历次成绩」或导入学校成绩 XLSX',
+      filter: filterOpt(ctx, 'detail'),
+    }));
     return frag;
   }
 
-  function renderBest(doc, model) {
+  function renderBest(doc, model, ctx) {
     const frag = doc.createDocumentFragment();
     const correctedCount = model.bestRows.filter(r => r.gpaInfo.corrected).length;
     frag.appendChild(el(doc, 'div', { className: 'gv-source-banner', attrs: { 'data-source': 'inferred-from-attempts' } }, [
@@ -677,16 +914,50 @@
         el(doc, 'td', { text: row.status, className: row.status === '已通过' ? 'gv-ok-text' : (mark ? 'gv-bad-text' : '') }),
       ]);
     });
-    frag.appendChild(makeTable(doc, heads, rows, { id: 'gradeBestTable', emptyText: model.attempts.length ? '暂无成绩记录' : '尚未载入历次成绩，读取后按课程身份推算最好成绩' }));
+    frag.appendChild(makeTable(doc, heads, rows, {
+      id: 'gradeBestTable',
+      emptyText: model.attempts.length ? '暂无成绩记录' : '尚未载入历次成绩，读取后按课程身份推算最好成绩',
+      filter: filterOpt(ctx, 'best'),
+    }));
     return frag;
+  }
+
+  function fmtNullableCredit(value) {
+    const n = displayNum(value);
+    return n === null ? '—' : formatCredits(round2(n));
+  }
+
+  function termLimitEstimateText(model) {
+    const lim = model.creditLimits;
+    const terms = lim && Array.isArray(lim.terms) ? lim.terms : [];
+    const regular = terms.filter(t => !t.isSummer && t.limit !== null && t.limit !== undefined);
+    const summer = terms.filter(t => t.isSummer && t.limit !== null && t.limit !== undefined);
+    const labelOf = t => t.term + ' ' + (t.limitSource === 'explicit' ? '手填上限 ' : '估算上限 ') + formatCredits(t.limit) + ' 学分';
+    const parts = regular.map(labelOf);
+    let textOut = parts.length
+      ? '分学期上限参考（手填明确上限优先，其余按该期已选合计向上取整估算，只展示不改写抢课设置）：' + parts.join('；')
+      : '分学期上限参考：暂无各学期选课数据，暂无法估算；可在课程目录点「读取当期学分」查询并核对保存。';
+    if (summer.length) {
+      textOut += '；暑期单列（不计常规上限）：' + summer.map(labelOf).join('、');
+    }
+    return textOut;
   }
 
   function renderMatrix(doc, model) {
     const frag = doc.createDocumentFragment();
     const mat = model.matrix;
+    const ms = model.matrixSummary || { rows: [], totalRequired: null, totalSelected: null };
+    const msRow = (col, idx) => {
+      if (Array.isArray(ms.rows)) {
+        if (ms.rows[idx] && ms.rows[idx].group === col) return ms.rows[idx];
+        const hit = ms.rows.find(r => r && r.group === col);
+        if (hit) return hit;
+      }
+      return { requiredCredits: null, selectedCredits: null, passedCredits: mat.columnTotals[idx] };
+    };
     frag.appendChild(el(doc, 'p', {
       className: 'gv-note',
-      text: '同一课程身份只在首次通过的学期计入学分；列按真实课程群（如基础必修课、基础选修课）统计。',
+      text: '同一课程身份只在首次通过的学期计入已修；列按真实课程群统计（含尚无已通过记录但有要求的课程群）。底部三行参考 114 产物表：已选=历史选过（含未通过与在读）跨学期去重，已修=已通过去重（无课程明细时取学校群已修汇总），要求=学业/方案学分要求（未知显示 —，不猜 0）。',
     }));
 
     const heads = [{ label: '学期 ＼ 课程群' }, ...mat.columns.map(c => ({ label: c })), { label: '合计' }];
@@ -695,23 +966,52 @@
       ...row.cells.map(v => el(doc, 'td', { className: 'gv-num-cell', text: v ? formatCredits(v) : '·' })),
       el(doc, 'td', { className: 'gv-total-col', text: formatCredits(row.total) }),
     ]));
+    const summaryTr = (kind, label, valueOf, totalValue, extraClass) => el(doc, 'tr', {
+      className: extraClass || 'gv-summary-row', attrs: { 'data-matrix-summary': kind },
+    }, [
+      el(doc, 'th', { text: label, attrs: { scope: 'row' } }),
+      ...mat.columns.map((col, i) => {
+        const row = msRow(col, i);
+        const td = el(doc, 'td', { className: 'gv-total-col', text: valueOf(row, i) });
+        if (row.unknownSelected > 0 && kind === 'selected') td.title = row.unknownSelected + ' 门课程学分待核对';
+        if (row.unknownPassed > 0 && kind === 'passed') td.title = row.unknownPassed + ' 门已通过课程学分待核对';
+        return td;
+      }),
+      el(doc, 'td', {
+        className: kind === 'passed' ? 'gv-grand-total' : 'gv-total-col',
+        text: totalValue,
+        attrs: kind === 'passed' ? { 'data-matrix-grand-total': '1' } : {},
+      }),
+    ]);
+    const passedCells = mat.columns.map((col, i) => {
+      const row = msRow(col, i);
+      if (row && (row.hasDetail === true || row.fromSummary === true)) {
+        const v = displayNum(row.passedCredits);
+        if (v !== null) return round2(v);
+      }
+      return round2(mat.columnTotals[i] || 0);
+    });
+    const passedTotal = round2(passedCells.reduce((s, v) => s + v, 0));
     const tfoot = el(doc, 'tfoot', {}, [
-      el(doc, 'tr', { className: 'gv-total-row' }, [
-        el(doc, 'th', { text: '合计', attrs: { scope: 'row' } }),
-        ...mat.columnTotals.map(v => el(doc, 'td', { className: 'gv-total-col', text: formatCredits(v) })),
-        el(doc, 'td', { className: 'gv-grand-total', text: formatCredits(mat.grandTotal), attrs: { 'data-matrix-grand-total': '1' } }),
-      ]),
+      summaryTr('selected', '已选学分', row => fmtNullableCredit(row.selectedCredits), fmtNullableCredit(ms.totalSelected)),
+      summaryTr('required', '要求学分', row => fmtNullableCredit(row.requiredCredits), fmtNullableCredit(ms.totalRequired)),
+      summaryTr('passed', '已修学分', (_, i) => formatCredits(passedCells[i]), formatCredits(passedTotal), 'gv-total-row'),
     ]);
     frag.appendChild(makeTable(doc, heads, rows, {
       id: 'gradeMatrixTable',
       attrs: { 'data-dim': 'group', 'data-basis': 'earned' },
       emptyText: model.attempts.length ? '暂无已获得学分数据' : '尚未载入历次成绩，读取后统计各学期与课程群已修学分',
-      foot: mat.rows.length ? tfoot : null,
+      foot: tfoot,
+    }));
+    frag.appendChild(el(doc, 'p', {
+      className: 'gv-note gv-limit-estimate',
+      text: termLimitEstimateText(model),
+      attrs: { 'data-term-credit-estimate': '1' },
     }));
     return frag;
   }
 
-  function renderProgram(doc, model) {
+  function renderProgram(doc, model, ctx) {
     const frag = doc.createDocumentFragment();
     const p = model.programInfo;
     if (!model.hasProgram) {
@@ -763,11 +1063,12 @@
         el(doc, 'td', { text: item.status, className: statusClass(item.status) }),
         el(doc, 'td', { text: item.historySummary }),
       ]));
-      frag.appendChild(makeTable(doc, courseHeads, courseRows, { id: 'gradeProgramCourseTable', emptyText: '方案无课程记录' }));
+      frag.appendChild(makeTable(doc, courseHeads, courseRows, { id: 'gradeProgramCourseTable', emptyText: '方案无课程记录', filter: filterOpt(ctx, 'program') }));
     } else {
       frag.appendChild(makeTable(doc, courseHeads, [], {
         id: 'gradeProgramCourseTable',
         emptyText: '缺项：当前培养方案数据未附逐门课程清单，无法展示方案课程历史修读明细；逐课程群要求请在未来规划查看',
+        filter: filterOpt(ctx, 'program'),
       }));
     }
     return frag;
@@ -780,17 +1081,184 @@
     if (container.__gradeViewsCleanup) container.__gradeViewsCleanup();
 
     const doc = container.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const winRef = (doc && doc.defaultView) || (typeof window !== 'undefined' ? window : null);
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     let model = buildViewModel(options);
+    let destroyed = false;
     const state = {
       view: VIEW_DEFS.some(v => v.key === options.initialView) ? options.initialView : 'detail',
+      filters: { passed: {}, detail: {}, best: {}, program: {} },
     };
+    let panelStats = { all: 0, shown: 0 };
+    let pop = null;
 
-    const rootEl = el(doc, 'div', { className: 'grade-views', attrs: { 'data-grade-view': state.view } });
+    const rootEl = el(doc, 'div', { className: 'grade-views', attrs: { 'data-grade-view': state.view, 'data-filter-count': '0' } });
     const tabList = el(doc, 'div', { className: 'gv-tabs', attrs: { role: 'tablist', 'aria-label': '成绩视图切换' } });
+    const filterSummaryEl = el(doc, 'span', { className: 'gv-filter-summary', attrs: { 'data-filter-summary': '1' } });
+    const clearFiltersBtn = el(doc, 'button', {
+      className: 'gv-clear-filters', text: '清除全部筛选', attrs: { type: 'button', 'data-clear-filters': '1' },
+    });
+    clearFiltersBtn.hidden = true;
+    const filterBar = el(doc, 'div', { className: 'gv-filter-bar' }, [filterSummaryEl, clearFiltersBtn]);
     const panel = el(doc, 'div', { className: 'gv-panel', attrs: { role: 'tabpanel', id: 'gradeViewPanel' } });
-    rootEl.appendChild(tabList);
-    rootEl.appendChild(panel);
+    rootEl.append(tabList, filterBar, panel);
+
+    function activeFilterCount(viewKey) {
+      return Object.keys(state.filters[viewKey] || {}).length;
+    }
+
+    function filtersFor(viewKey) {
+      return state.filters[viewKey] || {};
+    }
+
+    function closeFilter(restoreFocus = false) {
+      if (!pop) return;
+      const current = pop;
+      pop = null;
+      try { current.ac.abort(); } catch (_) {}
+      if (current.el.parentNode) current.el.parentNode.removeChild(current.el);
+      if (current.anchor && current.anchor.isConnected) current.anchor.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && current.anchor && current.anchor.isConnected) {
+        try { current.anchor.focus({ preventScroll: true }); } catch (_) {}
+      }
+    }
+
+    function positionFilter() {
+      if (!pop) return;
+      if (!pop.anchor.isConnected) { closeFilter(false); return; }
+      const rect = pop.anchor.getBoundingClientRect();
+      const box = pop.el.getBoundingClientRect();
+      const vw = (winRef && winRef.innerWidth) || doc.documentElement.clientWidth || 1024;
+      const vh = (winRef && winRef.innerHeight) || doc.documentElement.clientHeight || 768;
+      const width = box.width || 280, height = box.height || 300;
+      const x = Math.min(Math.max(8, rect.left), Math.max(8, vw - width - 8));
+      let y = rect.bottom + 6;
+      const bottomFits = y + height <= vh - 8;
+      if (!bottomFits && rect.top - height - 6 >= 8) y = rect.top - height - 6;
+      else y = Math.min(Math.max(8, y), Math.max(8, vh - height - 8));
+      pop.el.setAttribute('data-placement', y >= rect.bottom ? 'bottom' : 'top');
+      // CSS 自定义属性经 CSSOM 写入（与 Popconfirm 同一 CSP 安全模式），不触碰内联样式属性文本。
+      pop.el.style.setProperty('--gv-fx', Math.round(x) + 'px');
+      pop.el.style.setProperty('--gv-fy', Math.round(y) + 'px');
+    }
+
+    function focusFilterButton(colIndex) {
+      const btn = panel.querySelector('.gv-filter-btn[data-filter-col="' + String(colIndex) + '"]');
+      if (btn) { try { btn.focus({ preventScroll: true }); } catch (_) {} }
+    }
+
+    function openFilterPopover({ viewKey, colIndex, label, rows, anchor }) {
+      if (!anchor || !anchor.isConnected) return;
+      if (pop && pop.viewKey === viewKey && pop.colIndex === colIndex) {
+        closeFilter(true);
+        return;
+      }
+      closeFilter(false);
+      const cellText = (tr, i) => (tr && tr.cells && tr.cells[i]) ? tr.cells[i].textContent : '';
+      const values = [...new Set(rows.map(tr => cellText(tr, colIndex)))]
+        .sort((a, b) => a.localeCompare(b, 'zh-CN', { numeric: true }));
+      const existing = state.filters[viewKey] && state.filters[viewKey][colIndex];
+      const draft = new Set(existing ? [...existing].filter(v => values.includes(v)) : values);
+
+      const searchInput = el(doc, 'input', {
+        className: 'gv-filter-search',
+        attrs: { type: 'search', placeholder: '搜索值', 'aria-label': '搜索筛选值', autocomplete: 'off' },
+      });
+      const listEl = el(doc, 'div', { className: 'gv-filter-options', attrs: { role: 'group', 'aria-label': '候选值列表' } });
+      const countEl = el(doc, 'span', { className: 'gv-filter-selected-count' });
+      const ac = new AbortController();
+
+      const box = el(doc, 'div', {
+        className: 'gv-filter-pop', attrs: { role: 'dialog', 'aria-modal': 'false', 'aria-label': '列筛选：' + label },
+      }, [
+        el(doc, 'div', { className: 'gv-filter-pop-head' }, [el(doc, 'strong', { text: '筛选：' + label })]),
+        searchInput,
+        el(doc, 'div', { className: 'gv-filter-tools' }, [
+          el(doc, 'button', { className: 'gv-filter-tool-btn', text: '全选', attrs: { type: 'button', 'data-filter-act': 'all' } }),
+          el(doc, 'button', { className: 'gv-filter-tool-btn', text: '清空', attrs: { type: 'button', 'data-filter-act': 'none' } }),
+          countEl,
+        ]),
+        listEl,
+        el(doc, 'div', { className: 'gv-filter-foot' }, [
+          el(doc, 'button', { className: 'gv-filter-reset', text: '重置本列', attrs: { type: 'button', 'data-filter-act': 'reset' } }),
+          el(doc, 'button', { className: 'gv-filter-ok', text: '确定', attrs: { type: 'button', 'data-filter-act': 'ok' } }),
+        ]),
+      ]);
+
+      const visibleValues = () => {
+        const q = searchInput.value.trim().toLowerCase();
+        return q ? values.filter(v => (v || '（空白）').toLowerCase().includes(q)) : values;
+      };
+      const updateCount = () => { countEl.textContent = '已选 ' + draft.size + ' / ' + values.length; };
+      const renderOptions = () => {
+        const items = visibleValues().map(v => {
+          const cb = el(doc, 'input', { className: 'gv-filter-check', attrs: { type: 'checkbox' } });
+          cb.value = v;
+          cb.checked = draft.has(v);
+          cb.addEventListener('change', () => {
+            if (cb.checked) draft.add(v); else draft.delete(v);
+            updateCount();
+          }, { signal: ac.signal });
+          return el(doc, 'label', { className: 'gv-filter-opt' }, [
+            cb, el(doc, 'span', { className: 'gv-filter-opt-text', text: v || '（空白）', attrs: { title: v || '空白' } }),
+          ]);
+        });
+        if (items.length) listEl.replaceChildren(...items);
+        else listEl.replaceChildren(el(doc, 'p', { className: 'gv-filter-no-match', text: '无匹配候选值' }));
+        updateCount();
+      };
+
+      box.querySelector('[data-filter-act="all"]').addEventListener('click', () => {
+        for (const v of visibleValues()) draft.add(v);
+        renderOptions();
+      }, { signal: ac.signal });
+      box.querySelector('[data-filter-act="none"]').addEventListener('click', () => {
+        for (const v of visibleValues()) draft.delete(v);
+        renderOptions();
+      }, { signal: ac.signal });
+      box.querySelector('[data-filter-act="reset"]').addEventListener('click', () => {
+        if (state.filters[viewKey]) delete state.filters[viewKey][colIndex];
+        closeFilter(false);
+        renderPanel();
+        focusFilterButton(colIndex);
+      }, { signal: ac.signal });
+      box.querySelector('[data-filter-act="ok"]').addEventListener('click', () => {
+        if (!state.filters[viewKey]) state.filters[viewKey] = {};
+        if (draft.size === values.length) delete state.filters[viewKey][colIndex];
+        else state.filters[viewKey][colIndex] = new Set(draft);
+        closeFilter(false);
+        renderPanel();
+        focusFilterButton(colIndex);
+      }, { signal: ac.signal });
+      searchInput.addEventListener('input', () => renderOptions(), { signal: ac.signal });
+
+      pop = { viewKey, colIndex, anchor, el: box, ac };
+      anchor.setAttribute('aria-expanded', 'true');
+      (doc.body || rootEl).appendChild(box);
+      renderOptions();
+      positionFilter();
+      try { searchInput.focus({ preventScroll: true }); } catch (_) {}
+
+      doc.addEventListener('pointerdown', ev => {
+        if (!pop || pop.el !== box) return;
+        if (box.contains(ev.target) || (anchor.isConnected && anchor.contains(ev.target))) return;
+        closeFilter(false);
+      }, { capture: true, signal: ac.signal });
+      (winRef || doc).addEventListener('keydown', ev => {
+        if (!pop || pop.el !== box || ev.key !== 'Escape') return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeFilter(true);
+      }, { capture: true, signal: ac.signal });
+      if (winRef) winRef.addEventListener('resize', positionFilter, { signal: ac.signal });
+      doc.addEventListener('scroll', positionFilter, { capture: true, signal: ac.signal });
+    }
+
+    const ctx = {
+      filtersFor,
+      openFilter: openFilterPopover,
+      reportStats: (all, shown) => { panelStats = { all, shown }; },
+    };
 
     const tabButtons = new Map();
     function renderTabs() {
@@ -819,28 +1287,42 @@
     }
 
     function renderPanel() {
+      closeFilter(false);
       rootEl.setAttribute('data-grade-view', state.view);
       renderTabs();
       panel.setAttribute('aria-labelledby', 'gradeViewTab-' + state.view);
       let content;
       switch (state.view) {
-        case 'passed': content = renderPassed(doc, model); break;
-        case 'best': content = renderBest(doc, model); break;
+        case 'passed': content = renderPassed(doc, model, ctx); break;
+        case 'best': content = renderBest(doc, model, ctx); break;
         case 'matrix': content = renderMatrix(doc, model); break;
-        case 'program': content = renderProgram(doc, model); break;
-        default: content = renderDetail(doc, model); break;
+        case 'program': content = renderProgram(doc, model, ctx); break;
+        default: content = renderDetail(doc, model, ctx); break;
       }
       panel.replaceChildren(content);
+      const count = activeFilterCount(state.view);
+      rootEl.setAttribute('data-filter-count', String(count));
+      filterSummaryEl.textContent = count
+        ? '已筛选：显示 ' + panelStats.shown + ' / 共 ' + panelStats.all + ' 行'
+        : '共 ' + panelStats.all + ' 行';
+      clearFiltersBtn.hidden = count === 0;
     }
 
     function showView(key, focusTab = false) {
       if (!VIEW_DEFS.some(v => v.key === key)) return;
       state.view = key;
+      closeFilter(false);
       renderPanel();
       if (focusTab) tabButtons.get(key)?.focus();
     }
 
     const listenerOpts = controller ? { signal: controller.signal } : undefined;
+    clearFiltersBtn.addEventListener('click', () => {
+      state.filters[state.view] = {};
+      closeFilter(false);
+      renderPanel();
+    }, listenerOpts);
+
     tabList.addEventListener('click', ev => {
       const btn = ev.target && ev.target.closest ? ev.target.closest('[data-grade-view-tab]') : null;
       if (btn && tabList.contains(btn)) showView(btn.getAttribute('data-grade-view-tab'));
@@ -866,10 +1348,19 @@
         model = buildViewModel({
           attempts: next.attempts !== undefined ? next.attempts : model.attempts,
           program: next.program !== undefined ? next.program : model.program,
+          progress: next.progress !== undefined ? next.progress : model.progress,
+          creditSummary: next.creditSummary !== undefined ? next.creditSummary : model.creditSummary,
+          selectedCourses: next.selectedCourses !== undefined ? next.selectedCourses : model.selectedCourses,
+          termCreditLimits: next.termCreditLimits !== undefined ? next.termCreditLimits : model.termCreditLimits,
+          creditLimits: next.creditLimits !== undefined ? next.creditLimits : null,
         });
+        closeFilter(false);
         renderPanel();
       },
       destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        closeFilter(false);
         if (controller) controller.abort();
         if (container.__gradeViewsCleanup === cleanup) container.__gradeViewsCleanup = null;
         if (rootEl.parentNode === container) container.removeChild(rootEl);

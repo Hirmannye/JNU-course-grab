@@ -8,6 +8,11 @@
   font-size: 13px;
 }
 .catalog-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.catalog-credit-bar { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; min-width: 0; }
+.catalog-credit-bar #creditBudget { font-size: 12px; white-space: nowrap; }
+.catalog-credit-bar #creditLimitHistory { font-size: 12px; }
+.catalog-credit-bar #creditLimitHistory summary { cursor: pointer; white-space: nowrap; }
+.catalog-credit-bar #creditLimitHistory p { margin: 4px 0 0; max-width: 520px; white-space: normal; }
 #catalogPage .catalog-position { display: flex; margin-left: 0; }
 #catalogPage #catalogMaximize { display: block; margin: 0 0 0 auto; }
 #catalogPage:has(.maximized) {

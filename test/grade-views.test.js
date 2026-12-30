@@ -178,7 +178,9 @@ test('消除复用课号班号误合并：courseKey 优先、缺失按课程号+
   assert.equal(model.bestRows.length, 4, 'U1、U2、U3、U4 四条独立最好成绩行');
   assert.deepEqual(model.retakeList.map(r => [r.name, r.courseCode]), [['复用号乙课', '1001']], '只有乙课待重修，课号同为 1001 的甲课不受影响');
   assert.equal(model.byGroupPassed.find(g => g.name === '基础选修课').credits, 2, '基础选修课只计甲课 2 分');
-  assert.equal(model.matrix.columns.includes('专业选修课'), false, '未通过的乙课不产生已修学分列');
+  assert.equal(model.matrix.columns.includes('专业选修课'), true, '仅未过的乙课群仍列出列供已选核对（#2205）');
+  assert.equal(model.matrix.columnTotals[model.matrix.columns.indexOf('专业选修课')], 0, '未过乙课不贡献该列已修学分');
+  assert.equal(model.matrix.grandTotal, 4, '二维已修总计不含未过乙课 3 分');
 
   // 无显式 courseKey 回退：同课号同课名合并、同课号异名分开
   const fallback = GradeViews.buildViewModel({ attempts: [
@@ -287,7 +289,7 @@ async function startStaticServer() {
     const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
     if (pathname === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/grade-views.css"><script src="/lib/grade-views.js"></script></head><body><main id="stage"><div id="host"></div></main></body></html>');
+      res.end('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/grade-views.css"><script src="/lib/course-rules.js"></script><script src="/lib/grade-views.js"></script></head><body><main id="stage"><div id="host"></div></main></body></html>');
       return;
     }
     const rel = pathname.replace(/^\/+/, '');
@@ -359,10 +361,8 @@ test('GradeViews 五视图浏览器实测：默认历次成绩、推算四格标
   await page.click('[data-grade-view-tab="passed"]');
   assert.equal(await page.locator('#gradePassedTable tbody tr').count(), 4);
   assert.match(await page.locator('#gradePassedTable thead').innerText(), /课程类别.*课程群/);
-  assert.equal(await page.locator('#gradeTermSummaryTable tfoot td').nth(1).textContent(), '12');
-  assert.equal(await page.locator('#gradeGroupSummaryTable tfoot td').nth(1).textContent(), '12');
-  assert.match(await page.locator('#gradeGroupSummaryTable').innerText(), /通识教育必修课[\s\S]*基础必修课[\s\S]*专业选修课/);
-  assert.equal(await page.locator('#gradeCategorySummaryTable tfoot td').nth(1).textContent(), '12', '原类别汇总保留可达且合计一致');
+  assert.equal(await page.locator('#gradeTermSummaryTable, #gradeGroupSummaryTable, #gradeCategorySummaryTable, .gv-summary-grid').count(), 0, '已通过学分三张分组汇总表已移除，汇总统一到二维表');
+  assert.equal(await page.locator('#gradePassedTable').getAttribute('data-shown-rows'), '4');
 
   // 3. 学生最好成绩表：明确标注「按历次成绩推算」，四格标红
   await page.click('[data-grade-view-tab="best"]');
@@ -380,6 +380,180 @@ test('GradeViews 五视图浏览器实测：默认历次成绩、推算四格标
   assert.equal(await page.locator('#gradeMatrixDimSelect, #gradeMatrixBasisSelect, select').count(), 0, '二维已修学分视图无任何切换下拉');
   assert.equal(await page.locator('#gradeMatrixTable').getAttribute('data-dim'), 'group');
   assert.equal(await page.locator('#gradeMatrixTable').getAttribute('data-basis'), 'earned');
+  assert.equal(await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent(), '12');
+  assert.deepEqual(await page.locator('#gradeMatrixTable thead th').allTextContents(), ['学期 ＼ 课程群', '通识教育必修课', '基础必修课', '专业选修课', '合计']);
+  assert.deepEqual(await page.locator('#gradeMatrixTable tfoot tr').evaluateAll(trs => trs.map(tr => [...tr.querySelectorAll('th,td')].map(c => c.textContent))), [
+    ['已选学分', '5', '7', '3', '15'],
+    ['要求学分', '6', '—', '—', '6'],
+    ['已修学分', '5', '4', '3', '12'],
+  ], '二维表合计下三行：已选含未过、要求未知显示 — 且合计不猜、已修与总学分闭合');
+  assert.equal(await page.locator('#gradeMatrixTable .gv-filter-btn').count(), 0, '二维表不加列筛选按钮');
+  assert.match(await page.locator('[data-term-credit-estimate]').innerText(), /2024-2025-1 估算上限/);
+
+  // 无已通过记录但有要求的课程群也进入二维表列并显示要求学分
+  await page.evaluate(() => {
+    const program = JSON.parse(JSON.stringify(window.__gv.getModel().program));
+    program.requirements.push({ id: 'r-major2', name: '专业必修课', dimension: 'group', minCredits: 12, match: { group: ['专业必修课'] } });
+    window.__gv.setData({ program });
+  });
+  const major2Col = await page.evaluate(() => [...document.querySelectorAll('#gradeMatrixTable thead th')].findIndex(th => th.textContent === '专业必修课'));
+  assert.ok(major2Col > 0, '二维表含无历史修读记录的专业必修课列');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="required"] td').nth(major2Col - 1).textContent(), '12', '无历史群的要求学分在该列正确显示');
+  await page.evaluate(({ attempts, program }) => {
+    window.__gv.setData({ attempts, program });
+  }, { attempts: sampleAttempts(), program: sampleProgram() });
+  // 仅有学业群汇总、无成绩明细时，二维表已选/已修/要求采用学校汇总而非 0
+  await page.evaluate(() => {
+    window.__gv.setData({
+      attempts: [],
+      program: null,
+      progress: { nodes: [{ id: 'e', parentId: '-1', name: '基础选修课', requiredCredits: 8, earnedCredits: 4, currentCredits: 2, courses: null }] },
+      creditSummary: null,
+      selectedCourses: [],
+    });
+  });
+  const sumHeads = await page.locator('#gradeMatrixTable thead th').allTextContents();
+  const sumCol = sumHeads.indexOf('基础选修课') - 1;
+  assert.ok(sumCol >= 0, '仅有学校汇总的课程群也进入二维表列');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="required"] td').nth(sumCol).textContent(), '8');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="selected"] td').nth(sumCol).textContent(), '6');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="passed"] td').nth(sumCol).textContent(), '4', '无成绩明细时已修显示学校汇总 4 而非 0');
+  assert.equal(await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent(), '4');
+  await page.evaluate(({ attempts, program }) => {
+    window.__gv.setData({ attempts, program, progress: null, creditSummary: null, selectedCourses: [] });
+  }, { attempts: sampleAttempts(), program: sampleProgram() });
+  assert.equal(await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent(), '12', '恢复成绩明细后总计还原');
+
+  // #2203 回归①：无成绩，学校节点有已通过明细 2.5 + 另一群仅汇总已修 1.5 → 二维已修 2.5 + 1.5 = 4
+  await page.evaluate(() => {
+    window.__gv.setData({
+      attempts: [],
+      program: null,
+      progress: { nodes: [
+        { id: 'b1', parentId: '-1', name: '基础选修课', requiredCredits: 8, courses: [{ courseCode: 'BX1', courseName: '学校明细已修课', credits: 2.5, status: '已通过' }] },
+        { id: 'z1', parentId: '-1', name: '专业选修课', requiredCredits: 6, earnedCredits: 1.5, currentCredits: 0, courses: [] },
+      ] },
+      creditSummary: null,
+      selectedCourses: [],
+    });
+  });
+  const mixHeads = await page.locator('#gradeMatrixTable thead th').allTextContents();
+  const mixA = mixHeads.indexOf('基础选修课') - 1, mixB = mixHeads.indexOf('专业选修课') - 1;
+  assert.ok(mixA >= 0 && mixB >= 0);
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="passed"] td').nth(mixA).textContent(), '2.5');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="passed"] td').nth(mixB).textContent(), '1.5');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="selected"] td').nth(mixA).textContent(), '2.5');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="selected"] td').nth(mixB).textContent(), '1.5');
+  assert.equal(await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent(), '4');
+
+  // #2203 回归②：缺类别通过课（3.5）与未过课（1.5）归入「未标注课程群」列，已修 3.5、已选 5（含未过）
+  await page.evaluate(() => {
+    window.__gv.setData({
+      attempts: [
+        { term: '2024-2025-1', courseCode: 'NL1', courseName: '缺群通过课', credits: 3.5, score: '88', passed: true },
+        { term: '2024-2025-1', courseCode: 'NL2', courseName: '缺群未过课', credits: 1.5, score: '40', passed: false },
+      ],
+      program: null,
+      progress: null,
+      creditSummary: null,
+      selectedCourses: [],
+    });
+  });
+  const unlHeads = await page.locator('#gradeMatrixTable thead th').allTextContents();
+  const unlIdx = unlHeads.indexOf('未标注课程群') - 1;
+  assert.ok(unlIdx >= 0, '缺类别通过课进入未标注课程群列');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="selected"] td').nth(unlIdx).textContent(), '5', '未标注列已选含未过课');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="passed"] td').nth(unlIdx).textContent(), '3.5');
+  assert.equal(await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent(), '3.5');
+
+  // #2204/#2205 回归：无群节点、仅成绩有方案外未过课的课程群也列出该列并计入已选合计
+  await page.evaluate(() => {
+    window.__gv.setData({
+      attempts: [
+        { term: '2024-2025-1', courseCode: 'P1', courseName: '已修甲课', credits: 4, score: '90', passed: true, group: '基础必修课' },
+        { term: '2024-2025-2', courseCode: 'F1', courseName: '通识未过课', credits: 3.5, score: '50', passed: false, group: '通识教育选修课' },
+      ],
+      program: null,
+      progress: null,
+      creditSummary: null,
+      selectedCourses: [],
+    });
+  });
+  const failOnlyHeads = await page.locator('#gradeMatrixTable thead th').allTextContents();
+  const failOnlyIdx = failOnlyHeads.indexOf('通识教育选修课') - 1;
+  assert.ok(failOnlyIdx >= 0, '仅未过成绩的课程群也进入二维表列');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="selected"] td').nth(failOnlyIdx).textContent(), '3.5');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="passed"] td').nth(failOnlyIdx).textContent(), '0');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="selected"] td').last().textContent(), '7.5', '已选合计含未过群 4+3.5=7.5');
+  assert.equal(await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent(), '4', '已修总计仍为已通过 4');
+  await page.evaluate(({ attempts, program }) => {
+    window.__gv.setData({ attempts, program, progress: null, creditSummary: null, selectedCourses: [] });
+  }, { attempts: sampleAttempts(), program: sampleProgram() });
+  assert.equal(await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent(), '12', '各组回归后恢复默认模型');
+  await page.click('[data-grade-view-tab="passed"]');
+
+  // 2b. Excel 式表头筛选：单选去勾、搜索+全选组合、多列叠加、重开状态保留、Esc、清除全部、跨表隔离、窄屏弹层不越界
+  await page.click('[data-grade-view-tab="detail"]');
+  await page.click('#gradeHistoryTable .gv-filter-btn[data-filter-col="6"]');
+  assert.equal(await page.locator('.gv-filter-pop').count(), 1);
+  assert.equal(await page.locator('#gradeHistoryTable .gv-filter-btn[data-filter-col="6"]').getAttribute('aria-expanded'), 'true', '弹层打开时表头按钮 aria-expanded=true');
+  await page.locator('.gv-filter-opt', { hasText: '未通过' }).locator('input[type="checkbox"]').uncheck();
+  await page.click('.gv-filter-pop [data-filter-act="ok"]');
+  assert.equal(await page.locator('.gv-filter-pop').count(), 0, '确定后筛选弹层从 DOM 移除');
+  assert.equal(await page.locator('#gradeHistoryTable .gv-filter-btn[data-filter-col="6"]').getAttribute('aria-expanded'), 'false');
+  assert.equal(await page.locator('#gradeHistoryTable tbody tr').count(), 5, '取消勾选未通过后剩 5 行通过记录');
+  assert.doesNotMatch(await page.innerText('#gradeHistoryTable'), /未通过/);
+  assert.equal(await page.locator('#gradeHistoryTable').getAttribute('data-total-rows'), '8');
+  assert.equal(await page.locator('#gradeHistoryTable').getAttribute('data-shown-rows'), '5');
+  assert.match(await page.locator('[data-filter-summary]').innerText(), /已筛选：显示 5 \/ 共 8 行/);
+
+  await page.click('#gradeHistoryTable .gv-filter-btn[data-filter-col="0"]');
+  await page.click('.gv-filter-pop [data-filter-act="none"]');
+  await page.fill('.gv-filter-search', '2024-2025-1');
+  await page.click('.gv-filter-pop [data-filter-act="all"]');
+  assert.match(await page.locator('.gv-filter-selected-count').innerText(), /已选 1 \/ 3/);
+  await page.click('.gv-filter-pop [data-filter-act="ok"]');
+  assert.equal(await page.locator('#gradeHistoryTable tbody tr').count(), 2, '学期+通过情况两列叠加筛选命中 2 行');
+  assert.match(await page.locator('[data-filter-summary]').innerText(), /显示 2 \/ 共 8 行/);
+  assert.equal(await page.locator('.gv-filter-btn.is-active').count(), 2);
+
+  await page.click('#gradeHistoryTable .gv-filter-btn[data-filter-col="6"]');
+  assert.equal(await page.locator('.gv-filter-opt', { hasText: '未通过' }).locator('input').isChecked(), false, '重开弹层保留上次未勾选状态');
+  assert.equal(await page.locator('.gv-filter-opt', { hasText: '通过' }).first().locator('input').isChecked(), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.gv-filter-pop').count(), 0, 'Esc 关闭筛选弹层');
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-filter-col')), '6', 'Esc 后焦点回到列头筛选按钮');
+  assert.equal(await page.locator('#gradeHistoryTable tbody tr').count(), 2, 'Esc 不改变已生效筛选');
+
+  await page.click('[data-clear-filters]');
+  assert.equal(await page.locator('#gradeHistoryTable tbody tr').count(), 8);
+  assert.equal(await page.locator('.gv-clear-filters').isHidden(), true);
+
+  await page.click('[data-grade-view-tab="passed"]');
+  await page.click('#gradePassedTable .gv-filter-btn[data-filter-col="5"]');
+  await page.click('.gv-filter-pop [data-filter-act="none"]');
+  await page.fill('.gv-filter-search', '基础必修课');
+  await page.click('.gv-filter-pop [data-filter-act="all"]');
+  await page.click('.gv-filter-pop [data-filter-act="ok"]');
+  assert.equal(await page.locator('#gradePassedTable').getAttribute('data-shown-rows'), '1');
+  await page.click('[data-grade-view-tab="detail"]');
+  assert.equal(await page.locator('#gradeHistoryTable').getAttribute('data-shown-rows'), '8', '其他表的筛选互不影响');
+  await page.click('[data-grade-view-tab="passed"]');
+  assert.equal(await page.locator('#gradePassedTable').getAttribute('data-shown-rows'), '1', '切回已通过表筛选条件保留');
+  await page.click('[data-clear-filters]');
+  assert.equal(await page.locator('#gradePassedTable').getAttribute('data-shown-rows'), '4');
+
+  await page.setViewportSize({ width: 380, height: 680 });
+  await page.click('#gradePassedTable .gv-filter-btn[data-filter-col="8"]');
+  const popRect = await page.evaluate(() => {
+    const r = document.querySelector('.gv-filter-pop').getBoundingClientRect();
+    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, vw: innerWidth, vh: innerHeight };
+  });
+  assert.ok(popRect.left >= 0 && popRect.right <= popRect.vw + 1 && popRect.top >= 0 && popRect.bottom <= popRect.vh + 1, '380px 窄屏下筛选弹层完整落在视口内: ' + JSON.stringify(popRect));
+  await page.mouse.click(4, 4);
+  assert.equal(await page.locator('.gv-filter-pop').count(), 0, '点击弹层外部关闭弹层');
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.click('[data-grade-view-tab="matrix"]');
   assert.equal(await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent(), '12');
   const matrixHeadText = await page.locator('#gradeMatrixTable thead').innerText();
   assert.match(matrixHeadText, /学期 ＼ 课程群/);
@@ -443,7 +617,11 @@ test('GradeViews 五视图浏览器实测：默认历次成绩、推算四格标
   await page.click('[data-grade-view-tab="matrix"]');
   assert.equal(await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent(), '2');
   assert.match(await page.locator('#gradeMatrixTable thead').innerText(), /基础选修课/);
-  assert.doesNotMatch(await page.locator('#gradeMatrixTable thead').innerText(), /专业选修课/);
+  const reuseHeads = await page.locator('#gradeMatrixTable thead th').allTextContents();
+  const reuseFailIdx = reuseHeads.indexOf('专业选修课') - 1;
+  assert.ok(reuseFailIdx > 0, '乙课未过所属专业选修课作为仅未过群列出，但不混入甲课已修');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="selected"] td').nth(reuseFailIdx).textContent(), '3');
+  assert.equal(await page.locator('#gradeMatrixTable tfoot tr[data-matrix-summary="passed"] td').nth(reuseFailIdx).textContent(), '0');
   await page.click('[data-grade-view-tab="program"]');
   assert.deepEqual(await page.locator('#gradeProgramCourseTable tbody tr').evaluateAll(rows => rows.map(r => r.getAttribute('data-plan-status'))), ['已通过', '待重修']);
 
@@ -533,13 +711,15 @@ test('GradeViews 五视图浏览器实测：默认历次成绩、推算四格标
 
   const afterDestroy = await page.evaluate(() => {
     const host = document.getElementById('host');
-    const api = window.GradeViews.render(host, { attempts: [], program: null });
+    const api = window.GradeViews.render(host, { attempts: [{ term: '2025-2026-1', courseCode: 'A1', courseName: '回收前筛选课', credits: 2, passed: true }], program: null });
+    document.querySelector('#gradeHistoryTable .gv-filter-btn')?.click();
+    const popBefore = document.querySelectorAll('.gv-filter-pop').length;
     api.destroy();
     window.__gcWeak = null;
     window.__gcRun = null;
-    return { children: host.childElementCount, roots: document.querySelectorAll('.grade-views').length };
+    return { popBefore, popAfter: document.querySelectorAll('.gv-filter-pop').length, children: host.childElementCount, roots: document.querySelectorAll('.grade-views').length };
   });
-  assert.deepEqual(afterDestroy, { children: 0, roots: 0 }, 'destroy 后容器清空、无残留 .grade-views 根');
+  assert.deepEqual(afterDestroy, { popBefore: 1, popAfter: 0, children: 0, roots: 0 }, 'destroy 同时移除筛选弹层、清空容器且无残留根');
   await cdp.detach();
 
   assert.deepEqual(errors, [], '零 pageerror、零控制台错误、零 CSP 违规');

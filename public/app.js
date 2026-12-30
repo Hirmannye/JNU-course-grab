@@ -256,7 +256,7 @@
           const generation = profileGeneration;
           const res = await win.jnuDesktop.openTextFile({
             title: target.getAttribute('aria-label') || '选择文件',
-            plannerPreview: ['auditFile', 'planFile', 'programFile', 'threeWayProgramFile'].includes(target.id),
+            plannerPreview: target.id === 'planFile',
           });
           if (!res || res.canceled || generation !== profileGeneration || !target.isConnected || lifecycle.signal.aborted) return;
           if (res.tooLarge) throw new Error('预览文件不能超过 2 MiB');
@@ -810,20 +810,6 @@
       confirmText: '关闭演练',
       ...opts,
     });
-    const THREE_WAY_CODE_LABELS = Object.freeze({
-      missing_required: '学分缺口',
-      school_vs_record_diff: '学校与明细差额',
-      school_vs_planner_diff: '学校与方案差额',
-      unclassified_course: '未归类课程',
-      english_exclusive_pair: '英语二选一',
-      needs_recognition: '需课程认定',
-      duplicate_attempt: '重复修读',
-      attribute_mismatch: '课程性质变化',
-      term_all_failed: '学期全未通过',
-      planner_warning: '方案引擎提示',
-      plan_term_mismatch: '学期口径不一致',
-      grade_record_missing: '成绩未读取',
-    });
 
     let returnToModal = null;
     const controller = {
@@ -932,62 +918,21 @@
             $('profileOverview').replaceChildren();
             $('profileCurrentSummary')?.replaceChildren();
           }
-          if ($('creditsPage').hidden) $('creditBudget').textContent = '';
           if ($('catalogPage').hidden) this.clearCatalogPage();
           this.renderWorkspace();
           this.refreshCountdowns();
         });
         $('planningImportButton').addEventListener('click', () => this.openCourseListModal());
         $('planningMatchButton').addEventListener('click', () => this.openCatalogPage(true));
-        for (const [key, kind] of [['audit', 'credit-audit'], ['plan', 'ideal-study-plan']]) {
-          const clear = $(key + 'Clear');
-          const host = $(key + 'Preview');
-          const hint = $('auditHint');
-          const initialHint = hint.textContent;
+        {
+          const clear = $('planClear');
+          const host = $('planPreview');
           let currentRead;
-          if (key === 'audit') {
-            const showAudit = data => {
-              currentRead = null;
-              renderPlannerPreview(host, data);
-              this._lastAuditPreview = data && data.kind === 'credit-audit' ? data : null;
-              this.refreshThreeWayStatus?.();
-              hint.textContent = '按历次成绩核算，切换档案后清除';
-              clear.hidden = false;
-            };
-            $('auditCalculate').onclick = () => {
-              const program = this._auditProgram;
-              const attempts = this._threeWayRecord?.attempts;
-              if (!program || !attempts?.length) return;
-              try {
-                const record = { kind: 'student-academic-record', schemaVersion: 1, programId: program.programId, attempts };
-                showAudit(win.PlannerPreview.parsePreview(win.CreditEngine.evaluateCreditAudit(program, record)));
-              } catch (error) { this.toast(error.message, true); }
-            };
-            $('gradeHistoryButton').addEventListener('click', () => this.openGradeHistory());
-            $('gradeImportButton').addEventListener('click', () => $('gradeWorkbook').click());
-            $('gradeWorkbook').addEventListener('change', async event => {
-              const file = event.target.files[0];
-              event.target.value = '';
-              if (!file) return;
-              const result = await this.importGradeWorkbook(file);
-              if (result) this.openGradeHistory(result);
-            });
-          }
-          const resetProgram = () => {
-            if (key !== 'audit') return;
-            this._auditProgram = null;
-            hint.textContent = initialHint;
-          };
           clear.addEventListener('click', () => {
             currentRead = null;
-            resetProgram();
-            if (key === 'audit') {
-              this._lastAuditPreview = null;
-              this.refreshThreeWayStatus?.();
-            }
             host.replaceChildren();
             clear.hidden = true;
-            if (key === 'plan') this.setPlanningTerms([]);
+            this.setPlanningTerms([]);
           });
           const readPreview = async ({ target: input }) => {
             const file = input.files[0];
@@ -999,26 +944,10 @@
               const raw = await file.text();
               if (currentRead !== file) return;
               const source = JSON.parse(raw);
-              if (input.id === 'programFile') {
-                if (source?.kind !== 'curriculum-plan' || source.schemaVersion !== 1 ||
-                    typeof source.programId !== 'string' || !source.programId.trim() || source.programId.length > 100) {
-                  throw new Error('请选择含方案编号的 curriculum-plan v1 文件');
-                }
-                this._auditProgram = source;
-                this.refreshThreeWayStatus();
-                this._lastAuditPreview = null;
-                host.replaceChildren();
-                hint.textContent = '已选方案 ' + source.programId;
-                clear.hidden = false;
-                return;
-              }
               const data = win.PlannerPreview.parsePreview(source);
-              if (data.kind !== kind) throw new Error('此处需要 ' + kind + ' 文件');
+              if (data.kind !== 'ideal-study-plan') throw new Error('此处需要 ideal-study-plan 文件');
               renderPlannerPreview(host, data);
-              if (key === 'audit') this._lastAuditPreview = data.kind === 'credit-audit' ? data : null;
-              if (key === 'plan') this.setPlanningTerms(data.terms);
-              resetProgram();
-              if (key === 'audit') this.refreshThreeWayStatus?.();
+              this.setPlanningTerms(data.terms);
               clear.hidden = false;
             } catch (error) {
               if (currentRead === file) this.toast(error instanceof SyntaxError ? '预览文件的 JSON 格式无效' : error.message, true);
@@ -1026,18 +955,22 @@
               if (currentRead === file) currentRead = null;
             }
           };
-          for (const source of key === 'audit' ? ['audit', 'program'] : ['plan']) {
-            const input = $(source + 'File');
-            $(source + 'Open').addEventListener('click', () => input.click());
-            input.addEventListener('change', readPreview);
-          }
+          $('planOpen').addEventListener('click', () => $('planFile').click());
+          $('planFile').addEventListener('change', readPreview);
         }
-        this.bindThreeWay();
+        $('gradeHistoryButton').addEventListener('click', () => this.openGradeHistory(null, true));
+        $('gradeImportButton').addEventListener('click', () => $('gradeWorkbook').click());
+        $('gradeWorkbook').addEventListener('change', async event => {
+          const file = event.target.files[0];
+          event.target.value = '';
+          if (!file) return;
+          const result = await this.importGradeWorkbook(file);
+          if (result) this.openGradeHistory(result);
+        });
       },
 
       clearPlannerPreviews() {
-        $('auditClear').click();
-        $('planClear').click();
+        $('planClear')?.click();
       },
 
       renderWorkspace() {
@@ -1060,16 +993,28 @@
         this.timetable?.syncPage();
         const { settings, profile, profiles, activeProfileId } = this.state;
         if (!$('settingsPage').hidden) this.renderPreferences();
-        if (!$('creditsPage').hidden) {
-          $('creditBudget').textContent = settings?.creditTerm
+        const budgetEl = $('creditBudget');
+        if (budgetEl) {
+          const budgetText = settings?.creditTerm
             ? normalizeTerm(settings.creditTerm) + ' · 已选 ' + settings.termCredits + ' 学分 · 上限 ' + settings.termCreditLimit + ' 学分'
             : '尚未设置学分上限';
+          if (budgetEl.textContent !== budgetText) budgetEl.textContent = budgetText;
           const limits = settings?.termCreditLimits || [];
           const history = $('creditLimitHistory');
-          history.hidden = !limits.length;
-          const summary = limits.map(item => item.term + ' · ' + item.termCreditLimit + ' 学分').join('，');
-          if (history.lastElementChild.textContent !== summary) {
-            history.lastElementChild.textContent = summary;
+          if (history) {
+            const lines = limits.map(item => item.term + ' · 手填上限 ' + item.termCreditLimit + ' 学分');
+            if (win.CourseRules && typeof win.CourseRules.inferTermCreditLimit === 'function') {
+              const est = win.CourseRules.inferTermCreditLimit({
+                attempts: this._threeWayRecord?.attempts || [], currentTerm: settings?.creditTerm || '', termCreditLimits: limits,
+              });
+              for (const t of est.terms || []) {
+                if (t.limitSource !== 'term-total' || t.limit === null || t.limit === undefined) continue;
+                lines.push(t.term + ' · 估算上限 ' + t.limit + ' 学分（该期已选合计' + (t.isSummer ? '，暑期单列' : '') + '）');
+              }
+            }
+            history.hidden = !lines.length;
+            const summary = lines.join('，');
+            if (history.lastElementChild.textContent !== summary) history.lastElementChild.textContent = summary;
           }
         }
         if (!$('planningPage').hidden) {
@@ -3437,8 +3382,7 @@
       // ================= 目录 / 预设 / 预约（t9i1ji） =================
       bindFeatureEvents() {
         this.timetable = win.createTimetablePanel(this, { api, downloadFn });
-        $('academicProgressButton').addEventListener('click', () => this.openAcademicDetails());
-        $('academicArchiveButton')?.addEventListener('click', () => this.openAcademicDetails({ mode: 'local' }));
+        $('academicProgressButton').addEventListener('click', () => this.openAcademicDetails({ mode: 'school' }));
         $('snipPreviewButton').addEventListener('click', () => this.configureReplacement());
         $('catalogPresetSelect').onchange = event => this.selectCatalogPreset(event.target.value);
         $('openAppointmentButton').addEventListener('click', () => this.openAppointmentModal({ mode: 'grab' }));
@@ -3875,9 +3819,23 @@
         }
       },
 
-      academicData(progress, recommended = []) {
+      explicitTermCreditLimits(s = this.state?.settings || {}) {
+        const list = (Array.isArray(s.termCreditLimits) ? s.termCreditLimits : []).map(item => ({ ...item }));
+        const curTerm = normalizeTerm(s.creditTerm || '');
+        const curLimit = Number(s.termCreditLimit);
+        if (curTerm && Number.isFinite(curLimit) && curLimit > 0 && !list.some(item => normalizeTerm(item?.term) === curTerm)) {
+          list.push({ term: curTerm, termCreditLimit: curLimit });
+        }
+        return list;
+      },
+
+      academicData(progress, recommended = [], selectedCourses = []) {
+        const settings = this.state?.settings || {};
         return Rules.linkAcademicCourses({ progress, recommended, attempts: this._threeWayRecord?.attempts,
-          program: this._threeWayProgram?.data || this._auditProgram, planned: this.planningTerms });
+          program: this._threeWayProgram?.data || null, planned: this.planningTerms,
+          explicitLimits: this.explicitTermCreditLimits(settings),
+          currentTerm: settings.creditTerm || progress?.selectionTerm || progress?.currentTerm || '',
+          selectedCourses });
       },
 
       renderAcademicViews() {
@@ -3899,9 +3857,18 @@
 
       showAcademicTables(data, plan, selected) {
         const host = $('academicHistory');
-        if (this._gradeViews) this._gradeViews.setData(data);
-        else this._gradeViews = win.GradeViews.render(host, data);
-        const progress = this._threeWayProgress?.progress;
+        const progress = this._threeWayProgress?.progress || null;
+        const settings = this.state?.settings || {};
+        const viewData = {
+          ...data,
+          progress,
+          selectedCourses: Array.isArray(selected) ? selected : [],
+          termCreditLimits: this.explicitTermCreditLimits(settings),
+          currentTerm: settings.creditTerm || progress?.currentTerm || '',
+          creditLimits: data.creditLimits || null,
+        };
+        if (this._gradeViews) this._gradeViews.setData(viewData);
+        else this._gradeViews = win.GradeViews.render(host, viewData);
         const rows = Rules.futureCourses(data, plan, selected);
         const term = progress?.selectionTerm;
         $('planSourceStatus').textContent = [term && '选课学期 ' + term,
@@ -3934,7 +3901,7 @@
         $('creditPlan').replaceChildren(table);
       },
 
-      renderAcademicCategory(detail, passed, row, { plan, byId, candidates, selected, maxCredits, newPicks, describe, unmatchedPassed, catalogSelected = false }) {
+      renderAcademicCategory(detail, passed, row, { plan, byId, candidates, selected, maxCredits, newPicks, describe, unmatchedPassed, catalogSelected = false, data = null }) {
         const fmt = this._fmtAcademicCredit;
         const name = row.name || '未命名分类';
         let goal = row;
@@ -3983,9 +3950,40 @@
             el('ul', {}, items.map(c => el('li', { text: render(c), title: [c.courseNumber, c.status && '学校状态 ' + c.status].filter(Boolean).join(' · ') }))));
         };
         passed.scrollTop = 0;
-        passed.replaceChildren(el('h4', { text: '已修课程 · ' + name }),
-          el('p', { className: 'ap-met', text: '学校已修 ' + fmt(row.earnedCredits) + ' 分 · 已核对 ' + row.passed.length + ' 门' }));
-        if (!row.passed.length) passed.append(el('p', { className: 'muted', text: '暂无明确通过的课程明细，可用「核对本地成绩」补充课程明细。' }));
+        const descendantIds = new Set([row.id]);
+        let grew = true;
+        while (grew) {
+          grew = false;
+          for (const r of plan.rows) {
+            if (!descendantIds.has(r.id) && descendantIds.has(r.parentId)) { descendantIds.add(r.id); grew = true; }
+          }
+        }
+        const groupNames = [name];
+        for (const r of plan.rows) {
+          if (descendantIds.has(r.id) && r.name && !groupNames.includes(r.name)) groupNames.push(r.name);
+        }
+        const gpMap = new Map();
+        if (data && typeof Rules.groupPassedCourses === 'function') {
+          const gp = Rules.groupPassedCourses({
+            ...data,
+            progress: this._threeWayProgress?.progress || data.progress || null,
+            selectedCourses: Array.isArray(selected) ? selected : [],
+          }, groupNames);
+          for (const g of gp.groups || []) if (!g.missing) gpMap.set(g.name, g.rows || []);
+        }
+        const factByKey = new Map();
+        for (const rows of gpMap.values()) {
+          for (const item of rows) {
+            const key = Rules.academicKey(item) || item.courseKey;
+            if (key && !factByKey.has(key)) factByKey.set(key, item);
+          }
+        }
+        const renderPassedItem = c => [
+          (c.courseName || '未命名课程') + '（' + fmt(c.credits) + ' 分）',
+          c.term || '',
+          c.score !== '' && c.score !== undefined && c.score !== null ? '成绩 ' + c.score : '',
+          c.attempts > 1 ? '修读 ' + c.attempts + ' 次' : '',
+        ].filter(Boolean).join(' · ');
         if (goal.remaining > 0 && candidates.length) {
           const codes = new Set(row.pool.map(Rules.academicKey));
           const limited = maxCredits !== null;
@@ -4006,6 +4004,39 @@
           }
           if (own.pool.length || own.picked.length || own.passed.length || own.enrolled.length || own.retakes.length) sections.push(own);
         } else sections.push(row);
+        const claimedPassed = new Set();
+        const passedSections = sections.map(section => {
+          const rows = [];
+          const push = item => {
+            const key = Rules.academicKey(item) || item.courseKey || '';
+            if (!key || claimedPassed.has(key)) return;
+            claimedPassed.add(key);
+            const f = factByKey.get(key);
+            rows.push({
+              courseCode: item.courseCode || item.courseNumber || f?.courseCode || '',
+              courseNumber: item.courseNumber || item.courseCode || f?.courseCode || '',
+              courseName: item.courseName || item.name || f?.courseName || '',
+              credits: item.credits ?? f?.credits ?? null,
+              term: item.term || f?.term || '',
+              score: item.score !== undefined && item.score !== null && item.score !== '' ? item.score : (f?.score ?? ''),
+              attempts: item.attempts || f?.attempts || 1,
+            });
+          };
+          for (const c of section.passed || []) push(c);
+          const sourceNames = children.length ? (section.name === '本级课程' ? [name] : [section.name]) : [name];
+          for (const gn of sourceNames) {
+            for (const item of gpMap.get(gn) || []) {
+              if (section.name === '本级课程' && item.group && item.group !== name) continue;
+              push(item);
+            }
+          }
+          return { name: section.name, rows };
+        });
+        const passedCount = passedSections.reduce((sum, s) => sum + s.rows.length, 0);
+        passed.replaceChildren(el('h4', { text: '已修课程 · ' + name }),
+          el('p', { className: 'ap-met', text: '已修明细 ' + passedCount + ' 门 · 学校已修 ' + fmt(row.earnedCredits) + ' 分' }));
+        if (!passedCount) passed.append(el('p', { className: 'muted', text: '本群暂无已通过课程明细，可在学业情况点「查询历次成绩」或导入学校成绩 XLSX 后自动补齐。' }));
+        for (const s of passedSections) list(children.length ? s.name : '明确通过', s.rows, renderPassedItem, passed);
         for (const section of sections) {
           if (children.length) {
             const gap = section.requiredCredits > 0 ? ' · 预计还差 ' + fmt(section.remaining) + ' 分' : '';
@@ -4018,9 +4049,7 @@
           list('在读已选', section.enrolled);
           list('预设首选', section.picked);
           list('培养方案候选（含下级）', section.pool);
-          list(children.length ? section.name : '明确通过', section.passed, describe, passed);
         }
-        list('已通过 · 分类待核对', unmatchedPassed, c => [c.category, c.group, describe(c)].filter(Boolean).join(' · '), passed);
         if (!row.courses?.length && !row.pool.length && !row.passed.length && !row.enrolled.length) note('此分类未返回课程清单');
         note('悬停课程查看课号与学校状态。开班和余量以实时目录为准。');
       },
@@ -4091,7 +4120,6 @@
         this._threeWayRecordToken = (this._threeWayRecordToken || 0) + 1;
         this._threeWayBusy = false;
         this._threeWayRecord = { attempts, label: label + ' ' + attempts.length + ' 条' };
-        $('threeWayResult').replaceChildren();
         this.refreshThreeWayStatus();
         return label;
       },
@@ -4128,12 +4156,10 @@
           const scope = { recent: '近期学期', current: '当前显示范围' }[termScope] || '全部学期';
           status.textContent = [scope, '共 ' + attempts.length + ' 条成绩', savedAt && formatBeijingFull(savedAt), hint, saveError].filter(Boolean).join(' · ');
           if (!attempts.length) return;
-          status.textContent = this.useGradeHistory(result) + ' · ' + status.textContent;
-          this._gradeViews.showView('detail');
+          const sourceLabel = this.useGradeHistory(result);
+          status.textContent = sourceLabel + ' · ' + status.textContent;
+          this._gradeViews?.showView('detail');
           $('academicHistory').scrollIntoView({ block: 'nearest' });
-          if (this._auditProgram && $('auditCalculate').hidden) {
-            status.textContent += '。部分成绩的通过情况或学分待核对，请补齐后再核算。';
-          }
         } catch (error) {
           if (live()) {
             status.classList.add('red');
@@ -4347,93 +4373,44 @@
           });
       },
 
-      threeWayGradeYearDefault() {
-        const match = /^\s*((?:19|20)\d{2})/.exec(String(this.state?.profile?.accountId || ''));
-        const year = match ? Number(match[1]) : NaN;
-        return Number.isInteger(year) && year >= 2000 && year <= 2100 ? String(year) : '';
-      },
-
-      bindThreeWay() {
-        if (this._threeWayBound || !$('threeWayBlock')) return;
-        this._threeWayBound = true;
-        this._threeWayToken = this._threeWayToken || 0;
-        $('threeWayReadGrades').addEventListener('click', () => this.readThreeWayGrades(), { signal: lifecycle.signal });
-        $('threeWayLocalGrades').addEventListener('click', () => this.readThreeWayGrades(true), { signal: lifecycle.signal });
-        $('threeWayProgramOpen').addEventListener('click', () => $('threeWayProgramFile').click(), { signal: lifecycle.signal });
-        $('threeWayProgramFile').addEventListener('change', event => this.importThreeWayProgram(event.target), { signal: lifecycle.signal });
-        $('threeWayRunButton').addEventListener('click', () => this.runThreeWayReconcile(), { signal: lifecycle.signal });
-        $('threeWayClearButton').addEventListener('click', () => this.clearThreeWay(), { signal: lifecycle.signal });
-        if ($('threeWayGradeYear') && !$('threeWayGradeYear').value) $('threeWayGradeYear').value = this.threeWayGradeYearDefault();
-      },
-
       resetThreeWay() {
         this._threeWayToken = (this._threeWayToken || 0) + 1;
         this._threeWayRecordToken = (this._threeWayRecordToken || 0) + 1;
         this._threeWayProgramToken = (this._threeWayProgramToken || 0) + 1;
         this._threeWayBusy = false;
         this._threeWayRecord = null;
-        this._threeWayAudit = null;
         this._threeWayProgram = null;
         this._threeWayProgress = null;
         this._threeWayProgressKnown = false;
         this._academicLoaded = false;
         this._planningUi = null;
-        $('gradeHistoryActions').replaceChildren();
+        $('gradeHistoryActions')?.replaceChildren();
         this._gradeViews?.destroy();
         this._gradeViews = null;
-        if ($('threeWayResult')) $('threeWayResult').replaceChildren();
-        if ($('threeWayGradeYear')) $('threeWayGradeYear').value = this.threeWayGradeYearDefault();
         this.refreshThreeWayStatus();
-      },
-
-      clearThreeWay() {
-        this._threeWayToken = (this._threeWayToken || 0) + 1;
-        this._threeWayRecordToken = (this._threeWayRecordToken || 0) + 1;
-        this._threeWayProgramToken = (this._threeWayProgramToken || 0) + 1;
-        this._threeWayBusy = false;
-        this._threeWayRecord = null;
-        this._threeWayAudit = null;
-        this._threeWayProgram = null;
-        if ($('threeWayResult')) $('threeWayResult').replaceChildren();
-        this.refreshThreeWayStatus();
-      },
-
-      threeWaySourcesText() {
-        const recordText = this._threeWayRecord
-          ? '成绩：' + this._threeWayRecord.label
-          : '成绩：未载入';
-        let schemeText = '方案/核算：未选择（仅汇总成绩与学业对照）';
-        if (this._threeWayAudit) schemeText = '方案/核算：' + this._threeWayAudit.label;
-        else if (this._threeWayProgram) schemeText = '方案/核算：已导入培养方案 ' + (this._threeWayProgram.data.programId || '');
-        else if (this._lastAuditPreview) schemeText = '方案/核算：沿用上方学分核算结果 ' + (this._lastAuditPreview.programId || '');
-        else if (this._auditProgram) schemeText = '方案/核算：沿用上方培养方案 ' + (this._auditProgram.programId || '');
-        return [recordText, schemeText];
       },
 
       refreshThreeWayStatus() {
         this.renderAcademicViews();
-        const calculate = $('auditCalculate');
-        const attempts = this._threeWayRecord?.attempts;
-        calculate.hidden = !this._auditProgram || !attempts?.length ||
-          attempts.some(item => typeof item.passed !== 'boolean' || !(item.credits > 0));
-        calculate.textContent = this._auditProgram ? '按方案 ' + this._auditProgram.programId + ' 核算' : '按方案核算';
-        const status = $('threeWayStatus');
-        if (!status || this._threeWayBusy) return;
-        status.classList.remove('red');
+        const brief = $('academicBriefStatus');
+        if (!brief || this._threeWayBusy) return;
+        brief.classList.remove('red');
         if (!this.state?.activeProfileId) {
-          status.textContent = '请先新建或选择个人档案，再进行三方核算。';
+          brief.textContent = '请先新建或选择个人档案；学业与成绩数据按档案隔离。';
           return;
         }
-        const archiveText = this._threeWayProgress?.progress
-          ? '学业存档：本机已载入' + (this._threeWayProgress.savedAt ? '，保存于 ' + formatBeijingFull(this._threeWayProgress.savedAt) : '')
-          : this._threeWayProgressKnown
-            ? '学业存档：暂无本机存档（可先点上方「学业完成查询」，未载入时学校差额显示 —）'
-            : '学业存档：开始核算时自动读取本机存档（也可先点上方「学业完成查询」）';
-        status.textContent = [...this.threeWaySourcesText(), archiveText].join('；');
+        const progress = this._threeWayProgress?.progress;
+        const archiveText = progress
+          ? '学业：本机已载入（已修 ' + this._fmtAcademicCredit(progress.earnedCredits) + ' 分' +
+            (this._threeWayProgress.savedAt ? '，保存于 ' + formatBeijingFull(this._threeWayProgress.savedAt) : '') + '）'
+          : (this._threeWayProgressKnown ? '学业：暂无本机存档，点「查询学业情况」从学校读取' : '学业：正在读取本机存档…');
+        const recordText = this._threeWayRecord ? '成绩：' + this._threeWayRecord.label : '成绩：未载入';
+        brief.textContent = [archiveText, recordText].join('；') + '。顶部查询按钮直接向学校刷新，打开本页自动显示本地存档。';
       },
 
       async readThreeWayGrades(local = false) {
-        const status = $('threeWayStatus');
+        const status = $('gradeSyncStatus');
+        if (!status) return;
         const profileId = this.state?.activeProfileId;
         if (!profileId) return this.toast('请先新建或选择个人档案', true);
         if (this._threeWayBusy) return;
@@ -4452,6 +4429,7 @@
           if (!live()) return;
           if (result.source === 'empty') throw new Error('本地暂无成绩，可导入学校 XLSX 或从学校读取');
           const attempts = Array.isArray(result.attempts) ? result.attempts : [];
+          this._threeWayBusy = false;
           if (attempts.length) this.useGradeHistory(result);
           if (result.saveError) status.textContent += '。' + result.saveError;
           if (!attempts.length && status.isConnected) {
@@ -4460,233 +4438,11 @@
         } catch (error) {
           if (live()) {
             status.classList.add('red');
-            status.textContent = '成绩读取失败：' + error.message + '（' + this.threeWaySourcesText().join('；') + '）';
+            status.textContent = '成绩读取失败：' + error.message;
           }
         } finally {
           if (live()) this._threeWayBusy = false;
         }
-      },
-
-      async importThreeWayProgram(input) {
-        const file = input?.files?.[0];
-        if (!file) return;
-        input.value = '';
-        const status = $('threeWayStatus');
-        const profileId = this.state?.activeProfileId;
-        if (!profileId) return this.toast('请先新建或选择个人档案', true);
-        const resetToken = this._threeWayToken || 0;
-        const progToken = (this._threeWayProgramToken = (this._threeWayProgramToken || 0) + 1);
-        try {
-          if (file.size > 2 * 1024 * 1024) throw new Error('方案或核算文件不能超过 2 MiB');
-          const text = await file.text();
-          if (lifecycle.signal.aborted || (this._threeWayToken || 0) !== resetToken || this._threeWayProgramToken !== progToken || this.state?.activeProfileId !== profileId) return;
-          let source;
-          try { source = JSON.parse(text); } catch (_) { throw new Error('方案或核算文件的 JSON 格式无效'); }
-          if (source?.kind === 'credit-audit') {
-            const audit = win.PlannerPreview.parsePreview(source);
-            this._threeWayAudit = { data: audit, label: '已导入核算结果 ' + (audit.programId || file.name) };
-            this._threeWayProgram = null;
-          } else if (source?.kind === 'curriculum-plan' && source.schemaVersion === 1 &&
-              typeof source.programId === 'string' && source.programId.trim() && Array.isArray(source.requirements) && source.requirements.length) {
-            this._threeWayProgram = { data: source, label: '已导入培养方案 ' + source.programId };
-            this._threeWayAudit = null;
-          } else {
-            throw new Error('请选择 curriculum-plan v1（培养方案）或 credit-audit v1（学分核算结果）文件');
-          }
-          this.refreshThreeWayStatus();
-        } catch (error) {
-          if ((this._threeWayToken || 0) !== resetToken || this._threeWayProgramToken !== progToken || this.state?.activeProfileId !== profileId) return;
-          status.classList.add('red');
-          status.textContent = '方案/核算文件导入失败：' + error.message;
-        }
-      },
-
-      async runThreeWayReconcile() {
-        const status = $('threeWayStatus');
-        const host = $('threeWayResult');
-        if (!status || !host || !win.ThreeWayReconcile) return;
-        if (this._threeWayBusy) return;
-        const profileId = this.state?.activeProfileId;
-        if (!profileId) return this.toast('请先新建或选择个人档案', true);
-        const attempts = Array.isArray(this._threeWayRecord?.attempts) ? this._threeWayRecord.attempts : null;
-        if (!attempts) {
-          status.classList.add('red');
-          status.textContent = '请先点「读取历次成绩」或「使用本地成绩」载入成绩明细再开始三方核算。';
-          return;
-        }
-        const resetToken = this._threeWayToken || 0;
-        const recToken = this._threeWayRecordToken || 0;
-        const live = () => !lifecycle.signal.aborted && (this._threeWayToken || 0) === resetToken &&
-          (this._threeWayRecordToken || 0) === recToken && this.state?.activeProfileId === profileId && host.isConnected;
-        let saved = null;
-        try { saved = await api('/api/academic-progress?profileId=' + encodeURIComponent(profileId)); }
-        catch (error) {
-          if (live()) { status.classList.add('red'); status.textContent = '读取本机学业存档失败：' + error.message; }
-          return;
-        }
-        if (!live()) return;
-        const progress = saved?.progress || null;
-        this._threeWayProgress = progress ? { progress, savedAt: saved.savedAt || null } : null;
-        this._threeWayProgressKnown = true;
-        this.renderAcademicViews();
-
-        let audit = null;
-        let program = null;
-        let schemeLabel = '';
-        if (this._threeWayAudit) {
-          audit = this._threeWayAudit.data;
-          schemeLabel = '导入核算结果 ' + (audit.programId || '');
-        } else if (this._threeWayProgram) {
-          program = this._threeWayProgram.data;
-        } else if (this._lastAuditPreview) {
-          audit = this._lastAuditPreview;
-          schemeLabel = '上方学分核算结果 ' + (audit.programId || '');
-        } else if (this._auditProgram) {
-          program = this._auditProgram;
-        }
-
-        if (!audit && program) {
-          const engineAttempts = attempts.filter(item => item && item.courseName && typeof item.passed === 'boolean' &&
-            Number(item.credits) > 0).map(item => ({ ...item, credits: Number(item.credits) }));
-          const skipped = attempts.length - engineAttempts.length;
-          try {
-            if (engineAttempts.length) {
-              audit = win.CreditEngine.evaluateCreditAudit(program, {
-                kind: 'student-academic-record', schemaVersion: 1, programId: program.programId, attempts: engineAttempts,
-              });
-              schemeLabel = '培养方案 ' + program.programId + (skipped ? '，' + skipped + ' 条成绩因通过状态/学分待核对未进方案引擎' : '');
-            } else {
-              schemeLabel = '培养方案 ' + program.programId + '（按课程性质/课程组匹配）';
-            }
-          } catch (error) {
-            status.classList.add('red');
-            status.textContent = '培养方案核算失败：' + error.message;
-            return;
-          }
-        }
-        if (!audit && !program) schemeLabel = '未选方案（仅成绩与学业对照）';
-
-        const gy = Number($('threeWayGradeYear')?.value);
-        const gradeYear = Number.isInteger(gy) && gy >= 2000 && gy <= 2100 ? gy : undefined;
-        let result;
-        try {
-          result = win.ThreeWayReconcile.reconcileFromSources({
-            attempts, record: this._threeWayRecord ? { attempts, ok: this._threeWayRecord.ok, error: this._threeWayRecord.error } : undefined,
-            progress: progress || {}, audit: audit || null, program: !audit ? program : null, gradeYear,
-          });
-        } catch (error) {
-          status.classList.add('red');
-          status.textContent = '三方核算失败：' + error.message;
-          return;
-        }
-        if (!live()) return;
-        this.renderThreeWayResult(host, result, {
-          schemeLabel,
-          recordLabel: this._threeWayRecord.label,
-          savedAt: saved?.savedAt || null,
-        });
-        const warnCount = (result.items || []).filter(item => item.level === 'warn').length;
-        const infoCount = (result.items || []).length - warnCount;
-        const archiveText = progress
-          ? '学业存档已载入' + (saved?.savedAt ? '，保存于 ' + formatBeijingFull(saved.savedAt) : '')
-          : '无本机学业存档（学校列显示 —）';
-        status.classList.remove('red');
-        status.textContent = '核对完成：提醒 ' + warnCount + ' 条、提示 ' + infoCount + ' 条；' +
-          ['成绩：' + this._threeWayRecord.label, '方案/核算：' + schemeLabel, archiveText].join('；');
-      },
-
-      renderThreeWayResult(host, result, meta) {
-        const totals = result.totals || {};
-        const fmt = value => (value === null || value === undefined || value === '' || Number.isNaN(Number(value))) ? '—' : String(value);
-        const signed = value => (Number(value) > 0 ? '+' : '') + value;
-        const recordUnknown = result.recordKnown === false;
-        const recFmt = value => (recordUnknown ? '未知' : fmt(value));
-        const frag = doc.createDocumentFragment();
-        if (recordUnknown) {
-          frag.append(el('p', { className: 'preview-warning', attrs: { 'data-record-unknown': '1' },
-            text: '成绩明细未读取成功：明细已修、明细尚缺与明细差额均按「未知」显示，不按 0 学分推断欠修；学校学业已修列不受影响。' }));
-        }
-        let metrics;
-        if (result.source === 'credit-audit') {
-          metrics = [
-            ['方案总学分', totals.planCredits],
-            ['方案引擎已修', totals.plannerEarned],
-            ['明细核算已修（二选一后）', recFmt(totals.recordEarned)],
-            ['学校学业已修', totals.schoolEarned],
-          ];
-        } else {
-          metrics = [
-            [result.source === 'program' ? '方案总学分' : '方案总学分（未选方案）', result.source === 'program' ? totals.planCredits : null],
-            ['明细核算已修（二选一后）', recFmt(totals.recordEarned)],
-            ['学校学业已修', totals.schoolEarned],
-            [result.source === 'program' ? '距方案还差' : '学校要求总学分', recordUnknown && result.source === 'program' ? '未知' : (result.source === 'program' ? totals.remainingToGraduate : totals.schoolRequired)],
-          ];
-        }
-        frag.append(el('div', { className: 'stat-row' }, metrics.map(([label, value]) =>
-          el('div', { className: 'stat-box' }, [el('b', { text: fmt(value) }), el('small', { text: label })]))));
-
-        const diffLines = [];
-        if (recordUnknown) {
-          diffLines.push('成绩明细未读取成功，涉及明细的差额暂不计算');
-        } else if (totals.schoolVsRecord !== null && totals.schoolVsRecord !== undefined) {
-          diffLines.push('学校学业 − 明细核算 = ' + signed(totals.schoolVsRecord) + ' 学分');
-        } else if (totals.difference !== null && totals.difference !== undefined && result.source === 'program') {
-          diffLines.push('学校学业 − 明细核算 = ' + signed(totals.difference) + ' 学分');
-        } else if (totals.schoolEarned === null || totals.schoolEarned === undefined) {
-          diffLines.push('未载入本机学业存档，学校口径差额未知（—）');
-        }
-        if (!recordUnknown && totals.plannerVsRecord !== null && totals.plannerVsRecord !== undefined) {
-          diffLines.push('方案引擎 − 明细核算 = ' + signed(totals.plannerVsRecord) + ' 学分');
-        }
-        if (totals.schoolCurrent !== null && totals.schoolCurrent !== undefined) {
-          diffLines.push('本学期已选（学校）' + totals.schoolCurrent + ' 学分');
-        }
-        if (result.source === 'record-only') diffLines.push('未选培养方案，不做模块与方案差额判定');
-        if (diffLines.length) frag.append(el('p', { className: 'preview-note', text: diffLines.join('；') }));
-
-        if (Array.isArray(result.modules) && result.modules.length) {
-          const auditMode = result.source === 'credit-audit';
-          const columns = auditMode
-            ? ['模块', '要求', '方案引擎已修', '学校学业已修', '学校-引擎差额', '方案尚缺']
-            : ['模块', '要求', '明细已修', '明细尚缺', '学校已修', '学校-明细差额'];
-          const rows = [];
-          for (const mod of result.modules) {
-            if (auditMode) {
-              rows.push([mod.name, fmt(mod.required), fmt(mod.plannerEarned), fmt(mod.schoolEarned), mod.difference === null || mod.difference === undefined ? '—' : signed(mod.difference), fmt(mod.plannerRemaining)]);
-            } else {
-              const modUnknown = recordUnknown || mod.earnedKnown === false;
-              const mf = value => (modUnknown ? '未知' : fmt(value));
-              rows.push([mod.name, fmt(mod.required), mf(mod.earned), mf(mod.remaining), fmt(mod.schoolEarned), !modUnknown && mod.difference !== null && mod.difference !== undefined ? signed(mod.difference) : '—']);
-              for (const sub of mod.subRequirements || []) {
-                const sf = value => (modUnknown || sub.earnedKnown === false ? '未知' : fmt(value));
-                rows.push(['↳ ' + sub.name + (sub.mandatory === false ? '（可选）' : ''), fmt(sub.required), sf(sub.earned), sf(sub.remaining), '—', '—']);
-              }
-            }
-          }
-          frag.append(overviewTable('三方核算模块对账', columns, rows));
-        }
-
-        const items = Array.isArray(result.items) ? result.items : [];
-        if (!items.length) {
-          frag.append(el('p', { className: 'preview-note', text: '未触发核对提醒。' }));
-        } else {
-          for (const item of items) {
-            const label = THREE_WAY_CODE_LABELS[item.code] || item.code || '提示';
-            const prefix = item.name ? '[' + label + '] ' + item.name + '：' : '[' + label + '] ';
-            frag.append(el('p', {
-              className: item.level === 'warn' ? 'preview-warning' : 'preview-note',
-              text: prefix + (item.message || ''),
-              attrs: { 'data-code': item.code || '' },
-            }));
-          }
-        }
-        frag.append(el('p', {
-          className: 'preview-note',
-          text: '口径 ' + result.source + '（' + meta.schemeLabel + '） · 成绩来源 ' + meta.recordLabel +
-            (meta.savedAt ? ' · 学业存档保存于 ' + formatBeijingFull(meta.savedAt) : '') +
-            ' · 本地核算时间 ' + formatBeijingFull(new Date().toISOString()) + ' · 仅供核对，不代替学校学分认定',
-        }));
-        host.replaceChildren(frag);
       },
 
       hideAcademicPanel() {
@@ -4707,8 +4463,6 @@
         const forceSchool = mode === 'school' || options === true;
         const initialText = archiveOnly ? '正在读取本机学业存档…' : (forceSchool ? '正在向学校查询最新学业数据…' : '正在读取学业数据（优先本机存档）…');
         const status = el('span', { id: 'academicProgressStatus', attrs: { role: 'status' }, text: initialText });
-        const refresh = el('button', { id: 'academicRefreshButton', type: 'button', className: 'btn primary btn-fill-green btn-icon-refresh', text: '重新读取学业完成情况', disabled: true, title: '主动查询学校最新学业数据；学校上次计算时间更新时才替换本地存档' });
-        refresh.addEventListener('click', () => this.openAcademicDetails({ mode: 'school' }));
         const panel = el('section', { className: 'ap-plan' });
         const host = $('academicPanel');
         if (!host) return this.toast('学业面板未就绪，请刷新页面后重试', true);
@@ -4719,12 +4473,12 @@
         });
         host.replaceChildren(
           el('div', { className: 'academic-workspace-head' }, [el('h2', { text: '学业完成情况' }), collapse]),
-          el('div', { className: 'ap-options' }, [refresh, status]),
+          el('div', { className: 'ap-options' }, [status]),
           panel,
         );
+        host.setAttribute('data-state', 'loading');
         host.hidden = false;
         checkLoginWaiters();
-        host.scrollIntoView({ block: 'nearest' });
         const live = () => panel.isConnected && this._academicPanelToken === token && this.state.activeProfileId === profileId && this.state.profile?.accountId === accountId;
         try {
           let result;
@@ -4763,7 +4517,7 @@
             savedAt && (archiveOnly || result.source === 'local' || failure ? '本地保存于 ' : '已保存到当前档案 ') + formatBeijingFull(savedAt),
             progress?.calculatedAt && '学校上次计算时间 ' + progress.calculatedAt].filter(Boolean).join('　');
           if (!progress) {
-            panel.replaceChildren(el('p', { className: 'muted', text: archiveOnly ? '当前档案在本机还没有已保存的学业存档，可点「学业完成查询」或「重新读取学业完成情况」从学校获取。' : '未读取到学业存档数据。' }));
+            panel.replaceChildren(el('p', { className: 'muted', text: archiveOnly ? '当前档案在本机还没有已保存的学业存档，可点上方「查询学业情况」从学校获取。' : '未读取到学业存档数据，可点上方「查询学业情况」从学校获取。' }));
             return;
           }
           const fmt = this._fmtAcademicCredit;
@@ -4787,7 +4541,7 @@
             status.textContent = '学业明细读取失败 · ' + error.message;
           }
         } finally {
-          if (live()) refresh.disabled = false;
+          if (live()) host.setAttribute('data-state', 'ready');
         }
       },
 
@@ -4916,7 +4670,7 @@
             const k = JSON.stringify([r.courseNumber || '', r.teachingClassId || '', r.courseName || r.name || '']);
             if (!offeredMap.has(k)) offeredMap.set(k, r);
           }
-          const data = this.academicData(progressForData, [...offeredMap.values()]);
+          const data = this.academicData(progressForData, [...offeredMap.values()], knownSelected);
           const record = data.attempts.length ? Rules.academicRecordCourses(data.attempts) : null;
           const nodes = data.nodes;
           const plan = Rules.buildAcademicPlan(nodes, targets, currentCodes);
@@ -4990,7 +4744,7 @@
               browse.textContent = '去目录选班 · ' + row.pool.length + ' 门候选';
               table.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
               button.setAttribute('aria-pressed', 'true');
-              this.renderAcademicCategory(detail, passed, row, { plan, byId, candidates: availableRows, selected, maxCredits, newPicks, describe, unmatchedPassed, catalogSelected: Boolean(catalog.value) });
+              this.renderAcademicCategory(detail, passed, row, { plan, byId, candidates: availableRows, selected, maxCredits, newPicks, describe, unmatchedPassed, catalogSelected: Boolean(catalog.value), data });
             });
             if (row === initial) button.click();
           }

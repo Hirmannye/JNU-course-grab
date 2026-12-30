@@ -52,7 +52,7 @@
     return a.start < b.start || (a.start === b.start && a.term < b.term);
   }
 
-  function collectCatalogCandidates(catalogs, termNorm, courseNumber, profileId) {
+  function collectCatalogCandidates(catalogs, termNorm, courseNumber, profileId, wantedCourseName, strictName) {
     const seen = new Set();
     const list = [];
     if (!courseNumber || !Array.isArray(catalogs)) return list;
@@ -61,6 +61,12 @@
       if (profileId && text(cat.profileId) && text(cat.profileId) !== profileId) continue;
       for (const row of cat.rows) {
         if (!isObj(row) || text(row.courseNumber) !== courseNumber) continue;
+        // 同号异名不得串课：目录里写了课名且与成绩课名不同，直接排除，避免「K1 光学」被补成「K1 电学」的班号。
+        // 兼容快照把课名存成 name/kcm 等字段；同名同课号下（strictName）没有课名的行也不能用来补，宁可标未匹配。
+        const wantedName = text(wantedCourseName);
+        const rowName = text(row.courseName || row.name || row.kcm || row.kcName || row.courseTitle);
+        if (wantedName && rowName && rowName !== wantedName) continue;
+        if (strictName && !rowName) continue;
         if (!belongsToArchive(row, profileId, '')) continue;
         const rowTerm = text(row.term) || text(cat.term);
         if (!sameTerm(rowTerm, termNorm)) continue;
@@ -101,7 +107,13 @@
       const courseNumber = courseNumberKeys.map(k => text(item[k])).find(Boolean) || '';
       const courseName = text(item.courseName || item.name);
       if (!courseNumber && !courseName) return;
-      const key = termNorm + '|' + (courseNumber || ('name:' + courseName));
+      // 同学期同号异名不得串课：先按课号聚合，同号但两侧都有名字且不同才另起一行；
+      // 只有一侧给出课名时仍视为同一门（名缺失不拆行）。
+      let key = termNorm + '|' + (courseNumber ? courseNumber : ('name:' + courseName));
+      const existing = merged.get(key);
+      if (existing && courseNumber && courseName && existing.courseName && existing.courseName !== courseName) {
+        key = termNorm + '|' + courseNumber + '#' + courseName;
+      }
       const prev = merged.get(key) || { term: termNorm, courseNumber, courseName: '', credits: null };
       if (!prev.courseName && courseName) prev.courseName = courseName;
       if (prev.credits === null) prev.credits = creditValue(item.credits ?? item.credit);
@@ -111,9 +123,20 @@
     for (const item of (Array.isArray(opts.grades) ? opts.grades : [])) ingest(item, ['courseCode', 'courseNumber']);
     for (const item of (Array.isArray(opts.progressCourses) ? opts.progressCourses : [])) ingest(item, ['courseNumber', 'courseCode']);
 
+    // 同学期同课号出现多个课名 → 之后匹配目录必须按课名严格区分。
+    const namesByNumber = new Map();
+    for (const item of merged.values()) {
+      if (!item.courseNumber || !item.courseName) continue;
+      if (!namesByNumber.has(item.courseNumber)) namesByNumber.set(item.courseNumber, new Set());
+      namesByNumber.get(item.courseNumber).add(item.courseName);
+    }
+
     const out = [];
     for (const item of merged.values()) {
-      const candidates = collectCatalogCandidates(opts.catalogs, item.term, item.courseNumber, profileId);
+      // 同一个课号在本学期出现多个课名（同号异名）时，必须按课名严格匹配，缺课名的目录行不参与补全。
+      const sameNumberNames = namesByNumber.get(item.courseNumber) || new Set();
+      const strictName = Boolean(item.courseName) && sameNumberNames.size > 1;
+      const candidates = collectCatalogCandidates(opts.catalogs, item.term, item.courseNumber, profileId, item.courseName, strictName);
       const distinctClasses = new Set(candidates.map(c => c.teachingClassId));
       let teachingClassId = '';
       let testTeachingClassId = '';

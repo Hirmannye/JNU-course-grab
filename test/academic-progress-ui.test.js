@@ -159,7 +159,7 @@ async function startStubServer() {
   };
 }
 
-test('工作台五页键盘切换、114 文件只读预览与切档清理', async t => {
+test('工作台五页键盘切换、学业三按钮五表与计划只读预览、切档清理', async t => {
   const stub = await startStubServer();
   let browser;
   try {
@@ -175,12 +175,9 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
     const nav = page.locator('#workspaceNav button');
     assert.deepEqual(await nav.locator('.nav-text').allTextContents(), ['档案管理', '学业情况', '未来规划', '课程目录', '抢课', '蹲课', '选课预设', '我的课表'], '八页左侧导航顺序与名称（抢课与蹲课独立成页）');
     assert.deepEqual(await nav.evaluateAll(btns => btns.map(b => b.getAttribute('aria-controls'))), ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'grabTasksPage', 'snipTasksPage', 'presetsPage', 'timetablePage']);
-    const audit = {
-      schemaVersion: 1, kind: 'credit-audit', programId: 'mock', recordId: 'private-id',
-      totals: { planCredits: 100, selectedCredits: 60, earnedCredits: 51, remainingCredits: 49 },
-      requirements: [{ requirementId: 'r', name: '选修', required: 10, earned: 2, remaining: 8,
-        subRequirements: [{ requirementId: 's', name: '知识群甲', required: 3, earned: 0, remaining: 3 }] }],
-      termTotals: [{ term: 'T1', selectedCredits: 6, earnedCredits: 0 }], unclassified: ['未归类甲'],
+    const record = {
+      kind: 'student-academic-record', schemaVersion: 1, programId: 'mock', recordId: 'private-id',
+      attempts: [{ attemptId: 'a-1', term: '2025-2026学年 第1学期', courseCode: '01', courseName: '高数', category: '必修', credits: 3, passed: true }],
     };
     const plan = {
       schemaVersion: 1, kind: 'ideal-study-plan', planId: 'p', programId: 'mock',
@@ -190,32 +187,26 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
     const file = data => ({ name: 'preview.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(data)) });
     await nav.nth(1).press('Enter');
     assert.equal(await page.locator('#editBudgetButton').count(), 0);
-    assert.ok(await page.isVisible('#openCreditsButton'));
+    assert.deepEqual(await page.locator('#creditsPage .academic-query-block button').allTextContents(), [
+      '查询学业情况', '查询历次成绩', '导入教务系统成绩xlsx',
+    ], '学业情况页顶部仅三个指定按钮');
+    assert.equal(await page.locator('#creditsPage #openCreditsButton, #creditsPage #creditBudget, #creditsPage #academicArchiveButton, #creditsPage #auditPreview, #creditsPage #programOpen, #creditsPage #threeWayBlock').count(), 0, '三栏与读取学分已从学业页删除');
+    assert.deepEqual(await page.evaluate(() => {
+      const q = document.querySelector('#creditsPage .academic-query-block');
+      const h = document.getElementById('academicHistory');
+      const p = document.getElementById('academicPanel');
+      return [Boolean(q.nextElementSibling?.contains(h)), Boolean(q.compareDocumentPosition(h) & Node.DOCUMENT_POSITION_FOLLOWING), Boolean(h.compareDocumentPosition(p) & Node.DOCUMENT_POSITION_FOLLOWING)];
+    }), [true, true, true], '三按钮下直接五表，学业摘要位于五表之后');
+    assert.equal(await page.locator('#catalogPage #openCreditsButton').count(), 1);
+    assert.equal(await page.locator('#timetablePage #readTimetableCredits').count(), 0);
+
+    await page.click('#workspaceNav [aria-controls="catalogPage"]');
     await page.click('#openCreditsButton');
     assert.ok(await page.isVisible('#modalBody #readTermCredits'));
     assert.ok(await page.isVisible('#modalBody #termCreditLimit'));
     await page.click('#modalCloseButton');
-    await page.setInputFiles('#auditFile', file(audit));
-    await page.waitForSelector('#auditPreview table');
-    assert.match(await page.textContent('#auditPreview'), /知识群甲/);
-    assert.doesNotMatch(await page.textContent('#auditPreview'), /private-id/);
-    assert.deepEqual(await page.locator('#auditPreview .stat-box b').allTextContents(), ['100', '60', '51', '49']);
-    assert.deepEqual(await page.locator('[aria-label="学期汇总"] td').allTextContents(), ['T1', '6', '0', '—', '—']);
-    await page.setInputFiles('#auditFile', file(plan));
-    await page.waitForSelector('#toast.error');
-    assert.match(await page.textContent('#auditPreview'), /未归类甲/);
-    const program = {
-      kind: 'curriculum-plan', schemaVersion: 1, programId: 'mock', totalCredits: 100,
-      requirements: [{ id: 'core', name: '基础必修', dimension: 'category', minCredits: 6, match: { category: ['必修'] } }],
-    };
-    const record = {
-      kind: 'student-academic-record', schemaVersion: 1, programId: 'mock', recordId: 'private-id',
-      attempts: [{ attemptId: 'a-1', term: '2025-2026学年 第1学期', courseCode: '01', courseName: '高数', category: '必修', credits: 3, passed: true }],
-    };
-    await page.setInputFiles('#programFile', file(program));
-    await page.getByText(/已选方案 mock/).waitFor();
-    assert.equal(await page.textContent('#auditPreview'), '');
-    assert.equal(await page.locator('#recordFile, #threeWayRecordFile, #academicRecord').count(), 0);
+    await nav.nth(1).click();
+    posts.length = 0;
     const imports = [];
     await page.route('**/api/grade-history/import', route => {
       const body = route.request().postDataJSON();
@@ -232,14 +223,10 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
     await page.locator('#gradeHistoryStatus').filter({ hasText: '学校 XLSX' }).waitFor();
     assert.deepEqual(imports.map(item => item.confirm), [false, false, true]);
     assert.ok(imports.every(item => item.accountId === '009965' && item.xlsxBase64 === sheet.buffer.toString('base64')));
-    assert.match(await page.textContent('#threeWayStatus'), /学校 XLSX 1 条/);
+    assert.match(await page.textContent('#academicBriefStatus'), /学校 XLSX 1 条/);
     await page.click('[data-grade-view-tab="matrix"]');
     assert.equal(await page.textContent('#gradeMatrixTable [data-matrix-grand-total]'), '3');
-    await page.getByRole('button', { name: '按方案 mock 核算' }).click();
-    await page.waitForSelector('#auditPreview table');
-    assert.deepEqual(await page.locator('#auditPreview .stat-box b').allTextContents(), ['100', '3', '3', '97']);
-    assert.match(await page.textContent('#auditPreview'), /基础必修/);
-    assert.doesNotMatch(await page.textContent('#auditPreview'), /private-id/);
+    await page.click('[data-grade-view-tab="detail"]');
     assert.deepEqual(posts.map(url => new URL(url).pathname).filter(path => path !== '/api/grade-history'), Array(3).fill('/api/grade-history/import'));
     posts.length = 0;
     await nav.nth(2).press('Space');
@@ -278,14 +265,10 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
     } }));
     await page.evaluate(() => { document.getElementById('startButton').disabled = false; });
     await page.click('#startButton');
-    await page.setInputFiles('#programFile', file(program));
-    await page.getByText(/已选方案 mock/).waitFor();
     await page.click('#gradeHistoryButton');
     await page.locator('#gradeHistoryTable tbody tr').nth(1).waitFor();
     assert.equal(await page.locator('#gradeHistoryTable tbody tr').count(), 2);
     assert.match(await page.innerText('#gradeHistoryTable'), /2025-2026-1.*高数.*85.*通过/);
-    await page.getByRole('button', { name: '按方案 mock 核算' }).click();
-    assert.deepEqual(await page.locator('#auditPreview .stat-box b').allTextContents(), ['100', '3', '3', '97']);
     assert.deepEqual(posts.slice(-2).map(url => new URL(url).pathname), ['/api/login', '/api/grade-history']);
     await nav.nth(2).click();
     await page.evaluate(() => {
@@ -313,7 +296,7 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
       return changed;
     }, plan);
     assert.equal(accepted, false, '切档后应丢弃原生文件选择器迟到的结果');
-    for (const id of ['auditPreview', 'planPreview', 'profileOverview', 'planningCourses']) {
+    for (const id of ['planPreview', 'profileOverview', 'planningCourses']) {
       assert.equal(await page.textContent('#' + id), '');
     }
   } finally {
@@ -381,7 +364,7 @@ test('学业完成查询 UI①：单次直达明细、整行选择与分组已�
     await page.click('#openCatalogsButton');
     await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
 
-    assert.equal(await page.locator('#academicProgressButton').textContent(), '学业完成查询');
+    assert.equal(await page.locator('#academicProgressButton').textContent(), '查询学业情况');
     assert.equal(await page.locator('#academicProgressBox').count(), 0, '任务栏上方不放学业查询结果');
     assert.equal(stub.state.academicCalls.length, 0, '打开目录页与加载批次不自动调用学业完成查询接口');
     assert.equal(await page.locator('#catalogPage #academicProgressButton').count(), 0);
@@ -393,7 +376,7 @@ test('学业完成查询 UI①：单次直达明细、整行选择与分组已�
     assert.equal(await page.locator('#academicPanel .ap-scroll').count(), 0);
     assert.deepEqual(await page.locator('#creditPlan th').allTextContents(), ['课程名称', '学分', '计划学期', '课程类别', '课程组', '修读状态']);
     assert.match(await page.innerText('#creditPlan'), /虚构乙.*需重修/s);
-    assert.deepEqual(stub.state.academicCalls, [{ method: 'POST', body: { profileId, preferSaved: true, includeDetails: true } }]);
+    assert.deepEqual(stub.state.academicCalls, [{ method: 'POST', body: { profileId, includeDetails: true } }]);
     assert.match(await page.textContent('#academicProgressStatus'), /已保存.*2026-12-20 12:00:00/);
     assert.match(await page.textContent('#academicPanel'), /总要求\s*160.*已修\s*95.5.*本学期已选\s*12/s);
     const boxText = await page.textContent('#academicPanel');
@@ -434,8 +417,12 @@ test('学业完成查询 UI①：单次直达明细、整行选择与分组已�
       ],
     } }));
     await page.getByText('核对本地成绩', { exact: true }).click();
+    await page.locator('.ap-scroll button').filter({ hasText: '专业基础' }).click();
     await page.locator('.ap-passed').filter({ hasText: '虚构乙' }).waitFor();
-    assert.match(await page.innerText('.ap-passed'), /虚构乙.*分类待核对.*虚构丁/s);
+    const passedRight = await page.innerText('.ap-passed');
+    assert.match(passedRight, /虚构乙/);
+    assert.doesNotMatch(passedRight, /分类待核对|虚构丙|虚构丁/);
+    assert.match(await page.textContent('.ap-plan-info'), /虚构丁/);
     assert.match(await page.innerText('#creditPlan'), /虚构甲.*需重修/s);
     assert.doesNotMatch(await page.innerText('#creditPlan'), /虚构乙/);
     assert.match(await page.textContent('.ap-plan-info'), /虚构丙.*核对重修.*缺课号/);
@@ -706,30 +693,24 @@ test('学业明细按学期分开核对已选与首选，切换预设不重复�
       await page.goto(stub.base, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
       await page.click('[aria-controls="creditsPage"]');
+      const topBefore = await page.evaluate(() => document.getElementById('academicHistory').getBoundingClientRect().top);
       await page.click('#academicProgressButton');
+      await page.locator('#academicPanel:not([hidden])[data-state="ready"]').waitFor();
+      const topAfter = await page.evaluate(() => document.getElementById('academicHistory').getBoundingClientRect().top);
+      assert.ok(Math.abs(topAfter - topBefore) <= 2, `查询学业情况保持上方五表位置不跳动（${topBefore} → ${topAfter}）`);
       await page.evaluate(() => window.jnuWorkbench.workspace.openPair('creditsPage', 'planningPage'));
       await page.waitForSelector('.ap-scroll tbody');
     };
     await open();
-    await page.locator('#academicRefreshButton:enabled').waitFor();
-    const refreshButton = page.locator('#academicRefreshButton');
-    assert.equal((await refreshButton.innerText()).trim(), '重新读取学业完成情况');
-    const refreshMetrics = await refreshButton.evaluate(node => {
-      const style = getComputedStyle(node);
-      const icon = getComputedStyle(node, '::before');
-      return {
-        background: style.backgroundColor,
-        height: node.getBoundingClientRect().height,
-        fontSize: parseFloat(style.fontSize),
-        iconWidth: icon.width,
-        iconMask: icon.maskImage || icon.webkitMaskImage,
-      };
-    });
-    assert.equal(refreshMetrics.background, 'rgb(22, 115, 68)', '绿色实心强调');
-    assert.ok(refreshMetrics.height >= 34, '按钮放大后高度 ' + refreshMetrics.height);
-    assert.ok(refreshMetrics.fontSize > 12, '按钮字号 ' + refreshMetrics.fontSize);
-    assert.equal(refreshMetrics.iconWidth, '16px');
-    assert.match(String(refreshMetrics.iconMask), /data:image\/svg\+xml/);
+    assert.equal(await page.locator('#academicRefreshButton').count(), 0, '学业面板无重复的绿色刷新按钮');
+    assert.equal(await page.locator('#creditsPage .btn-fill-green').count(), 0, '学业页无绿色实心按钮');
+    await page.mouse.move(700, 420);
+    const topQueryMetrics = await page.locator('#academicProgressButton').evaluate(node => ({
+      background: getComputedStyle(node).backgroundColor,
+      text: node.textContent.trim(),
+    }));
+    assert.equal(topQueryMetrics.background, 'rgb(255, 255, 255)');
+    assert.equal(topQueryMetrics.text, '查询学业情况');
     assert.match(await page.innerText('.ap-plan-info'), /选课学期 剩余 2 分/);
     await page.selectOption('#academicPreset', '');
     assert.match(await page.innerText('.ap-detail'), /刚好补齐.*在读已选 · 1 门.*虚构甲.*候选（含下级） · 1 门.*虚构乙/s);
@@ -826,15 +807,15 @@ test('学业完成查询 UI②：失败读取本档案存档，空值与切档�
     await page.click('#academicProgressButton');
     const status = page.locator('#academicProgressStatus');
     await status.filter({ hasText: '学业完成查询页未就绪（模拟）' }).waitFor();
-    await page.locator('#academicRefreshButton:enabled').waitFor();
-    assert.deepEqual(stub.state.academicCalls, [{ method: 'POST', body: { profileId, preferSaved: true, includeDetails: true } }]);
+    await page.locator('#academicPanel:not([hidden])[data-state="ready"]').waitFor();
+    assert.deepEqual(stub.state.academicCalls, [{ method: 'POST', body: { profileId, includeDetails: true } }]);
     assert.deepEqual(stub.state.savedReads, [profileId, profileId]);
     stub.state.saved = { savedAt: '2026-12-21T02:00:00.000Z', progress: {
       requiredCredits: 40, earnedCredits: 35, currentCredits: 4,
       categories: [{ name: '通识<实验>选修', requiredCredits: 20, earnedCredits: null, currentCredits: null }],
     } };
     stub.state.responder = () => ({ status: 200, body: { error: '学校返回业务错误码 code=0' } });
-    await page.click('#academicRefreshButton');
+    await page.click('#academicProgressButton');
     await page.locator('#academicPanel').filter({ hasText: '通识<实验>选修' }).waitFor();
     assert.match(await status.innerText(), /code=0/);
     assert.match(await status.innerText(), /本地|上次|存档/);
@@ -844,7 +825,7 @@ test('学业完成查询 UI②：失败读取本档案存档，空值与切档�
     stub.state.responder = () => ({ body: { ok: true, saveError: '保存档案失败', progress: {
       requiredCredits: null, earnedCredits: null, currentCredits: null, categories: [],
     } } });
-    await page.click('#academicRefreshButton');
+    await page.click('#academicProgressButton');
     await page.getByText(/未返回分类明细/).first().waitFor();
     assert.match(await status.innerText(), /保存档案失败/);
     assert.match(await page.innerText('.ap-plan-info'), /总要求\s*未知.*已修\s*未知.*本学期已选\s*未知/s);
@@ -866,7 +847,7 @@ test('学业完成查询 UI②：失败读取本档案存档，空值与切档�
         await page.evaluate(() => new Promise(requestAnimationFrame));
       };
     }
-    const finishClosed = await delayProgress('#academicRefreshButton', '迟到关窗分类');
+    const finishClosed = await delayProgress('#academicProgressButton', '迟到关窗分类');
     await page.click('#academicPanelClose');
     await finishClosed();
     assert.equal(await page.locator('#academicPanel').isHidden(), true);
@@ -973,7 +954,7 @@ test('学业完成查询 UI③：三档视口下目录独立、明细三栏与�
   }
 });
 
-test('学业本地存档入口不访问学校、关闭重开即时可见且主动刷新按计算时间更新', async t => {
+test('学业情况打开页自动预载本地缓存，顶部按钮直接向学校刷新', async t => {
   const stub = await startStubServer();
   let browser = null;
   try {
@@ -995,32 +976,37 @@ test('学业本地存档入口不访问学校、关闭重开即时可见且主�
       stub.state.saved = { savedAt: '2026-12-22T03:00:00.000Z', progress: nextProgress };
       return { status: 200, body: { ok: true, savedAt: '2026-12-22T03:00:00.000Z', progress: nextProgress } };
     };
+    const gradeBodies = [];
+    await page.route('**/api/grade-history', route => {
+      const body = route.request().postDataJSON() || {};
+      gradeBodies.push(body);
+      return route.fulfill({ json: { ok: true, source: body.preferSaved ? 'local' : 'school', attempts: [
+        { term: '2025-2026-1', courseCode: 'L1', courseName: body.preferSaved ? '本地缓存成绩课' : '学校刷新成绩课', credits: 2, passed: true, group: '基础必修课' },
+      ] } });
+    });
     await page.goto(stub.base, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
     await page.click('[aria-controls="creditsPage"]');
-    await page.click('#academicArchiveButton');
-    await page.getByText('存档专属分类').first().waitFor();
-    assert.match(await page.innerText('#academicProgressStatus'), /本地存档/);
-    assert.match(await page.innerText('#academicProgressStatus'), /2026-09-16 14:31:43/);
-    assert.equal(stub.state.academicCalls.length, 0, '本地存档入口只发 GET 不发学校查询 POST');
+    await page.waitForFunction(() => document.getElementById('academicBriefStatus')?.textContent.includes('本机已载入'));
+    await page.waitForFunction(() => document.getElementById('academicBriefStatus')?.textContent.includes('本地存档'));
+    assert.equal(stub.state.academicCalls.length, 0, '打开学业页本地预载不发学校学业 POST');
+    assert.ok(gradeBodies.length >= 1 && gradeBodies[0].preferSaved === true, '打开学业页成绩本地预载 preferSaved=true');
+    assert.equal(await page.isHidden('#academicPanel'), true, '本地预载不弹额外学业统计面板');
+    assert.equal(await page.locator('#academicHistory .grade-views').count(), 1, '三按钮下直接显示五表');
+    await page.locator('#gradeHistoryTable').filter({ hasText: '本地缓存成绩课' }).waitFor();
+
+    await page.click('#academicProgressButton');
+    await page.getByText('学校刷新后分类').first().waitFor();
+    assert.equal(stub.state.academicCalls.length, 1);
+    assert.deepEqual(stub.state.academicCalls[0].body, { profileId, includeDetails: true });
+    assert.match(await page.innerText('#academicProgressStatus'), /2026-09-20 10:00:00/);
     await page.click('#academicPanelClose');
     assert.ok(await page.isHidden('#academicPanel'));
 
-    await page.click('#academicProgressButton');
-    await page.getByText('存档专属分类').first().waitFor();
-    assert.equal(stub.state.academicCalls.length, 1);
-    assert.deepEqual(stub.state.academicCalls[0].body, { profileId, preferSaved: true, includeDetails: true });
-    await page.click('#academicRefreshButton');
-    await page.getByText('学校刷新后分类').first().waitFor();
-    assert.equal(stub.state.academicCalls.length, 2);
-    assert.deepEqual(stub.state.academicCalls[1].body, { profileId, includeDetails: true });
-    assert.match(await page.innerText('#academicProgressStatus'), /2026-09-20 10:00:00/);
-    await page.click('#academicPanelClose');
-
-    await page.click('#academicProgressButton');
-    await page.getByText('学校刷新后分类').first().waitFor();
-    assert.match(await page.innerText('#academicProgressStatus'), /本地存档/);
-    assert.match(await page.innerText('#academicProgressStatus'), /2026-09-20 10:00:00/);
+    await page.click('#gradeHistoryButton');
+    await page.locator('#gradeHistoryTable').filter({ hasText: '学校刷新成绩课' }).waitFor();
+    assert.ok(gradeBodies.length >= 2 && !gradeBodies[gradeBodies.length - 1].preferSaved, '顶部查询历次成绩直接向学校读取');
+    assert.match(await page.textContent('#gradeHistoryStatus'), /教务读取/);
     assert.deepEqual(jsErrors, []);
   } finally {
     if (browser) await browser.close().catch(() => {});

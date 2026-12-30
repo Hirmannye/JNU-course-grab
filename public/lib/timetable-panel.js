@@ -14,13 +14,10 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   const filters = Array.from(host.querySelectorAll('.schedule-filters input[value]'));
   const exportButton = document.getElementById('exportTimetableButton');
   const printButton = document.getElementById('printTimetableButton');
-  const readButton = document.getElementById('readTimetableCredits');
   const schoolButton = document.getElementById('readSchoolTimetable');
   const selectedInput = host.querySelector('input[value="selected"]');
   const primaryOnlyToggle = document.getElementById('timetablePrimaryOnly');
   const unscheduled = document.getElementById('timetableUnscheduled');
-  let schoolCredits = null;
-  let savedCredits = '';
   let generation = 0;
   let draft = null;
   let courses = [];
@@ -63,7 +60,6 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     status.textContent = '';
     document.getElementById('timetablePrintTitle').textContent = '';
     draft = null;
-    schoolCredits = null;
     visible = [];
     courses = [];
     updateControls(false);
@@ -203,35 +199,12 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   function budget() {
     const saved = workbench.state?.settings;
     const local = window.CourseRules.sameTerm(saved?.creditTerm, term.value) ? saved : null;
-    const school = window.CourseRules.sameTerm(schoolCredits?.creditTerm, term.value) ? schoolCredits : null;
     return {
       hasFallbacks: courses.some(course => course.term === term.value && course.fallbackOnly),
-      termCreditLimit: school?.termCreditLimit ?? local?.termCreditLimit,
-      termCredits: school?.termCredits ?? local?.termCredits,
+      termCreditLimit: local?.termCreditLimit,
+      termCredits: local?.termCredits,
     };
   }
-
-  readButton.addEventListener('click', async () => {
-    const request = generation;
-    const selectedTerm = term.value;
-    readButton.disabled = true;
-    status.textContent = '正在读取学分…';
-    try {
-      const result = await workbench.readTermCredits(workbench.state.activeProfileId, status);
-      if (request !== generation || selectedTerm !== term.value) return;
-      if (!window.CourseRules.sameTerm(result.creditTerm, selectedTerm)) {
-        status.textContent = '官网学期为 ' + result.creditTerm + '，请核对课表学期';
-        return;
-      }
-      schoolCredits = result;
-      status.textContent = result.note || '已读取，仅用于本次预览';
-      draw();
-    } catch (error) {
-      if (request === generation) status.textContent = error.message;
-    } finally {
-      readButton.disabled = false;
-    }
-  });
 
   function schoolTerms() {
     const year = new Date().getFullYear();
@@ -386,8 +359,6 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
       (!row.batchCode || row.batchCode === cat.batchCode) && (!row.term || window.CourseRules.sameTerm(row.term, cat.term))));
     const { creditTerm, termCredits, termCreditLimit } = workbench.state?.settings || {};
     const settings = JSON.stringify([creditTerm, termCredits, termCreditLimit]);
-    if (settings !== savedCredits) schoolCredits = null;
-    savedCredits = settings;
     const fingerprint = JSON.stringify([rows, selected, summaries.map(cat => cat.catalogId), settings, !!showSchool]);
     if (lastRows === fingerprint) return;
     lastRows = fingerprint;

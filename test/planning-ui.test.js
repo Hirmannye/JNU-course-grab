@@ -233,7 +233,7 @@ test('学业规划前端接管：真实 TJKC 联动、切目录不丢本期开�
     await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId === 'prof-sim-a');
     await page.click('[aria-controls="creditsPage"]');
     await page.click('#academicProgressButton');
-    await page.locator('#academicRefreshButton:enabled').waitFor();
+    await page.locator('#academicPanel:not([hidden])[data-state="ready"]').waitFor();
     await page.evaluate(() => window.jnuWorkbench.workspace.openPage('planningPage'));
     await page.waitForFunction(() => document.getElementById('academicCatalog')?.value === 'cat-tjk' && document.getElementById('creditPlan')?.innerText.includes('虚构推荐选修甲'));
     await page.waitForFunction(() => document.querySelector('#planningGroups [role="status"]')?.textContent.includes('快照'));
@@ -324,33 +324,35 @@ test('学业规划前端接管：真实 TJKC 联动、切目录不丢本期开�
     await page.waitForTimeout(300);
     assert.deepEqual(apiCounts, beforeCalls, '重复 renderWorkspace 不新增学业/成绩/目录读取请求');
 
-    // 4) 三方核算提示与成绩未读时不按 0 欠修；历史五表未读成绩不以 0 冒充
+    // 4) 三方核算栏已删除，内部纯规则仍在成绩未读时不按 0 欠修；历史五表未读成绩不以 0 冒充
     await page.click('[aria-controls="creditsPage"]');
-    assert.match(await page.innerText('#threeWayBlock'), /不需要另外导入 114/);
+    assert.equal(await page.locator('#threeWayBlock, #threeWayStatus, #threeWayResult').count(), 0, '三方核算栏已整体移除');
+    assert.doesNotMatch(await page.innerText('#creditsPage'), /三方核算/);
     assert.match(await page.innerText('#gradeHistoryTable'), /尚未载入历次成绩/);
     await page.click('[data-grade-view-tab="passed"]');
     assert.equal(await page.locator('#academicHistory [data-attempts-missing]').count(), 1);
     assert.match(await page.innerText('#gradePassedTable'), /尚未载入历次成绩/);
-    assert.equal(await page.locator('#academicHistory .gv-summary-grid').count(), 0, '未读成绩时不显示合计为 0 的三张汇总表');
+    assert.equal(await page.locator('#academicHistory .gv-summary-grid, #gradeTermSummaryTable, #gradeGroupSummaryTable, #gradeCategorySummaryTable').count(), 0, '已通过学分三张汇总表已移除');
     await page.click('[data-grade-view-tab="matrix"]');
     assert.match(await page.innerText('#gradeMatrixTable'), /尚未载入历次成绩/);
 
-    await page.evaluate(() => {
+    const twPure = await page.evaluate(() => {
       const result = window.ThreeWayReconcile.reconcileFromSources({
         attempts: [],
         record: { ok: false, error: '虚构成绩接口超时', attempts: [] },
         progress: { earnedCredits: 95.5, requiredCredits: 160 },
         program: { programId: 'SIM-PLAN', totalCredits: 160, requirements: [{ id: 'r1', name: '基础必修课', minCredits: 4, match: { group: ['基础必修课'] } }] },
       });
-      window.jnuWorkbench.renderThreeWayResult(document.getElementById('threeWayResult'), result, { schemeLabel: '虚构方案', recordLabel: '未载入', savedAt: null });
+      return {
+        recordKnown: result.recordKnown, schoolEarned: result.totals?.schoolEarned, schoolVsRecord: result.totals?.schoolVsRecord,
+        codes: (result.items || []).map(i => i.code),
+      };
     });
-    assert.equal(await page.locator('#threeWayResult [data-record-unknown="1"]').count(), 1);
-    assert.equal(await page.locator('#threeWayResult [data-code="grade_record_missing"]').count(), 1);
-    assert.equal(await page.locator('#threeWayResult [data-code="missing_required"]').count(), 0, '成绩未读时不报 missing_required 欠修');
-    const twText = await page.innerText('#threeWayResult');
-    assert.match(twText, /未知/);
-    assert.match(twText, /95\.5/, '学校学业已修仍照常显示');
-    assert.ok(!twText.includes('学校学业 − 明细核算 ='), '成绩未知时不输出学校−明细假差额');
+    assert.equal(twPure.recordKnown, false);
+    assert.ok(twPure.codes.includes('grade_record_missing'));
+    assert.ok(!twPure.codes.includes('missing_required'), '成绩未读时不报 missing_required 欠修');
+    assert.equal(twPure.schoolEarned, 95.5, '学校学业已修仍照常保留');
+    assert.equal(twPure.schoolVsRecord ?? null, null, '成绩未知时不输出学校−明细假差额');
 
     // 4b) 第六表 picked 契约视图渲染：保留需重修行并显示「需重修 · 已列首选」，status 枚举不膨胀
     const pickedView = await page.evaluate(() => {
@@ -514,7 +516,7 @@ test('学业规划规则联测：已落地契约端到端（picked 首选保留�
     await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
     await page.click('[aria-controls="creditsPage"]');
     await page.click('#academicProgressButton');
-    await page.locator('#academicRefreshButton:enabled').waitFor();
+    await page.locator('#academicPanel:not([hidden])[data-state="ready"]').waitFor();
     await page.evaluate(() => window.jnuWorkbench.workspace.openPage('planningPage'));
     await page.waitForFunction(() => document.getElementById('academicCatalog')?.value === 'cat-tjk' && document.querySelectorAll('#creditPlan tbody tr').length > 0 && document.querySelector('#planningGroups [role="status"]')?.textContent.includes('快照'));
 
@@ -600,6 +602,184 @@ test('学业规划规则联测：已落地契约端到端（picked 首选保留�
     assert.equal(bestZ1, '已通过', '历史最好成绩表对先新通过后旧失败也取已通过');
 
     assert.deepEqual(jsErrors, []);
+  } finally {
+    await browser?.close().catch(() => {});
+    await stub.close();
+  }
+});
+
+
+test('#2140/#2160 学业情况三按钮五表、二维三行与无历史群、四表筛选、规划右栏已修与目录当期学分端到端', { timeout: 90_000 }, async t => {
+  const stub = await startStubServer();
+  let browser;
+  try {
+    const pid = 'prof-credit-ui';
+    const selTerm = '2026-2027-2';
+    const progress = {
+      currentTerm: '2026-2027-1', selectionTerm: selTerm, requiredCredits: 160, earnedCredits: 13.4, currentCredits: 0,
+      calculatedAt: '2026-12-30 10:00:00',
+      nodes: [
+        { id: 'g-jc', parentId: '-1', name: '基础必修课', kind: '必修', requiredCredits: 45, earnedCredits: 4, currentCredits: 0, courses: [
+          { courseNumber: 'M101', courseName: '虚构高数甲', credits: 4, status: '已通过' },
+          { courseNumber: 'M102', courseName: '虚构高数乙', credits: 4, status: '需重修' },
+        ] },
+        { id: 'g-zyx', parentId: '-1', name: '专业选修课', kind: '选修', requiredCredits: 18, earnedCredits: 0, currentCredits: 0, courses: [
+          { courseNumber: 'P201', courseName: '虚构专选未过课', credits: 2.5, status: '需重修' },
+        ] },
+        { id: 'g-zyb', parentId: '-1', name: '专业必修课', kind: '必修', requiredCredits: 30, earnedCredits: 0, currentCredits: 0, courses: [] },
+        { id: 'g-kg', parentId: '-1', name: '财会管理知识群', kind: '知识群', dimension: 'knowledge', requiredCredits: 12, earnedCredits: 0, currentCredits: 0, courses: [] },
+      ],
+    };
+    const attempts = [
+      { term: '2024-2025-1', courseNumber: 'M101', courseCode: 'M101', courseName: '虚构高数甲', credits: 4, score: '88', passed: true, group: '基础必修课', category: '基础必修课' },
+      { term: '2024-2025-2', courseNumber: 'M102', courseCode: 'M102', courseName: '虚构高数乙', credits: 4, score: '52', passed: false, group: '基础必修课', category: '基础必修课' },
+      { term: '2024-2025-2', courseNumber: 'E201', courseCode: 'E201', courseName: '虚构英语乙', credits: 2, score: '79', passed: true, group: '通识教育必修课', category: '通识教育必修课' },
+      { term: '2025-2026-1', courseNumber: 'P201', courseCode: 'P201', courseName: '虚构专选未过课', credits: 2.5, score: '48', passed: false, group: '专业选修课', category: '专业选修课' },
+      { term: '2024-2025-1', courseNumber: 'X901', courseCode: 'X901', courseName: '虚构跨专业高数', credits: 2, score: '90', passed: true, group: '基础必修课', category: '基础必修课' },
+      { term: '2026-2027-3', courseNumber: 'S301', courseCode: 'S301', courseName: '虚构暑期选修', credits: 3.4, score: '75', passed: true, group: '专业选修课', category: '专业选修课' },
+    ];
+    stub.state.profiles.push({ profileId: pid, displayName: '虚构学分整合档案', accountId: '202412340001', courses: [] });
+    stub.state.activeProfileId = pid;
+    stub.state.creditSettings = { creditTerm: '', termCredits: null, termCreditLimit: null, termCreditLimits: [{ term: '2024-2025-1', termCreditLimit: 25 }] };
+
+    const settingsPatches = [];
+    const termCreditCalls = [];
+    const gradeBodies = [];
+    let termCreditResponder = () => ({ ok: true, creditTerm: selTerm, termCredits: 6, termCreditLimit: 22, limits: [22, 0] });
+    const settingsState = () => ({ dryRun: true, portal: 'standard', ...stub.state.creditSettings });
+    const fullState = () => ({
+      settings: settingsState(), courses: [], completed: [],
+      runtime: { running: false, login: 'ok' },
+      selectedCourses: [], syncedSelectionBatches: [],
+      activeProfileId: pid,
+      profile: { profileId: pid, displayName: '虚构学分整合档案', accountId: '202412340001', maskedAccountId: '***', courses: [] },
+      profiles: [{ profileId: pid, displayName: '虚构学分整合档案', accountId: '202412340001', maskedAccountId: '***', courses: [] }],
+      catalogs: [], presets: [], appointment: null, logs: [],
+    });
+
+    browser = await launchEdge(t);
+    if (!browser) return;
+    const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
+    page.setDefaultTimeout(12000);
+    const errors = [];
+    page.on('pageerror', e => errors.push('pageerror: ' + e.message));
+    page.on('console', m => {
+      if (m.type() === 'error' || /Content Security Policy|Refused to apply inline/i.test(m.text())) errors.push('console: ' + m.text());
+    });
+
+    await page.route('**/api/academic-progress**', route => {
+      if (route.request().method() === 'GET') {
+        return route.fulfill({ json: { progress, savedAt: '2026-12-30T02:00:00.000Z' } });
+      }
+      return route.fulfill({ json: { ok: true, source: 'school', progress, savedAt: '2026-12-30T02:00:00.000Z' } });
+    });
+    await page.route('**/api/grade-history', route => {
+      const body = route.request().postDataJSON() || {};
+      gradeBodies.push(body);
+      return route.fulfill({ json: { ok: true, source: body.preferSaved ? 'local' : 'school', attempts, savedAt: '2026-12-30T02:00:00.000Z' } });
+    });
+    await page.route('**/api/term-credits', async route => {
+      termCreditCalls.push(route.request().postDataJSON() || {});
+      return route.fulfill({ json: termCreditResponder() });
+    });
+    await page.route('**/api/settings', async route => {
+      const body = route.request().postDataJSON() || {};
+      settingsPatches.push(body);
+      Object.assign(stub.state.creditSettings, body);
+      return route.fulfill({ json: fullState() });
+    });
+
+    await page.goto(stub.base, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId === 'prof-credit-ui');
+    await page.click('#workspaceNav [aria-controls="creditsPage"]');
+
+    assert.deepEqual(await page.locator('#creditsPage .academic-query-block button').allTextContents(), [
+      '查询学业情况', '查询历次成绩', '导入教务系统成绩xlsx',
+    ]);
+    assert.equal(await page.locator('#creditsPage #threeWayBlock, #creditsPage #auditPreview, #creditsPage #openCreditsButton').count(), 0);
+    await page.waitForFunction(() => document.getElementById('academicBriefStatus')?.textContent.includes('本机已载入'));
+    await page.waitForFunction(() => document.getElementById('academicBriefStatus')?.textContent.includes('本地存档 6 条'));
+
+    // 二维表：含零已修但有要求的「专业必修课」列，不含知识群列；三行数值与总计闭合；分学期整数上限各期单算且只展示不 PATCH
+    await page.click('[data-grade-view-tab="matrix"]');
+    const heads = await page.locator('#gradeMatrixTable thead th').allTextContents();
+    assert.ok(heads.includes('专业必修课'), '二维表含零已通过但有要求的专业必修课列');
+    assert.ok(heads.includes('专业选修课'));
+    assert.ok(!heads.some(h => h.includes('财会管理知识群')), '二维表不混入知识群列');
+    const jcIdx = heads.indexOf('基础必修课');
+    const zyxIdx = heads.indexOf('专业选修课');
+    const zybIdx = heads.indexOf('专业必修课');
+    const rowCells = async kind => (await page.locator(`#gradeMatrixTable tfoot tr[data-matrix-summary="${kind}"]`).locator('td').allTextContents());
+    const selRow = await rowCells('selected'), reqRow = await rowCells('required'), passRow = await rowCells('passed');
+    assert.equal(reqRow[jcIdx - 1], '45');
+    assert.equal(selRow[jcIdx - 1], '10', '基础必修已选含未过高数乙 4 分与方案外跨专业高数 2 分');
+    assert.equal(passRow[jcIdx - 1], '6', '基础必修已修含方案外跨专业高数 2 分');
+    assert.equal(reqRow[zyxIdx - 1], '18');
+    assert.equal(selRow[zyxIdx - 1], '5.9', '专业选修已选含未过 P201 2.5 与暑期 3.4，明细保留小数');
+    assert.equal(passRow[zyxIdx - 1], '3.4');
+    assert.equal(reqRow[zybIdx - 1], '30', '零已修要求群显示要求学分');
+    assert.equal(passRow[zybIdx - 1], '0');
+    assert.equal(await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent(), '11.4');
+    assert.equal(await page.locator('#gradeMatrixTable .gv-filter-btn').count(), 0);
+    const estText = await page.locator('[data-term-credit-estimate]').innerText();
+    const handSeg = (estText.includes('：') ? estText.slice(estText.indexOf('：') + 1) : estText).split('；').find(s => s.includes('2024-2025-1')) || '';
+    assert.equal(handSeg, '2024-2025-1 手填上限 25 学分', '手填明确上限按学期优先且原值展示，不带「估算」字样');
+    assert.match(estText, /2024-2025-2 估算上限 6 学分/);
+    assert.match(estText, /2025-2026-1 估算上限 3 学分/, '2.5 分按整学期求和后向上取整为 3');
+    assert.match(estText, /2026-2027-3 估算上限 4 学分/, '暑期 3.4 分上限也显示整数 4');
+    assert.doesNotMatch(estText, /3\.4/, '上限参考行不显示暑期小数原值');
+    await page.waitForTimeout(150);
+    assert.equal(settingsPatches.length, 0, '上限估算只展示，绝不自动 PATCH 抢课设置');
+
+    // 四表筛选在真实工作台页面可用
+    await page.click('[data-grade-view-tab="detail"]');
+    await page.click('#gradeHistoryTable .gv-filter-btn[data-filter-col="6"]');
+    await page.locator('.gv-filter-opt', { hasText: '未通过' }).locator('input').uncheck();
+    await page.click('.gv-filter-pop [data-filter-act="ok"]');
+    assert.equal(await page.locator('#gradeHistoryTable tbody tr').count(), 4, '筛选通过后剩高数甲、英语乙、跨专业高数、暑期选修四条通过成绩');
+    await page.click('[data-clear-filters]');
+    assert.equal(await page.locator('#gradeHistoryTable tbody tr').count(), 6);
+
+    // 未来规划右侧栏：用历次成绩补齐已修明细，只显示本群、不混其他群或全局分类待核对、不把未过课算已修
+    await page.evaluate(() => window.jnuWorkbench.workspace.openPage('planningPage'));
+    await page.waitForSelector('#planningGroups .ap-scroll button');
+    await page.locator('#planningGroups .ap-scroll button', { hasText: '基础必修课' }).first().click();
+    const jcPassed = await page.innerText('#planningGroups .ap-passed');
+    assert.match(jcPassed, /虚构高数甲/);
+    assert.match(jcPassed, /2024-2025-1/);
+    assert.match(jcPassed, /成绩 88/);
+    assert.match(jcPassed, /虚构跨专业高数/, '右栏包含本群方案外跨专业已通过课');
+    assert.doesNotMatch(jcPassed, /分类待核对|虚构英语乙|虚构高数乙|虚构专选未过课/);
+    await page.locator('#planningGroups .ap-scroll button', { hasText: '专业选修课' }).first().click();
+    const zyxPassed = await page.innerText('#planningGroups .ap-passed');
+    assert.match(zyxPassed, /虚构暑期选修/);
+    assert.match(zyxPassed, /成绩 75/);
+    assert.doesNotMatch(zyxPassed, /分类待核对|虚构专选未过课|虚构高数甲|虚构跨专业高数/);
+    assert.equal(settingsPatches.length, 0, '右栏计算与规划渲染不改设置');
+
+    // 课程目录当期读取学分：页内工具条入口 + 弹窗核对保存；课表页不再有读取学分按钮且不请求 term-credits
+    await page.click('#workspaceNav [aria-controls="catalogPage"]');
+    assert.equal(await page.locator('#catalogPage .catalog-tools #openCreditsButton').innerText(), '读取当期学分');
+    assert.ok(await page.isVisible('#catalogPage #creditBudget'));
+    await page.evaluate(() => { window.jnuWorkbench.state.runtime.running = false; });
+    await page.click('#catalogPage #openCreditsButton');
+    await page.waitForFunction(() => document.querySelector('#termCreditLimit')?.value === '22' && document.querySelector('#termCredits')?.value === '6' && !document.getElementById('termCreditReadStatus')?.textContent.includes('正在读取'));
+    assert.equal(settingsPatches.length, 0, '弹窗自动读取后须本人核对点击保存才写入');
+    assert.ok(termCreditCalls.length >= 1, '目录点击读取当期学分调用选课学分接口');
+    await page.click('#saveCreditsButton');
+    await page.waitForSelector('#saveCreditsButton', { state: 'detached' });
+    assert.equal(settingsPatches.length, 1, '本人确认后仅保存一次设置');
+    assert.match(await page.innerText('#catalogPage #creditBudget'), /2026-2027-2 · 已选 6 学分 · 上限 22 学分/);
+    assert.match(await page.innerText('#termCreditChip'), /6 \/ 22/);
+
+    const tcBeforeTimetable = termCreditCalls.length;
+    await page.click('#workspaceNav [aria-controls="timetablePage"]');
+    assert.equal(await page.locator('#timetablePage #readTimetableCredits').count(), 0);
+    await page.selectOption('#timetableTerm', selTerm);
+    await page.locator('[data-stat="budget"]', { hasText: '6 / 22' }).waitFor();
+    assert.equal(termCreditCalls.length, tcBeforeTimetable, '进入课表页不触发学分接口请求');
+
+    assert.deepEqual(errors, [], '全程无 pageerror / CSP 报错: ' + errors.join('\n'));
   } finally {
     await browser?.close().catch(() => {});
     await stub.close();

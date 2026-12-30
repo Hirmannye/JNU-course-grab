@@ -759,7 +759,7 @@ test('学分设置、按顺序分组及整组预约可在工作台完成，退�
     const page = await browser.newPage({ viewport: { width: 980, height: 680 } });
     page.setDefaultTimeout(5000);
     await page.goto(base);
-    await page.click('#workspaceNav [aria-controls="creditsPage"]');
+    await page.click('#workspaceNav [aria-controls="catalogPage"]');
     await page.click('#openCreditsButton');
     await page.waitForFunction(() => document.querySelector('#termCreditLimit')?.value === '15.25' && !document.getElementById('termCreditReadStatus').textContent.includes('正在读取'));
     await page.click('#saveCreditsButton');
@@ -1400,7 +1400,7 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base);
-    await page.click('#workspaceNav [aria-controls="creditsPage"]');
+    await page.click('#workspaceNav [aria-controls="catalogPage"]');
     await page.click('#openCreditsButton');
     await page.waitForFunction(() => document.querySelector('#termCreditLimit')?.value === '22');
     assert.equal(await page.inputValue('#creditTerm'), '2026-2027-2');
@@ -1420,8 +1420,7 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     await page.selectOption('#timetablePreset', presetId);
     await page.locator('.tt-b-name', { hasText: '上学期预设' }).waitFor();
     assert.equal(await page.inputValue('#timetableTerm'), olderTerm);
-    await page.click('#readTimetableCredits');
-    await page.waitForFunction(() => document.querySelector('#timetableStatus').textContent.includes('请核对课表学期'));
+    assert.equal(await page.locator('#timetablePage #readTimetableCredits').count(), 0, '课表页不再单独读取学分，统一沿用目录核对保存的学分');
     assert.match(await budget.innerText(), /未设置/);
     assert.deepEqual((await page.locator('.tt-b-name').allTextContents()).sort(), ['上学期任务', '上学期预设']);
     await page.selectOption('#timetableTerm', cat.term);
@@ -1492,9 +1491,10 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     await page.click('#presetTimetableButton');
     assert.match(await budget.innerText(), /23\.25 \/ 22.*超出 1\.25/);
     schoolCredits = { ok: true, creditTerm: '2026-2027学年 第2学期', termCredits: 20, termCreditLimit: 22, limits: [22] };
-    await page.click('#readTimetableCredits');
+    await api(base, '/api/settings', 'PATCH', { profileId, dryRun: true, snipMinSeconds: 20, snipMaxSeconds: 30, creditTerm: cat.term, termCredits: 20, termCreditLimit: 22 });
+    await page.evaluate(() => window.jnuWorkbench.timetable?.refresh?.());
     await page.locator('[data-stat="budget"]', { hasText: '已达上限' }).waitFor();
-    assert.equal(service.agent.store.state.settings.termCredits, 21.25);
+    assert.equal(service.agent.store.state.settings.termCredits, 20, '课表预算读取已保存的学分设置');
     assert.equal(await page.textContent('.tt-b-name'), '目录示例乙');
     await page.click('#closeTimetableButton');
     assert.equal(await page.inputValue('#presetNameInput'), '未保存的组合');
@@ -2122,7 +2122,7 @@ test('a24 工作台已选/预设/预约链路中文与代码同一学期不误�
   assert.deepEqual(apptIds, ['task-cn-term'], '预约匹配对中文任务学期与代码预设学期命中同一任务');
 });
 
-test('学业情况学分读取独立弹窗：自动读取、手填清空、参数设置不覆盖与异步保护（#711，980及宽屏）', { timeout: 90_000 }, async t => {
+test('课程目录当期学分读取独立弹窗：自动读取、手填清空、参数设置不覆盖与异步保护（#711，980及宽屏）', { timeout: 90_000 }, async t => {
   const service = await startServer(0);
   const base = `http://127.0.0.1:${service.port}`;
   const restore = stubEngineLifecycle(service);
@@ -2158,8 +2158,9 @@ test('学业情况学分读取独立弹窗：自动读取、手填清空、参�
   await page.goto(base, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
 
-  // 学业情况核对学分，选课台设置时间间隔。
-  assert.equal(await page.locator('#creditsPage #openCreditsButton').count(), 1);
+  // 课程目录读取当期学分，选课台设置时间间隔。
+  assert.equal(await page.locator('#catalogPage #openCreditsButton').count(), 1);
+  assert.equal(await page.locator('#creditsPage #openCreditsButton').count(), 0);
   assert.equal(await page.locator('#grabTasksPage #grabSettingsButton').isVisible(), true);
   await page.click('#grabSettingsButton');
   assert.equal(await page.locator('#modalBody #creditTerm').count(), 0, '参数设置内不再出现学期/学分输入');
@@ -2169,8 +2170,8 @@ test('学业情况学分读取独立弹窗：自动读取、手填清空、参�
   await page.click('#modalCloseButton');
   await modalClosed();
 
-  // 2. 点击核对学分直接触发读取并打开弹窗，核对后保存
-  await page.click('#workspaceNav [aria-controls="creditsPage"]');
+  // 2. 点击读取当期学分直接触发读取并打开弹窗，核对后保存
+  await page.click('#workspaceNav [aria-controls="catalogPage"]');
   await page.click('#openCreditsButton');
   await page.waitForFunction(() => document.getElementById('termCreditLimit')?.value === '22');
   assert.ok(readCalls >= 1, '点击核对学分已直接触发读取');
@@ -2215,7 +2216,7 @@ test('学业情况学分读取独立弹窗：自动读取、手填清空、参�
   assert.equal(s.creditTerm, '2026-2027-2');
 
   // 4. 学分弹窗内手动清空三栏关闭上限限制
-  await page.click('#workspaceNav [aria-controls="creditsPage"]');
+  await page.click('#workspaceNav [aria-controls="catalogPage"]');
   await page.click('#openCreditsButton');
   await page.waitForFunction(() => document.getElementById('termCreditLimit')?.value === '22' && !document.getElementById('termCreditReadStatus')?.textContent.includes('正在读取'));
   for (const id of ['creditTerm', 'termCredits', 'termCreditLimit']) await page.fill('#' + id, '');
