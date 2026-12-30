@@ -374,6 +374,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
    │  ├─ 切换学期 → 预读本地存档并补查匹配目录 → 按最后选择更新课表。预读失败时恢复原学期并提示错误
    │  │  └─ 等待期间保留原视图，可继续切换学期，暂停切周、只看首选、导出和打印
    │  ├─ 读取课表 #readSchoolTimetable → POST /api/school-timetable → 更改、选择学期、确定、核验、保存
+   │  │  └─ 403 且指定学期 → 同学期本地存档 → 同学期过往课程推算 → 保留原视图并报错
    │  ├─ 导出离线 HTML #exportTimetableButton → 下载前若课表已重绘，取消过期导出
    │  ├─ 打印课表 #printTimetableButton
    │  └─ 返回选课台 #closeTimetableButton → 单页返回来源页，预设预览返回预设。双页独立课表将焦点交给另一页，继续加载当前学期
@@ -386,6 +387,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 - 教务学期菜单从学号前四位的入学年起，最多四个学年，截止当年。每年含第三学期（暑期），无法判断入学年时按最近四年显示。
 - `timetable-panel.js` 优先读取当前档案中学期最新的数据。同学期优先教务课表，否则用 `/api/state` 中按学号隔离的已选快照。选课核验成功时写入快照，批次完整同步时更新。过往学期合并学业和已加载的成绩，缺时间时单列。课表冲突和学分由 `timetable.js` 计算。
 - 读取课表与认证后续读共用教务入口。优先从教务首页点击「我的课表」，等待原页跳转或学校新开的课表页，使用学校本次生成的入口。已有可用课表页且目标学期与当前显示的学期不同时，直接在页内切换学期。读取同学期或未指定学期时刷新原页。遇到 403 时提示拒绝发生在进入课表还是切换学期，保留原存档。入口被拒时可从教务首页打开「我的课表」后重试。
+- 仅主动读取具体学期收到 `TIMETABLE_FORBIDDEN` 时触发回退。面板用 `preferSaved: true` 查同档案、同学号和同学期的存档。缺少可用存档时，按目标学期筛选过往课程及未排课明细。面板标明来源，推算结果只在界面展示。切换档案、学期或关闭页面后丢弃旧响应。学校导出依赖目标学期已成功显示。
 - `readSchoolTimetable` 从学校页面读取课表。指定学期时点击「更改」、选择学期并确认，等待目标学期稳定。前后核对学号和学期，只有学校明确显示无课才允许清空该学期。缺班号的本地标识只用于合并时段。明细模式按列名读取，分页时核对记录范围、总条数、总页数与重复行。页码先于课程行更新时等待新数据，缺页或学期、身份变化时放弃整次结果。
 
 ---
@@ -558,7 +560,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | `POST /api/academic-login` | 统一认证兼容入口（`{profileId}`） |
 | `POST /api/grade-history` | `{profileId, accountId?, preferSaved?}`，本地读取或从学校查询成绩 |
 | `POST /api/grade-history/import` | `{profileId, accountId, xlsxBase64, confirm}`，预览或确认导入 |
-| `POST /api/school-timetable` | `{profileId, accountId?, term?, preferSaved?}`，本地默认最新学期，学校默认教务当前学期。返回 `source, term, courses, savedAt, terms`，无存档时 `source=empty` |
+| `POST /api/school-timetable` | `{profileId, accountId?, term?, preferSaved?}`，本地默认最新学期，学校默认教务当前学期。返回 `source, term, courses, savedAt, terms`，无存档时 `source=empty`。学校拒绝访问时本机返回 HTTP 409，含 `error`、`code=TIMETABLE_FORBIDDEN`、`stage`（`entry` 或 `switch-term`）和 `fallback=timetable-archive` |
 | `POST /api/academic-progress` | 学业完成查询（`{profileId, includeDetails:true}`；成功写存档） |
 | `GET /api/academic-progress?profileId=` | 读取当前档案本地学业存档 |
 
@@ -760,7 +762,8 @@ git diff --check
 
 ### 课程群和学期的学分
 
-- 已选学分按选过的课程去重，包含未通过和在读。已修学分只计通过课程。要求学分取自学校培养方案，尚未修读的课程群也显示要求。跨专业课程按学校给出的课程群归类，方案外课程也计入对应群的选课和修读历史。
+- 二维表按已修、已选、要求的顺序汇总。已修学分只计通过课程。已选学分按选过的课程去重，包含未通过和在读。要求学分取自学校培养方案，尚未修读的课程群也显示要求。跨专业课程按学校给出的课程群归类，方案外课程也计入对应群的选课和修读历史。
+- 课程群按历次成绩命名。`CourseRules.canonicalGroupName` 把「基础教育」「专业教育」开头的必修课、选修课分别归入「基础」「专业」对应列。通识教育保留全称。学业关联、学分汇总、二维表与规划已修明细共用此规则。
 - 每学期按当期选过的课程去重求和，保留单课原始学分，最后将学期总和向上取整估算上限。跨学期重修分别计入各学期选课量，累计学分中同一课程只计一次。
 - 学期上限优先采用当期明确的限额。某学期获额外额度时，仅该学期使用该值。根据当期选课量推算的结果标注为估算值，供回顾和规划。抢课限额由本人在课程目录核对并保存。
 

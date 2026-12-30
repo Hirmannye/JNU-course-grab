@@ -138,12 +138,17 @@
     return n !== null && n > 0 ? n : 0;
   }
 
+  function canonGroup(value) {
+    const raw = text(value);
+    if (!raw) return '';
+    return CourseRules && typeof CourseRules.canonicalGroupName === 'function' ? CourseRules.canonicalGroupName(raw) : raw;
+  }
   function categoryOf(item) { return text(item && item.category); }
   function groupOf(item) { return text(item && item.group); }
   function displayGroupOf(item) {
-    const g = groupOf(item);
+    const g = canonGroup(groupOf(item));
     if (g) return g;
-    const c = categoryOf(item);
+    const c = canonGroup(categoryOf(item));
     return STANDARD_CATEGORIES.includes(c) ? c : '';
   }
   function termLabelOf(item) { return normalizeTerm(item && item.term) || text(item && item.term) || '未标注学期'; }
@@ -172,12 +177,12 @@
   function requirementMatch(item, req) {
     const match = (req && req.match) || {};
     const cats = Array.isArray(match.category) ? match.category.map(text).filter(Boolean) : [];
-    const groups = Array.isArray(match.group) ? match.group.map(text).filter(Boolean) : [];
+    const groups = Array.isArray(match.group) ? match.group.map(canonGroup).filter(Boolean) : [];
     const codes = Array.isArray(match.courseCode) ? match.courseCode.map(text).filter(Boolean) : [];
     if (!cats.length && !groups.length && !codes.length) return false;
     if (cats.length && !cats.includes(categoryOf(item))) return false;
     if (groups.length) {
-      const g = groupOf(item);
+      const g = canonGroup(groupOf(item));
       const kg = text(item && item.knowledgeGroup);
       if (!groups.includes(g) && !(kg && groups.includes(kg))) return false;
     }
@@ -263,7 +268,8 @@
   function extraMatrixGroupNames(progress, program, creditSummary) {
     const out = [];
     const add = name => {
-      if (isCourseGroupName(name) && !out.includes(text(name))) out.push(text(name));
+      const key = canonGroup(name);
+      if (isCourseGroupName(key) && !out.includes(key)) out.push(key);
     };
     for (const node of (progress && Array.isArray(progress.nodes)) ? progress.nodes : []) add(node && node.name);
     for (const g of (creditSummary && Array.isArray(creditSummary.groups)) ? creditSummary.groups : []) {
@@ -287,7 +293,7 @@
     const weights = new Map();
     const termMap = new Map();
     for (const row of passedRows) {
-      const g = groupOf(row.attempt) || row.group || displayGroupOf(row.attempt) || UNLABELED_GROUP;
+      const g = displayGroupOf(row.attempt) || canonGroup(row.group) || UNLABELED_GROUP;
       const credits = creditsOf(row.attempt);
       weights.set(g, round2((weights.get(g) || 0) + credits));
       const term = termLabelOf(row.attempt);
@@ -295,7 +301,7 @@
       const cells = termMap.get(term);
       cells.set(g, round2((cells.get(g) || 0) + credits));
     }
-    const extras = Array.isArray(extraColumns) ? extraColumns.map(text).filter(Boolean) : [];
+    const extras = Array.isArray(extraColumns) ? extraColumns.map(canonGroup).filter(Boolean) : [];
     const columns = [...new Set([...weights.keys(), ...extras])].sort((a, b) => {
       if (a === UNLABELED_GROUP) return 1;
       if (b === UNLABELED_GROUP) return -1;
@@ -326,7 +332,7 @@
     const isKnown = col => !/知识群/.test(col);
     const reqOf = col => {
       for (const node of (progress && Array.isArray(progress.nodes)) ? progress.nodes : []) {
-        if (node && text(node.name) === col) {
+        if (node && canonGroup(node.name) === col) {
           const v = knownNumOrNull(node.requiredCredits !== undefined ? node.requiredCredits : node.minCredits);
           if (v !== null) return v;
         }
@@ -335,15 +341,15 @@
       const walk = reqs => {
         for (const req of Array.isArray(reqs) ? reqs : []) {
           if (!req || found !== null) continue;
-          const groups = req.match && Array.isArray(req.match.group) ? req.match.group.map(text) : [];
-          if (groups.includes(col) || (!groups.length && text(req.name) === col)) found = knownNumOrNull(req.minCredits);
+          const groups = req.match && Array.isArray(req.match.group) ? req.match.group.map(canonGroup) : [];
+          if (groups.includes(col) || (!groups.length && canonGroup(req.name) === col)) found = knownNumOrNull(req.minCredits);
           walk(req.subRequirements);
         }
       };
       walk(program && program.requirements);
       return found;
     };
-    const inCol = (item, col) => groupOf(item) === col || categoryOf(item) === col || text(item && item.knowledgeGroup) === col;
+    const inCol = (item, col) => canonGroup(groupOf(item)) === col || canonGroup(categoryOf(item)) === col || text(item && item.knowledgeGroup) === col;
     const rows = columns.map(col => {
       const keysSel = new Set(), keysPass = new Set();
       let sel = 0, pass = 0;
@@ -614,7 +620,7 @@
     const termCreditLimits = Array.isArray(options.termCreditLimits) ? options.termCreditLimits : [];
     const creditSummary = options.creditSummary && typeof options.creditSummary === 'object' ? options.creditSummary : null;
     // 二维表列除已通过群与要求群外，也纳入所有成绩（含方案外未过）的标准化课程群，避免仅未过群丢列、漏已选。
-    const matrixGroupOf = item => groupOf(item) || displayGroupOf(item) || UNLABELED_GROUP;
+    const matrixGroupOf = item => displayGroupOf(item) || UNLABELED_GROUP;
     const matrix = buildMatrix(passedRows, [...extraMatrixGroupNames(progress, program, creditSummary), ...rawAttempts.map(matrixGroupOf)]);
     // 传给 summarizeMatrixGroupCredits 的事实统一按二维表真实归群（含未标注列，未过课也计已选），避免 category/knowledgeGroup 串列或漏列。
     const normGroupItem = item => ({ ...item, group: matrixGroupOf(item), category: '', knowledgeGroup: '' });
@@ -632,7 +638,7 @@
       if (!node || !Array.isArray(node.courses)) continue;
       for (const nc of node.courses) {
         if (!nc || typeof nc !== 'object') continue;
-        const nodeGroup = groupOf(nc) || (isCourseGroupName(node.name) ? text(node.name) : '') || displayGroupOf(nc) || UNLABELED_GROUP;
+        const nodeGroup = canonGroup(groupOf(nc)) || (isCourseGroupName(node.name) ? canonGroup(node.name) : '') || displayGroupOf(nc) || UNLABELED_GROUP;
         const hit = factsCourses.find(c => sameCourseIdentity(c, nc));
         const ncPassed = nc.status === '已通过' || nc.passed === true || passStateOf(nc) === true;
         if (hit) {
@@ -957,7 +963,7 @@
     };
     frag.appendChild(el(doc, 'p', {
       className: 'gv-note',
-      text: '同一课程身份只在首次通过的学期计入已修；列按真实课程群统计（含尚无已通过记录但有要求的课程群）。底部三行参考 114 产物表：已选=历史选过（含未通过与在读）跨学期去重，已修=已通过去重（无课程明细时取学校群已修汇总），要求=学业/方案学分要求（未知显示 —，不猜 0）。',
+      text: '同一课程身份只在首次通过的学期计入已修；列按真实课程群统计（含尚无已通过记录但有要求的课程群）。底部三行从上到下为已修、已选、要求：已修=已通过去重（无课程明细时取学校群已修汇总），已选=历史选过（含未通过与在读）跨学期去重，要求=学业/方案学分要求（未知显示 —，不猜 0）。',
     }));
 
     const heads = [{ label: '学期 ＼ 课程群' }, ...mat.columns.map(c => ({ label: c })), { label: '合计' }];
@@ -993,9 +999,9 @@
     });
     const passedTotal = round2(passedCells.reduce((s, v) => s + v, 0));
     const tfoot = el(doc, 'tfoot', {}, [
+      summaryTr('passed', '已修学分', (_, i) => formatCredits(passedCells[i]), formatCredits(passedTotal), 'gv-total-row'),
       summaryTr('selected', '已选学分', row => fmtNullableCredit(row.selectedCredits), fmtNullableCredit(ms.totalSelected)),
       summaryTr('required', '要求学分', row => fmtNullableCredit(row.requiredCredits), fmtNullableCredit(ms.totalRequired)),
-      summaryTr('passed', '已修学分', (_, i) => formatCredits(passedCells[i]), formatCredits(passedTotal), 'gv-total-row'),
     ]);
     frag.appendChild(makeTable(doc, heads, rows, {
       id: 'gradeMatrixTable',

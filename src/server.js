@@ -1238,7 +1238,15 @@ app.post('/api/school-timetable', async (request, response, next) => {
     const result = await agent.readSchoolTimetable(wanted || undefined, { allowLogin: true });
     requireValue(profileId === store.activeProfileId && currentAccount === (store.profile?.accountId || ''), '档案或学号已变化，请重新查询', 409);
     requireValue(seq === timetableQuerySeq, '已有更新的课表查询，请读取最新结果', 409);
-    requireValue(result && result.ok, (result && result.error) || '课表读取失败，请稍后重试', 409);
+    if (!result || !result.ok) {
+      const body = { ok: false, error: (result && result.error) || '课表读取失败，请稍后重试' };
+      if (result && result.code === 'TIMETABLE_FORBIDDEN') {
+        body.code = 'TIMETABLE_FORBIDDEN';
+        body.stage = String(result.stage || '');
+        body.fallback = String(result.fallback || 'timetable-archive');
+      }
+      return response.status(409).set('Cache-Control', 'no-store').json(body);
+    }
     const readTerm = normalizeTimetableTerm(result.term);
     requireValue(readTerm && (!wanted || wanted === readTerm), '学校返回的学期与请求不符，请重新查询', 409);
     const courses = result.courses;

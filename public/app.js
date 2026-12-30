@@ -3963,13 +3963,14 @@
           if (descendantIds.has(r.id) && r.name && !groupNames.includes(r.name)) groupNames.push(r.name);
         }
         const gpMap = new Map();
+        const canonGroup = value => (typeof Rules.canonicalGroupName === 'function' ? Rules.canonicalGroupName(value) : String(value || '').trim());
         if (data && typeof Rules.groupPassedCourses === 'function') {
           const gp = Rules.groupPassedCourses({
             ...data,
             progress: this._threeWayProgress?.progress || data.progress || null,
             selectedCourses: Array.isArray(selected) ? selected : [],
           }, groupNames);
-          for (const g of gp.groups || []) if (!g.missing) gpMap.set(g.name, g.rows || []);
+          for (const g of gp.groups || []) if (!g.missing) gpMap.set(canonGroup(g.name), g.rows || []);
         }
         const factByKey = new Map();
         for (const rows of gpMap.values()) {
@@ -4024,9 +4025,10 @@
           };
           for (const c of section.passed || []) push(c);
           const sourceNames = children.length ? (section.name === '本级课程' ? [name] : [section.name]) : [name];
+          const targetGroup = canonGroup(name);
           for (const gn of sourceNames) {
-            for (const item of gpMap.get(gn) || []) {
-              if (section.name === '本级课程' && item.group && item.group !== name) continue;
+            for (const item of gpMap.get(canonGroup(gn)) || []) {
+              if (section.name === '本级课程' && item.group && canonGroup(item.group) !== targetGroup) continue;
               push(item);
             }
           }

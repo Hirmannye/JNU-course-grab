@@ -785,3 +785,107 @@ test('#2140/#2160 学业情况三按钮五表、二维三行与无历史群、�
     await stub.close();
   }
 });
+
+
+test('规划右栏长名方案节点 + 短名成绩：方案外已修归并显示不重复、本级课程按规范群名过滤（a35）', { timeout: 90_000 }, async t => {
+  const stub = await startStubServer();
+  let browser;
+  try {
+    const pid = 'prof-canon-group-ui';
+    const selTerm = '2026-2027-2';
+    const progress = {
+      currentTerm: '2026-2027-1', selectionTerm: selTerm, requiredCredits: 63, earnedCredits: 4, currentCredits: 0,
+      calculatedAt: '2026-12-30 10:00:00',
+      nodes: [
+        { id: 'g-jc', parentId: '-1', name: '基础教育必修课', kind: '必修', requiredCredits: 45, earnedCredits: 4, currentCredits: 0, courses: [
+          { courseNumber: 'M101', courseName: '长名组内高数', credits: 4, status: '已通过' },
+        ] },
+        { id: 'g-zyx', parentId: '-1', name: '专业教育选修课', kind: '选修', requiredCredits: 18, earnedCredits: 0, currentCredits: 0, courses: [
+          { courseNumber: 'P201', courseName: '长名专选课', credits: 2, status: '已通过' },
+        ] },
+      ],
+    };
+    const attempts = [
+      { term: '2024-2025-1', courseNumber: 'M101', courseCode: 'M101', courseName: '长名组内高数', credits: 4, score: '88', passed: true, group: '基础必修课', category: '基础必修课' },
+      { term: '2024-2025-2', courseNumber: 'X901', courseCode: 'X901', courseName: '方案外短名已修课', credits: 2, score: '90', passed: true, group: '基础必修课', category: '基础必修课' },
+      { term: '2024-2025-2', courseNumber: 'F201', courseCode: 'F201', courseName: '基础未过课勿入', credits: 2, score: '40', passed: false, group: '基础必修课', category: '基础必修课' },
+      { term: '2025-2026-1', courseNumber: 'P201', courseCode: 'P201', courseName: '长名专选课', credits: 2, score: '80', passed: true, group: '专业选修课', category: '专业选修课' },
+    ];
+    stub.state.profiles.push({ profileId: pid, displayName: '虚构长名群档案', accountId: '202412340009', courses: [] });
+    stub.state.activeProfileId = pid;
+
+    browser = await launchEdge(t);
+    if (!browser) return;
+    const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
+    page.setDefaultTimeout(15000);
+    const errors = [];
+    page.on('pageerror', e => errors.push('pageerror: ' + e.message));
+    page.on('console', m => {
+      if (m.type() === 'error' || /Content Security Policy|Refused to apply inline/i.test(m.text())) errors.push('console: ' + m.text());
+    });
+
+    await page.route('**/api/academic-progress**', route => {
+      if (route.request().method() === 'GET') return route.fulfill({ json: { progress, savedAt: '2026-12-30T02:00:00.000Z' } });
+      return route.fulfill({ json: { ok: true, source: 'school', progress, savedAt: '2026-12-30T02:00:00.000Z' } });
+    });
+    await page.route('**/api/grade-history', route => {
+      return route.fulfill({ json: { ok: true, source: 'local', attempts, savedAt: '2026-12-30T02:00:00.000Z' } });
+    });
+    await page.route('**/api/term-credits', route => {
+      return route.fulfill({ json: { ok: true, creditTerm: selTerm, termCredits: 0, termCreditLimit: 22, limits: [22, 0] } });
+    });
+
+    await page.goto(stub.base, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId === 'prof-canon-group-ui');
+    await page.click('#workspaceNav [aria-controls="creditsPage"]');
+    await page.waitForFunction(() => document.getElementById('academicBriefStatus')?.textContent.includes('本地存档 4 条'));
+    await page.waitForFunction(() => window.jnuWorkbench?._threeWayProgress?.progress && window.jnuWorkbench?._threeWayRecord?.attempts?.length === 4);
+
+    await page.evaluate(() => window.jnuWorkbench.workspace.openPage('planningPage'));
+    await page.waitForSelector('#planningGroups .ap-scroll button');
+    await page.locator('#planningGroups .ap-scroll button', { hasText: '基础教育必修课' }).first().click();
+    const jcPassed = await page.innerText('#planningGroups .ap-passed');
+    assert.match(jcPassed, /长名组内高数/, '长名方案节点显示组内已通过课');
+    assert.match(jcPassed, /方案外短名已修课/, '短名成绩的方案外已修课经规范名 gpMap 查询显示');
+    assert.match(jcPassed, /已修明细 2 门/);
+    assert.equal(jcPassed.split('方案外短名已修课').length - 1, 1, '方案外已修课只出现一次不重复');
+    assert.doesNotMatch(jcPassed, /长名专选课|基础未过课勿入|分类待核对/);
+
+    await page.locator('#planningGroups .ap-scroll button', { hasText: '专业教育选修课' }).first().click();
+    const zyxPassed = await page.innerText('#planningGroups .ap-passed');
+    assert.match(zyxPassed, /长名专选课/);
+    assert.doesNotMatch(zyxPassed, /方案外短名已修课|长名组内高数/);
+
+    // 直接核对「本级课程」的 item.group !== name 过滤：父节点长名、item.group 短名时应保留本群课，且不串入子节点
+    const ownCheck = await page.evaluate(() => {
+      const wb = window.jnuWorkbench;
+      const data = wb.academicData(wb._threeWayProgress.progress);
+      const row = {
+        id: 'synth-parent', parentId: '-1', depth: 0, name: '基础教育必修课', kind: '必修', requiredCredits: 45, earnedCredits: 4, remaining: 41,
+        pool: [], picked: [], passed: [{ courseNumber: 'M101', courseName: '长名组内高数', credits: 4, status: '已通过' }], enrolled: [], retakes: [],
+      };
+      const childRow = {
+        id: 'synth-child', parentId: 'synth-parent', depth: 1, name: '基础方向子群', kind: '选修', requiredCredits: 0, earnedCredits: 0, remaining: 0,
+        pool: [], picked: [], passed: [], enrolled: [], retakes: [],
+      };
+      const detail = document.createElement('div');
+      const passed = document.createElement('div');
+      wb.renderAcademicCategory(detail, passed, row, {
+        plan: { rows: [row, childRow] },
+        byId: new Map([[row.id, row], [childRow.id, childRow]]),
+        candidates: [], selected: [], maxCredits: null, newPicks: [],
+        describe: c => c.courseName || '', unmatchedPassed: [], data,
+      });
+      const strongs = [...passed.querySelectorAll('strong')].map(s => s.textContent);
+      const items = [...passed.querySelectorAll('li')].map(li => li.textContent);
+      return { strongs, items, text: passed.textContent };
+    });
+    assert.deepEqual(ownCheck.strongs, ['本级课程 · 2 门'], '本级课程不因 item.group 短名与节点长名不同而漏课');
+    assert.equal(ownCheck.items.length, 2);
+    assert.ok(ownCheck.text.includes('长名组内高数') && ownCheck.text.includes('方案外短名已修课'));
+    assert.deepEqual(errors, [], '零 pageerror / CSP 报错: ' + errors.join(' | '));
+  } finally {
+    await browser?.close().catch(() => {});
+    await stub.close?.();
+  }
+});

@@ -118,6 +118,8 @@ test('门户无菜单且裸深链 403：TIMETABLE_FORBIDDEN，不带课程与地
   const res = await readSchoolTimetable(context, ACCOUNT, SUMMER, { ...fast, menuTimeoutMs: 800, menuNavTimeoutMs: 1500 });
   assert.equal(res.ok, false);
   assert.equal(res.code, 'TIMETABLE_FORBIDDEN');
+  assert.equal(res.stage, 'entry', '入口阶段可机读');
+  assert.equal(res.fallback, 'timetable-archive', '提示界面可降级到历史存档');
   assert.match(res.error, /403/);
   assert.match(res.error, /菜单/);
   assert.equal('courses' in res, false);

@@ -33,6 +33,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   let school = null;
   let displayedTerm = null;
   let unscheduledRows = [];
+  let forbiddenView = null;
 
   week.add(new Option('全部周次', '0'));
   for (let n = 1; n <= 30; n++) week.add(new Option('第 ' + n + ' 周', String(n)));
@@ -51,6 +52,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     school = null;
     displayedTerm = null;
     unscheduledRows = [];
+    forbiddenView = null;
     status.classList.remove('red', 'login-pending');
     if (schoolButton) schoolButton.disabled = false;
     view.replaceChildren();
@@ -217,6 +219,81 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     return options;
   }
 
+  // 自动回退直接同步渲染指定目标学期，避免通用 refresh 在多学期 rows 里另选学期或漏过 drawUnscheduled 的 row.past 放行。
+  function renderForbiddenView(view) {
+    generation++;
+    const { targetTerm, archiveMode, savedAt, statusText, statusRed } = view;
+    const catalogs = workbench.loadedCatalogs instanceof Map ? [...workbench.loadedCatalogs.values()] : [];
+    const mapped = view.rawRows.map(row => ({
+      source: archiveMode ? '本地存档' : '历史课程推算',
+      term: targetTerm,
+      batchCode: row.batchCode || '',
+      courseNumber: row.courseNumber || row.courseCode || '',
+      teachingClassId: row.teachingClassId || '',
+      testTeachingClassId: row.testTeachingClassId || '',
+      courseName: row.courseName || row.name || '',
+      credits: row.credits ?? row.credit,
+      teacherName: row.teacherName || row.teacher || '',
+      teachingPlace: row.teachingPlace || row.place || '',
+      localClassId: row.localClassId === true,
+      past: false,
+      fallbackOnly: false,
+      scheduleMissing: row.scheduleMissing === true,
+    }));
+    courses = window.CourseRules.buildTimetableCourses(mapped, catalogs);
+    unscheduledRows = mapped;
+    const opts = new Set(schoolTerms());
+    opts.add(targetTerm);
+    term.replaceChildren(...[...opts].sort().reverse().map(value => new Option(value || '教务当前学期', value)));
+    term.value = targetTerm;
+    term.disabled = false;
+    week.disabled = false;
+    primaryOnlyToggle.disabled = false;
+    for (const input of filters) input.checked = archiveMode ? input.value === 'selected' : input.value === 'past';
+    lastRows = '';
+    school = archiveMode ? { source: 'local', term: targetTerm, courses: view.rawRows, savedAt: savedAt || null } : null;
+    forbiddenView = view;
+    draw();
+    status.classList.toggle('red', Boolean(statusRed));
+    status.textContent = statusText;
+  }
+
+  async function showForbiddenFallback(wanted, error, live, profileId, accountId) {
+    const targetTerm = window.CourseRules.normalizeTerm(wanted || term.value || '');
+    if (!targetTerm) return false;
+    let archive = null;
+    try {
+      archive = await api('/api/school-timetable', 'POST', { profileId, accountId, term: targetTerm, preferSaved: true });
+    } catch (_) { archive = null; }
+    if (!live()) return true;
+    if (archive && archive.source === 'local' && archive.term === targetTerm && Array.isArray(archive.courses) && archive.courses.length) {
+      const savedLabel = archive.savedAt ? new Date(archive.savedAt).toLocaleString('zh-CN') : '时间未知';
+      renderForbiddenView({
+        targetTerm, rawRows: archive.courses, archiveMode: true, savedAt: archive.savedAt || null,
+        statusText: '学校读取失败，正在显示本地存档（非学校最新课表，保存于 ' + savedLabel + '）· ' + error.message,
+        statusRed: false, profileId, accountId,
+      });
+      return true;
+    }
+    const pastInput = filters.find(input => input.value === 'past');
+    if (!pastInput) return false;
+    if (typeof workbench.loadPastTermCourses === 'function') {
+      pastLoadAttempted = true;
+      try { await workbench.loadPastTermCourses(); } catch (_) {}
+      if (!live()) return true;
+    }
+    const statePast = workbench.state && workbench.state.pastTermCourses;
+    const pool = Array.isArray(statePast) && statePast.length ? statePast : (Array.isArray(workbench.pastTermCourses) ? workbench.pastTermCourses : []);
+    const targetPast = pool.filter(row => row && window.CourseRules.normalizeTerm(row.term) === targetTerm);
+    if (!targetPast.length) return false;
+    renderForbiddenView({
+      targetTerm, rawRows: targetPast, archiveMode: false, savedAt: null,
+      statusText: '学校读取失败，依据历史课程推算（仅 ' + targetTerm + '，非学校课表，缺时间地点见下方未排课）· ' + error.message,
+      statusRed: false, profileId, accountId,
+    });
+    return true;
+  }
+
   async function loadSchool(preferSaved, wanted = term.value) {
     const { activeProfileId: profileId, profile, runtime } = workbench.state;
     const accountId = profile?.accountId;
@@ -246,11 +323,23 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
           nextSchool = { source: 'empty', term: latest || '' };
         }
       }
+      const leavingFallback = Boolean(forbiddenView);
+      forbiddenView = null;
       if (!preferSaved) selectedInput.checked = true;
+      if (leavingFallback) for (const input of filters) if (input !== selectedInput) input.checked = false;
       lastRows = '';
       await refresh(null, nextSchool.term || wanted || '', nextSchool);
     } catch (error) {
       if (!live()) return;
+      const errBody = error && error.body && typeof error.body === 'object' ? error.body : {};
+      if (!preferSaved && errBody.code === 'TIMETABLE_FORBIDDEN') {
+        if (await showForbiddenFallback(wanted, error, live, profileId, accountId)) return;
+      }
+      if (!live()) return;
+      if (forbiddenView) {
+        forbiddenView.statusText = error.message;
+        forbiddenView.statusRed = true;
+      }
       if (displayedTerm !== null) {
         term.value = displayedTerm;
       } else if (preferSaved) {
@@ -311,6 +400,15 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
 
   async function refresh(event, schoolTerm, nextSchool = school) {
     if (!isVisibleNow()) return;
+    if (forbiddenView) {
+      if (!event) return;
+      forbiddenView = null;
+      if (event.target === preset) {
+        for (const input of filters) input.checked = input.value === 'preset';
+      } else if (filters.includes(event.target) && event.target.checked) {
+        for (const input of filters) input.checked = input === event.target;
+      }
+    }
     const showSchool = schoolButton && selectedInput.checked && workbench.state?.profile?.accountId;
     let groups = sources(nextSchool);
     const showPreset = event?.target === preset || (event?.target?.value === 'preset' && event.target.checked);
@@ -431,6 +529,12 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   for (const input of filters) input.addEventListener('change', refresh);
   term.addEventListener('change', () => {
     status.textContent = '';
+    if (forbiddenView) {
+      forbiddenView = null;
+      school = null;
+      selectedInput.checked = true;
+      for (const input of filters) if (input !== selectedInput) input.checked = false;
+    }
     if (schoolButton && selectedInput.checked && workbench.state.profile?.accountId) {
       if (!term.value) {
         schoolRequest++;

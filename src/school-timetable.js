@@ -46,9 +46,11 @@ function needLoginResult() {
   return { ok: false, code: 'NEED_LOGIN', retryable: true, error: '需要完成统一认证后继续读取课表' };
 }
 
-function fail(code, error) {
+function fail(code, error, extra) {
   const out = { ok: false, error };
   if (code) out.code = code;
+  // 附加可机读的阶段/降级提示，界面据此决定是否改走历史存档或未排课展示。
+  if (extra && typeof extra === 'object') for (const key of Object.keys(extra)) out[key] = extra[key];
   return out;
 }
 
@@ -982,7 +984,7 @@ async function switchAndWaitTerm(page, targetTerm, options) {
     if (isAcademicLogin(page.url())) return needLoginResult();
     // 切学期后被学校拒绝：明确阶段，交回上层保留上一次存档，不再空等到超时。
     if (await page.evaluate(browserIsForbiddenPage).catch(() => false)) {
-      return fail('TIMETABLE_FORBIDDEN', '切换到历史学期后被学校拒绝（403 · 切换学期阶段）：已保留上一次课表存档');
+      return fail('TIMETABLE_FORBIDDEN', '切换到历史学期后被学校拒绝（403 · 切换学期阶段）：已保留上一次课表存档', { stage: 'switch-term', fallback: 'timetable-archive' });
     }
     const [displayed, state] = await Promise.all([
       readDisplayedTermCode(page),
@@ -1139,7 +1141,10 @@ async function readSchoolTimetable(context, accountId, term, options = {}) {
   } catch (error) {
     if ((error && error.code === 'NEED_LOGIN') || (context && isAcademicLogin(safePageUrl(context)))) return needLoginResult();
     // 入口被学校拒绝（403）属于可识别状态，保留自己的错误码，便于界面给出「从菜单进入」的指引。
-    if (error && error.code === 'TIMETABLE_FORBIDDEN') return fail('TIMETABLE_FORBIDDEN', error.message);
+    if (error && error.code === 'TIMETABLE_FORBIDDEN') {
+      const stage = /切换学期阶段/.test(error.message) ? 'switch-term' : 'entry';
+      return fail('TIMETABLE_FORBIDDEN', error.message, { stage, fallback: 'timetable-archive' });
+    }
     return fail('TIMETABLE_READ_FAILED', '课表读取失败' + (cleanReason(error) ? '：' + cleanReason(error) : ''));
   }
 }

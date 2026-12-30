@@ -952,7 +952,7 @@
     const groups = Array.isArray(match.group) ? match.group : [];
     if (!categories.length && !groups.length) return false;
     return (!categories.length || categories.includes(sstr(item.category).trim())) &&
-      (!groups.length || groups.includes(sstr(item.group).trim()));
+      (!groups.length || groups.map(canonicalGroupName).includes(canonicalGroupName(sstr(item.group).trim())));
   }
 
   function planningCourse(row) {
@@ -1511,7 +1511,7 @@
       const c = courses.get(key);
       c.credits ??= item.credits ?? item.credit ?? null;
       c.category ||= item.category || '';
-      c.group ||= groupLabel(item.group) || groupLabel(item.category);
+      c.group ||= canonicalGroupName(groupLabel(item.group) || groupLabel(item.category));
       if (item.group && !groupLabel(item.group)) c.knowledgeGroup ||= item.group;
       if (item.status === '已通过' || item.passed === true) c.status = '已通过';
       else if (c.status !== '已通过' && item.status === '已选') c.status = '已选';
@@ -1525,8 +1525,8 @@
         const c = include(item);
         c.nodeIds.push(node.id);
         c.kind ||= path.find(p => p.kind)?.kind || '';
-        c.group ||= path.find(p => groupLabel(p.name))?.name || '';
-        if (node.name !== c.group && (node.parentId || node.name?.includes('知识群'))) c.knowledgeGroup ||= node.name;
+        c.group ||= canonicalGroupName(groupLabel(path.find(p => groupLabel(p.name))?.name));
+        if (canonicalGroupName(node.name) !== c.group && (node.parentId || node.name?.includes('知识群'))) c.knowledgeGroup ||= node.name;
         c.category ||= c.group || node.name;
       }
     }
@@ -1543,7 +1543,7 @@
       c.offered = true;
       c.planTerm = progress?.selectionTerm || c.planTerm;
       c.category ||= item.courseNatureName || '';
-      c.group ||= groupLabel(c.category);
+      c.group ||= canonicalGroupName(groupLabel(c.category));
       // 目录「已选」只代表本期选了这门（可能还在选课系统里），不等于学校已计入在读；
       // 两者必须分开：已在读由 status=已选 承接（不再进第六表），目录已选保留行并打标记。
       if (item.selected === true && c.status !== '已通过') c.status = '已选';
@@ -1574,7 +1574,7 @@
           courseKey: academicKey(item), courseName: sstr(item.courseName || item.name).trim(),
           courseNumber: sstr(item.courseNumber || item.courseCode).trim(), courseCode: sstr(item.courseNumber || item.courseCode).trim(),
           credits: item.credits ?? item.credit ?? null, category: label,
-          group: groupLabel(item.group) || groupLabel(item.category) || '', knowledgeGroup: '', kind: '',
+          group: canonicalGroupName(groupLabel(item.group) || groupLabel(item.category)), knowledgeGroup: '', kind: '',
           status, nodeIds: [], planTerm: '', inProgram: false, unlinked: true, undecided,
         };
         courses.set(c.courseKey, c);
@@ -1582,7 +1582,7 @@
       if (!c) continue;
       if (undecided) c.undecided = true;
       include(item);
-      c.group = groupLabel(item.group) || groupLabel(item.category) || c.group;
+      c.group = canonicalGroupName(groupLabel(item.group) || groupLabel(item.category)) || c.group;
     }
     // 成绩可能新到旧排列：只要出现过通过，就以已通过为准（只对池外行有影响，正常行 include 时已处理）。
     if ([...courses.values()].some(c => c.unlinked)) {
@@ -1596,12 +1596,12 @@
     const linked = attempts.map(item => {
       const key = academicKey(item);
       const c = courses.get(key);
-      const group = groupLabel(item.group) || groupLabel(item.category) || c?.group || '';
-      const knowledgeGroup = item.knowledgeGroup || (item.group !== group && item.group) || c?.knowledgeGroup || '';
+      const group = canonicalGroupName(groupLabel(item.group) || groupLabel(item.category)) || c?.group || '';
+      const knowledgeGroup = item.knowledgeGroup || (canonicalGroupName(item.group) !== group && item.group) || c?.knowledgeGroup || '';
       return { ...item, courseKey: key, group, knowledgeGroup, category: item.category || c?.category || '' };
     });
     const requirements = nodes.filter(n => n.requiredCredits > 0).map(n => ({
-      id: n.id, name: n.name, minCredits: n.requiredCredits, match: { group: [n.name] },
+      id: n.id, name: n.name, minCredits: n.requiredCredits, match: { group: [canonicalGroupName(n.name)].filter(Boolean) },
     }));
     const list = [...courses.values()];
     const result = {
@@ -1708,10 +1708,21 @@
     return name ? courseKey(name, item && item.credits) : '';
   }
 
+  // 学校两套课程群名混用：学业完成/成绩里是「基础必修课、专业选修课、通识教育必修课」，
+  // 培养方案里常写成「基础教育必修课、专业教育选修课」。按用户口径统一取成绩那套短名，
+  // 「X教育(必修/选修)课」折叠成「X(必修/选修)课」，通识教育保持原样（没有「通识」短名）。
+  function canonicalGroupName(value) {
+    const name = sstr(value).replace(/\s+/g, '').trim();
+    if (!name) return '';
+    const folded = /^(基础|专业)教育(必修|选修)课$/.exec(name);
+    if (folded) return folded[1] + folded[2] + '课';
+    return name;
+  }
+
   function groupNamesOf(item) {
     const names = [];
     for (const raw of [item && item.group, item && item.knowledgeGroup, item && item.category]) {
-      const name = sstr(raw).trim();
+      const name = canonicalGroupName(raw);
       if (name && !names.includes(name)) names.push(name);
     }
     return names;
@@ -1814,11 +1825,13 @@
     const byName = new Map();
     const parentOf = new Map();
     const put = (name, entry) => {
-      const key = sstr(name).trim();
+      const key = canonicalGroupName(name);
       if (!key) return;
+      // 统一显示规范名：方案长名（基础教育必修课）折叠成成绩短名（基础必修课），一列只留一行。
+      const record = { ...entry, name: key };
       const prev = byName.get(key);
-      if (!prev) byName.set(key, entry);
-      else if (prev.requiredCredits === null && entry.requiredCredits !== null) byName.set(key, entry);
+      if (!prev) byName.set(key, record);
+      else if (prev.requiredCredits === null && record.requiredCredits !== null) byName.set(key, record);
     };
     for (const node of progress && Array.isArray(progress.nodes) ? progress.nodes : []) {
       if (!node || typeof node !== 'object') continue;
@@ -1859,7 +1872,7 @@
   // - 知识群同样给要求，但 totals 默认不计入（避免与所属课程群重复相加）。
   function summarizeMatrixGroupCredits(input) {
     const source = input && typeof input === 'object' ? input : {};
-    const columns = Array.isArray(source.columns) ? source.columns.map(name => sstr(name).trim()).filter(Boolean) : [];
+    const columns = Array.isArray(source.columns) ? [...new Set(source.columns.map(name => canonicalGroupName(name)).filter(Boolean))] : [];
     const facts = collectCourseFacts(source);
     const index = requirementIndex(source);
     const names = columns.length ? columns : [...index.byName.keys()];
@@ -2197,7 +2210,7 @@
   // 未来规划右栏：只回选中群的已修明细（零已修群留空、匹配不到标 missing）。
   function groupPassedCourses(input, groupNames) {
     const columns = programCreditColumns(input);
-    const wanted = Array.isArray(groupNames) ? groupNames.map(name => sstr(name).trim()).filter(Boolean) : [];
+    const wanted = Array.isArray(groupNames) ? [...new Set(groupNames.map(name => canonicalGroupName(name)).filter(Boolean))] : [];
     const names = wanted.length ? wanted : columns.groups.filter(g => g.isTop).map(g => g.name);
     const groups = names.map(name => {
       const hit = columns.groups.find(g => g.name === name);
@@ -2299,6 +2312,7 @@
     scheduleRelation,
     planSnipRotation,
     academicKey,
+    canonicalGroupName,
     linkAcademicCourses,
     futureCourses,
     programCreditColumns,

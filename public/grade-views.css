@@ -175,9 +175,9 @@
 .grade-views #gradeMatrixTable .gv-total-col { text-align: right; font-weight: 700; color: #111827; }
 .grade-views #gradeMatrixTable .gv-grand-total { text-align: right; font-weight: 800; color: #1d4ed8; }
 .grade-views #gradeMatrixTable thead th:not(:first-child) { text-align: right; min-width: 74px; }
-.grade-views #gradeMatrixTable thead th:first-child { position: sticky; left: 0; z-index: 1; background: #ffffff; }
+.grade-views #gradeMatrixTable thead th:first-child { position: sticky; left: 0; z-index: 1; background: #ffffff; box-sizing: border-box; width: 120px; white-space: nowrap; }
 .grade-views #gradeMatrixTable tbody th.gv-row-head { position: sticky; left: 0; z-index: 1; }
-.grade-views #gradeMatrixTable tfoot th { position: sticky; left: 0; z-index: 1; }
+.grade-views #gradeMatrixTable tfoot th { position: sticky; left: 0; z-index: 1; white-space: nowrap; }
 .grade-views .gv-missing-cell { color: #9a3412; font-weight: 600; background: #fff7ed; }
 
 @media (max-width: 640px) {

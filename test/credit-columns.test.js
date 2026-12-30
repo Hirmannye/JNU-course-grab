@@ -277,3 +277,77 @@ test('混合群：汇总群与成绩群各留贡献，合计按课程去重', ()
   assert.deepEqual([byName['专业选修课'].passedCredits, byName['专业选修课'].selectedCredits, byName['专业选修课'].fromSummary], [3, 3, false]);
   assert.deepEqual([data.creditSummary.totals.passedCredits, data.creditSummary.totals.selectedCredits], [7, 9], '各群贡献相加、同一门不重复计');
 });
+
+test('课程群重名折叠：方案的「X教育必修/选修课」并到成绩的「X必修/选修课」，通识教育保持原名', () => {
+  assert.equal(R.canonicalGroupName('基础教育必修课'), '基础必修课');
+  assert.equal(R.canonicalGroupName('基础教育选修课'), '基础选修课');
+  assert.equal(R.canonicalGroupName('专业教育必修课'), '专业必修课');
+  assert.equal(R.canonicalGroupName('专业教育选修课'), '专业选修课');
+  assert.equal(R.canonicalGroupName('通识教育必修课'), '通识教育必修课', '通识教育没有短名，不能折叠');
+  const progress = {
+    requiredCredits: 100,
+    nodes: [
+      { id: 'a', parentId: '-1', name: '基础教育必修课', requiredCredits: 40 },
+      { id: 'b', parentId: '-1', name: '专业教育选修课', requiredCredits: 18 },
+      { id: 'c', parentId: '-1', name: '通识教育必修课', requiredCredits: 42 },
+    ],
+  };
+  const attempts = [
+    { courseCode: 'X1', courseName: '课一', credits: 3, term: '2024-2025-1', passed: true, group: '基础必修课' },
+    { courseCode: 'X2', courseName: '课二', credits: 2, term: '2024-2025-2', passed: true, group: '专业选修课' },
+  ];
+  const cols = R.programCreditColumns({ progress, attempts });
+  const names = cols.groups.map(group => group.name);
+  assert.deepEqual(names.slice().sort(), ['专业选修课', '基础必修课', '通识教育必修课'], '一套名字一列，不再出现「基础教育必修课」重复列');
+  const basic = cols.groups.find(group => group.name === '基础必修课');
+  assert.equal(basic.requiredCredits, 40, '要求学分跟着折叠后的列走');
+  assert.equal(basic.passedCredits, 3);
+  assert.equal(cols.totals.requiredCredits, 100, '合计不因折叠重复计');
+});
+
+test('二维群名端到端合并（后端同源规则）：长短名与空群名回填合并成一列，通识保持成绩原名', () => {
+  const progress = {
+    requiredCredits: 150,
+    nodes: [
+      { id: 'n1', parentId: '-1', name: '基础教育必修课', requiredCredits: 45, earnedCredits: 5, currentCredits: 2, courses: [
+        { courseNumber: 'B1', courseName: '基础甲', credits: 3, status: '已通过' },
+        { courseNumber: 'B2', courseName: '基础乙', credits: 2, status: '已通过' },
+        { courseNumber: 'B3', courseName: '基础丙', credits: 2, status: '未通过' },
+      ] },
+      { id: 'n4', parentId: '-1', name: '专业教育选修课', requiredCredits: 18 },
+      { id: 'n5', parentId: '-1', name: '通识教育必修课', requiredCredits: 40 },
+    ],
+  };
+  const attempts = [
+    { courseCode: 'B1', courseName: '基础甲', credits: 3, term: '2024-2025-1', passed: true, group: '基础必修课' },
+    { courseCode: 'B2', courseName: '基础乙', credits: 2, term: '2024-2025-1', passed: true, group: '' },
+    { courseCode: 'B3', courseName: '基础丙', credits: 2, term: '2024-2025-1', passed: false, group: '基础教育必修课' },
+    { courseCode: 'Z1', courseName: '专选甲', credits: 2.5, term: '2025-2026-1', passed: true, group: '专业选修课' },
+    { courseCode: 'G1', courseName: '通识甲', credits: 2, term: '2024-2025-1', passed: true, group: '通识教育必修课' },
+  ];
+  const linked = R.linkAcademicCourses({ progress, attempts });
+  const linkedB2 = linked.attempts.find(a => a.courseCode === 'B2');
+  const linkedB3 = linked.attempts.find(a => a.courseCode === 'B3');
+  assert.equal(linkedB2.group, '基础必修课', '成绩空群名回填学业节点长名后统一为成绩短名');
+  assert.equal(linkedB3.group, '基础必修课', '成绩行自带长名也规范为成绩短名');
+  assert.ok(linked.attempts.every(a => !/^(基础|专业)教育(必修|选修)课$/.test(a.group)), 'linked 成绩群无残留长名');
+  assert.ok(linked.attempts.every(a => a.knowledgeGroup !== '基础教育必修课'), '课程群不被误写成知识群');
+  assert.ok(linked.program.requirements.every(r => r.match.group.every(g => !/^(基础|专业)教育(必修|选修)课$/.test(g))), 'match.group 同步规范名');
+
+  const mixedColumns = ['基础必修课', '基础教育必修课', '专业选修课', '专业教育选修课', '通识教育必修课'];
+  const matrix = R.summarizeMatrixGroupCredits({ progress, program: linked.program, attempts: linked.attempts, columns: mixedColumns });
+  assert.deepEqual(matrix.rows.map(r => r.group), ['基础必修课', '专业选修课', '通识教育必修课'], '传入长短重复 columns 也折叠去重');
+  const basic = matrix.rows.find(r => r.group === '基础必修课');
+  assert.equal(basic.requiredCredits, 45, '要求取学业节点 45 并落在短名列');
+  assert.equal(basic.passedCredits, 5, '已修合并 B1+B2=5，不拆列');
+  assert.equal(basic.selectedCredits, 7, '已选含未过 B3=2 合计 7，不拆列');
+  const zSel = matrix.rows.find(r => r.group === '专业选修课');
+  assert.equal(zSel.requiredCredits, 18);
+  assert.equal(zSel.passedCredits, 2.5);
+
+  const passedDetail = R.groupPassedCourses({ progress, program: linked.program, attempts: linked.attempts }, ['基础教育必修课', '基础必修课']);
+  assert.equal(passedDetail.groups.length, 1, '长短名查询去重只返回一个群');
+  assert.equal(passedDetail.groups[0].name, '基础必修课');
+  assert.equal(passedDetail.groups[0].missing, undefined);
+  assert.equal(passedDetail.groups[0].credits, 5);
+});

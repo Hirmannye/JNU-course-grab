@@ -7,6 +7,7 @@ const http = require('node:http');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
 const GradeViews = require('../public/lib/grade-views.js');
+const CourseRules = require('../public/lib/course-rules.js');
 
 const publicDir = path.resolve(__dirname, '../public');
 const MIME = {
@@ -383,10 +384,21 @@ test('GradeViews 五视图浏览器实测：默认历次成绩、推算四格标
   assert.equal(await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent(), '12');
   assert.deepEqual(await page.locator('#gradeMatrixTable thead th').allTextContents(), ['学期 ＼ 课程群', '通识教育必修课', '基础必修课', '专业选修课', '合计']);
   assert.deepEqual(await page.locator('#gradeMatrixTable tfoot tr').evaluateAll(trs => trs.map(tr => [...tr.querySelectorAll('th,td')].map(c => c.textContent))), [
+    ['已修学分', '5', '4', '3', '12'],
     ['已选学分', '5', '7', '3', '15'],
     ['要求学分', '6', '—', '—', '6'],
-    ['已修学分', '5', '4', '3', '12'],
-  ], '二维表合计下三行：已选含未过、要求未知显示 — 且合计不猜、已修与总学分闭合');
+  ], '二维表合计下三行从上到下为已修、已选、要求：已修与总学分闭合、已选含未过、要求未知显示 — 且合计不猜');
+  const firstColWidth = await page.locator('#gradeMatrixTable thead th').first().evaluate(th => th.getBoundingClientRect().width);
+  assert.ok(firstColWidth > 60 && firstColWidth <= 130, '二维表首列缩短为紧凑固定宽度（不再 30% 宽），实测 ' + firstColWidth);
+  const labelFit = await page.evaluate(() => {
+    const ths = [
+      document.querySelector('#gradeMatrixTable thead th:first-child'),
+      document.querySelector('#gradeMatrixTable tbody th.gv-row-head'),
+      ...document.querySelectorAll('#gradeMatrixTable tfoot th'),
+    ].filter(Boolean);
+    return ths.map(th => ({ text: th.textContent, oneLine: th.getClientRects().length === 1 && th.scrollWidth <= th.clientWidth + 1, lineHeight: getComputedStyle(th).lineHeight }));
+  });
+  for (const item of labelFit) assert.ok(item.oneLine, '首列学期与学分标签完整单行显示不截断: ' + JSON.stringify(item));
   assert.equal(await page.locator('#gradeMatrixTable .gv-filter-btn').count(), 0, '二维表不加列筛选按钮');
   assert.match(await page.locator('[data-term-credit-estimate]').innerText(), /2024-2025-1 估算上限/);
 
@@ -723,4 +735,109 @@ test('GradeViews 五视图浏览器实测：默认历次成绩、推算四格标
   await cdp.detach();
 
   assert.deepEqual(errors, [], '零 pageerror、零控制台错误、零 CSP 违规');
+});
+
+
+function foldGroupFixture() {
+  const year = 2024;
+  const t1 = year + '-2025-1', t2 = year + '-2025-2';
+  const progress = {
+    requiredCredits: 124,
+    nodes: [
+      { id: 'n1', parentId: '-1', name: '基础教育必修课', requiredCredits: 45, earnedCredits: 5, currentCredits: 2, courses: [
+        { courseNumber: 'B1', courseName: '基础甲', credits: 3, status: '已通过' },
+        { courseNumber: 'B2', courseName: '基础乙', credits: 2, status: '已通过' },
+        { courseNumber: 'B3', courseName: '基础丙', credits: 2, status: '未通过' },
+      ] },
+      { id: 'n2', parentId: '-1', name: '基础教育选修课', requiredCredits: 12, earnedCredits: 2, currentCredits: 0 },
+      { id: 'n3', parentId: '-1', name: '专业教育必修课', requiredCredits: 26 },
+      { id: 'n4', parentId: '-1', name: '专业教育选修课', requiredCredits: 18, courses: [
+        { courseNumber: 'Z1', courseName: '专选甲', credits: 2.5, status: '已通过' },
+      ] },
+      { id: 'n5', parentId: '-1', name: '通识教育必修课', requiredCredits: 40 },
+      { id: 'n6', parentId: '-1', name: '通识教育选修课', requiredCredits: 9 },
+    ],
+  };
+  const attempts = [
+    { courseCode: 'B1', courseName: '基础甲', credits: 3, term: t1, score: '85', passed: true, group: '基础必修课' },
+    { courseCode: 'B2', courseName: '基础乙', credits: 2, term: t1, score: '80', passed: true, group: '' },
+    { courseCode: 'B4', courseName: '基础丁', credits: 1.5, term: t2, score: '90', passed: true, group: '基础教育必修课' },
+    { courseCode: 'B3', courseName: '基础丙', credits: 2, term: t1, score: '45', passed: false, group: '基础教育必修课' },
+    { courseCode: 'Z1', courseName: '专选甲', credits: 2.5, term: '2025-2026-1', score: '78', passed: true, group: '专业选修课' },
+    { courseCode: 'G1', courseName: '通识甲', credits: 2, term: t1, score: '88', passed: true, group: '通识教育必修课' },
+  ];
+  return { progress, attempts };
+}
+
+test('课程群长短名重复列合并（模型层）：按历次成绩短名归一，通识不折叠，学分闭合', () => {
+  const { progress, attempts } = foldGroupFixture();
+  const linked = CourseRules.linkAcademicCourses({ progress, attempts });
+  const model = GradeViews.buildViewModel({ ...linked, progress, creditSummary: linked.creditSummary, selectedCourses: [] });
+  const cols = model.matrix.columns;
+  for (const longName of ['基础教育必修课', '基础教育选修课', '专业教育必修课', '专业教育选修课']) {
+    assert.equal(cols.includes(longName), false, '列头不再出现长名 ' + longName);
+  }
+  for (const shortName of ['基础必修课', '基础选修课', '专业必修课', '专业选修课', '通识教育必修课', '通识教育选修课']) {
+    assert.equal(cols.filter(c => c === shortName).length, 1, '短名群恰一列: ' + shortName);
+  }
+  assert.equal(cols.includes('通识必修课'), false, '通识按历次成绩保持全称不折叠');
+  const bCol = cols.indexOf('基础必修课');
+  assert.ok(bCol >= 0);
+  assert.equal(model.matrix.columnTotals[bCol], 6.5, '基础必修课已修 3+2+1.5=6.5 合并到一列');
+  const bSummary = model.matrixSummary.rows.find(r => r.group === '基础必修课');
+  assert.equal(bSummary.requiredCredits, 45, '要求 45 挂在短名列');
+  assert.equal(bSummary.selectedCredits, 8.5, '已选含未过课 6.5+2=8.5');
+});
+
+test('课程群长短名合并（浏览器全链路 linkAcademicCourses → GradeViews DOM，严格 CSP）', { timeout: 60_000 }, async t => {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge/Chrome，跳过浏览器用例'); return; }
+  const { server, base } = await startStaticServer();
+  const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
+  t.after(async () => {
+    await browser.close().catch(() => {});
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  await context.route('**/*', route => route.request().url().startsWith(base + '/') ? route.continue() : route.abort());
+  const page = await context.newPage();
+  page.setDefaultTimeout(30000);
+  const errors = [];
+  page.on('pageerror', err => errors.push('pageerror: ' + err.message));
+  page.on('console', msg => {
+    if (msg.type() === 'error' || /Content Security Policy|Refused to/i.test(msg.text())) errors.push('console: ' + msg.text());
+  });
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.evaluate(fixture => {
+    const linked = window.CourseRules.linkAcademicCourses({ progress: fixture.progress, attempts: fixture.attempts });
+    window.__gv = window.GradeViews.render(document.getElementById('host'), {
+      ...linked, progress: fixture.progress, creditSummary: linked.creditSummary, selectedCourses: [],
+    });
+  }, foldGroupFixture());
+  await page.click('[data-grade-view-tab="matrix"]');
+
+  const headers = await page.locator('#gradeMatrixTable thead th').allTextContents();
+  assert.equal(headers.filter(h => h === '基础必修课').length, 1);
+  for (const longName of ['基础教育必修课', '基础教育选修课', '专业教育必修课', '专业教育选修课']) {
+    assert.equal(headers.includes(longName), false, 'DOM 表头无重复长名列: ' + longName);
+  }
+  assert.ok(headers.includes('通识教育必修课'));
+  assert.ok(!headers.includes('通识必修课'));
+
+  const footRows = await page.locator('#gradeMatrixTable tfoot tr').evaluateAll(trs =>
+    trs.map(tr => [...tr.querySelectorAll('th,td')].map(c => c.textContent)));
+  assert.deepEqual(footRows.map(r => r[0]), ['已修学分', '已选学分', '要求学分']);
+  const bIdx = headers.indexOf('基础必修课');
+  assert.equal(footRows[0][bIdx], '6.5', '已修合并到基础必修课短名列');
+  assert.equal(footRows[1][bIdx], '8.5', '已选含未过合并到基础必修课短名列');
+  assert.equal(footRows[2][bIdx], '45', '要求取学业节点 45 并落在短名列');
+  const longColIdx = headers.indexOf('基础教育必修课');
+  assert.equal(longColIdx, -1);
+
+  const numericSum = (row, start, end) => row.slice(start, end).reduce((s, v) => s + (v === '·' || v === '—' || v === '' ? 0 : Number(v)), 0);
+  const lastIdx = footRows[0].length - 1;
+  assert.ok(Math.abs(numericSum(footRows[0], 1, lastIdx) - Number(footRows[0][lastIdx])) < 1e-9, '已修逐列相加等于总计');
+  assert.equal(footRows[0][lastIdx], await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent());
+  assert.deepEqual(errors, [], '零 pageerror / CSP 报错: ' + errors.join(' | '));
 });
