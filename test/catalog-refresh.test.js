@@ -141,11 +141,9 @@ test('课表直接打开时从本地目录找回已选，已选 17 分与预设 
     await blocks.nth(11).waitFor();
     assert.equal(await blocks.count(), 12);
     assert.equal(await budget.textContent(), '预计 23 / 22 · 超出 1');
-    assert.equal(await page.isChecked('#timetablePage input[value="selected"]'), false);
-    await page.check('#timetablePage input[value="selected"]');
-    await page.waitForFunction(() => !document.querySelector('#timetableWeek').disabled);
-    assert.equal(await blocks.count(), 12);
-    assert.equal(await budget.textContent(), '预计 23 / 22 · 超出 1');
+    await page.selectOption('#timetablePreset', '');
+    await page.waitForFunction(() => document.querySelectorAll('#timetableView .tt-block').length === 9);
+    assert.equal(await budget.textContent(), '预计 17 / 22 · 剩余 5');
   } finally {
     await browser?.close();
     await service.shutdown();
@@ -281,9 +279,9 @@ test('我的课表仅读本地已选快照与本地目录，不请求教务课�
     await page.locator('.tt-b-name', { hasText: '本地已选快照课' }).waitFor();
     assert.ok((await page.textContent('#timetablePrintTitle')).includes(term), '缺 term 的已选快照按 batchCode 唯一对应目录补出学期');
     assert.equal(await page.locator('#timetableTerm, #readSchoolTimetable, #timetablePage input[value="past"], #timetablePage .schedule-filters').count(), 0, '移除学校读取、历史学期下拉和过往学期勾选');
-    assert.equal(await page.locator('#timetablePage .schedule-head label').count(), 2, '本期已选与只看首选在标题行');
+    assert.equal(await page.locator('#timetablePage .schedule-head label').count(), 1, '标题行只保留只看首选');
     assert.equal(await page.locator('#timetablePage input[value="tasks"], #timetablePage input[value="preset"]').count(), 0);
-    assert.equal(await page.isChecked('#timetablePage input[value="selected"]'), true);
+    assert.equal(await page.locator('#timetablePage input[value="selected"]').count(), 0);
 
     await page.evaluate(() => window.jnuWorkbench.workspace.openPair('timetablePage', 'catalogPage'));
     await page.waitForFunction(() => {

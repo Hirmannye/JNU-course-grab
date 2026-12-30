@@ -11,7 +11,6 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
   const printTitle = document.getElementById('timetablePrintTitle');
   const week = document.getElementById('timetableWeek');
   const preset = document.getElementById('timetablePreset');
-  const selectedInput = host.querySelector('.schedule-head input[value="selected"]');
   const exportButton = document.getElementById('exportTimetableButton');
   const exportImageButton = document.getElementById('exportTimetableImageButton');
   const localButton = document.getElementById('localTimetableButton');
@@ -101,7 +100,6 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
     draft = currentDraft || null;
     syncPresetOptions(draft);
     preset.value = draft ? 'draft' : '';
-    selectedInput.checked = !preset.value;
     week.value = '0';
     primaryOnlyToggle.checked = true;
   }
@@ -356,7 +354,7 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
     updateControls(true);
     const finishControls = () => { if (request === generation) updateControls(false); };
     const groups = sources();
-    const selectedLabel = (selectedInput?.parentElement?.textContent || '本期已选').trim();
+    const selectedLabel = '本期已选';
     const baseSelected = [];
     const seenBase = new Set();
     for (const raw of groups.selected) {
@@ -521,7 +519,7 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
     for (const row of presetRows) enrichRowFromCatalog(row, catalogPool);
     evidenceTerms = [...new Set(evidence.filter(e => !e.localClassId).map(e => e.term).filter(Boolean))];
 
-    const rows = [...(selectedInput?.checked ? evidence : []), ...presetRows];
+    const rows = preset.value ? presetRows : evidence;
     const { creditTerm, termCredits, termCreditLimit } = settings;
     const settingsKey = JSON.stringify([creditTerm, termCredits, termCreditLimit]);
     const terms = [...new Set(rows.map(row => row.term))].sort().reverse();
@@ -551,7 +549,7 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
     const messages = [];
     if (failures) messages.push(failures + ' 份目录读取失败');
     if (terms.length > 1) messages.push('当前显示 ' + (currentTerm || '未识别学期') + '，共 ' + terms.length + ' 个学期');
-    if (!rows.length) messages.push('当前勾选来源暂无课程');
+    if (!rows.length) messages.push('当前课表暂无课程');
     status.textContent = messages.join(' · ');
     unscheduledRows = rows;
     week.disabled = false;
@@ -563,18 +561,15 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
     close();
   });
   if (dialog) dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
-  selectedInput.addEventListener('change', refresh);
   week.addEventListener('change', draw);
   primaryOnlyToggle.addEventListener('change', draw);
   preset.addEventListener('change', () => {
-    selectedInput.checked = !preset.value;
     if (preset.value) week.value = '0';
     lastRows = '';
     refresh();
   });
   function showSelectedOnlyView() {
     preset.value = '';
-    selectedInput.checked = true;
     primaryOnlyToggle.checked = false;
     week.value = '0';
     lastRows = '';

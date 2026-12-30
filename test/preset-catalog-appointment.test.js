@@ -1413,8 +1413,7 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     const budget = page.locator('[data-stat="budget"]');
     assert.match(await budget.innerText(), /21\.25 \/ 22.*剩余 0\.75/);
     assert.match(await page.innerText('.tt-block'), /虚构楼201/);
-    assert.deepEqual(await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#timetablePage .schedule-head input[value]')].map(input => [input.value, input.checked]))), { selected: true }, '默认只勾本期已选');
-    assert.equal(await page.locator('#timetableTerm, #readSchoolTimetable, #timetablePage input[value="past"], #timetablePage input[value="preset"], #timetablePage input[value="tasks"], #timetablePage .schedule-filters').count(), 0, '课表页无学校读取、学期下拉、过往学期、预设勾选与活动已选控件');
+    assert.equal(await page.locator('#timetableTerm, #readSchoolTimetable, #timetablePage input[value="past"], #timetablePage input[value="preset"], #timetablePage input[value="tasks"], #timetablePage input[value="selected"], #timetablePage .schedule-filters').count(), 0, '课表页无学校读取、学期下拉、过往学期和各来源勾选控件');
     await page.selectOption('#timetablePreset', presetId);
     await page.locator('.tt-b-name', { hasText: '上学期预设' }).waitFor();
     assert.ok((await page.textContent('#timetablePrintTitle')).includes(olderTerm), '选中上学期预设后显示预设所在学期');
@@ -1423,7 +1422,6 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     assert.deepEqual((await page.locator('.tt-b-name').allTextContents()).sort(), ['上学期预设'], '下拉选定预设后直接替换为该预设课表');
     await page.click('#localTimetableButton');
     await page.locator('.tt-block', { hasText: '虚构楼201' }).waitFor();
-    assert.deepEqual(await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#timetablePage .schedule-head input[value]')].map(input => [input.value, input.checked]))), { selected: true }, '本地本期课表按钮覆盖为本期已选并取消后面勾选');
     assert.equal(await page.inputValue('#timetablePreset'), '');
     assert.equal(await page.isChecked('#timetablePrimaryOnly'), false, '只看首选被按钮取消勾选');
     for (const [width, height] of [[1280, 860], [1366, 768], [980, 600], [980, 680]]) {
@@ -1489,9 +1487,7 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     await page.click('#presetTimetableButton');
     assert.equal(await page.textContent('.tt-b-name'), '目录示例乙');
     assert.match(await budget.innerText(), /23\.25 \/ 22.*超出 1\.25/);
-    await page.check('#timetablePage input[value="selected"]');
-    await page.waitForFunction(() => document.querySelectorAll('.tt-block').length === 2);
-    assert.match(await budget.innerText(), /23\.25 \/ 22.*超出 1\.25/);
+    assert.equal(await page.locator('#timetableView .tt-block').count(), 1, '预设预览只显示草稿课程');
     await page.click('#closeTimetableButton');
     await page.click('#presetTimetableButton');
     assert.match(await budget.innerText(), /23\.25 \/ 22.*超出 1\.25/);

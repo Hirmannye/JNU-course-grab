@@ -320,22 +320,25 @@
           });
         }
       }
-      // 贪心区间着色并排车道：视觉重叠（含全部周次视图下不同周次共时段）自动并排，同车道不重叠
+      // 全部周次中错周同节也需并排，宽度只在连续重叠的时段内共享。
       const sorted = list.slice().sort((a, b) => a.block.startP - b.block.startP || a.block.endP - b.block.endP);
-      const laneEnds = [];
-      for (const item of sorted) {
-        let lane = -1;
-        for (let l = 0; l < laneEnds.length; l++) {
-          if (laneEnds[l] < item.block.startP) { lane = l; laneEnds[l] = item.block.endP; break; }
+      let first = 0;
+      while (first < sorted.length) {
+        const laneEnds = [];
+        let end = sorted[first].block.endP;
+        let next = first;
+        while (next < sorted.length && sorted[next].block.startP <= end) {
+          const { block } = sorted[next];
+          const free = laneEnds.findIndex(last => last < block.startP);
+          const lane = free < 0 ? laneEnds.length : free;
+          laneEnds[lane] = block.endP;
+          block.lane = Math.min(7, lane);
+          end = Math.max(end, block.endP);
+          next++;
         }
-        if (lane === -1) { lane = laneEnds.length; laneEnds.push(item.block.endP); }
-        item.block.lane = lane;
-      }
-      const totalLanes = Math.max(1, laneEnds.length);
-      for (const item of list) item.block.lanes = Math.min(8, Math.max(1, totalLanes));
-      for (const item of list) {
-        if (item.block.lane >= 8) item.block.lane = 7;
-        else if (totalLanes > 8) item.block.lane = Math.min(7, item.block.lane);
+        const lanes = Math.min(8, laneEnds.length);
+        for (let i = first; i < next; i++) sorted[i].block.lanes = lanes;
+        first = next;
       }
     }
 

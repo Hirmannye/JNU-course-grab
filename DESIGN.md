@@ -370,7 +370,6 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 入口：侧栏“我的课表” ｜ 选课预设“查看课表”（带草稿）
 └─ 独立课表页（L1）
    ├─ 标题行“我的课表”
-   │  ├─ 本期已选 → 勾选显示本期已选课程
    │  ├─ 本地本期课表 #localTimetableButton → 显示当前档案的本地课表
    │  ├─ 读取本期课表 #readSelectionTimetableButton → 必要时统一认证 → POST /api/selection-timetable
    │  ├─ 选择预设 #timetablePreset → 立即切至该预设
@@ -380,11 +379,11 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
    │  ├─ 导出离线 HTML #exportTimetableButton → 下载前若课表已重绘，取消过期导出
    │  ├─ 打印课表 #printTimetableButton
    │  └─ 返回选课台 #closeTimetableButton → 单页返回来源页，预设预览返回预设。双页独立课表将焦点交给另一页，继续加载当前学期
-   ├─ 默认勾选本期已选、只看首选 #timetablePrimaryOnly
-   └─ 周视图 #timetableView（并排冲突标红，点击或键盘查看详情）
+   ├─ 默认显示本期课表，勾选只看首选 #timetablePrimaryOnly
+   └─ 周视图 #timetableView（只在重叠时段并排，独立课块占满当日列宽，冲突标红，点击或键盘查看详情）
 ```
 
-- 两个课表按钮成功后均调用 `showSelectedOnlyView`。只勾选「本期已选」，清空预设，恢复全部周次。读取失败时显示错误，保留原有视图与筛选。选择非空预设会取消「本期已选」，恢复全部周次，保留「只看首选」设置。之后可手动勾选叠加。切回「选择预设」时恢复「本期已选」。
+- 两个课表按钮成功后均调用 `showSelectedOnlyView`，清空预设、取消「只看首选」并显示本期全部周次。读取失败时显示错误，保留原有视图与筛选。预设下拉框有值时只显示该预设，切换预设时恢复全部周次并保留「只看首选」设置。清空选择后恢复本期课表。
 - 本地按钮使用 `/api/state` 中的本期已选快照与本机目录。读取按钮在受控浏览器的独立页打开选课系统的 `curriculum.do`，`src/catalog-reader.js` 解析课表网格或结构化课程。按当前档案和学号更新 `timetableSelectedCourses`。身份变化、页面无法识别或无法确认空课表时保留原快照。
 - 记录缺学期时，按批次匹配本地课程和目录摘要，只有唯一学期时才补入。`timetable.js` 将同学期已选总分与尚未选中的首选和独立课程学分相加。仅查看预设时也核对已选明细，重叠课程只计一次。明细缺失时提示「已选重叠待核对」，显示估算下限。
 - 整张本期课表没有批次时，`timetableCompleteTerm` 标记整表所属学期，课表以该快照为准。按批次同步时，`timetableSyncedBatches` 记录完整同步过的批次，重启后也能识别空的同步结果。缺少整表时，可从其余批次的本机目录 `selected` 标记补充已选。实时核验使用当前会话的 `syncedSelectionBatches`。

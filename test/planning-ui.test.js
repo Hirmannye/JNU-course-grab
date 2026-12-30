@@ -392,7 +392,7 @@ test('学业规划前端接管：真实 TJKC 联动、切目录不丢本期开�
     await page.evaluate(() => window.jnuWorkbench.workspace.openPage('timetablePage'));
     await page.locator('#timetablePage:not([hidden])').waitFor();
     assert.equal(await page.locator('#timetableTerm, #readSchoolTimetable, #timetablePage input[value="past"], #timetablePage .schedule-filters').count(), 0, '课表页已移除读取课表、历史学期下拉与过往学期勾选');
-    assert.equal(await page.locator('#timetablePage .schedule-head label').count(), 2, '本期已选与只看首选两个勾选位于标题行');
+    assert.equal(await page.locator('#timetablePage .schedule-head label').count(), 1, '标题行只保留只看首选');
     assert.deepEqual(stub.state.schoolTimetableCalls, [], '进入课表页不请求教务课表接口');
 
     // 6) 面板反复重建与双页往返后 DOM 规模稳定、无重复 ID 根节点堆积
