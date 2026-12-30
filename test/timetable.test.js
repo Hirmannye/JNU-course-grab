@@ -881,7 +881,7 @@ test('我的课表左侧节次标签居中不贴边，与节次表头、课表�
   }
 });
 
-test('课表切换学期读取本地存档期间保留当前视图不闪空白，存档返回后原子更新', { timeout: 60_000 }, async t => {
+test('课表切换学期读取本地存档时保留原视图，更新视图后取消旧导出', { timeout: 60_000 }, async t => {
   const exe = findEdge();
   if (!exe) { t.skip('未找到本机 Edge'); return; }
   const rootDir = path.join(__dirname, '..');
@@ -935,10 +935,11 @@ test('课表切换学期读取本地存档期间保留当前视图不闪空白�
         return Promise.resolve(responseFor(body.term));
       };
       const workbench = {
-        state: { activeProfileId: 'p1', profile: { accountId: '009955' }, runtime: { login: 'ok' }, presets: [], settings: {}, timetableSelectedCourses: [rowA, rowB], courses: [], catalogs: [] },
+        state: { activeProfileId: 'p1', profile: { accountId: '009955' }, runtime: { login: 'ok' }, presets: [], settings: {}, timetableSelectedCourses: [rowA, rowB], courses: [rowA, rowB], catalogs: [] },
         loadedCatalogs: new Map(),
       };
-      window.__panel = window.createTimetablePanel(workbench, { api, downloadFn: async () => {} });
+      window.__downloads = 0;
+      window.__panel = window.createTimetablePanel(workbench, { api, downloadFn: () => { window.__downloads++; } });
       window.__panel.open('selected');
     }, { termA, rowA, rowB });
 
@@ -983,6 +984,23 @@ test('课表切换学期读取本地存档期间保留当前视图不闪空白�
     });
     assert.equal(await page.locator('#timetableView .tt-block').count(), 0);
     assert.equal(await page.isDisabled('#exportTimetableButton'), true);
+
+    await page.evaluate(() => window.__panel.open('tasks'));
+    assert.equal(await page.inputValue('#timetableTerm'), termB);
+    for (const [id, value] of [['timetableTerm', termA], ['timetableWeek', '2'], ['timetablePrimaryOnly', false]]) {
+      // 同一事件循环内重绘，确保导出资源仍在加载。
+      await page.evaluate(({ id, value }) => {
+        document.getElementById('exportTimetableButton').click();
+        const input = document.getElementById(id);
+        if (input.type === 'checkbox') input.checked = value;
+        else input.value = value;
+        input.dispatchEvent(new Event('change'));
+      }, { id, value });
+      await page.waitForFunction(() => !document.getElementById('exportTimetableButton').disabled);
+      assert.equal(await page.evaluate(() => window.__downloads), 0, id + ' 改变后取消旧课表下载');
+    }
+    await page.click('#exportTimetableButton');
+    await page.waitForFunction(() => window.__downloads === 1);
   } finally {
     await browser?.close().catch(() => {});
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();

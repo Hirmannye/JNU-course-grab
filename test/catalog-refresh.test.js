@@ -203,7 +203,7 @@ for (const refreshFromSchool of [false, true]) {
   });
 }
 
-test('课表切学期：补匹配批次缺学分课程目录期间保留旧视图', async t => {
+test('课表切学期：双页返回选课台时保留旧视图并继续补查缺学分课程目录', async t => {
   const catalog = makeMockCatalog('B-PRE', '01', 'M');
   catalog.term = secondTerm;
   const { courseNumber, teachingClassId, batchCode, courseName } = catalog.rows[0];
@@ -226,11 +226,17 @@ test('课表切学期：补匹配批次缺学分课程目录期间保留旧视�
     await pending;
     await route.continue();
   });
+  await page.click('#splitViewButton');
+  await page.click('#pane2Title');
+  await page.click('#workspaceNav [aria-controls="grabTasksPage"]');
   try {
     const request = page.waitForRequest(catalogUrl);
     await page.selectOption('#timetableTerm', secondTerm);
     await request;
     await assertSwitchPending(page);
+    await page.click('#closeTimetableButton');
+    await assertSwitchPending(page);
+    assert.equal(await page.getAttribute('#workspaceNav [aria-current]', 'aria-controls'), 'grabTasksPage');
   } finally {
     release();
   }

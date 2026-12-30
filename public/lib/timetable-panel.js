@@ -28,8 +28,8 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   let lastRows = '';
   let exporting = false;
   let active = false;
-  let returnPageId = 'grabTasksPage';
-  let returnPane = 1;
+  let returnPageId = null;
+  let returnPane = null;
   let opening = false;
   let pastLoadAttempted = false;
   let schoolRequest = 0;
@@ -49,6 +49,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   }
 
   function clearState() {
+    generation++;
     schoolRequest++;
     school = null;
     displayedTerm = null;
@@ -71,7 +72,6 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   }
 
   function prepare(source, currentDraft) {
-    generation++;
     clearState();
     draft = currentDraft;
     const plans = workbench.state?.presets || [];
@@ -93,36 +93,19 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   }
 
   function close() {
-    generation++;
     if (pageMode) {
       const controller = workspaceController();
       const state = controller && typeof controller.getState === 'function' ? controller.getState() : null;
       if (state && state.split && isVisibleNow()) {
-        // 从预设等页面预览进入时，关闭必须把原页面恢复到原 pane；否则只交焦点，保留独立课表。
-        if (returnPageId && returnPageId !== 'timetablePage' && returnPane && controller && typeof controller.openPage === 'function') {
-          active = false;
-          clearState();
-          controller.openPage(returnPageId, { pane: returnPane });
+        const otherPage = state.pane1PageId === 'timetablePage' ? state.pane2PageId : state.pane1PageId;
+        // 只移交焦点时课表仍可见，继续等待当前学期的存档和目录。
+        if (!returnPageId || returnPageId === otherPage) {
+          if (otherPage) controller.openPage?.(otherPage);
           return;
         }
-        const otherPage = state.pane1PageId === 'timetablePage' ? state.pane2PageId : state.pane1PageId;
-        const otherPane = state.pane1PageId === 'timetablePage' ? 2 : 1;
-        if (otherPage && otherPage !== 'timetablePage' && controller && typeof controller.openPage === 'function') {
-          controller.openPage(otherPage, { pane: otherPane });
-        }
-        return;
       }
-      const target = returnPageId && returnPageId !== 'timetablePage' ? returnPageId : 'grabTasksPage';
-      const hasReturnPage = target !== 'timetablePage';
-      if (hasReturnPage && returnPane && controller && typeof controller.openPage === 'function') {
-        active = false;
-        clearState();
-        controller.openPage(target, { pane: returnPane });
-        return;
-      }
-      active = false;
       clearState();
-      if (controller && typeof controller.openPage === 'function') controller.openPage(target);
+      if (controller && typeof controller.openPage === 'function') controller.openPage(returnPageId || 'grabTasksPage', { pane: returnPane });
       else if (page) page.hidden = true;
       return;
     }
@@ -196,14 +179,13 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
       return;
     }
     if (!isVisibleNow()) {
-      if (active) {
-        generation++;
-        clearState();
-      }
+      if (active) clearState();
       return;
     }
     if (opening) return;
     if (!active) {
+      returnPageId = null;
+      returnPane = null;
       prepare(undefined, null);
       active = true;
     }
@@ -211,11 +193,9 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   }
 
   function reset() {
-    generation++;
-    active = false;
     pastLoadAttempted = false;
-    returnPageId = 'grabTasksPage';
-    returnPane = 1;
+    returnPageId = null;
+    returnPane = null;
     if (!pageMode && dialog && dialog.open) dialog.close();
     clearState();
   }
@@ -468,7 +448,10 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
 
   const pastInput = filters.find(input => input.value === 'past');
   if (pastInput) pastInput.addEventListener('change', () => { if (pastInput.checked) pastLoadAttempted = false; });
-  document.getElementById('closeTimetableButton').addEventListener('click', close);
+  document.getElementById('closeTimetableButton').addEventListener('click', event => {
+    event.stopPropagation();
+    close();
+  });
   if (dialog) dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
   for (const input of filters) input.addEventListener('change', refresh);
   term.addEventListener('change', () => {
@@ -495,12 +478,14 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   printButton.addEventListener('click', () => window.print());
   exportButton.addEventListener('click', async () => {
     const request = generation;
+    const snapshot = visible;
+    const current = () => request === generation && snapshot === visible;
     exporting = exportButton.disabled = true;
     try {
-      const html = await offlineTimetable(visible, term.selectedOptions[0].textContent, week.value, budget());
-      if (request === generation) await downloadFn('课表-' + Date.now() + '.html', html, 'text/html;charset=utf-8');
+      const html = await offlineTimetable(snapshot, term.selectedOptions[0].textContent, week.value, budget());
+      if (current()) await downloadFn('课表-' + Date.now() + '.html', html, 'text/html;charset=utf-8');
     } catch (error) {
-      if (request === generation) status.textContent = '导出失败，请重试。' + error.message;
+      if (current()) status.textContent = '导出失败，请重试。' + error.message;
     } finally {
       exporting = false;
       exportButton.disabled = printButton.disabled;

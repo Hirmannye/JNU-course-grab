@@ -390,9 +390,9 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
    │  │  └─ 等待期间保留原视图，可继续切换学期，暂停切周、只看首选、导出和打印
    │  ├─ 读取课表 #readSchoolTimetable → POST /api/school-timetable → 更改、选择学期、确定、核验、保存
    │  ├─ 读取学分 #readTimetableCredits → POST /api/term-credits（仅本次预览，不保存、不再开弹窗）
-   │  ├─ 导出离线 HTML #exportTimetableButton
+   │  ├─ 导出离线 HTML #exportTimetableButton → 下载前若课表已重绘，取消过期导出
    │  ├─ 打印课表 #printTimetableButton
-   │  └─ 关闭课表 #closeTimetableButton
+   │  └─ 返回选课台 #closeTimetableButton → 单页返回来源页，预设预览返回预设。双页独立课表将焦点交给另一页，继续加载当前学期
    ├─ 依次为本期已选、活动已选、只看首选、选课预设和过往学期，默认来源仅本期已选
    ├─ 只看首选 #timetablePrimaryOnly（默认勾选）
    ├─ 状态 #timetableStatus；周视图 #timetableView（并排冲突标红，点击/键盘看详情）
