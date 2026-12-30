@@ -2,6 +2,16 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const R = require('../public/lib/course-rules');
 
+test('预设和任务排序共用组边界，唯一备选上下均不带动整组', () => {
+  const groups = [['A'], ['B', 'b'], ['C', 'c1', 'c2']];
+  assert.equal(R.stepGroups(groups, 'b', -1), null);
+  assert.equal(R.stepGroups(groups, 'b', 1), null);
+  assert.equal(R.stepGroups(groups, 'B', 2), null);
+  assert.deepEqual(R.stepGroups(groups, 'B', -1), [groups[1], groups[0], groups[2]]);
+  assert.deepEqual(R.stepGroups(groups, 'c2', -1), [groups[0], groups[1], ['C', 'c2', 'c1']]);
+  assert.deepEqual(groups[2], ['C', 'c1', 'c2']);
+});
+
 test('模式别名仅在输入端兼容，统一输出 snip 和 grab', () => {
   for (const [input, expected] of [['snip', 'snip'], ['watch', 'snip'], ['grab', 'grab'], ['rush', 'grab'], ['garb', 'grab'], ['other', null]]) {
     assert.equal(R.storedTaskMode(input), expected);
@@ -165,6 +175,8 @@ test('已选、队列处理中和已选人数分别分类，优先识别限流�
   assert.equal(R.classifyFailure('0', '排队中'), 'processing');
   assert.equal(R.classifyFailure('429', '正在处理'), 'rate_limit');
   assert.equal(R.classifyFailure('0', '与已选课程冲突'), 'permanent');
+  assert.equal(R.classifyFailure('2', '该课程与已选课程时间冲突'), 'permanent');
+  assert.equal(R.classifyFailure('2', '该课程已经存在选课结果中'), 'already_selected');
   assert.equal(R.classifyFailure('0', '已选学分达到上限'), 'credit_limit');
   assert.equal(R.classifyFailure('0', '已选人数为10'), 'temporary');
   assert.equal(R.classifyFailure('0', '未选该门课程'), 'temporary');
@@ -495,6 +507,30 @@ test('备选只延后与抢课目标的互斥判断，合并同一首选保留�
   assert.equal(merged.added.length, 1);
   assert.ok(R.mergePresetTargets(base, [b, a1]).error);
   assert.equal(base.length, 3);
+});
+
+test('预设整组替换蹲课只放行组内互斥，拒绝混合模式和不同批次', () => {
+  const a = { courseNumber: 'A', teachingClassId: 'A', mode: 'snip', batchCode: 'B', teachingPlace: '1-8周 周一 第1-2节' };
+  const child = { ...a, teachingClassId: 'A1', fallbackForOrder: 1 };
+  assert.equal(R.preflightPlanTargets([a, child]).ok, true);
+  assert.equal(R.preflightPlanTargets([a, child, { ...a, teachingClassId: 'A2' }]).ok, false);
+  assert.equal(R.preflightPlanTargets([a, child], { selectedCourses: [a] }).ok, false);
+  assert.ok(R.fallbackPlanError([a, { ...child, mode: 'grab' }]));
+  assert.ok(R.fallbackPlanError([a, { ...child, batchCode: 'C' }]));
+  assert.equal(R.mergePresetTargets([a], [a, child]).targets[1].fallbackForOrder, 1);
+  assert.ok(R.mergePresetTargets([{ ...a, mode: 'grab' }], [a, child]).error);
+});
+
+test('预设合并允许 99 个备选，满组去重后再判断上限', () => {
+  const primary = { courseNumber: 'A', teachingClassId: 'A0', mode: 'grab' };
+  const child = rank => ({ ...primary, teachingClassId: 'A' + rank, fallbackForOrder: 1 });
+  const base = [primary, ...Array.from({ length: 98 }, (_, i) => child(i + 1))];
+  const { targets } = R.mergePresetTargets(base, [primary, child(99)]);
+  assert.equal(targets.length, 100);
+  assert.equal(R.fallbackPlanError(targets), '');
+  assert.equal(R.mergePresetTargets(targets, [primary, child(99)]).unchanged, true);
+  assert.match(R.mergePresetTargets(targets, [primary, child(100)]).error, /99/);
+  assert.equal(targets.length, 100);
 });
 
 test('mergePresetTargets：目录投入已有预设时按班号去重、保留原顺序、新增追加在后', () => {

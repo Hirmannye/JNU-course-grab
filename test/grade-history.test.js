@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { chromium } = require('playwright-core');
-const { readGradeHistory } = require('../src/grade-history');
+const { readGradeHistory, readGradeHistoryTable } = require('../src/grade-history');
 
 const SCHOOL_ORIGIN = 'https://jw.jnu.edu.cn';
 const ENTRY_URL = SCHOOL_ORIGIN + '/jwapp/sys/cjcx/*default/index.do?t_s=1#/cjcx';
@@ -97,17 +97,27 @@ function buildHtml(opts = {}) {
   ${infoHtml}
   <h2>成绩查询</h2>
   ${termHtml}
+  ${opts.withExport ? '<div class="toolbar"><button type="button" data-action="导出1" id="exportBtn">导出</button><button type="button">最好成绩</button><button type="button">历次成绩</button></div>' : ''}
   <div class="query-box">
     课程名 <input type="text" id="kwCourse">　课程号 <input type="text" id="kwCode">　是否有效 <select><option>是</option></select>
     <button type="button" id="searchBtn" style="background:#36c;color:#fff">搜索</button>
     <button type="button" id="decoyAllBtn">全部</button>
   </div>
-  <div style="overflow-x:auto;width:900px;border:1px solid #ccc">
-    <table id="gradeTable" style="min-width:1400px">
-      <thead><tr>${HEADERS.map(h => `<th>${h}</th>`).join('')}</tr></thead>
-      <tbody id="gradeBody"></tbody>
-    </table>
-  </div>
+  ${opts.splitTables
+    ? `<div class="ui-jqgrid" style="width:900px">
+        <div class="ui-jqgrid-hdiv" style="overflow:hidden">
+          <table id="gradeHeadTable" style="min-width:1400px"><thead><tr>${HEADERS.map(h => `<th>${h}</th>`).join('')}</tr></thead></table>
+        </div>
+        <div class="ui-jqgrid-bdiv" style="overflow-x:auto;border:1px solid #ccc">
+          <table id="gradeTable" style="min-width:1400px"><tbody id="gradeBody"></tbody></table>
+        </div>
+      </div>`
+    : `<div style="overflow-x:auto;width:900px;border:1px solid #ccc">
+        <table id="gradeTable" style="min-width:1400px">
+          <thead><tr>${HEADERS.map(h => `<th>${h}</th>`).join('')}</tr></thead>
+          <tbody id="gradeBody"></tbody>
+        </table>
+      </div>`}
   <div class="loading-mask" id="loadingMask" style="display:none;width:400px;height:200px">加载中…</div>
   <div class="pagination" id="pagerBox" style="margin-top:10px">
     <button type="button" id="firstBtn" title="首页">&lt;|</button>
@@ -211,7 +221,7 @@ test('readGradeHistory 加固版离线回归（模拟 EMAP 标签页/箭头分�
   await t.test('截图式标签页+搜索重查从第1页开始+每页50+迟到表格+保留重修与字段规范', async () => {
     const { context, page } = await pageFor(browser, { initPage: 3, lateMs: 480, maskMs: 140 });
     try {
-      const res = await readGradeHistory(page, FAKE_STUDENT);
+      const res = await readGradeHistoryTable(page, FAKE_STUDENT);
       assert.equal(res.ok, true, JSON.stringify(res));
       assert.equal(res.attempts.length, 56, '完整读入全部学期 56 次尝试');
       assert.equal(await page.evaluate(() => !!window.__decoyClicked), false, '不得误点筛选区外的“全部”诱饵按钮');
@@ -251,7 +261,7 @@ test('readGradeHistory 加固版离线回归（模拟 EMAP 标签页/箭头分�
       pageSizeOptions: [10, 20, 50, 100], identity: 'async', identityDelayMs: 600, initPage: 3, lateMs: 480, maskMs: 140,
     });
     try {
-      const res = await readGradeHistory(page, FAKE_STUDENT);
+      const res = await readGradeHistoryTable(page, FAKE_STUDENT);
       assert.equal(res.ok, true, JSON.stringify(res));
       assert.equal(res.attempts.length, 56, '完整读取全部学期');
       assert.equal(await page.inputValue('#sizeSelect'), '100', '优先选择每页100');
@@ -265,7 +275,7 @@ test('readGradeHistory 加固版离线回归（模拟 EMAP 标签页/箭头分�
   await t.test('自定义非原生下拉（每页自定义按钮+弹出 ul 菜单）选择 50，不误点表内数字', async () => {
     const { context, page } = await pageFor(browser, { customSize: true, initPage: 1 });
     try {
-      const res = await readGradeHistory(page, FAKE_STUDENT);
+      const res = await readGradeHistoryTable(page, FAKE_STUDENT);
       assert.equal(res.ok, true, JSON.stringify(res));
       assert.equal(res.attempts.length, 56);
       assert.equal(await page.textContent('#sizeDropBtn'), '50');
@@ -276,7 +286,7 @@ test('readGradeHistory 加固版离线回归（模拟 EMAP 标签页/箭头分�
     const { context, page } = await pageFor(browser, { lateMs: 700, maskMs: 680, initPage: 1 });
     try {
       // 页面加载后前 700ms tbody 为空且无加载遮罩，若 waitForSettled 不查真实行会返回空表或超时失败
-      const res = await readGradeHistory(page, FAKE_STUDENT);
+      const res = await readGradeHistoryTable(page, FAKE_STUDENT);
       assert.equal(res.ok, true, JSON.stringify(res));
       assert.equal(res.attempts.length, 56);
     } finally { await context.close(); }
@@ -285,7 +295,7 @@ test('readGradeHistory 加固版离线回归（模拟 EMAP 标签页/箭头分�
   await t.test('AS 复查点②：重查后仍停第3页（非第1页不提前超时），由跳回第1页逻辑带回首页再遍历', async () => {
     const { context, page } = await pageFor(browser, { keepPageOnQuery: true, initPage: 3, lateMs: 200 });
     try {
-      const res = await readGradeHistory(page, FAKE_STUDENT);
+      const res = await readGradeHistoryTable(page, FAKE_STUDENT);
       assert.equal(res.ok, true, JSON.stringify(res));
       assert.equal(res.attempts.length, 56);
       const queries = await page.evaluate(() => window.__queries);
@@ -300,7 +310,7 @@ test('readGradeHistory 加固版离线回归（模拟 EMAP 标签页/箭头分�
   await t.test('原生 select 学期下拉变体同样支持', async () => {
     const { context, page } = await pageFor(browser, { termNative: true, initPage: 1 });
     try {
-      const res = await readGradeHistory(page, FAKE_STUDENT);
+      const res = await readGradeHistoryTable(page, FAKE_STUDENT);
       assert.equal(res.ok, true, JSON.stringify(res));
       assert.equal(res.attempts.length, 56);
       assert.equal(await page.inputValue('#termRange'), 'all');
@@ -310,7 +320,7 @@ test('readGradeHistory 加固版离线回归（模拟 EMAP 标签页/箭头分�
   await t.test('分页边界重叠去重但保留重修', async () => {
     const { context, page } = await pageFor(browser, { overlap: 1, initPage: 1 });
     try {
-      const res = await readGradeHistory(page, FAKE_STUDENT);
+      const res = await readGradeHistoryTable(page, FAKE_STUDENT);
       assert.equal(res.ok, true, JSON.stringify(res));
       assert.equal(res.attempts.length, 56);
       assert.equal(res.attempts.filter(a => a.courseCode === '01001').length, 2);
@@ -326,81 +336,114 @@ test('readGradeHistory 加固版离线回归（模拟 EMAP 标签页/箭头分�
     for (const u of badUrls) {
       let evaluated = false;
       const stubPage = { isClosed: () => false, url: () => u, evaluate: async () => { evaluated = true; return {}; } };
-      const r = await readGradeHistory(stubPage, FAKE_STUDENT);
+      const r = await readGradeHistoryTable(stubPage, FAKE_STUDENT);
       assert.equal(r.ok, false, u);
       assert.equal(evaluated, false, '非指定地址不得读取页面内容');
       assert.ok(!r.error.includes('http'));
     }
   });
 
-  await t.test('完整学号核对：部分遮蔽全星不放行、身份不明不放行、其他学号不放行且报错无隐私；隐藏完整XH或pageMeta可核对', async () => {
+  await t.test('历次成绩不再按页面身份拦截：只核对登入学号与档案，页面身份仅作附注', async () => {
     const m = await pageFor(browser, { identity: 'masked-only' });
     try {
-      const r = await readGradeHistory(m.page, FAKE_STUDENT);
-      assert.equal(r.ok, false, '仅部分学号不得放行');
-      assert.ok(!r.error.includes('202400'));
+      const r = await readGradeHistoryTable(m.page, FAKE_STUDENT);
+      assert.equal(r.ok, true, '仅部分学号不再拦截：' + JSON.stringify(r).slice(0, 120));
+      assert.ok(['unknown', 'mismatched'].includes(r.pageIdentity), '页面身份只作附注，不参与放行');
     } finally { await m.context.close(); }
 
     const n = await pageFor(browser, { identity: 'none' });
     try {
-      const r = await readGradeHistory(n.page, FAKE_STUDENT);
-      assert.equal(r.ok, false, '身份不明不得放行');
+      const r = await readGradeHistoryTable(n.page, FAKE_STUDENT);
+      assert.equal(r.ok, true, '页面无身份字段不再拦截：' + JSON.stringify(r).slice(0, 120));
+      assert.equal(r.pageIdentity, 'unknown');
     } finally { await n.context.close(); }
 
     const w = await pageFor(browser, { student: '2024999999' });
     try {
-      const r = await readGradeHistory(w.page, FAKE_STUDENT);
-      assert.equal(r.ok, false);
-      assert.ok(!r.error.includes('2024'));
+      const r = await readGradeHistoryTable(w.page, FAKE_STUDENT);
+      assert.equal(r.ok, true, '页面学号与档案不一致也不再中止，交给登入学号核对');
+      assert.equal(r.pageIdentity, 'mismatched');
+      assert.ok(!JSON.stringify(r).includes('2024999999') || !r.error, '不因页面学号回显隐私');
     } finally { await w.context.close(); }
 
     const h = await pageFor(browser, { identity: 'hidden-input' });
     try {
-      const r = await readGradeHistory(h.page, FAKE_STUDENT);
+      const r = await readGradeHistoryTable(h.page, FAKE_STUDENT);
       assert.equal(r.ok, true, '隐藏 input XH 提供本人完整学号可核对：' + JSON.stringify(r));
     } finally { await h.context.close(); }
 
     const pm = await pageFor(browser, { identity: 'none', pageMetaXH: FAKE_STUDENT });
     try {
-      const r = await readGradeHistory(pm.page, FAKE_STUDENT);
+      const r = await readGradeHistoryTable(pm.page, FAKE_STUDENT);
       assert.equal(r.ok, true, 'pageMeta XH 完整学号可核对：' + JSON.stringify(r));
     } finally { await pm.context.close(); }
 
     const cu = await pageFor(browser, { identity: 'none', currentUserId: FAKE_STUDENT });
     try {
-      const r = await readGradeHistory(cu.page, FAKE_STUDENT);
+      const r = await readGradeHistoryTable(cu.page, FAKE_STUDENT);
       assert.equal(r.ok, true, '教务同源 CURRENT_PYFACX_USERID 可核对：' + JSON.stringify(r));
     } finally { await cu.context.close(); }
   });
 
-  await t.test('缺“全部”控件、重复页、总数不符均失败且不输出部分成绩', async () => {
+  await t.test('缺“全部”控件按当前范围读取；重复页、总数不符仍失败且不输出部分成绩', async () => {
     const a = await pageFor(browser, { noAllTab: true, initPage: 1 });
     try {
-      const r = await readGradeHistory(a.page, FAKE_STUDENT);
-      assert.equal(r.ok, false);
-      assert.ok(!r.error.includes('2024000001'));
+      const r = await readGradeHistoryTable(a.page, FAKE_STUDENT);
+      assert.equal(r.ok, true, '找不到学期切换控件时不再中止：' + JSON.stringify(r.error || ''));
+      assert.equal(r.termScope, 'current', '按当前显示范围读取并标注范围');
     } finally { await a.context.close(); }
 
+    // 标签被替换成不可点击后，学期切换确认改为容错：按当前范围读取并标注 termScope，不再整次失败。
     const stuck = await pageFor(browser, { initPage: 1 });
     try {
       await stuck.page.locator('#termTabs li[data-v="all"]').evaluate(el => el.replaceWith(el.cloneNode(true)));
-      const result = await readGradeHistory(stuck.page, FAKE_STUDENT);
-      assert.equal(result.ok, false);
-      assert.match(result.error, /全部学期/);
-      assert.equal('attempts' in result, false);
+      const result = await readGradeHistoryTable(stuck.page, FAKE_STUDENT);
+      assert.equal(result.ok, true);
+      assert.equal(result.termScope, 'current');
     } finally { await stuck.context.close(); }
 
     const b = await pageFor(browser, { repeatPage: true, initPage: 1 });
     try {
-      const r = await readGradeHistory(b.page, FAKE_STUDENT);
+      const r = await readGradeHistoryTable(b.page, FAKE_STUDENT);
       assert.equal(r.ok, false);
       assert.equal('attempts' in r, false);
     } finally { await b.context.close(); }
 
     const c = await pageFor(browser, { lieTotalCount: 120, lieTotalPages: 2, initPage: 1 });
     try {
-      const r = await readGradeHistory(c.page, FAKE_STUDENT);
+      const r = await readGradeHistoryTable(c.page, FAKE_STUDENT);
       assert.equal(r.ok, false);
     } finally { await c.context.close(); }
   });
+});
+test('jqgrid 式表头/表体分表：真站点结构也能读全（表头取自表头表，数据取自表体表）', { timeout: 120_000 }, async t => {
+  const exe = findEdgeExecutable();
+  if (!exe) { t.skip('未找到本机 Edge/Chrome，浏览器用例跳过'); return; }
+  const browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+  t.after(() => browser.close());
+  const { context, page } = await pageFor(browser, { splitTables: true, initTerm: 'all' });
+  try {
+    const res = await readGradeHistoryTable(page, FAKE_STUDENT);
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.attempts.length, 56, '分表结构仍读入 56 次尝试');
+    assert.equal(typeof res.attempts[0].credits, 'number');
+    assert.ok(res.attempts[0].courseName);
+  } finally { await context.close(); }
+});
+test('页面有「导出」按钮时也先读表格并切到全部，不先等下载', { timeout: 120_000 }, async t => {
+  const exe = findEdgeExecutable();
+  if (!exe) { t.skip('未找到本机 Edge/Chrome，浏览器用例跳过'); return; }
+  const browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+  t.after(() => browser.close());
+  const { context, page } = await pageFor(browser, { withExport: true });
+  try {
+    const started = Date.now();
+    const res = await readGradeHistory(page, FAKE_STUDENT);
+    const elapsed = Date.now() - started;
+    assert.equal(res.ok, true, JSON.stringify(res.error || ''));
+    assert.equal(res.attempts.length, 56);
+    assert.notEqual(res.source, 'xlsx', '不应先走导出；表格能读全就直接返回');
+    assert.ok(elapsed < 15000, '耗时 ' + elapsed + 'ms，说明没有在等导出下载');
+    assert.equal(await page.locator('#termTabs li.active').textContent(), '全部');
+  } finally { await context.close(); }
 });

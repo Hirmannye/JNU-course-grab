@@ -1,10 +1,39 @@
 'use strict';
 
-const { readGradeHistory } = require('./grade-history');
+const { readGradeHistory, gradeIdentityMatches } = require('./grade-history');
 const academicPages = new WeakSet();
 const academicHome = 'https://jw.jnu.edu.cn/';
 const academicEntry = 'https://jw.jnu.edu.cn/jwapp/sys/xywccx/*default/index.do';
 const gradesEntry = 'https://jw.jnu.edu.cn/jwapp/sys/cjcx/*default/index.do';
+const academicTargets = {
+  grades: gradesEntry + '#/cjcx',
+  academic: academicEntry + '#/xywccx',
+  timetable: 'https://jw.jnu.edu.cn/jwapp/sys/wdkb/*default/index.do#/xskcb',
+};
+
+function isAcademicLogin(url) {
+  if (!URL.canParse(url)) return false;
+  const { hostname, pathname } = new URL(url);
+  return hostname === 'auth4.jnu.edu.cn' || hostname === 'icas.jnu.edu.cn' || /casLogin/i.test(pathname);
+}
+
+function needLogin() {
+  return Object.assign(new Error('需要完成统一认证后继续读取'), { code: 'NEED_LOGIN' });
+}
+
+async function waitForAcademicApp(page, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (isAcademicLogin(page.url())) throw needLogin();
+    const ready = await page.evaluate(() => {
+      const nodes = document.querySelectorAll('.bh-tab, [class*="bh-tab"], .emap-tab, #emap-container, [id^="emap"], table');
+      return nodes.length > 0;
+    }).catch(() => false);
+    if (ready) return true;
+    await page.waitForTimeout(400);
+  }
+  return false;
+}
 
 async function openAcademicPage(context, entry, hash) {
   const existing = context.pages().reverse().find(page => {
@@ -18,16 +47,51 @@ async function openAcademicPage(context, entry, hash) {
   }
   const page = await context.newPage();
   academicPages.add(page);
-  await page.goto(entry + hash, { waitUntil: 'domcontentloaded', timeout: 15000 });
+  try {
+    await page.goto(entry + hash, { waitUntil: 'commit', timeout: 20000 });
+  } catch (error) {
+    const reason = String((error && error.message) || '').split('?')[0].slice(0, 120);
+    const failure = new Error('教务页面打开失败：' + (reason || '导航超时'));
+    failure.cause = error;
+    throw failure;
+  }
+  await waitForAcademicApp(page);
   return page;
 }
 
-async function readGrades(context, studentCode) {
+// 成绩页可能没有学号。用同一浏览器中新打开的学业页核对当前身份，避免沿用旧标签的数据。
+async function verifyAcademicAccount(context, studentCode) {
+  const page = await context.newPage();
+  academicPages.add(page);
+  try {
+    await page.goto(academicTargets.academic, { waitUntil: 'domcontentloaded', timeout: 20000 });
+    if (isAcademicLogin(page.url())) throw needLogin();
+    const id = await page.waitForFunction(entry => {
+      if (location.origin + location.pathname !== entry) return false;
+      return String(window.CURRENT_PYFACX_USERID || window.pageMeta?.params?.USERID || window.pageMeta?.params?.XH || '').trim();
+    }, academicEntry, { timeout: 8000 });
+    return await id.jsonValue() === studentCode;
+  } finally {
+    if (!isAcademicLogin(page.url())) await page.close().catch(() => {});
+  }
+}
+
+async function readGrades(context, studentCode, verifyAccount = false) {
   try {
     const page = await openAcademicPage(context, gradesEntry, '#/cjcx');
-    return await readGradeHistory(page, studentCode);
-  } catch {
-    return { ok: false, error: '成绩查询页未就绪，请在教务系统登录后重试' };
+    if (isAcademicLogin(page.url())) throw needLogin();
+    const verified = () => gradeIdentityMatches(page, studentCode, () => verifyAcademicAccount(context, studentCode));
+    const mismatch = { ok: false, error: '无法确认教务登录账号与档案一致，请核对登录账号' };
+    if (verifyAccount && !await verified()) return mismatch;
+    const result = await readGradeHistory(page, studentCode);
+    if (verifyAccount && result.ok && !await verified()) return mismatch;
+    return result;
+  } catch (error) {
+    if (error && error.code === 'NEED_LOGIN') {
+      return { ok: false, code: 'NEED_LOGIN', retryable: true, error: '需要完成统一认证后继续读取成绩' };
+    }
+    const reason = String((error && error.message) || '').split('?')[0].slice(0, 120);
+    return { ok: false, error: '成绩查询页未就绪' + (reason ? '：' + reason : '，请在教务系统登录后重试') };
   }
 }
 
@@ -253,9 +317,12 @@ async function readAcademicProgress(context, studentCode, includeDetails = false
       return { ok: false, error: '请手动选择培养方案并点「查看详情」，然后重新查询' };
     }
     return await page.evaluate(queryProgress, params);
-  } catch {
+  } catch (error) {
+    if (error && error.code === 'NEED_LOGIN') {
+      return { ok: false, code: 'NEED_LOGIN', retryable: true, error: '需要完成统一认证后继续读取学业完成情况' };
+    }
     return { ok: false, error: '学业完成查询页未就绪，请在受控浏览器登录并点「查看详情」后重试' };
   }
 }
 
-module.exports = { readAcademicProgress, readGrades, academicPages, academicHome };
+module.exports = { readAcademicProgress, readGrades, academicPages, academicHome, academicTargets, isAcademicLogin, verifyAcademicAccount };

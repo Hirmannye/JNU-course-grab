@@ -49,14 +49,14 @@ function readRecords(dir) {
 test('实战回执独立保存未知措辞、顺位与迟到尝试，主时间线满后仍能记录', () => {
   reset();
   const dir = tempDir();
-  const course = { id: 'backup', fallbackFor: 'primary', fallbackRank: 2, attempts: 3 };
+  const course = { id: 'backup', fallbackFor: 'primary', fallbackRank: 99, attempts: 3 };
   T.traceGrab(dir, { id: 'primary' }, 'submit');
   const msg = 'Session 失效，请重新登录。\r\n教学班  00123456<br>错误码 12345，' + '请查看详情。'.repeat(120);
   const details = { code: '-1', stage: 'submit', kind: 'temporary', msg, attempt: 2 };
   T.traceGrab(dir, course, 'late', details);
   const [primary, late] = readRecords(dir);
   assert.equal(late.primary, primary.task);
-  assert.equal(late.rank, 2);
+  assert.equal(late.rank, 99);
   assert.equal(late.msg, undefined);
   T.__setMaxBytesForTests(1);
   T.traceGrab(dir, course, 'status', { code: '0', stage: 'status', msg: '人数已满，但选课时间未到' });

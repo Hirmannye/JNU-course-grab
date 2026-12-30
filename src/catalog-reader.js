@@ -116,7 +116,7 @@ async function readContextInPage({ pathPrefix }) {
 
 // 供 page.evaluate 序列化执行的页内实现：所有分页参数必须由调用方显式传入。
 // 这里不保存任何默认值，避免出现模块常量之外的第二份业务取值。
-async function fetchCatalogPagesInPage({ pathPrefix, batchCode, teachingClassType, campus, term, pageSize, maxPages, concurrency } = {}) {
+async function fetchCatalogPagesInPage({ pathPrefix, batchCode, teachingClassType, campus, term, pageSize, maxPages, concurrency, snipQuery } = {}) {
   const PAGE = Math.floor(Number(pageSize));
   const MAXP = Math.floor(Number(maxPages));
   const WORKERS = Math.floor(Number(concurrency));
@@ -171,6 +171,7 @@ async function fetchCatalogPagesInPage({ pathPrefix, batchCode, teachingClassTyp
       const res = await fetch(location.origin + base + path, {
         method: options.method || 'GET', headers, body, credentials: 'include', cache: 'no-store', redirect: 'manual', signal: ctrl.signal,
       });
+      if (snipQuery && res.status >= 400 && res.status !== 401) throw new Error('余量查询失败 HTTP ' + res.status);
       if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302 || res.status === 401) {
         const err = new Error('登录态已失效（被重定向到统一认证），请重新登录'); err.code = 'AUTH'; throw err;
       }
@@ -222,13 +223,21 @@ async function fetchCatalogPagesInPage({ pathPrefix, batchCode, teachingClassTyp
       : ['/elective/queryCourse.do', '/elective/publicCourse.do'];
     else endpoints = ['/elective/programCourse.do', '/elective/queryCourse.do'];
     const studentCode = sstr(d.code || info.code);
+    if (snipQuery && (studentCode !== sstr(info.code) || (!selectedBatch && bc !== sstr(cur.code)) || isMajor !== snipQuery.isMajor)) {
+      return { ok: false, error: '请核对登录身份、批次和主辅修标记' };
+    }
     function settingFor(p) {
       const data = { studentCode, campus: campusCode, electiveBatchCode: bc, isMajor, teachingClassType: type };
-      if (type === 'QXKC') data.queryContent = '';
-      else { data.checkConflict = ''; data.checkCapacity = ''; data.queryContent = ''; }
+      if (type !== 'QXKC') { data.checkConflict = ''; data.checkCapacity = ''; }
+      data.queryContent = snipQuery?.courseNumber || '';
       return JSON.stringify({ data, pageSize: String(PAGE), pageNumber: String(p), order: '' });
     }
     let endpoint = endpoints[0];
+    if (snipQuery) {
+      const result = await api(endpoint, { method: 'POST', form: { querySetting: settingFor(0) } });
+      if (sstr(result?.code) !== '1') return { ok: false, error: sstr(result?.msg) || '余量查询失败' };
+      return { ok: true, rows: result.dataList, total: result.totalCount };
+    }
     let first = null;
     let fallback = null;
     let lastError = '';
@@ -340,6 +349,30 @@ function flattenItems(list, out) {
       });
     } else out.push(it);
   });
+}
+
+// 第一志愿人数和已选人数含义不同。只用完整结果中的唯一满员班跳过页面搜索。
+function snipFullMatches(result, course) {
+  if (!Array.isArray(result.rows) || !/^[0-9]+$/.test(String(result.total)) || Number(result.total) !== result.rows.length) return null;
+  const rows = [];
+  flattenItems(result.rows, rows);
+  const matches = rows.filter(row => idText(row.teachingClassID ?? row.teachingClassId) === course.teachingClassId);
+  if (matches.length !== 1) return null;
+  const [row] = matches;
+  if (idText(row.courseNumber) !== course.courseNumber || !idText(row.courseName) ||
+      (row.campus && idText(row.campus) !== course.campus) ||
+      (row.electiveBatchCode && idText(row.electiveBatchCode) !== course.batchCode) ||
+      (row.batchCode && idText(row.batchCode) !== course.batchCode) ||
+      (row.isMajor != null && idText(row.isMajor) !== course.isMajor) ||
+      (row.term && idText(row.term) !== course.term) ||
+      (row.teachingClassType && row.teachingClassType !== course.teachingClassType) ||
+      truthy(row.hasTest) || row.testTeachingClassID || row.testTeachingClassId || row.testClasses?.length ||
+      truthy(row.selected) || truthy(row.isChoose) || truthy(row.inQuene) || truthy(row.canSelect) ||
+      !['0', 'false'].includes(idText(row.isConflict)) || !['', 'null'].includes(idText(row.conflictDesc))) return null;
+  const capacity = idText(row.classCapacity);
+  if (idText(row.isFull) !== '1' || !/^[1-9][0-9]*$/.test(capacity) || idText(row.numberOfSelected) !== capacity) return null;
+  return [{ courseNumber: course.courseNumber, teachingClassId: course.teachingClassId, courseName: idText(row.courseName),
+    capacityText: capacity + '/' + capacity, isFull: true, fullFlag: '1', choiceVisible: false, alreadySelected: false }];
 }
 
 function normalizeTestClasses(rawRow) {
@@ -480,4 +513,4 @@ function buildCatalogFromPages(raw) {
   return { ok: true, catalog, batches: raw.context?.batches };
 }
 
-module.exports = { PAGE_SIZE, MAX_PAGES, MAX_ROWS, CONCURRENCY, KNOWN_TYPES, TYPE_LABELS, readContextInPage, readCatalogInPage, fetchCatalogPagesInPage, buildCatalogFromPages };
+module.exports = { PAGE_SIZE, MAX_PAGES, MAX_ROWS, CONCURRENCY, KNOWN_TYPES, TYPE_LABELS, readContextInPage, readCatalogInPage, fetchCatalogPagesInPage, buildCatalogFromPages, snipFullMatches };

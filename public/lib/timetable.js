@@ -171,7 +171,7 @@
 
     courses.forEach((raw, index) => {
       const courseNumber = toText(raw.courseNumber);
-      const teachingClassId = toText(raw.teachingClassId);
+      const teachingClassId = raw.localClassId ? '' : toText(raw.teachingClassId);
       const testTeachingClassId = toText(raw.testTeachingClassId);
       const courseName = toText(raw.courseName) || '未命名课程';
       const teacherName = toText(raw.teacherName);

@@ -140,6 +140,7 @@ async function startStubServer() {
   return {
     base: `http://127.0.0.1:${server.address().port}`,
     state,
+    broadcastState,
     createProfile: async (displayName, accountId) => {
       const res = await fetch(`http://127.0.0.1:${server.address().port}/api/profiles`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close' },
@@ -172,8 +173,8 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
     await page.goto(stub.base);
     await page.waitForFunction(() => window.jnuWorkbench.state?.activeProfileId);
     const nav = page.locator('#workspaceNav button');
-    assert.deepEqual(await nav.locator('.nav-text').allTextContents(), ['档案管理', '学业情况', '未来规划', '课程目录', '选课台', '选课预设', '我的课表'], '七页左侧导航顺序与名称');
-    assert.deepEqual(await nav.evaluateAll(btns => btns.map(b => b.getAttribute('aria-controls'))), ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'tasksPage', 'presetsPage', 'timetablePage']);
+    assert.deepEqual(await nav.locator('.nav-text').allTextContents(), ['档案管理', '学业情况', '未来规划', '课程目录', '抢课', '蹲课', '选课预设', '我的课表'], '八页左侧导航顺序与名称（抢课与蹲课独立成页）');
+    assert.deepEqual(await nav.evaluateAll(btns => btns.map(b => b.getAttribute('aria-controls'))), ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'grabTasksPage', 'snipTasksPage', 'presetsPage', 'timetablePage']);
     const audit = {
       schemaVersion: 1, kind: 'credit-audit', programId: 'mock', recordId: 'private-id',
       totals: { planCredits: 100, selectedCredits: 60, earnedCredits: 51, remainingCredits: 49 },
@@ -212,14 +213,35 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
       attempts: [{ attemptId: 'a-1', term: '2025-2026学年 第1学期', courseCode: '01', courseName: '高数', category: '必修', credits: 3, passed: true }],
     };
     await page.setInputFiles('#programFile', file(program));
-    await page.waitForSelector('#recordOpen');
+    await page.getByText(/已选方案 mock/).waitFor();
     assert.equal(await page.textContent('#auditPreview'), '');
-    await page.setInputFiles('#recordFile', file(record));
+    assert.equal(await page.locator('#recordFile, #threeWayRecordFile, #academicRecord').count(), 0);
+    const imports = [];
+    await page.route('**/api/grade-history/import', route => {
+      const body = route.request().postDataJSON();
+      imports.push(body);
+      return route.fulfill({ json: { ok: true, attempts: record.attempts, termScope: 'all' } });
+    });
+    const sheet = { name: '全部成绩.xlsx', buffer: Buffer.from('mock-sheet'), mimeType: 'application/octet-stream' };
+    await page.setInputFiles('#gradeWorkbook', sheet);
+    await page.click('.kc-pc-cancel');
+    assert.deepEqual(imports.map(item => item.confirm), [false]);
+    assert.equal(await page.isHidden('#modalBackdrop'), true);
+    await page.setInputFiles('#gradeWorkbook', sheet);
+    await page.click('.kc-pc-confirm');
+    await page.waitForSelector('#gradeHistoryTable');
+    assert.deepEqual(imports.map(item => item.confirm), [false, false, true]);
+    assert.ok(imports.every(item => item.accountId === '009965' && item.xlsxBase64 === sheet.buffer.toString('base64')));
+    assert.match(await page.textContent('#threeWayStatus'), /学校 XLSX 1 条/);
+    await page.click('[data-grade-view-tab="matrix"]');
+    assert.equal(await page.textContent('#gradeMatrixTable [data-matrix-grand-total]'), '3');
+    await page.getByRole('button', { name: '按方案 mock 核算' }).click();
     await page.waitForSelector('#auditPreview table');
     assert.deepEqual(await page.locator('#auditPreview .stat-box b').allTextContents(), ['100', '3', '3', '97']);
     assert.match(await page.textContent('#auditPreview'), /基础必修/);
     assert.doesNotMatch(await page.textContent('#auditPreview'), /private-id/);
-    assert.equal(await page.isHidden('#recordOpen'), true);
+    assert.deepEqual(posts.map(url => new URL(url).pathname), Array(3).fill('/api/grade-history/import'));
+    posts.length = 0;
     await nav.nth(2).press('Space');
     await page.setInputFiles('#planFile', file(plan));
     await page.waitForSelector('#planPreview table');
@@ -229,7 +251,7 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
     assert.deepEqual(posts, [], '预览本地规划文件无需发起 POST');
     for (const [width, height] of [[980, 680], [1280, 860], [1920, 1080]]) {
       await page.setViewportSize({ width, height });
-      for (const target of ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'tasksPage']) {
+      for (const target of ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'grabTasksPage', 'snipTasksPage']) {
         await page.click('[aria-controls="' + target + '"]');
         assert.equal(await page.getAttribute('#workspaceNav [aria-current]', 'aria-controls'), target);
         assert.ok(await page.isVisible('#' + target));
@@ -257,7 +279,7 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
     await page.evaluate(() => { document.getElementById('startButton').disabled = false; });
     await page.click('#startButton');
     await page.setInputFiles('#programFile', file(program));
-    await page.waitForSelector('#recordOpen');
+    await page.getByText(/已选方案 mock/).waitFor();
     await page.click('#gradeHistoryButton');
     await page.waitForSelector('#gradeHistoryTable');
     assert.equal(await page.locator('#gradeHistoryTable tbody tr').count(), 2);
@@ -280,7 +302,7 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
       window.jnuDesktop = { openTextFile: () => new Promise(resolve => { window.finishPicker = resolve; }) };
     });
     await page.click('#planOpen');
-    await page.click('[aria-controls="tasksPage"]');
+    await page.click('[aria-controls="grabTasksPage"]');
     const newProfile = await stub.createProfile('样例乙', '009966');
     await page.waitForFunction(id => window.jnuWorkbench.state.activeProfileId === id, newProfile);
     const accepted = await page.evaluate(async plan => {
@@ -300,7 +322,7 @@ test('工作台五页键盘切换、114 文件只读预览与切档清理', asyn
   }
 });
 
-test('学业完成查询 UI①：单次直达明细、整行选择与分组已修、预设与 114 成绩', async t => {
+test('学业完成查询 UI①：单次直达明细、整行选择与分组已修、预设与本地成绩', async t => {
   const stub = await startStubServer();
   let browser = null;
   try {
@@ -366,13 +388,13 @@ test('学业完成查询 UI①：单次直达明细、整行选择与分组已�
     await page.click('[aria-controls="creditsPage"]');
     assert.equal(stub.state.academicCalls.length, 0);
     await page.click('#academicProgressButton');
-    await page.waitForSelector('#modalBody .ap-scroll tbody');
+    await page.waitForSelector('#academicPanel .ap-scroll tbody');
     assert.deepEqual(stub.state.academicCalls, [{ method: 'POST', body: { profileId, preferSaved: true, includeDetails: true } }]);
     assert.match(await page.textContent('#academicProgressStatus'), /已保存.*2026-12-20 12:00:00/);
     assert.match(await page.innerText('.ap-plan-info'), /总要求\s*160.*已修\s*95.5.*本学期已选\s*12/s);
-    const boxText = await page.textContent('#modalBody');
+    const boxText = await page.textContent('#academicPanel');
     assert.ok(!boxText.includes('不应显示的学生姓名XYZ') && !boxText.includes('999888777666') && !boxText.includes('secret-should-never-show'), '非白名单身份/凭据字段不渲染');
-    assert.equal(await page.locator('#modalBody script, #modalBody style, #academicDetailsButton').count(), 0);
+    assert.equal(await page.locator('#academicPanel script, #academicPanel style, #academicDetailsButton').count(), 0);
     assert.equal(await page.locator('#academicPreset option').count(), 2);
     assert.equal(await page.locator('#academicCatalog option').count(), 2);
     assert.match(await page.innerText('.ap-plan-info'), /预选首选 1 门 · 2 分/);
@@ -399,25 +421,26 @@ test('学业完成查询 UI①：单次直达明细、整行选择与分组已�
     await page.selectOption('#academicFilter', '知识群');
     assert.match(await page.innerText('.ap-detail'), /按上级「公共课」/);
     await page.selectOption('#academicFilter', '必修');
-    await page.setInputFiles('#academicRecord', { name: 'record.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({
-      kind: 'student-academic-record', schemaVersion: 1, recordId: 'sample', attempts: [
+    await page.route('**/api/grade-history', route => route.fulfill({ json: {
+      ok: true, source: 'local', attempts: [
         { courseCode: 'B', courseName: '虚构乙', credits: 2, passed: true },
         { courseCode: 'A', courseName: '虚构甲', credits: 2, passed: false, score: 50 },
         { courseName: '虚构丙', credits: 1, passed: false, score: 45 },
         { courseCode: 'D', courseName: '虚构丁', credits: 3, passed: true },
       ],
-    })) });
+    } }));
+    await page.getByText('核对本地成绩', { exact: true }).click();
     await page.getByText('移除成绩参考').waitFor();
     assert.match(await page.innerText('.ap-passed'), /虚构乙.*分类待核对.*虚构丁/s);
-    assert.match(await page.innerText('.ap-detail'), /114 未通过，核对重修.*虚构甲/s);
+    assert.match(await page.innerText('.ap-detail'), /未通过，核对重修.*虚构甲/s);
     assert.doesNotMatch(await page.innerText('.ap-detail'), /需重修/);
     assert.match(await page.textContent('.ap-plan-info'), /虚构丙.*核对重修.*缺课号/);
     await page.getByText('移除成绩参考').click();
     assert.match(await page.innerText('.ap-detail'), /需重修/);
     assert.doesNotMatch(await page.innerText('.ap-passed'), /虚构乙|虚构丁/);
     assert.equal(stub.state.academicCalls.length, 1);
-    await page.click('#modalCloseButton');
-    assert.equal(await page.locator('#modalBackdrop').isHidden(), true);
+    await page.click('#academicPanelClose');
+    assert.equal(await page.locator('#academicPanel').isHidden(), true);
     assert.deepEqual(jsErrors, []);
     assert.deepEqual(cspErrors.filter(x => /Content Security Policy|Refused to/.test(x)), [], `无 CSP 违规：${cspErrors.join(' | ')}`);
   } finally {
@@ -509,6 +532,7 @@ test('学业分类联动目录：下级、同学期可选班、关键词与本�
     await rows.check();
     await page.click('#addCheckedCatalogRowsButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.presets[0].targets.length === 1);
+    await page.locator('#pane2 #presetsPage #presetTargetsBody tr').first().waitFor();
     const [added] = stub.state.presets[0].targets;
     assert.deepEqual([added.courseNumber, added.teachingClassId, added.credits, added.teacherName], ['F', 'F1', 2, '虚构教师']);
     assert.match(added.teachingPlace, /星期一/);
@@ -527,10 +551,10 @@ test('学业分类联动目录：下级、同学期可选班、关键词与本�
     await page.getByRole('button', { name: '取消分类筛选' }).click();
     assert.equal(await group.inputValue(), '');
     assert.ok((await classIds()).includes('X1'));
-    await page.click('[aria-controls="tasksPage"]');
-    assert.equal(await page.getAttribute('#workspaceNav [aria-current]', 'aria-controls'), 'tasksPage');
-    assert.ok(await page.isVisible('#taskTableScroll'));
-    await page.fill('#taskSearchInput', '虚构F');
+    await page.click('[aria-controls="grabTasksPage"]');
+    assert.equal(await page.getAttribute('#workspaceNav [aria-current]', 'aria-controls'), 'grabTasksPage');
+    assert.ok(await page.isVisible('#grabTaskTableScroll'));
+    await page.fill('#grabTaskSearchInput', '虚构F');
 
     // 重新打开页面，保证分类来自本档案已保存的查询。
     await page.setViewportSize({ width: 980, height: 680 });
@@ -556,6 +580,103 @@ test('学业分类联动目录：下级、同学期可选班、关键词与本�
     assert.equal(stub.state.academicCalls.length, 1);
   } finally {
     if (browser) await browser.close();
+    await stub.close();
+  }
+});
+
+test('同档案按计划学期对比预设，联动学业与缺课目录，换档清理', async t => {
+  const stub = await startStubServer();
+  let browser;
+  try {
+    await stub.createProfile('计划档案甲', '009971');
+    const term = '2026-2027-2';
+    const other = '2026-2027-1';
+    const course = code => ({ courseNumber: code, courseName: '虚构' + code, credits: 2, teachingClassId: code + '1', teachingClassType: 'TJKC', canSelect: true });
+    const plan = {
+      schemaVersion: 1, kind: 'ideal-study-plan', planId: 'p', programId: 'mock',
+      summary: { earnedCredits: 0, remainingCredits: 8, plannedCredits: 8 },
+      terms: [
+        { term: '2027-2028-1', targetCredits: 2, courses: [course('Z')] },
+        { term: '2026-2027学年 第二学期', targetCredits: 6, courses: [course('A'), course('B'), { ...course('C'), placeholder: true }] },
+      ],
+    };
+    stub.state.creditSettings = { creditTerm: term, termCreditLimit: 20, termCredits: 0 };
+    stub.state.presets = [
+      { presetId: 'old', name: '上期', term: other, targets: [course('B')] },
+      { presetId: 'a', name: '首选甲', term, targets: [course('A'), { ...course('B'), fallbackForOrder: 1 }] },
+      { presetId: 'b', name: '首选乙', term, targets: [course('B')] },
+    ];
+    stub.state.catalogs = [term, other].map(value => ({ catalogId: value, batchCode: value, term: value, complete: true,
+      rows: [course('A'), { ...course('B'), teachingClassId: value === term ? 'B1' : 'B0' }, course('C'), course('D'), course('X')] }));
+    stub.state.saved = { progress: { currentTerm: other, selectionTerm: term, nodes: [
+      { id: 'n', name: '专业课', requiredCredits: 6, earnedCredits: 2, currentCredits: 0, courses: [course('A'), course('B'), { ...course('C'), status: '已通过' }] },
+      { id: 'd', name: '达标组', requiredCredits: 2, earnedCredits: 2, currentCredits: 0, courses: [course('D')] },
+    ] } };
+    browser = await launchEdge(t);
+    if (!browser) return;
+    const page = await browser.newPage({ viewport: { width: 980, height: 680 } });
+    page.setDefaultTimeout(6000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto(stub.base, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
+    await page.click('[aria-controls="profilesPage"]');
+    await page.getByRole('button', { name: '学业完成', exact: true }).click();
+    await page.waitForSelector('#academicPreset');
+    await page.evaluate(() => window.jnuWorkbench.workspace.openPair('creditsPage', 'planningPage'));
+    await page.setInputFiles('#planFile', { name: 'plan.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(plan)) });
+    await page.waitForSelector('#planningPresetCompare table');
+    assert.equal(await page.inputValue('#planningCompareSource'), '1');
+    assert.equal(await page.locator('#planningComparePreset option').count(), 2);
+    assert.match(await page.textContent('#planningPresetCompare'), /计划 2 门.*待定占位 1 门.*已进预设 1 门.*未进预设 1 门/);
+    assert.match(await page.textContent('#planningPresetCompare table'), /虚构B/);
+    await page.selectOption('#planningComparePreset', 'b');
+    assert.equal(await page.inputValue('#academicPreset'), 'b');
+    assert.match(await page.textContent('#planningPresetCompare table'), /虚构A/);
+    stub.state.presets[2].targets.push(course('A'));
+    stub.broadcastState();
+    await page.waitForFunction(() => document.querySelector('#planningCompareMatchButton').disabled);
+    const cells = await page.locator('#academicPanel .ap-scroll tbody tr').first().locator('td').allTextContents();
+    assert.deepEqual(cells.slice(-2), ['4', '0']);
+    await page.selectOption('#academicPreset', 'a');
+    assert.equal(await page.inputValue('#planningComparePreset'), 'a');
+    await page.selectOption('#planningCompareSource', '0');
+    assert.match(await page.textContent('#planningComparePreset'), /暂无预设/);
+    assert.match(await page.textContent('#planningPresetCompare table'), /虚构Z/);
+    await page.selectOption('#planningCompareSource', '1');
+    await page.click('#planningCompareMatchButton');
+    const classes = page.locator('#catalogRowsBody .mono .muted');
+    await classes.first().waitFor();
+    assert.deepEqual(await classes.allTextContents(), ['B1']);
+    assert.equal(await page.inputValue('#catalogPresetSelect'), 'a');
+    await page.uncheck('#catPlannedOnly');
+    assert.ok((await classes.allTextContents()).includes('B0'));
+    await page.check('#catPlannedOnly');
+    assert.deepEqual(await classes.allTextContents(), ['B1']);
+    stub.state.presets[1].targets = [course('A'), course('B')];
+    stub.broadcastState();
+    await page.waitForFunction(() => document.querySelector('#catalogRowCount').textContent.includes('0') && !document.querySelector('#catalogRowsBody input[data-cat-row]'));
+    stub.state.presets[1].targets = [course('A')];
+    stub.broadcastState();
+    await classes.first().waitFor();
+    await page.click('#catalogPlanRecommendButton');
+    await page.waitForFunction(() => document.querySelector('#catalogScope')?.textContent.includes('培养方案缺口推荐'));
+    assert.deepEqual(await classes.allTextContents(), ['B1']);
+    await page.selectOption('#catalogPresetSelect', 'b');
+    assert.equal(await classes.count(), 0);
+    stub.state.saved = null;
+    stub.state.presets = [];
+    stub.state.catalogs = [];
+    const next = await stub.createProfile('计划档案乙', '009972');
+    await page.waitForFunction(id => window.jnuWorkbench.state.activeProfileId === id, next);
+    await page.click('[aria-controls="planningPage"]');
+    assert.equal(await page.locator('#planningCompareSource option').count(), 1);
+    assert.doesNotMatch(await page.textContent('#planningPage'), /虚构A|首选甲|计划档案甲/);
+    assert.equal(await page.locator('#academicPreset').count(), 0);
+    assert.deepEqual(stub.state.academicCalls, []);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser?.close();
     await stub.close();
   }
 });
@@ -587,6 +708,25 @@ test('学业明细按学期分开核对已选与首选，切换预设不重复�
       await page.waitForSelector('.ap-scroll tbody');
     };
     await open();
+    await page.locator('#academicRefreshButton:enabled').waitFor();
+    const refreshButton = page.locator('#academicRefreshButton');
+    assert.equal((await refreshButton.innerText()).trim(), '重新读取学业完成情况');
+    const refreshMetrics = await refreshButton.evaluate(node => {
+      const style = getComputedStyle(node);
+      const icon = getComputedStyle(node, '::before');
+      return {
+        background: style.backgroundColor,
+        height: node.getBoundingClientRect().height,
+        fontSize: parseFloat(style.fontSize),
+        iconWidth: icon.width,
+        iconMask: icon.maskImage || icon.webkitMaskImage,
+      };
+    });
+    assert.equal(refreshMetrics.background, 'rgb(22, 115, 68)', '绿色实心强调');
+    assert.ok(refreshMetrics.height >= 34, '按钮放大后高度 ' + refreshMetrics.height);
+    assert.ok(refreshMetrics.fontSize > 12, '按钮字号 ' + refreshMetrics.fontSize);
+    assert.equal(refreshMetrics.iconWidth, '16px');
+    assert.match(String(refreshMetrics.iconMask), /data:image\/svg\+xml/);
     assert.match(await page.innerText('.ap-plan-info'), /选课学期 剩余 2 分/);
     await page.selectOption('#academicPreset', '');
     assert.match(await page.innerText('.ap-detail'), /刚好补齐.*在读已选 · 1 门.*虚构甲.*候选（含下级） · 1 门.*虚构乙/s);
@@ -692,10 +832,10 @@ test('学业完成查询 UI②：失败读取本档案存档，空值与切档�
     } };
     stub.state.responder = () => ({ status: 200, body: { error: '学校返回业务错误码 code=0' } });
     await page.click('#academicRefreshButton');
-    await page.locator('#modalBody').filter({ hasText: '通识<实验>选修' }).waitFor();
+    await page.locator('#academicPanel').filter({ hasText: '通识<实验>选修' }).waitFor();
     assert.match(await status.innerText(), /code=0/);
     assert.match(await status.innerText(), /本地|上次|存档/);
-    assert.match(await page.innerText('#modalBody'), /通识<实验>选修.*20.*未知.*未知/s);
+    assert.match(await page.innerText('#academicPanel'), /通识<实验>选修.*20.*未知.*未知/s);
     assert.deepEqual(stub.state.savedReads, [profileId, profileId]);
 
     stub.state.responder = () => ({ body: { ok: true, saveError: '保存档案失败', progress: {
@@ -705,7 +845,7 @@ test('学业完成查询 UI②：失败读取本档案存档，空值与切档�
     await page.getByText(/未返回分类明细/).first().waitFor();
     assert.match(await status.innerText(), /保存档案失败/);
     assert.match(await page.innerText('.ap-plan-info'), /总要求\s*未知.*已修\s*未知.*本学期已选\s*未知/s);
-    assert.doesNotMatch(await page.innerText('#modalBody'), /通识<实验>选修/);
+    assert.doesNotMatch(await page.innerText('#academicPanel'), /通识<实验>选修/);
     assert.equal(stub.state.savedReads.length, 2);
 
     // 保持请求在途，直到关窗或切档完成。
@@ -724,12 +864,12 @@ test('学业完成查询 UI②：失败读取本档案存档，空值与切档�
       };
     }
     const finishClosed = await delayProgress('#academicRefreshButton', '迟到关窗分类');
-    await page.click('#modalCloseButton');
+    await page.click('#academicPanelClose');
     await finishClosed();
-    assert.equal(await page.locator('#modalBackdrop').isHidden(), true);
+    assert.equal(await page.locator('#academicPanel').isHidden(), true);
     assert.doesNotMatch(await page.textContent('body'), /迟到关窗分类/);
 
-    await page.click('[aria-controls="tasksPage"]');
+    await page.click('[aria-controls="grabTasksPage"]');
     const callsBeforeReopen = stub.state.academicCalls.length;
     await page.click('#openCatalogsButton');
     await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
@@ -742,13 +882,13 @@ test('学业完成查询 UI②：失败读取本档案存档，空值与切档�
     await finishSwitched();
     const stateAfter = await page.evaluate(() => ({
       activeId: window.jnuWorkbench.state?.activeProfileId,
-      modalClosed: document.getElementById('modalBackdrop').classList.contains('hidden'),
+      panelHidden: document.getElementById('academicPanel').hidden,
       leaked: document.body.textContent.includes('迟到旧档案专属分类Z'),
     }));
     assert.equal(stateAfter.activeId, newPid);
-    assert.equal(stateAfter.modalClosed, true, '切档后旧弹窗关闭且不被旧响应重开');
+    assert.equal(stateAfter.panelHidden, true, '切档后旧学业面板关闭且不被旧响应重开');
     assert.equal(stateAfter.leaked, false, '切档后旧档案学业结果不显示');
-    await page.click('[aria-controls="tasksPage"]');
+    await page.click('[aria-controls="grabTasksPage"]');
     const callsAfterSwitchOpen = stub.state.academicCalls.length;
     await page.click('#openCatalogsButton');
     await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
@@ -789,7 +929,7 @@ test('学业完成查询 UI③：三档视口下目录独立、明细三栏与�
       assert.ok(sizes.bottom < h && sizes.right < w, `未查询时 ${w}x${h} 底部按钮在视口内：${JSON.stringify(sizes)}`);
     }
     assert.equal(stub.state.academicCalls.length, 0);
-    await page.click('[aria-controls="tasksPage"]');
+    await page.click('[aria-controls="grabTasksPage"]');
     stub.state.responder = () => ({ body: { ok: true, progress: {
       requiredCredits: 30, earnedCredits: 2, currentCredits: 0,
       nodes: [{ id: '1', name: '专业基础', requiredCredits: 30, earnedCredits: 2, currentCredits: 0,
@@ -797,21 +937,27 @@ test('学业完成查询 UI③：三档视口下目录独立、明细三栏与�
     } } });
     for (const [width, height] of [[980, 680], [1280, 860], [2821, 1486]]) {
       await page.setViewportSize({ width, height });
-      const before = await page.locator('#taskTableScroll').boundingBox();
+      const before = await page.locator('#grabTaskTableScroll').boundingBox();
       await page.click('[aria-controls="creditsPage"]');
       await page.click('#academicProgressButton');
       await page.waitForSelector('.ap-passed');
-      const modal = await page.locator('.modal-box').boundingBox();
-      assert.ok(modal.width > width * 0.85 && modal.height > height * 0.7, JSON.stringify(modal));
+      const inlinePanel = await page.locator('#academicPanel').boundingBox();
+      assert.ok(inlinePanel.width >= 300 && inlinePanel.height >= 200, JSON.stringify(inlinePanel));
       const [table, detail, passed] = await Promise.all(['.ap-scroll', '.ap-detail', '.ap-passed'].map(s => page.locator(s).boundingBox()));
-      assert.ok(table.x + table.width <= detail.x && detail.x + detail.width <= passed.x);
-      assert.ok(passed.width > 150 && passed.x + passed.width <= width && passed.y + passed.height <= height, JSON.stringify(passed));
-      const close = await page.locator('#modalCloseButton').boundingBox();
+      if (width <= 1200) {
+        assert.ok(table.y + table.height <= detail.y + 1 && detail.y + detail.height <= passed.y + 1, '窄屏明细三栏竖向排列');
+        for (const box of [table, detail, passed]) assert.ok(box.width >= 300 && box.height <= 281, JSON.stringify(box));
+      } else {
+        assert.ok(table.x + table.width <= detail.x && detail.x + detail.width <= passed.x, '宽屏明细三栏并排');
+        assert.ok(passed.width >= 150, JSON.stringify(passed));
+      }
+      assert.ok(passed.width >= 200 && passed.x + passed.width <= width, '明细在面板内不越界 ' + JSON.stringify(passed));
+      const close = await page.locator('#academicPanelClose').boundingBox();
       assert.ok(close.y >= 0 && close.x + close.width <= width);
-      await page.click('#modalCloseButton');
-      await page.click('[aria-controls="tasksPage"]');
-      assert.deepEqual(await page.locator('#taskTableScroll').boundingBox(), before);
-      for (const id of ['#taskTableScroll', '#historyTableScroll']) {
+      await page.click('#academicPanelClose');
+      await page.click('[aria-controls="grabTasksPage"]');
+      assert.deepEqual(await page.locator('#grabTaskTableScroll').boundingBox(), before);
+      for (const id of ['#grabTaskTableScroll', '#grabHistoryTableScroll']) {
         const rect = await page.locator(id).boundingBox();
         assert.ok(rect.height >= 30 && rect.y + rect.height <= height, JSON.stringify({ width, height, id, rect }));
       }
@@ -852,8 +998,8 @@ test('学业本地存档入口不访问学校、关闭重开即时可见且主�
     assert.match(await page.innerText('#academicProgressStatus'), /本地存档/);
     assert.match(await page.innerText('#academicProgressStatus'), /2026-09-16 14:31:43/);
     assert.equal(stub.state.academicCalls.length, 0, '本地存档入口只发 GET 不发学校查询 POST');
-    await page.click('#modalCloseButton');
-    assert.ok(await page.isHidden('#modalBackdrop'));
+    await page.click('#academicPanelClose');
+    assert.ok(await page.isHidden('#academicPanel'));
 
     await page.click('#academicProgressButton');
     await page.getByText('存档专属分类').first().waitFor();
@@ -864,7 +1010,7 @@ test('学业本地存档入口不访问学校、关闭重开即时可见且主�
     assert.equal(stub.state.academicCalls.length, 2);
     assert.deepEqual(stub.state.academicCalls[1].body, { profileId, includeDetails: true });
     assert.match(await page.innerText('#academicProgressStatus'), /2026-09-20 10:00:00/);
-    await page.click('#modalCloseButton');
+    await page.click('#academicPanelClose');
 
     await page.click('#academicProgressButton');
     await page.getByText('学校刷新后分类').first().waitFor();

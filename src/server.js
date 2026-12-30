@@ -3,12 +3,13 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
 const { Store, LEGACY_MODES, normalizeSettingNames, parseGrabActionGap, validCreditSettings, upsertTermCreditLimit } = require('./store');
-const { storedTaskMode, TERMINAL_TASK_STATUSES, fallbackPlanError, targetGroups, sameTerm } = require('../public/lib/course-rules');
+const { storedTaskMode, TERMINAL_TASK_STATUSES, MAX_FALLBACKS, fallbackPlanError, targetGroups, sameTerm, modeSwitchGroup } = require('../public/lib/course-rules');
 const { CourseAgent } = require('./course-agent');
 const profileModel = require('./profile');
 const { createLibrary, instant, requireValue } = require('./plan-library');
 const { validateCatalog } = require('./catalog-schema');
 const { refreshTasksFromCatalog, inspectTasksFromCatalog } = require('./catalog-refresh');
+const { parseExportedBuffer } = require('./grade-history');
 
 const ROOT = path.resolve(__dirname, '..');
 const PORT = Number(process.env.PORT || 3210);
@@ -30,6 +31,7 @@ function fullStatePayload() {
   return {
     ...agent.publicState(),
     ...library.state(),
+    appearance: store.appearance,
     hideDefaultWorkspace: store.hideDefaultWorkspace,
     activeProfileId: store.activeProfileId,
     profile: profilePublic(store.profile),
@@ -48,6 +50,7 @@ function broadcast(event, payload) {
     data = {
       ...payload,
       ...library.state(),
+      appearance: store.appearance,
       hideDefaultWorkspace: store.hideDefaultWorkspace,
       activeProfileId: store.activeProfileId,
       profile: profilePublic(store.profile),
@@ -81,6 +84,8 @@ app.use((_request, response, next) => {
   next();
 });
 app.use('/api/catalogs', express.json({ limit: '12mb' }));
+// 成绩表导入的 base64 远大于全局 512kb，必须按路径先挂更大的解析器，否则会被全局限制直接 413。
+app.use('/api/grade-history/import', express.json({ limit: '28mb' }));
 app.use(express.json({ limit: '512kb' }));
 app.get('/icon.png', (_request, response) => {
   response.setHeader('Cache-Control', 'public, max-age=3600');
@@ -255,6 +260,9 @@ function parseModeInput(request) {
 function applyCourseMode(course, body) {
   const mode = storedTaskMode(body.mode);
   requireValue(mode, 'mode 必须是 snip 或 grab');
+  delete course.securedWatch;
+  delete course.securedRank;
+  delete course.securedPlan;
   delete course.capacityRejected;
   delete course.groupCompleted;
   if (mode === 'grab') {
@@ -290,6 +298,11 @@ function batchResponse(response, result) {
 }
 
 app.get('/api/state', (_request, response) => sendState(response));
+
+app.put('/api/appearance', (request, response) => {
+  requireValue(store.saveAppearance(request.body), '请检查外框色号及调色范围');
+  response.json(store.appearance);
+});
 
 app.get('/api/events', (request, response) => {
   response.setHeader('Content-Type', 'text/event-stream');
@@ -411,15 +424,29 @@ function addCourses(request, response) {
   // 应用预设/加任务时按最新目录回填课程号与课程名（学校改号/改名后不再沿用旧值）。
   const refreshed = refreshTasksFromCatalog(tasks, path.join(store.profilesDir, String(store.activeProfileId || ''), 'catalogs'));
   if (refreshed.length) agent.log('info', '已按最新目录回填 ' + refreshed.length + ' 项课程号/课程名：' + refreshed.slice(0, 3).map(item => (item.from || '(空)') + '→' + item.to).join('、') + (refreshed.length > 3 ? ' 等' : ''));
+  // 预设整组：抢课组绑定备选；蹲课组按替换型蹲课绑定顺位（需本人确认，沿用 fallbackForOrder 的顺序）。
+  const replacementGroups = [];
   if (items.some(item => item.fallbackForOrder !== undefined)) {
+    // 共享规则统一校验：同组同模式、首选在前、备选紧跟、不嵌套、不重复班号、替换组同批次同学期。
     const groupError = fallbackPlanError(items);
     requireValue(!groupError, groupError);
     let offset = 0;
     for (const group of targetGroups(items)) {
       const members = tasks.slice(offset, offset + group.length);
-      if (members.length > 1) assignFallbacks(members[0], members.slice(1).map(item => item.id), members);
+      if (members.length > 1 && members.every(item => item.mode === 'snip')) {
+        requireValue(body.confirmReplacement === true && store.profile?.accountId,
+          '整组替换蹲课需要本人确认替换顺序与退课范围', 409);
+        replacementGroups.push(members);
+      } else if (members.length > 1) {
+        assignFallbacks(members[0], members.slice(1).map(item => item.id), members);
+      }
       offset += group.length;
     }
+  }
+  // 放在写入 state 之前：任何一组不满足学期/批次/班号/冲突条件时整批失败，不留半套任务。
+  for (const members of replacementGroups) {
+    bindReplacement(members, null);
+    for (const item of members) { delete item.fallbackForOrder; delete item.fallbackFor; }
   }
   const previous = store.state.courses;
   store.state.courses = previous.concat(tasks);
@@ -440,7 +467,11 @@ app.post('/api/courses/batch-delete', (request, response) => {
   batchResponse(response, mutateCourses(request.body && request.body.ids, 'delete'));
 });
 
-// 批量重排：按传入 id 顺序写入 order = 1..N（用于拖动排序或按编号插入）。
+app.post('/api/courses/replacement-confirm', (request, response) => {
+  requireValue(agent.confirmReplacement(request.body || {}), '替换确认已失效，请核对当前档案和任务', 409);
+  sendState(response);
+});
+
 app.post('/api/courses/replacement', (request, response) => {
   const { profileId, ids, original, confirm, remove } = request.body || {};
   requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
@@ -455,26 +486,14 @@ app.post('/api/courses/replacement', (request, response) => {
     const group = members[0].replacement?.group;
     requireValue(group && members.every(item => item.replacement?.group === group) &&
       tasks.filter(item => item.replacement?.group === group).length === ids.length, '请核对完整替换组', 409);
-    for (const item of members) delete item.replacement;
+    for (const item of members) {
+      delete item.replacement;
+      delete item.securedWatch;
+      delete item.securedRank;
+    }
   } else {
     requireValue(confirm === true && store.profile?.accountId, '请本人确认替换顺序与退课范围');
-    const { term, batchCode } = members[0];
-    requireValue(term && batchCode && members.every(item => !item.replacement && item.batchCode === batchCode &&
-      (item.term === term || sameTerm(item.term, term)) && item.teachingClassId && (!item.hasTest || item.testTeachingClassId)),
-    '请勾选同一学期、同一批次且已指定班号的未分组任务');
-    const selected = agent.publicState().selectedCourses.filter(row => row.batchCode === batchCode);
-    const anchor = original && agent.findExactResultRow(original, selected);
-    requireValue(original ? anchor && original.batchCode === batchCode && original.courseNumber === anchor.courseNumber &&
-      (anchor.term === term || sameTerm(anchor.term, term)) : members.length > 1, '请同步同批次原课，或选择至少两个候选');
-    const targets = anchor ? [...members, anchor] : members;
-    requireValue(new Set(targets.map(item => item.teachingClassId)).size === targets.length &&
-      !members.some(item => agent.findExactResultRow(item, selected)), '候选教学班重复或已经选上');
-    requireValue(!tasks.some(item => item.replacement && item.batchCode === batchCode && targets.some(target =>
-      target.teachingClassId === item.teachingClassId || target.teachingClassId === item.replacement.original?.teachingClassId)), '教学班已有替换关系');
-    const group = crypto.randomUUID();
-    members.forEach((item, index) => {
-      item.replacement = { group, rank: index + 1, original: anchor || null, accountId: store.profile.accountId };
-    });
+    bindReplacement(members, original);
   }
   try { store.save(); } catch (error) {
     members.forEach((item, index) => restoreCourse(item, backups[index]));
@@ -483,6 +502,26 @@ app.post('/api/courses/replacement', (request, response) => {
   broadcast('state', agent.publicState());
   sendState(response);
 });
+
+function bindReplacement(members, original) {
+  const { term, batchCode } = members[0];
+  requireValue(term && batchCode && members.every(item => !item.replacement && item.batchCode === batchCode &&
+    (item.term === term || sameTerm(item.term, term)) && item.teachingClassId && (!item.hasTest || item.testTeachingClassId)),
+  '请勾选同一学期、同一批次且已指定班号的未分组任务');
+  const selected = agent.publicState().selectedCourses.filter(row => row.batchCode === batchCode);
+  const anchor = original && agent.findExactResultRow(original, selected);
+  requireValue(original ? anchor && original.batchCode === batchCode && original.courseNumber === anchor.courseNumber &&
+    (anchor.term === term || sameTerm(anchor.term, term)) : members.length > 1, '请同步同批次原课，或选择至少两个候选');
+  const targets = anchor ? [...members, anchor] : members;
+  requireValue(new Set(targets.map(item => item.teachingClassId)).size === targets.length &&
+    !members.some(item => agent.findExactResultRow(item, selected)), '候选教学班重复或已经选上');
+  requireValue(!store.state.courses.some(item => item.replacement && item.batchCode === batchCode && targets.some(target =>
+    target.teachingClassId === item.teachingClassId || target.teachingClassId === item.replacement.original?.teachingClassId)), '教学班已有替换关系');
+  const group = crypto.randomUUID();
+  members.forEach((item, index) => {
+    item.replacement = { group, rank: index + 1, original: anchor || null, accountId: store.profile.accountId };
+  });
+}
 
 app.post('/api/courses/reorder', (request, response) => {
   const body = request.body && typeof request.body === 'object' ? request.body : {};
@@ -493,6 +532,37 @@ app.post('/api/courses/reorder', (request, response) => {
   const current = new Set(store.state.courses.map(task => task.id));
   requireValue(ids.every(id => current.has(id)), '任务已变化，请刷新后重试', 409);
   ids.forEach((id, index) => { const task = store.state.courses.find(item => item.id === id); if (task) task.order = index + 1; });
+  // 替换组内换顺位：按提交顺序重排 replacement.rank，组与已确认原课保持不变。
+  const replacementGroups = new Map();
+  for (const id of ids) {
+    const task = store.state.courses.find(item => item.id === id);
+    if (!task || !task.replacement || !task.replacement.group) continue;
+    const key = task.replacement.group;
+    if (!replacementGroups.has(key)) replacementGroups.set(key, []);
+    replacementGroups.get(key).push(task);
+  }
+  for (const members of replacementGroups.values()) {
+    if (members.length < 2) continue;
+    members.forEach((task, index) => { task.replacement.rank = index + 1; });
+  }
+  // 抢课组内换备选顺位：按提交顺序重写 fallbackIds 与 fallbackRank，只在整组齐全时生效。
+  const grabGroups = new Map();
+  for (const id of ids) {
+    const task = store.state.courses.find(item => item.id === id);
+    if (!task) continue;
+    const primaryId = task.fallbackFor || ((task.fallbackIds || []).length ? task.id : null);
+    if (!primaryId) continue;
+    if (!grabGroups.has(primaryId)) grabGroups.set(primaryId, []);
+    if (task.id !== primaryId) grabGroups.get(primaryId).push(task);
+  }
+  for (const [primaryId, children] of grabGroups) {
+    const primary = store.state.courses.find(item => item.id === primaryId);
+    const current = (primary && primary.fallbackIds) || [];
+    if (!primary || !children.length || current.length !== children.length) continue;
+    if (!children.every(item => current.includes(item.id))) continue;
+    primary.fallbackIds = children.map(item => item.id);
+    children.forEach((item, index) => { item.fallbackFor = primaryId; item.fallbackRank = index + 1; });
+  }
   store.save();
   broadcast('state', agent.publicState());
   sendState(response);
@@ -529,10 +599,12 @@ function restoreCourse(course, backup) {
   Object.assign(course, backup);
 }
 
+
 function assignFallbacks(primary, ids, courses) {
   requireValue(!agent.schedulerBusy, '请先停止任务再调整备选', 409);
   requireValue(primary.mode === 'grab' && !primary.fallbackFor, '只能为首选抢课任务设置备选');
-  requireValue(Array.isArray(ids) && ids.length <= 3 && new Set(ids).size === ids.length && !ids.includes(primary.id), '最多选择三个不同的备选，不能选择首选自身');
+  requireValue(Array.isArray(ids) && ids.length <= MAX_FALLBACKS, '每个首选最多 ' + MAX_FALLBACKS + ' 个备选');
+  requireValue(new Set(ids).size === ids.length && !ids.includes(primary.id), '备选不能重复或包含首选自身');
   if (ids.length) requireValue(primary.term?.trim() && primary.term.trim() !== '未识别学期', '请先确认任务学期');
   for (const id of ids) {
     const target = courses.find(item => item.id === id);
@@ -551,6 +623,9 @@ function assignFallbacks(primary, ids, courses) {
     delete item.fallbackFor;
     delete item.fallbackRank;
     delete item.fallbackIds;
+    delete item.securedWatch;
+    delete item.securedRank;
+    delete item.securedPlan;
     delete item.capacityRejected;
     delete item.fallbackConflict;
     delete item.groupCompleted;
@@ -573,11 +648,48 @@ function setFallbacks(primary, ids) {
   }
 }
 
+function switchGroupMode(primary, body) {
+  requireValue(body.profileId === store.activeProfileId && !agent.schedulerBusy, '请核对档案并停止任务后再转换整组', 409);
+  const members = modeSwitchGroup(primary, store.state.courses);
+  requireValue(members && Array.isArray(body.groupIds) && members.length === body.groupIds.length &&
+    members.every((item, index) => item.id === body.groupIds[index]), '组员、顺位或执行状态已变化，请重新核对', 409);
+  requireValue(body.mode === (primary.mode === 'grab' ? 'snip' : 'grab'), '请核对转换方向', 409);
+  const backups = members.map(item => ({ ...item }));
+  try {
+    for (const item of members) {
+      applyCourseMode(item, body);
+      delete item.fallbackIds;
+      delete item.fallbackFor;
+      delete item.fallbackRank;
+      delete item.fallbackConflict;
+      delete item.replacement;
+    }
+    if (body.mode === 'snip') {
+      requireValue(store.profile?.accountId, '请先设置当前档案的学号');
+      bindReplacement(members, null);
+    } else {
+      assignFallbacks(primary, body.groupIds.slice(1), store.state.courses);
+    }
+    store.save();
+  } catch (error) {
+    members.forEach((item, index) => restoreCourse(item, backups[index]));
+    throw error;
+  }
+}
+
 function patchCourse(request, response) {
   const body = request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body : {};
   const hasPaused = body.paused !== undefined;
   const hasOrder = body.order !== undefined;
   const hasMode = body.mode !== undefined;
+  if (body.groupIds !== undefined) {
+    requireValue(hasMode && !hasPaused && !hasOrder && body.fallbackIds === undefined, '请单独转换整组模式');
+    const primary = store.state.courses.find(item => item.id === request.params.id);
+    requireValue(primary, '任务不存在', 404);
+    switchGroupMode(primary, body);
+    broadcast('state', agent.publicState());
+    return sendState(response);
+  }
   if (body.fallbackIds !== undefined) {
     requireValue(body.profileId === store.activeProfileId, '请核对当前档案', 409);
     requireValue(!hasMode && !hasPaused && !hasOrder, '请单独设置备选');
@@ -988,10 +1100,11 @@ app.delete('/api/completed', (_request, response) => {
 
 app.post('/api/selected-courses/sync', async (request, response, next) => {
   try {
-    const { profileId, batchCode } = request.body || {};
+    const { profileId, batchCode, teachingClassType = '' } = request.body || {};
     requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
     requireValue(typeof batchCode === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(batchCode), '请选择有效批次');
-    const result = await agent.syncSelectedCourses(batchCode);
+    requireValue(typeof teachingClassType === 'string' && (!teachingClassType || /^[A-Za-z0-9_]{1,32}$/.test(teachingClassType)), '课程类别无效');
+    const result = await agent.syncSelectedCourses(batchCode, teachingClassType);
     response.status(result.ok ? 200 : 409).json(result);
   } catch (error) { next(error); }
 });
@@ -1034,6 +1147,28 @@ function readSavedAcademicProgress(profileId) {
   } catch (_) { return null; }
 }
 
+
+// 历次成绩存档：与学业进度同一套规则——只落本人档案目录、原子整文件替换、失败不动旧文件。
+function gradesFile(profileId) {
+  return path.join(store.profilesDir, profileId, 'grades.json');
+}
+
+function validGradeAttempts(attempts) {
+  return Array.isArray(attempts) && attempts.every(item => profileModel.isPlainObject(item));
+}
+
+function readSavedGrades(profileId) {
+  if (!profileId) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(gradesFile(profileId), 'utf8'));
+    // 损坏、结构不符或档案/学号不符都按「没有记录」处理，绝不改写或删除文件。
+    if (!raw || typeof raw !== 'object' || raw.profileId !== profileId) return null;
+    if (!raw.accountId || raw.accountId !== store.profile?.accountId) return null;
+    if (!validGradeAttempts(raw.attempts) || !raw.attempts.length) return null;
+    const savedAt = typeof raw.savedAt === 'string' && Number.isFinite(Date.parse(raw.savedAt)) ? raw.savedAt : null;
+    return { attempts: raw.attempts, savedAt, termScope: raw.termScope || 'all' };
+  } catch (_) { return null; }
+}
 function recordQueryTime(kind) {
   try {
     store.recordQueryTime(kind);
@@ -1043,21 +1178,171 @@ function recordQueryTime(kind) {
   }
 }
 
-for (const [route, query] of [
-  ['/api/academic-login', () => agent.openAcademicLogin()],
-  ['/api/grade-history', () => agent.readGradeHistory()],
-]) {
-  app.post(route, async (request, response, next) => {
-    try {
-      const profile = store.profile;
-      requireValue(profile && request.body?.profileId === store.activeProfileId, '请核对当前档案', 409);
-      const result = await query();
-      requireValue(profile === store.profile, '档案或学号已变化，请重新查询', 409);
-      if (result.ok && route === '/api/grade-history') recordQueryTime('grades');
-      response.set('Cache-Control', 'no-store').status(result.ok ? 200 : 409).json(result);
-    } catch (error) { next(error); }
-  });
+// 教务课表按档案保存：<档案目录>/school-timetable.json，学号字段在前用于核验；
+// 每个学期一条，空课表允许清空该学期；失败、切档、迟到和并发都不覆盖上一次成功结果。
+function schoolTimetableFile(profileId) {
+  return path.join(store.profilesDir, profileId, 'school-timetable.json');
 }
+
+function validTimetableCourses(courses, term) {
+  return Array.isArray(courses) && courses.every(row => row && typeof row === 'object' &&
+    !Array.isArray(row) && typeof row.courseName === 'string' && row.courseName.trim() &&
+    (row.term === undefined || row.term === term));
+}
+
+function readSchoolTimetableFile(profileId, accountId) {
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(schoolTimetableFile(profileId), 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw Object.assign(new Error('无法读取本地课表存档，请检查文件后重试'), { statusCode: 500 });
+  }
+  requireValue(raw?.profileId && raw.accountId && raw.terms && typeof raw.terms === 'object' && !Array.isArray(raw.terms) &&
+    Object.entries(raw.terms).every(([key, entry]) => normalizeTimetableTerm(key) === key && key && validTimetableCourses(entry?.courses, key)),
+    '课表存档格式异常，请检查文件后重试', 409);
+  if (raw.profileId !== profileId || raw.accountId !== accountId) return null;
+  return raw;
+}
+
+function savedTimetableTerms(terms) {
+  return Object.keys(terms || {}).filter(term => /^\d{4}-\d{4}-[1-3]$/.test(term)).sort().reverse();
+}
+
+function normalizeTimetableTerm(value) {
+  const term = String(value === undefined || value === null ? '' : value).trim();
+  return /^\d{4}-\d{4}-[1-3]$/.test(term) ? term : '';
+}
+
+let timetableQuerySeq = 0;
+app.post('/api/school-timetable', async (request, response, next) => {
+  try {
+    const { profileId, accountId, term, preferSaved } = request.body || {};
+    requireValue(preferSaved === undefined || typeof preferSaved === 'boolean', '请核对读取方式', 400);
+    requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
+    const currentAccount = store.profile?.accountId || '';
+    requireValue(currentAccount, '请先填写当前档案学号', 409);
+    requireValue(!accountId || accountId === currentAccount, '学号与当前档案不一致，请重新核对', 409);
+    const rawTerm = term === undefined || term === null || term === '' ? '' : term;
+    const wanted = normalizeTimetableTerm(rawTerm);
+    requireValue(rawTerm === '' || wanted, '学期格式应为 2025-2026-1', 400);
+    const saved = readSchoolTimetableFile(profileId, currentAccount);
+    const terms = savedTimetableTerms(saved && saved.terms);
+    if (preferSaved === true) {
+      const pick = wanted || terms[0] || '';
+      const entry = pick && saved ? saved.terms[pick] : null;
+      if (!entry) return response.set('Cache-Control', 'no-store').json({ ok: true, source: 'empty', term: pick || null, courses: [], terms });
+      return response.set('Cache-Control', 'no-store').json({ ok: true, source: 'local', term: pick, courses: Array.isArray(entry.courses) ? entry.courses : [], savedAt: entry.savedAt || null, terms });
+    }
+    const seq = ++timetableQuerySeq;
+    const result = await agent.readSchoolTimetable(wanted || undefined, { allowLogin: true });
+    requireValue(profileId === store.activeProfileId && currentAccount === (store.profile?.accountId || ''), '档案或学号已变化，请重新查询', 409);
+    requireValue(seq === timetableQuerySeq, '已有更新的课表查询，请读取最新结果', 409);
+    requireValue(result && result.ok, (result && result.error) || '课表读取失败，请稍后重试', 409);
+    const readTerm = normalizeTimetableTerm(result.term);
+    requireValue(readTerm && (!wanted || wanted === readTerm), '学校返回的学期与请求不符，请重新查询', 409);
+    const courses = result.courses;
+    requireValue(validTimetableCourses(courses, readTerm), '课表读取不完整，请重新查询', 409);
+    const savedAt = new Date().toISOString();
+    const latest = readSchoolTimetableFile(profileId, currentAccount) || { terms: {} };
+    latest.terms[readTerm] = { savedAt, courses };
+    try {
+      store._writeAtomic(schoolTimetableFile(profileId), JSON.stringify({ accountId: currentAccount, profileId, updatedAt: savedAt, terms: latest.terms }) + '\n');
+    } catch (_) {
+      return response.status(500).json({ ok: false, error: '已读取课表，但保存到本地失败，未覆盖上次存档' });
+    }
+    response.set('Cache-Control', 'no-store').json({ ok: true, source: 'school', term: readTerm, courses, savedAt, terms: savedTimetableTerms(latest.terms) });
+  } catch (error) { next(error); }
+});
+// 导入学校导出的「全部成绩查询」xlsx：confirm=false 只预览；confirm=true 同一份字节重新解析后整文件替换本人存档。
+const GRADE_IMPORT_MAX_BASE64 = 28 * 1024 * 1024;
+const GRADE_IMPORT_MAX_BYTES = 20 * 1024 * 1024;
+app.post('/api/grade-history/import', (request, response, next) => {
+  try {
+    const { profileId, accountId, xlsxBase64, confirm } = request.body || {};
+    requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
+    requireValue(accountId === undefined || accountId === store.profile?.accountId, '学号与当前档案不一致，请确认后再导入', 409);
+    // 真正落盘前必须带当前学号，避免切档/改号后把别人的成绩写进当前档案。
+    if (confirm === true) requireValue(accountId && accountId === store.profile?.accountId, '导入前请核对当前档案学号', 409);
+    requireValue(typeof xlsxBase64 === 'string' && xlsxBase64.trim(), '请选择学校导出的成绩文件');
+    requireValue(xlsxBase64.length <= GRADE_IMPORT_MAX_BASE64, '文件过大，请直接使用学校导出的原始成绩表', 413);
+    const buffer = Buffer.from(xlsxBase64, 'base64');
+    requireValue(buffer.length > 0 && buffer.length <= GRADE_IMPORT_MAX_BYTES, '文件为空或超过 20MB，已拒绝解析', 413);
+    const parsed = parseExportedBuffer(buffer);
+    requireValue(parsed.ok, parsed.error || '无法识别成绩表，请确认是从学校导出的全部成绩文件', 400);
+    requireValue(parsed.attempts.length, '文件里没有成绩行，未导入', 400);
+    if (confirm !== true) {
+      return response.set('Cache-Control', 'no-store').json({ ok: true, attempts: parsed.attempts, termScope: 'all' });
+    }
+    const savedAt = new Date().toISOString();
+    const targetProfileId = store.activeProfileId;
+    const targetAccountId = store.profile?.accountId || '';
+    try {
+      store._writeAtomic(gradesFile(targetProfileId), JSON.stringify({ accountId: targetAccountId, profileId: targetProfileId,
+        savedAt, termScope: 'all', attempts: parsed.attempts }) + '\n');
+    } catch (_) {
+      return response.status(500).json({ error: '已解析成绩表，但保存到本地失败，未覆盖上次存档' });
+    }
+    // 让还在路上的学校成绩读取（带着旧 seq）失效，避免它读完后覆盖刚导入的结果。
+    gradesRefreshSeq += 1;
+    recordQueryTime('grades');
+    agent.log('info', '已导入学校成绩表：' + parsed.attempts.length + ' 条');
+    response.set('Cache-Control', 'no-store').json({ ok: true, attempts: parsed.attempts, termScope: 'all', savedAt });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/academic-login', async (request, response, next) => {
+  try {
+    const profile = store.profile;
+    requireValue(profile && request.body?.profileId === store.activeProfileId, '请核对当前档案', 409);
+    await agent.login();
+    requireValue(profile === store.profile, '档案或学号已变化，请重新查询', 409);
+    response.set('Cache-Control', 'no-store').json({ ok: true });
+  } catch (error) { next(error); }
+});
+
+let gradesRefreshSeq = 0;
+// 历次成绩：成功读取整文件替换存档；preferSaved 只读本机存档，不碰学校；读取失败一律不动旧存档。
+app.post('/api/grade-history', async (request, response, next) => {
+  try {
+    const profile = store.profile;
+    requireValue(profile && request.body?.profileId === store.activeProfileId, '请核对当前档案', 409);
+    requireValue(!request.body.accountId || request.body.accountId === profile.accountId, '学号与当前档案不一致，请重新核对', 409);
+    if (request.body?.preferSaved === true) {
+      const saved = readSavedGrades(store.activeProfileId);
+      if (saved) return response.set('Cache-Control', 'no-store').json({ ok: true, source: 'local', ...saved });
+      // 只读本地：没有可用存档时明确返回空态，不自动去学校读；前端据此决定是否按需登录后重读。
+      return response.set('Cache-Control', 'no-store').json({ ok: true, source: 'empty', attempts: [], savedAt: null, termScope: 'all' });
+    }
+    const seq = ++gradesRefreshSeq;
+    const accountId = profile.accountId;
+    const result = await agent.readGradeHistory({ allowLogin: true });
+    requireValue(profile === store.profile && accountId === store.profile.accountId, '档案或学号已变化，请重新查询', 409);
+    requireValue(seq === gradesRefreshSeq, '已有更新的成绩查询，请读取最新结果', 409);
+    if (result.ok) {
+      requireValue(validGradeAttempts(result.attempts), '成绩格式异常，请重新查询', 409);
+      const profileId = store.activeProfileId;
+      const savedAt = new Date().toISOString();
+      // 空结果不覆盖上次成功存档（可能是筛选或页面未出数据），但仍算成功读取并更新时间。
+      try {
+        if (!result.attempts.length) throw Object.assign(new Error('empty'), { empty: true });
+        store._writeAtomic(gradesFile(profileId), JSON.stringify({ accountId, profileId, savedAt,
+          termScope: result.termScope || 'all', attempts: result.attempts }) + '\n');
+        result.savedAt = savedAt;
+      } catch (error) {
+        if (!error?.empty) result.saveError = '已读取历次成绩，但保存到本地失败，请稍后重试';
+      }
+      recordQueryTime('grades');
+    }
+    if (result && result.timings) {
+      const t = result.timings;
+      agent.log('info', '成绩读取耗时：' + [['表格', t.tableMs], ['导出', t.exportMs], ['接口', t.apiMs]]
+        .filter(([, ms]) => typeof ms === 'number').map(([name, ms]) => name + ' ' + (ms / 1000).toFixed(2) + 's').join(' · ')
+        + (typeof t.totalMs === 'number' ? ' · 合计 ' + (t.totalMs / 1000).toFixed(2) + 's' : ''));
+    }
+    response.set('Cache-Control', 'no-store').status(result.ok ? 200 : 409).json(result);
+  } catch (error) { next(error); }
+});
 
 let academicRefreshSeq = 0;
 app.post('/api/academic-progress', async (request, response, next) => {
@@ -1073,7 +1358,8 @@ app.post('/api/academic-progress', async (request, response, next) => {
     }
     const refreshSeq = includeDetails ? ++academicRefreshSeq : null;
     const accountId = store.profile.accountId;
-    const result = await agent.readAcademicProgress(includeDetails);
+    // 用户主动点击查询：允许在需要时自动拉起统一认证并续读一次；存档读取分支不会走到这里。
+    const result = await agent.readAcademicProgress(includeDetails, { allowLogin: !preferSaved });
     requireValue(profileId === store.activeProfileId && accountId === store.profile.accountId, '档案或学号已变化，请重新查询', 409);
     requireValue(!includeDetails || refreshSeq === academicRefreshSeq, '已有更新的学业查询，请读取最新结果', 409);
     if (result.ok) requireValue(validAcademicProgress(result.progress), '学业进度格式异常，请重新查询', 409);
@@ -1085,7 +1371,7 @@ app.post('/api/academic-progress', async (request, response, next) => {
       if (shouldReplaceSavedProgress({ saved: savedRaw, incoming: { profileId, progress: result.progress }, profileId, accountId })) {
         const savedAt = new Date().toISOString();
         try {
-          store._writeAtomic(academicProgressFile(profileId), JSON.stringify({ profileId, accountId, savedAt, progress: result.progress }) + '\n');
+          store._writeAtomic(academicProgressFile(profileId), JSON.stringify({ accountId, profileId, savedAt, progress: result.progress }) + '\n');
           result.savedAt = savedAt;
         } catch (_) {
           result.saveError = '已读取学业进度，但保存到本地失败，请稍后重试';
@@ -1430,9 +1716,12 @@ async function postModeOnly(operation, request, response, next) {
     next(error);
   }
 }
-app.post('/api/login', async (_request, response, next) => {
+app.post('/api/login', async (request, response, next) => {
   try {
-    await agent.login();
+    if (request.body?.profileId != null) requireValue(request.body.profileId === store.activeProfileId, '档案已切换，请重新登录', 409);
+    const target = request.body?.target;
+    requireValue(target === undefined || ['selection', 'grades', 'academic', 'timetable'].includes(target), '登录目标无效', 400);
+    await agent.login(target);
     sendState(response);
   } catch (error) {
     next(error);
@@ -1474,7 +1763,7 @@ function startServer(port = PORT) {
       server = candidate;
       restoreAppointment();
       console.log(`暨大选课工作台: http://127.0.0.1:${actualPort}`);
-      console.log('仅监听本机。点击“登录”打开选课和教务系统，在选课台开始抢课或蹲课。');
+      console.log('仅监听本机。点击登录打开学校统一认证门户。');
       resolve({ server, port: actualPort, agent, store, shutdown });
     });
   });

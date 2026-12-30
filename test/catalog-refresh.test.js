@@ -89,6 +89,193 @@ const noticeState = (page) => page.evaluate(() => {
   return { source: n?.dataset.source || '', kind: n ? (n.classList.contains('is-error') ? 'error' : (n.classList.contains('is-ok') ? 'ok' : 'info')) : '', text: n?.textContent || '', title: n?.title || '' };
 });
 
+test('目录、学业重读和成绩先等统一认证，成功续读一次，取消后丢弃', async t => {
+  const service = await startServer(0);
+  const { agent } = service;
+  const st = { ctxCalls: 0, readCalls: [] };
+  installMockReaders(service, st);
+  st.onContext = () => agent.runtime.login === 'ok'
+    ? { ok: true, context: { batches: BATCHES_FULL, currentBatchCode: 'B-MAIN' } }
+    : { ok: false, auth: true, error: '尚未登录选课系统' };
+  const login = t.mock.method(agent, 'login', async () => {
+    agent.keepBrowserOpen = true;
+    agent.updateRuntime({ login: 'manual', browser: 'open' });
+  });
+  const grades = t.mock.method(agent, 'readGradeHistory', async () => ({
+    ok: true, termScope: 'current', hint: '仅覆盖当前学期', attempts: [{ courseName: '虚构课程' }],
+  }));
+  const academic = t.mock.method(agent, 'readAcademicProgress', async () => ({ ok: true, progress: { requiredCredits: 100 } }));
+  const launched = await bootPage(t, service, '009912', '统一认证测试');
+  if (!launched) { await service.shutdown(); return; }
+  const { page, browser, base } = launched;
+  const waitLogin = value => page.waitForFunction(login => window.jnuWorkbench.state.runtime.login === login, value);
+  const offline = async () => {
+    agent.keepBrowserOpen = false;
+    agent.updateRuntime({ login: 'unknown', browser: 'closed' });
+    await waitLogin('unknown');
+  };
+  const ready = () => agent.updateRuntime({ login: 'ok' });
+  const checkRed = async selector => {
+    const status = page.locator(selector + '.red');
+    await status.waitFor();
+    assert.equal(await status.evaluate(node => getComputedStyle(node).color), 'rgb(185, 28, 28)');
+  };
+  try {
+    await page.goto(base);
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
+    assert.equal((await httpJson(base, '/api/login', 'POST', { profileId: 'other' })).status, 409);
+    assert.equal((await httpJson(base, '/api/login', 'POST', { target: 'https://example.invalid' })).status, 400);
+    await page.click('#openCatalogsButton');
+    await page.waitForSelector('#liveCatalogNotice.is-error');
+    await checkRed('#liveCatalogStatus');
+    assert.equal(login.mock.callCount(), 0);
+    await page.click('#readLiveCatalogButton');
+    await waitLogin('manual');
+    await page.waitForSelector('#liveCatalogStatus.login-pending');
+    assert.equal(st.readCalls.length, 0);
+    ready();
+    await page.waitForSelector('#liveCatalogNotice.is-ok');
+    assert.equal(await page.locator('.login-pending').count(), 0);
+    assert.deepEqual(st.readCalls.map(read => read.batchCode), ['B-MAIN']);
+    assert.equal(st.ctxCalls, 2);
+    assert.equal(agent.keepBrowserOpen, true);
+    assert.equal(agent.running, false);
+
+    await offline();
+    await page.click('[aria-controls="creditsPage"]');
+    await page.click('#academicArchiveButton');
+    await page.waitForSelector('#academicRefreshButton:enabled');
+    assert.equal(login.mock.callCount(), 1);
+    await page.click('#academicRefreshButton');
+    await waitLogin('manual');
+    await checkRed('#academicProgressStatus');
+    assert.equal(academic.mock.callCount(), 0);
+    ready();
+    await page.waitForSelector('#academicRefreshButton:enabled');
+    assert.equal(academic.mock.callCount(), 1);
+    assert.equal(await page.isVisible('#modalBackdrop'), false);
+    await page.click('#academicPanelClose');
+
+    await offline();
+    await page.click('#gradeHistoryButton');
+    await waitLogin('manual');
+    await checkRed('#modalBody p');
+    assert.equal(grades.mock.callCount(), 0);
+    ready();
+    await page.waitForSelector('#gradeHistoryTable');
+    assert.match(await page.innerText('#modalBody p'), /当前显示范围.*仅覆盖当前学期/);
+    assert.equal(grades.mock.callCount(), 1);
+    assert.equal(login.mock.callCount(), 3);
+    assert.deepEqual(login.mock.calls.map(call => call.arguments[0]), ['selection', 'academic', 'grades']);
+    assert.equal(agent.keepBrowserOpen, true);
+    await page.click('#modalCloseButton');
+
+    await offline();
+    await page.click('#gradeHistoryButton');
+    await page.waitForSelector('#gradeHistoryTable');
+    assert.match(await page.innerText('#modalBody p'), /本地存档/);
+    assert.equal(login.mock.callCount(), 3);
+    await page.getByRole('button', { name: '重新读取', exact: true }).click();
+    await waitLogin('manual');
+    await offline();
+    await page.getByText('登录已停止，请重新读取').waitFor();
+    await checkRed('#modalBody p');
+    await page.getByRole('button', { name: '重新读取', exact: true }).click();
+    await waitLogin('manual');
+    await page.click('#modalCloseButton');
+    ready();
+    await waitLogin('ok');
+    await page.click('#gradeHistoryButton');
+    await page.waitForSelector('#gradeHistoryTable');
+    await page.getByRole('button', { name: '重新读取', exact: true }).click();
+    await page.waitForSelector('#gradeHistoryTable');
+    assert.equal(grades.mock.callCount(), 2);
+    assert.equal(login.mock.callCount(), 5);
+    await page.click('#modalCloseButton');
+    await offline();
+    await page.click('#academicProgressButton');
+    await page.waitForSelector('#academicRefreshButton:enabled');
+    assert.equal(login.mock.callCount(), 5, '已有学业存档时直接显示');
+    await page.click('#academicRefreshButton');
+    await waitLogin('manual');
+    await page.click('#academicPanelClose');
+    ready();
+    await waitLogin('ok');
+    assert.equal(academic.mock.callCount(), 1, '收起后取消续读');
+    await offline();
+    await page.click('#academicProgressButton');
+    await page.waitForSelector('#academicRefreshButton:enabled');
+    await page.click('#academicRefreshButton');
+    await waitLogin('manual');
+    const switched = await httpJson(base, '/api/profiles', 'POST', { displayName: '新档案', accountId: '009913' });
+    await page.waitForFunction(id => window.jnuWorkbench.state.activeProfileId === id, switched.body.activeProfileId);
+    ready();
+    await waitLogin('ok');
+    assert.equal(academic.mock.callCount(), 1, '切档后取消原档案的续读');
+    assert.equal(await page.isVisible('#academicPanel'), false);
+  } finally {
+    await browser.close();
+    agent.keepBrowserOpen = false;
+    await service.shutdown();
+  }
+});
+
+test('我的课表按学期读教务，重开复用存档，退选清空，失败和切档隔离', async t => {
+  const service = await startServer(0);
+  const { agent } = service;
+  const launched = await bootPage(t, service, '009954', '课表读取测试');
+  if (!launched) { await service.shutdown(); return; }
+  const { page, browser, base } = launched;
+  const term = '2025-2026-1';
+  const row = { ...makeMockCatalog('B', 'T', 'SIM').rows[0], term };
+  agent.knownSelectedRows = [row];
+  const login = t.mock.method(agent, 'login', async () => {
+    agent.keepBrowserOpen = true;
+    agent.updateRuntime({ login: 'manual', browser: 'open' });
+  });
+  let result = { ok: true, term, courses: [{ ...row, courseName: '教务课程', localClassId: true, teachingClassId: 'TT-LOCAL-SIM' }] };
+  const read = t.mock.method(agent, 'readSchoolTimetable', async () => result);
+  try {
+    await page.goto(base);
+    await page.click('#openTimetableNavButton');
+    await page.locator('.tt-b-name', { hasText: row.courseName }).waitFor();
+    assert.equal(read.mock.callCount(), 0);
+    await page.click('#readSchoolTimetable');
+    await page.waitForSelector('#timetableStatus.login-pending');
+    assert.equal(login.mock.calls[0].arguments[0], 'timetable');
+    agent.updateRuntime({ login: 'ok' });
+    await page.locator('.tt-b-name', { hasText: '教务课程' }).waitFor();
+    assert.deepEqual(read.mock.calls[0].arguments, [term, { allowLogin: true }]);
+    assert.doesNotMatch(await page.innerText('#timetableView'), /TT-LOCAL/);
+    await page.selectOption('#timetableTerm', '2025-2026-2');
+    await page.waitForFunction(() => !document.querySelector('.tt-block'));
+    assert.equal(await page.isDisabled('#exportTimetableButton'), true);
+    await page.selectOption('#timetableTerm', term);
+    await page.locator('.tt-b-name', { hasText: '教务课程' }).waitFor();
+    assert.equal(read.mock.callCount(), 1);
+    result = { ok: false, error: '模拟教务失败' };
+    await page.click('#readSchoolTimetable');
+    await page.getByText('模拟教务失败').waitFor();
+    assert.equal(await page.innerText('.tt-b-name'), '教务课程');
+    result = { ok: true, term, courses: [] };
+    await page.click('#readSchoolTimetable');
+    await page.waitForFunction(() => document.querySelector('#timetableStatus').textContent.includes('0 门'));
+    await page.reload();
+    await page.click('#openTimetableNavButton');
+    await page.waitForFunction(() => document.querySelector('#timetableStatus').textContent.includes('0 门'));
+    assert.equal(await page.locator('.tt-block').count(), 0);
+    assert.equal(read.mock.callCount(), 3);
+    const next = await httpJson(base, '/api/profiles', 'POST', { displayName: '课表新档案', accountId: '009955' });
+    await page.waitForFunction(id => window.jnuWorkbench.state.activeProfileId === id, next.body.activeProfileId);
+    await page.waitForFunction(() => document.querySelector('#timetableTerm').value === '');
+    assert.doesNotMatch(await page.innerText('#timetableStatus'), /0 门/);
+  } finally {
+    await browser.close();
+    agent.keepBrowserOpen = false;
+    await service.shutdown();
+  }
+});
+
 test('目录批次修复①：同一窗口两批连续读取保存，保存/刷新后保留有效批次和课型且不隐式多存', async t => {
   const service = await startServer(0);
   const st = { ctxCalls: 0, readCalls: [], tag: 'A' };
@@ -313,7 +500,7 @@ test('目录批次修复③：登录完成自动补读、并发串行不重叠�
     }
 
     const releaseAfterLeave = await holdContext();
-    await page.click('[aria-controls="tasksPage"]');
+    await page.click('[aria-controls="grabTasksPage"]');
     await releaseAfterLeave();
     assert.equal(await page.isHidden('#catalogPage'), true);
     assert.equal(await page.evaluate(() => window.jnuWorkbench.liveCatalogContext.currentBatchCode), 'B-PRE', '离页后迟到 context 不覆盖缓存');
@@ -362,7 +549,7 @@ test('目录批次修复④：关闭重开后迟到的 read 不改新页面选�
     });
     await page.waitForTimeout(100);
     assert.equal(st.readCalls.length, 1, '慢速 read 已发出');
-    await page.click('[aria-controls="tasksPage"]');
+    await page.click('[aria-controls="grabTasksPage"]');
     await page.click('#openCatalogsButton');
     await page.waitForFunction(() => document.getElementById('liveCatalogBatchSelect').dataset.contextOk === '1');
     await page.selectOption('#liveCatalogBatchSelect', 'B-PRE'); // 用户在新页面手动选定第一批

@@ -2,6 +2,7 @@
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
 const Reader = require('../src/catalog-reader');
+const { CourseAgent } = require('../src/course-agent');
 const { validateCatalog, catalogFileName } = require('../src/catalog-schema');
 
 const saved = { fetch: global.fetch, sessionStorage: global.sessionStorage, location: global.location, document: global.document };
@@ -31,6 +32,124 @@ function installPage(handler, overrides = {}) {
 function jsonResponse(payload, status = 200) {
   return { type: 'basic', status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(payload) };
 }
+
+function snipRound(rows) {
+  const courses = rows.map((row, i) => ({
+    id: 'sample-' + i, courseNumber: row.courseNumber, teachingClassId: row.teachingClassID,
+    mode: 'snip', status: 'queued', nextCheckAt: 0, term: '2026-2027-2', batchCode: 'B1',
+    teachingClassType: 'TJKC', campus: '2', isMajor: '1',
+  }));
+  const state = { settings: { dryRun: true }, courses, completed: [] };
+  const store = { state, profile: { accountId: '20260001' }, save() {}, snapshot: () => state };
+  const agent = new CourseAgent({ store, profileDir: '', emit() {} });
+  agent.running = true;
+  agent.runningModes.add('snip');
+  agent.context = {};
+  agent.selectionReady = true;
+  agent.page = { evaluate: async (fn, args) => fn(args), url: () => 'https://jwxk.example.test/' };
+  const stats = { reloads: 0, searches: [], queries: [], waits: [] };
+  agent.sleep = async ms => stats.waits.push(ms);
+  agent.isSelectionApp = async () => true;
+  agent.refreshSnipCourseData = async () => { stats.reloads++; };
+  agent.searchCourse = async course => {
+    stats.searches.push(course.id);
+    return { matches: [], totalRows: 0 };
+  };
+  installPage((url, init) => {
+    if (url.includes('/student/')) return jsonResponse(studentPayload());
+    const query = JSON.parse(new URLSearchParams(init.body).get('querySetting'));
+    stats.queries.push([new URL(url).pathname.split('/').pop(), query.data.queryContent]);
+    const dataList = rows.map(row => ({ courseNumber: row.courseNumber, courseName: '示例课', tcList: [row] }));
+    return jsonResponse({ code: '1', totalCount: rows.length, dataList });
+  });
+  return { agent, courses, stats };
+}
+
+const fullClass = { courseNumber: 'C01', teachingClassID: 'T01', classCapacity: '70', numberOfSelected: '70',
+  numberOfFirstVolunteer: '0', isFull: '1', isConflict: '0', conflictDesc: 'null', hasTest: '0', isChoose: null, campus: '2' };
+
+test('同轮推荐班共查满员，下轮精英班样例 0/45 回到页面核验', async () => {
+  const rows = [{ ...fullClass }, { ...fullClass, courseNumber: 'C02', teachingClassID: 'T02' }];
+  const { agent, courses, stats } = snipRound(rows);
+  await agent.processDueCourses(courses);
+  assert.deepEqual(courses.map(c => c.status), ['full', 'full']);
+  assert.equal(courses[0].lastResult.matches[0].selected, 70);
+  assert.deepEqual(stats, { reloads: 0, searches: [], queries: [['recommendedCourse.do', '']], waits: [] });
+  Object.assign(rows[1], { classCapacity: '45', numberOfSelected: '0', isFull: '0' });
+  for (const c of courses) c.nextCheckAt = 0;
+  await agent.processDueCourses(courses);
+  assert.equal(stats.queries.length, 2);
+  assert.deepEqual(stats.searches, ['sample-1']);
+  assert.equal(courses[1].status, 'not-found');
+});
+
+test('余量缺页、歧义、冲突、已选和实验班都不能跳过页面', () => {
+  const row = { ...fullClass, courseName: '示例课' };
+  const target = { ...row, teachingClassId: row.teachingClassID, batchCode: 'B1', term: '2026-2027-2' };
+  const check = (rows, total = rows.length) => Reader.snipFullMatches({ rows, total }, target);
+  assert.equal(check([row]).length, 1);
+  assert.equal(check([row], 2), null);
+  assert.equal(check([row, row]), null);
+  for (const patch of [{ isFull: '0' }, { numberOfSelected: '69' }, { numberOfSelected: null }, { isConflict: '1' },
+    { isChoose: '1' }, { canSelect: '1' }, { hasTest: '1' }, { testTeachingClassID: 'LAB' }, { courseNumber: 'OTHER' },
+    { campus: '1' }, { batchCode: 'B2' }, { term: '2026-2027-1' }, { teachingClassType: 'XGXK' }]) {
+    assert.equal(check([{ ...row, ...patch }]), null, JSON.stringify(patch));
+  }
+});
+
+test('通识按课程号查，推荐课不同批次独立查询', async () => {
+  const rows = ['01', '02', '03'].map(n => ({ ...fullClass, courseNumber: 'C' + n, teachingClassID: 'T' + n }));
+  const { agent, courses, stats } = snipRound(rows);
+  courses[1].batchCode = 'B2';
+  courses[2].teachingClassType = 'XGXK';
+  await agent.processDueCourses(courses);
+  assert.deepEqual(stats.queries, [['recommendedCourse.do', ''], ['recommendedCourse.do', ''], ['publicCourse.do', 'C03']]);
+  assert.equal(stats.waits.length, 2);
+  assert.equal(stats.reloads, 0);
+  assert.equal(stats.searches.length, 0);
+});
+
+test('同轮已满快照在 1.5 秒后重查', async () => {
+  const { agent, courses, stats } = snipRound([fullClass]);
+  let now = 10000;
+  agent.now = () => now;
+  const pages = new Map();
+  await agent.checkSnipCourse(courses[0], pages);
+  now += 1499;
+  await agent.checkSnipCourse(courses[0], pages);
+  assert.equal(stats.queries.length, 1);
+  now++;
+  await agent.checkSnipCourse(courses[0], pages);
+  assert.equal(stats.queries.length, 2);
+});
+
+test('余量查询期间登录身份变化阻止使用结果和页面搜索', async () => {
+  const { agent, courses, stats } = snipRound([fullClass]);
+  agent.getSessionStudentCode = async () => stats.queries.length ? 'OTHER' : agent.store.profile.accountId;
+  const pages = new Map();
+  await assert.rejects(agent.checkSnipCourse(courses[0], pages), /登录身份已变化/);
+  assert.equal(pages.size, 0);
+  assert.equal(stats.searches.length, 0);
+});
+
+test('停止或切档后丢弃迟到余量，禁止继续页面搜索', async () => {
+  for (const action of ['stop', 'switch']) {
+    const { agent, courses, stats } = snipRound([fullClass]);
+    const evaluate = agent.page.evaluate;
+    agent.page.evaluate = async (fn, args) => {
+      const result = await evaluate(fn, args);
+      if (fn === Reader.fetchCatalogPagesInPage) {
+        if (action === 'stop') await agent.stop({ mode: 'snip' });
+        else agent.store.state = { ...agent.store.state, courses: [{ ...courses[0], status: 'queued' }] };
+      }
+      return result;
+    };
+    await agent.processDueCourses(courses);
+    assert.equal(stats.queries.length, 1);
+    assert.equal(stats.searches.length, 0);
+    assert.equal(agent.store.state.courses[0].status, 'queued');
+  }
+});
 
 function studentPayload() {
   return {

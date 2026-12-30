@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const profileModel = require('./profile');
+const { DEFAULTS: DEFAULT_APPEARANCE, isLightColor } = require('../public/lib/appearance');
 const { storedTaskMode, DEFAULT_GRAB_ACTION_GAP_MS, normalizeTerm } = require('../public/lib/course-rules');
 
 const LEGACY_MODES = Object.freeze({ snip: 'watch', grab: 'rush' });
@@ -263,6 +264,13 @@ function summarizeProfile(profile, updatedAt) {
   };
 }
 
+function parseAppearance(value) {
+  const { color, unrestricted } = value || {};
+  if (typeof unrestricted !== 'boolean' || typeof color !== 'string' || !/^#[a-f0-9]{6}$/i.test(color)) return null;
+  if (!unrestricted && !isLightColor(color)) return null;
+  return { color: color.toLowerCase(), unrestricted };
+}
+
 class Store {
   constructor(filePath, options = {}) {
     this.filePath = filePath;
@@ -374,8 +382,10 @@ class Store {
   load() {
     let pointerId = null;
     this.hideDefaultWorkspace = false;
+    this.appearance = DEFAULT_APPEARANCE;
     try {
       const pointer = JSON.parse(fs.readFileSync(this.activeFile, 'utf8'));
+      this.appearance = parseAppearance(pointer?.appearance) || DEFAULT_APPEARANCE;
       this.hideDefaultWorkspace = pointer?.hideDefaultWorkspace === true;
       if (pointer && (pointer.profileId === null || typeof pointer.profileId === 'string')) pointerId = pointer.profileId;
     } catch (error) {
@@ -441,9 +451,18 @@ class Store {
     }
   }
 
-  activePointer(profileId, hideDefaultWorkspace = this.hideDefaultWorkspace) {
+  activePointer(profileId, hideDefaultWorkspace = this.hideDefaultWorkspace, appearance = this.appearance) {
     const pointer = hideDefaultWorkspace ? { profileId, hideDefaultWorkspace } : { profileId };
+    if (appearance.unrestricted || appearance.color !== DEFAULT_APPEARANCE.color) pointer.appearance = appearance;
     return JSON.stringify(pointer, null, 2) + '\n';
+  }
+
+  saveAppearance(value) {
+    const appearance = parseAppearance(value);
+    if (!appearance) return false;
+    this._writeAtomic(this.activeFile, this.activePointer(this.activeProfileId, this.hideDefaultWorkspace, appearance));
+    this.appearance = appearance;
+    return true;
   }
 
   save(hideDefaultWorkspace = this.hideDefaultWorkspace) {

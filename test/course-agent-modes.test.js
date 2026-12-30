@@ -76,6 +76,69 @@ test('单独登入只读目录，已有非演练任务保持原状，启停模�
   assert.equal(agent.page, null);
 });
 
+test('直接开始蹲课和从统一认证页启动均自动进入选课系统', async () => {
+  for (const fromLogin of [false, true]) {
+    const agent = new CourseAgent({ store: makeStore([]), profileDir: '' });
+    const visits = [];
+    const portal = agent.portalConfig().startUrl;
+    agent.ensureContext = async () => {
+      agent.context = { close: async () => {} };
+      agent.page = {
+        isClosed: () => false,
+        url: () => visits.at(-1) || 'about:blank',
+        goto: async url => { visits.push(url); },
+        evaluate: async () => false,
+      };
+    };
+    agent.clearBrowserSessionRestore = () => {};
+    agent.accessDeniedText = async () => '';
+    agent.isSelectionApp = async () => false;
+    agent.clickFirstVisible = async () => false;
+    agent.enterSelectionIfNeeded = async () => agent.page.url() === portal;
+    agent.sleep = async () => {
+      if (!agent.running) await agent.start({ mode: 'snip' });
+      else await new Promise(resolve => { agent.resumeLoop = resolve; });
+    };
+    try {
+      if (fromLogin) await agent.login();
+      else await agent.start({ mode: 'snip' });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(visits, fromLogin ? ['https://icas.jnu.edu.cn/cas/login', portal] : [portal]);
+      assert.equal(agent.selectionReady, true);
+    } finally {
+      await agent.stop();
+    }
+  }
+});
+
+test('抢课、蹲课和选课读取在统一认证成功页补跳一次选课入口', async () => {
+  for (const mode of ['grab', 'snip', 'selection']) {
+    const agent = new CourseAgent({ store: makeStore([]), profileDir: '' });
+    const visits = [];
+    const portal = agent.portalConfig().startUrl;
+    agent.keepBrowserOpen = true;
+    if (mode === 'selection') agent.loginTarget = mode;
+    else {
+      agent.running = true;
+      agent.runningModes.add(mode);
+    }
+    agent.page = {
+      url: () => visits.length === 1 ? 'https://icas.jnu.edu.cn/cas/login' : portal,
+      goto: async url => { visits.push(url); },
+      evaluate: async () => true,
+    };
+    agent.accessDeniedText = async () => '';
+    agent.isSelectionApp = async () => false;
+    agent.clickFirstVisible = async () => false;
+    agent.enterSelectionIfNeeded = async () => {
+      assert.deepEqual(visits, [portal, portal], mode);
+      return true;
+    };
+    assert.equal(await agent.recoverLogin(), true);
+    assert.equal(agent.runtime.page, 'selection');
+  }
+});
+
 test('snip and grab can start together on one loop and stop independently', async () => {
   const { agent, store } = await makeAgent([
     { id: 'w1', courseNumber: 'W100', mode: 'snip', status: 'queued', nextCheckAt: 0 },
@@ -124,7 +187,11 @@ test('snip and grab can start together on one loop and stop independently', asyn
     assert.equal(state.runtime.running, false);
     assert.deepEqual(state.runtime.runningModes, []);
     assert.deepEqual(state.runtime.modes, { snip: { running: false }, grab: { running: false } });
-    assert.equal(agent.contextCloses, 1, '最后一个模式停止后关闭共享浏览器');
+    assert.equal(agent.contextCloses, 0, '最后一个模式停止只暂停任务，不关闭登录窗口');
+    assert.equal(agent.publicState().runtime.loginOnly, true, '停止后保留登录窗口待命');
+    assert.equal(agent.keepBrowserOpen, true);
+    await agent.stop();
+    assert.equal(agent.contextCloses, 1, '仅顶栏登出停止/显式全停才关闭浏览器');
   } finally {
     if (agent.running) await agent.stop();
   }

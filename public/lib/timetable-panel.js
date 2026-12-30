@@ -15,6 +15,8 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   const exportButton = document.getElementById('exportTimetableButton');
   const printButton = document.getElementById('printTimetableButton');
   const readButton = document.getElementById('readTimetableCredits');
+  const schoolButton = document.getElementById('readSchoolTimetable');
+  const selectedInput = host.querySelector('input[value="selected"]');
   const primaryOnlyToggle = document.getElementById('timetablePrimaryOnly');
   const unscheduled = document.getElementById('timetableUnscheduled');
   let schoolCredits = null;
@@ -26,10 +28,13 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   let lastRows = '';
   let exporting = false;
   let active = false;
-  let returnPageId = 'tasksPage';
+  let returnPageId = 'grabTasksPage';
   let returnPane = 1;
   let opening = false;
   let pastLoadAttempted = false;
+  let schoolRequest = 0;
+  let school = null;
+  let unscheduledRows = [];
 
   week.add(new Option('全部周次', '0'));
   for (let n = 1; n <= 30; n++) week.add(new Option('第 ' + n + ' 周', String(n)));
@@ -43,6 +48,11 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   }
 
   function clearState() {
+    schoolRequest++;
+    school = null;
+    unscheduledRows = [];
+    status.classList.remove('red', 'login-pending');
+    if (schoolButton) schoolButton.disabled = false;
     view.replaceChildren();
     if (unscheduled) unscheduled.replaceChildren();
     preset.replaceChildren();
@@ -58,6 +68,10 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   }
 
   function prepare(source, currentDraft) {
+    schoolRequest++;
+    school = null;
+    lastRows = '';
+    if (schoolButton) schoolButton.disabled = false;
     draft = currentDraft;
     const plans = workbench.state?.presets || [];
     preset.replaceChildren(...plans.map(p => new Option(p.name, p.presetId)));
@@ -68,7 +82,6 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     preset.disabled = !preset.options.length;
     if (preset.disabled) preset.add(new Option('暂无预设', ''));
     const groups = sources();
-    const hasRows = groups.selected.length || groups.tasks.length;
     for (const input of filters) {
       input.disabled = (input.value === 'preset' && preset.disabled) || (input.value === 'past' && !groups.past.length && typeof workbench.loadPastTermCourses !== 'function');
       input.checked = source ? input.value === source : input.value === 'selected';
@@ -98,7 +111,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
         }
         return;
       }
-      const target = returnPageId && returnPageId !== 'timetablePage' ? returnPageId : 'tasksPage';
+      const target = returnPageId && returnPageId !== 'timetablePage' ? returnPageId : 'grabTasksPage';
       const hasReturnPage = target !== 'timetablePage';
       if (hasReturnPage && returnPane && controller && typeof controller.openPage === 'function') {
         active = false;
@@ -119,8 +132,9 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   function sources() {
     const state = workbench.state || {};
     const plan = preset.value === 'draft' ? draft : state.presets?.find(p => p.presetId === preset.value);
+    const snapshot = Array.isArray(state.timetableSelectedCourses) ? state.timetableSelectedCourses : (state.selectedCourses || state.knownSelectedRows || []);
     return {
-      selected: Array.isArray(state.timetableSelectedCourses) ? state.timetableSelectedCourses : (state.selectedCourses || state.knownSelectedRows || []),
+      selected: school && school.source !== 'empty' ? school.courses.map(row => ({ ...row, term: school.term })) : snapshot,
       tasks: state.courses || [],
       preset: (plan?.targets || []).map(row => ({ ...row, term: row.term || plan.term, batchCode: row.batchCode || plan.batchCode })),
       past: (Array.isArray(state.pastTermCourses) && state.pastTermCourses.length ? state.pastTermCourses : (Array.isArray(workbench.pastTermCourses) ? workbench.pastTermCourses : (Array.isArray(state.pastTermCourses) ? state.pastTermCourses : []))),
@@ -199,7 +213,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     generation++;
     active = false;
     pastLoadAttempted = false;
-    returnPageId = 'tasksPage';
+    returnPageId = 'grabTasksPage';
     returnPane = 1;
     if (!pageMode && dialog && dialog.open) dialog.close();
     clearState();
@@ -222,7 +236,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     readButton.disabled = true;
     status.textContent = '正在读取学分…';
     try {
-      const result = await workbench.readTermCredits(workbench.state.activeProfileId);
+      const result = await workbench.readTermCredits(workbench.state.activeProfileId, status);
       if (request !== generation || selectedTerm !== term.value) return;
       if (!window.CourseRules.sameTerm(result.creditTerm, selectedTerm)) {
         status.textContent = '官网学期为 ' + result.creditTerm + '，请核对课表学期';
@@ -238,11 +252,65 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     }
   });
 
+  async function loadSchool(preferSaved, wanted = term.value) {
+    const { activeProfileId: profileId, profile, runtime } = workbench.state;
+    const accountId = profile?.accountId;
+    if (!profileId || !accountId) {
+      status.textContent = '请先选择档案并填写学号';
+      return;
+    }
+    const request = ++schoolRequest;
+    const live = () => request === schoolRequest && isVisibleNow() &&
+      workbench.state.activeProfileId === profileId && workbench.state.profile?.accountId === accountId;
+    schoolButton.disabled = true;
+    status.classList.remove('red');
+    if (preferSaved) {
+      generation++;
+      visible = courses = unscheduledRows = [];
+      view.replaceChildren();
+      unscheduled?.replaceChildren();
+      printButton.disabled = exportButton.disabled = week.disabled = true;
+      document.getElementById('timetablePrintTitle').textContent = '';
+    }
+    try {
+      if (!preferSaved && runtime.login !== 'ok' && !await workbench.waitForSchoolLogin(status, live, 'timetable')) return;
+      if (!live()) return;
+      status.textContent = preferSaved ? '正在读取课表存档…' : '正在读取教务课表…';
+      const result = await api('/api/school-timetable', 'POST', { profileId, accountId, term: wanted, preferSaved });
+      if (!live()) return;
+      school = result;
+      if (preferSaved && !wanted) {
+        const latest = (workbench.state.timetableSelectedCourses || [])
+          .map(row => window.CourseRules.normalizeTerm(row.term)).filter(Boolean).sort().pop();
+        if (latest && latest > (result.term || '')) school = { source: 'empty', term: latest, terms: result.terms };
+      }
+      if (!preferSaved) selectedInput.checked = true;
+      lastRows = '';
+      await refresh(null, school.term || '');
+    } catch (error) {
+      if (live() && preferSaved) {
+        school = { source: 'empty', term: wanted, terms: school?.terms };
+        lastRows = '';
+        await refresh(null, wanted);
+      }
+      if (live()) {
+        status.classList.add('red');
+        status.textContent = error.message;
+      }
+    } finally {
+      if (live()) schoolButton.disabled = false;
+    }
+  }
+
+  schoolButton?.addEventListener('click', () => loadSchool(false));
+
   function draw() {
+    if (!term.selectedOptions.length) return;
     const scope = primaryOnlyToggle.checked ? window.Timetable.primaryOnly(courses) : courses;
     visible = scope.filter(course => course.term === term.value);
     document.getElementById('timetablePrintTitle').textContent = '我的课表 · ' + term.selectedOptions[0].textContent;
     window.Timetable.render(view, visible, Number(week.value), budget());
+    drawUnscheduled(unscheduledRows.filter(row => row.past || row.term === term.value));
     printButton.disabled = !visible.length;
     exportButton.disabled = !visible.length || exporting;
   }
@@ -260,7 +328,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
       item.textContent = [
         row.courseName || row.courseNumber || '未命名课程',
         row.term || '学期待核对',
-        row.teachingClassId ? '班号 ' + row.teachingClassId : '班号待核对',
+        row.teachingClassId && !row.localClassId ? '班号 ' + row.teachingClassId : '班号待核对',
         row.teachingPlace || '上课时间待核对',
       ].join(' · ');
       list.append(item);
@@ -268,10 +336,17 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     unscheduled.replaceChildren(title, list);
   }
 
-  async function refresh(event) {
+  async function refresh(event, schoolTerm) {
     if (!isVisibleNow()) return;
-    const requestGeneration = generation;
+    const showSchool = schoolButton && selectedInput.checked && workbench.state?.profile?.accountId;
     let groups = sources();
+    const showPreset = event?.target === preset || (event?.target?.value === 'preset' && event.target.checked);
+    const preferredTerm = showPreset ? window.CourseRules.normalizeTerm(groups.preset[0]?.term) : schoolTerm ?? term.value;
+    if (showSchool && schoolTerm === undefined) {
+      if (schoolButton.disabled && !event) return;
+      if (!school || (school.term || '') !== preferredTerm) return loadSchool(true, preferredTerm);
+    }
+    const requestGeneration = generation;
     const pastInput = filters.find(input => input.value === 'past');
     if (pastInput && pastInput.checked && !groups.past.length && !pastLoadAttempted && typeof workbench.loadPastTermCourses === 'function') {
       pastLoadAttempted = true;
@@ -280,7 +355,6 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
       groups = sources();
       lastRows = '';
     }
-    const showPreset = event?.target === preset || (event?.target?.value === 'preset' && event.target.checked);
     const selected = groups.selected
       .map(row => ({ term: window.CourseRules.normalizeTerm(row.term), batchCode: row.batchCode, courseNumber: row.courseNumber, teachingClassId: row.teachingClassId }));
     const rows = [];
@@ -292,6 +366,8 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
           courseNumber: row.courseNumber, teachingClassId: row.teachingClassId, testTeachingClassId: row.testTeachingClassId,
           courseName: row.courseName, credits: row.credits ?? row.credit, teacherName: row.teacherName || row.teacher,
           teachingPlace: row.teachingPlace || row.place,
+          localClassId: row.localClassId === true,
+          past: input.value === 'past',
           fallbackOnly: input.value !== 'selected' && !!(row.fallbackForOrder || row.fallbackFor),
           scheduleMissing: row.scheduleMissing === true,
         });
@@ -304,7 +380,7 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     const settings = JSON.stringify([creditTerm, termCredits, termCreditLimit]);
     if (settings !== savedCredits) schoolCredits = null;
     savedCredits = settings;
-    const fingerprint = JSON.stringify([rows, selected, summaries.map(cat => cat.catalogId), settings]);
+    const fingerprint = JSON.stringify([rows, selected, summaries.map(cat => cat.catalogId), settings, !!showSchool]);
     if (lastRows === fingerprint) return;
     lastRows = fingerprint;
     const request = ++generation;
@@ -338,12 +414,24 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
       if (!row.term && matches?.size === 1) row.term = [...matches][0];
     }
     const terms = [...new Set(rows.map(row => row.term))].sort().reverse();
-    const preferredTerm = showPreset ? window.CourseRules.normalizeTerm(groups.preset[0]?.term) : term.value;
-    const keepTerm = showPreset || term.options.length > 0;
-    term.replaceChildren(...terms.map(value => new Option(value || '未识别学期', value)));
-    if (!terms.length) term.add(new Option('暂无学期', ''));
-    if (keepTerm && terms.includes(preferredTerm)) term.value = preferredTerm;
-    term.disabled = terms.length < 2;
+    const keepTerm = showPreset || schoolTerm || term.options.length > 0;
+    const options = new Set(terms);
+    if (showSchool) {
+      if (preferredTerm) options.add(preferredTerm);
+      for (const saved of school?.terms || []) options.add(saved);
+      for (const row of workbench.state.timetableSelectedCourses || []) {
+        if (row.term) options.add(window.CourseRules.normalizeTerm(row.term));
+      }
+      const year = new Date().getFullYear();
+      for (let start = year + 1; start >= year - 8; start--) {
+        for (const part of [1, 2, 3]) options.add(start + '-' + (start + 1) + '-' + part);
+      }
+      options.add('');
+    }
+    term.replaceChildren(...[...options].sort().reverse().map(value => new Option(value || (showSchool ? '教务当前学期' : '未识别学期'), value)));
+    if (!options.size) term.add(new Option('暂无学期', ''));
+    term.value = keepTerm && options.has(preferredTerm) ? preferredTerm : terms[0] || '';
+    term.disabled = options.size < 2;
     week.disabled = false;
     courses = terms.flatMap(value => window.CourseRules.buildTimetableCourses(rows.filter(row => row.term === value), catalogs));
     for (const course of courses) {
@@ -353,12 +441,17 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
     }
     const messages = [];
     if (failures) messages.push(failures + ' 份目录读取失败');
-    if (filters[0].checked && !groups.selected.length) messages.push('可在目录中点击“查询本批次已选课”');
+    if (showSchool && school?.term === term.value && school.source !== 'empty') {
+      messages.push('教务课表 ' + school.courses.length + ' 门 · ' + new Date(school.savedAt).toLocaleString('zh-CN'));
+    } else if (selectedInput.checked && !selected.some(row => row.term === term.value)) {
+      messages.push('请点击“读取课表”');
+    }
     if (terms.length > 1) messages.push('共 ' + terms.length + ' 个学期，分开显示');
-    if (!courses.length) messages.push('请勾选有课程的来源');
+    if (!courses.length && !selectedInput.checked) messages.push('请勾选有课程的来源');
+    status.classList.remove('red');
     status.textContent = messages.join(' · ');
+    unscheduledRows = rows;
     draw();
-    drawUnscheduled(rows);
   }
 
   const pastInput = filters.find(input => input.value === 'past');
@@ -368,6 +461,16 @@ function createTimetablePanel(workbench, { api, downloadFn }) {
   for (const input of filters) input.addEventListener('change', refresh);
   term.addEventListener('change', () => {
     status.textContent = '';
+    if (schoolButton && selectedInput.checked && workbench.state.profile?.accountId) {
+      if (!term.value) {
+        schoolRequest++;
+        schoolButton.disabled = false;
+        school = { source: 'empty', term: '', terms: school?.terms };
+        lastRows = '';
+        return refresh();
+      }
+      return loadSchool(true);
+    }
     draw();
   });
   week.addEventListener('change', draw);

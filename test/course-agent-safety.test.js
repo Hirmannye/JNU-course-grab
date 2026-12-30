@@ -708,6 +708,11 @@ test('冲突备选等首选 B：B 精确成功转 A2，B 满员才放行 A1，�
     const a1 = grabChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
     const a2 = grabChoice('A2', '三', { fallbackFor: 'A', fallbackRank: 2 });
     const { agent, replies, calls } = runChoices([a, a1, a2, b]);
+    const reads = [];
+    agent.searchCourse = async item => {
+      reads.push(item.id);
+      return { matches: [] };
+    };
     replies.set('A', capacityReply);
     if (result === 'full') replies.set('B', capacityReply);
     if (result === 'error') replies.set('B', { kind: 'temporary', code: '-1', message: '系统繁忙' });
@@ -719,9 +724,19 @@ test('冲突备选等首选 B：B 精确成功转 A2，B 满员才放行 A1，�
       continue;
     }
     assert.deepEqual(calls, ['A', 'B', result === 'full' ? 'A1' : 'A2']);
-    assert.equal(a.status, 'paused');
-    assert.equal(a.fallbackIds, undefined);
-    assert.equal((result === 'full' ? a2 : a1).status, 'paused');
+    // A1 与已选 B 冲突时，保留 A 的只读观察，跳过 A1。
+    assert.equal(a.status, 'not-found');
+    assert.equal(a.securedWatch, true);
+    assert.deepEqual(a.fallbackIds, []);
+    assert.deepEqual(reads, ['A']);
+    if (result === 'full') {
+      assert.equal(a2.status, 'paused');
+      assert.equal(a2.groupCompleted, true);
+    } else {
+      assert.equal(a1.status, 'paused');
+      assert.equal(a1.groupCompleted, true);
+      assert.equal(a.securedRank, 2);
+    }
   }
 });
 
@@ -762,6 +777,325 @@ test('备选排队不抢占：本地等待、学校受理和退避期间，冲�
     await agent.processDueCourses([b1, b2]);
     assert.deepEqual(calls, ['A', 'B', 'A1', 'A1', outcome === 'full' ? 'B1' : 'B2']);
   }
+});
+
+test('首选成功后同组备选立即从待命发包队列踢出，不再进入发送', async () => {
+  const a = grabChoice('A', '一', { fallbackIds: ['A1'] });
+  const a1 = grabChoice('A1', '二', { fallbackFor: 'A', fallbackRank: 1 });
+  const { agent } = setupAgent([a, a1], { dryRun: false });
+  agent.running = true;
+  agent.runningModes.add('grab');
+  // 走真实 activeCourses() 入队：fallbackQueue 保存 course 对象而不是 id。
+  a.status = 'manual';
+  a.capacityRejected = true;
+  a1.status = 'queued';
+  a1.nextCheckAt = 0;
+  assert.deepEqual(agent.activeCourses().map(item => item.id), ['A1']);
+  assert.equal(agent.fallbackQueue.has(a1), true);
+  assert.equal([...agent.fallbackQueue].every(item => item && typeof item === 'object'), true);
+  agent.completeCourse(a, bug02ExactRow(a));
+  assert.equal(agent.fallbackQueue.has(a1), false, '首选成功后 a1 对象必须从待命发包队列踢出');
+  assert.equal([...agent.fallbackQueue].some(item => item && item.id === a1.id), false);
+  assert.equal(a1.groupCompleted, true);
+  assert.equal(a1.status, 'paused');
+  let checks = 0;
+  const originalCheck = agent.checkCourse.bind(agent);
+  agent.checkCourse = async course => { checks++; return originalCheck(course); };
+  await agent.processDueCourses([a1]);
+  assert.equal(checks, 0, '已排 due 的 a1 在首选成功之后也不得再被调度');
+});
+
+test('同课顺序组抢到 A2 后每轮只取最高可用班，A0 明确满员才查 A1', async () => {
+  const a0 = grabChoice('A0', '一', { fallbackIds: ['A1', 'A2', 'A3'] });
+  const [a1, a2, a3] = a0.fallbackIds.map((id, i) => grabChoice(id, '二', {
+    courseNumber: a0.courseNumber, fallbackFor: a0.id, fallbackRank: i + 1,
+  }));
+  const tasks = [a0, a1, a2, a3];
+  const { agent, calls, replies } = runChoices([...tasks]);
+  replies.set('A0', capacityReply);
+  replies.set('A1', capacityReply);
+  await agent.processDueCourses(tasks);
+  assert.deepEqual(calls, ['A0', 'A1', 'A2']);
+  assert.deepEqual(agent.activeCourses().map(c => c.id), ['A0', 'A1']);
+  assert.equal(agent.fallbackQueue.size, 0);
+  assert.equal(await agent.preheatGrabCourse(a1), false);
+  agent.deleteOriginalByApi = agent.attemptEnrollment = async () => calls.push('unexpected');
+  for (const first of ['available', 'full', 'available', 'unknown']) {
+    const reads = [];
+    agent.searchCourse = async item => {
+      reads.push(item.id);
+      if (item === a0 && first === 'unknown') return { matches: [] };
+      const full = item === a0 && first === 'full';
+      return { matches: [{ teachingClassId: item.teachingClassId, courseName: '模拟课',
+        choiceVisible: !full, capacityText: full ? '50/50' : '1/50', isFull: full }] };
+    };
+    a0.nextCheckAt = a1.nextCheckAt = 0;
+    await agent.processDueCourses([a3, a1, a0]);
+    assert.deepEqual(reads, first === 'full' ? ['A0', 'A1'] : ['A0']);
+    assert.equal(a1.status, first === 'full' ? 'available' : 'queued');
+    assert.ok(a1.nextCheckAt > agent.now());
+    assert.deepEqual(calls, ['A0', 'A1', 'A2']);
+  }
+});
+
+test('H1 抢课备选组保留 A2 时学分刚好够，先选 A0，核验两门后才退 A2', async () => {
+  for (const scenario of ['刚好够', '差一点', '并存冲突', '改号', '核验缺页', '提交前学分减少', '同课换班', '原课改时段', '连续替换', '重新满员']) {
+    const a0 = grabChoice('A0', '一', { courseName: '虚构甲', credit: 3, fallbackIds: ['A1', 'A2'] });
+    const a1 = grabChoice('A1', '二', { courseName: '虚构乙', credit: 3, fallbackFor: 'A0', fallbackRank: 1 });
+    const a2 = grabChoice('A2', scenario === '并存冲突' ? '一' : '三', {
+      courseName: '虚构丙', fallbackFor: 'A0', fallbackRank: 2, isMajor: '1',
+    });
+    if (scenario === '同课换班') Object.assign(a0, { courseNumber: a2.courseNumber, courseName: a2.courseName });
+    if (scenario === '连续替换') Object.assign(a1, { credit: 2, isMajor: '1' });
+    const unrelated = grabChoice('X', '四', { mode: 'snip' });
+    const { agent, store, replies, calls } = runChoices([a0, a1, a2, unrelated], {
+      creditTerm: 'T1', termCredits: 0, termCreditLimit: scenario === '差一点' ? 4.99 : 5,
+    });
+    agent.checkBatchSnapshot = async () => '';
+    replies.set('A0', capacityReply);
+    replies.set('A1', capacityReply);
+    replies.set('A2', { kind: 'accepted-confirmed', verifiedRow: { ...bug02ExactRow(a2), credit: '2.0' } });
+    await agent.processDueCourses([a0, a1, a2]);
+    assert.deepEqual(calls, ['A0', 'A1', 'A2']);
+    assert.equal(store.state.settings.termCredits, 2);
+    if (scenario === '改号') store.profile.accountId = 'OTHER';
+    const actions = [];
+    const row = item => ({ ...bug02ExactRow(item), credit: item.credit, term: item.term, teachingPlace: item.teachingPlace });
+    let rows = [row(a2)];
+    agent.refreshSnipCourseData = async () => {};
+    if (scenario === '原课改时段') rows[0].teachingPlace = a0.teachingPlace;
+    agent.searchCourse = async item => {
+      const full = (scenario === '连续替换' && item === a0 && !actions.length) ||
+        (scenario === '重新满员' && !item.securedWatch);
+      return { matches: [{ teachingClassId: item.teachingClassId, isFull: full,
+        courseName: item.courseName, choiceVisible: !full, capacityText: full ? '50/50' : '49/50' }] };
+    };
+    agent.courseResultProvider = async () => {
+      if (scenario === '提交前学分减少') store.state.settings.termCredits = 3;
+      const complete = scenario !== '核验缺页' || rows.length === 1;
+      if (rows.length === 2 && complete && actions.at(-1)?.startsWith('选')) actions.push('核验两门');
+      return { ok: true, complete, rows: [...rows] };
+    };
+    agent.attemptEnrollment = async item => {
+      actions.push('选' + item.id);
+      rows.push(row(item));
+      return { kind: 'dom-selected', exactSelected: true, success: true };
+    };
+    agent.page.evaluate = async (fn, args) => {
+      if (!args?.teachingClassId) return 'TEST-ACCOUNT';
+      actions.push('退' + args.teachingClassId);
+      rows = rows.filter(item => item.teachingClassId !== args.teachingClassId);
+      return { code: '1' };
+    };
+    for (let round = 0; round < 4; round++) {
+      const active = agent.activeCourses();
+      assert.ok(!active.includes(unrelated));
+      await agent.processDueCourses(active);
+    }
+    const expected = {
+      刚好够: ['选A0', '核验两门', '退TC-A2'],
+      连续替换: ['选A1', '核验两门', '退TC-A2', '选A0', '核验两门', '退TC-A1'],
+      核验缺页: ['选A0'],
+    };
+    assert.deepEqual(actions, expected[scenario] || [], scenario + ' ' + a0.lastResult?.message);
+    const replaced = scenario === '刚好够' || scenario === '连续替换';
+    assert.equal(store.state.settings.termCredits, replaced || scenario === '提交前学分减少' ? 3 : 2);
+    assert.equal(rows.some(item => item.teachingClassId === 'TC-A2'), !replaced);
+    if (scenario === '重新满员') assert.ok(a0.securedWatch && a1.securedWatch);
+  }
+});
+
+test('抢课组转 H2，满学分仍观察，只在单次确认和重新查位后退选', async () => {
+  for (const scenario of ['满学分', '同课换班', '取消', '学校锁定', '退后仍不足', '确认后满员']) {
+    const parallel = ['同课换班', '学校锁定'].includes(scenario);
+    const a0 = grabChoice('A0', '一', { courseName: '甲', fallbackIds: ['A1', 'A2'], isMajor: '1',
+      credit: scenario === '退后仍不足' ? 3 : 2 });
+    const a1 = grabChoice('A1', '二', { courseName: '乙', fallbackFor: 'A0', fallbackRank: 1 });
+    const a2 = grabChoice('A2', '三', { courseName: parallel ? '甲' : '丙', courseNumber: parallel ? 'A0' : 'A2',
+      fallbackFor: 'A0', fallbackRank: 2, isMajor: '1' });
+    const { agent, store, replies, calls } = runChoices([a0, a1, a2], {
+      creditTerm: 'T1', termCredits: 0, termCreditLimit: parallel ? 5 : scenario === '退后仍不足' ? 3 : 2,
+    });
+    store.activeProfileId = 'test-profile';
+    agent.checkBatchSnapshot = async () => '';
+    replies.set('A0', capacityReply);
+    replies.set('A1', capacityReply);
+    const row = item => ({ ...bug02ExactRow(item), credit: item.credit, term: item.term, teachingPlace: item.teachingPlace });
+    let rows = [row(a2)];
+    replies.set('A2', { kind: 'accepted-confirmed', verifiedRow: rows[0] });
+    await agent.processDueCourses([a0, a1, a2]);
+    assert.deepEqual(calls, ['A0', 'A1', 'A2']);
+    if (scenario === '退后仍不足') {
+      store.state.settings.termCreditLimit = 2;
+      agent.stopGrabAtLimit();
+    }
+    if (!parallel) assert.deepEqual([...agent.runningModes], ['snip']);
+    const actions = [];
+    let full = false;
+    agent.refreshSnipCourseData = async () => {};
+    agent.searchCourse = async item => ({ matches: [{ teachingClassId: item.teachingClassId, courseName: item.courseName,
+      choiceVisible: true, disabled: scenario === '学校锁定', isFull: full, capacityText: full ? '50/50' : '49/50' }] });
+    agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [...rows] });
+    agent.page.evaluate = async (fn, args) => {
+      if (!args?.teachingClassId) return 'TEST-ACCOUNT';
+      actions.push('退' + args.teachingClassId);
+      rows = [];
+      return { code: '1' };
+    };
+    agent.attemptEnrollment = async item => {
+      actions.push('选' + item.teachingClassId);
+      rows.push(row(item));
+      return { kind: 'dom-selected', exactSelected: true, success: true };
+    };
+    for (let i = 0; i < 3; i++) await agent.processDueCourses(agent.activeCourses());
+    assert.deepEqual(actions, []);
+    const prompt = agent.publicState().pendingReplacementConfirm;
+    if (scenario === '学校锁定' || scenario === '退后仍不足') {
+      assert.ok(!prompt);
+      if (parallel) assert.equal(a0.status, 'locked');
+      continue;
+    }
+    assert.equal(prompt?.reason, parallel ? 'same_course_parallel' : 'credit_insufficient', scenario + ' ' + a0.lastResult?.message);
+    full = scenario === '确认后满员';
+    assert.ok(agent.confirmReplacement({ ...prompt, accept: scenario !== '取消' }));
+    await agent.processDueCourses(agent.activeCourses());
+    const replaced = !full && scenario !== '取消';
+    assert.deepEqual(actions, replaced ? ['退TC-A2', '选TC-A0'] : [], scenario + ' ' + a0.lastResult?.message);
+    assert.equal(rows[0].teachingClassId, replaced ? 'TC-A0' : 'TC-A2');
+    assert.equal(store.state.settings.termCredits, 2);
+    assert.equal(agent.confirmReplacement({ ...prompt, accept: true }), false);
+  }
+});
+
+test('同课顺序组有在途提交、待核验或重试前核验时，其他班等待', () => {
+  const [a0, a1] = [0, 1].map(rank => grabChoice('A' + rank, '一', {
+    mode: 'snip', courseNumber: 'C1', teachingClassId: 'TC-' + rank,
+    replacement: { group: 'A', rank: rank + 1, original: null, accountId: 'TEST-ACCOUNT' },
+  }));
+  const { agent } = setupAgent([a0, a1], { dryRun: false });
+  for (const flag of ['submissionInFlight', 'pendingVerification', 'verifyBeforeRetry']) {
+    a0[flag] = true;
+    assert.equal(agent.hasSameCourseConflict(a1), a0, flag);
+    assert.ok(agent.replacementBlocked(a1), flag);
+    delete a0[flag];
+  }
+  assert.equal(agent.hasSameCourseConflict(a1), undefined);
+  assert.equal(agent.replacementBlocked(a1), false);
+});
+
+test('同组高顺位同课不同班保留只读观察，跨组同课程号仍互斥', async () => {
+  const makeMember = (id, rank, group = 'A') => grabChoice(id, '一', {
+    mode: 'snip', courseNumber: 'C1', teachingClassId: 'TC-' + id,
+    replacement: { group, rank, original: null, accountId: 'TEST-ACCOUNT' },
+  });
+  const a0 = makeMember('A0', 1);
+  const selected = makeMember('A1', 2);
+  const a2 = makeMember('A2', 3);
+  const a3 = makeMember('A3', 4);
+  const cross = makeMember('X0', 1, 'B');
+  const { agent } = setupAgent([a0, selected, a2, a3, cross], { dryRun: false });
+  agent.running = true;
+  agent.runningModes.add('snip');
+  agent.completeCourse(selected, bug02ExactRow(selected), true);
+  assert.equal(a0.status, 'queued');
+  assert.equal(a0.securedWatch, true);
+  assert.equal(a0.lastResult.diagnostic.code, 'secured_watch');
+  assert.equal(a2.status, 'manual');
+  assert.equal(a2.replacement, undefined);
+  assert.equal(cross.status, 'manual', '跨组同课程号仍走同课互斥');
+  agent.checkSnipFull = async () => null;
+  agent.searchCourse = async () => ({ matches: [{
+    teachingClassId: a0.teachingClassId, courseNumber: a0.courseNumber, courseName: '虚构同课',
+    choiceVisible: true, capacityText: '1/50', fullFlag: '0', isFull: false,
+  }], totalRows: 1, pagesScanned: 1, durationMs: 1 });
+  let submits = 0;
+  agent.attemptEnrollment = async () => { submits += 1; return { kind: 'manual' }; };
+  await agent.checkSnipCourse(a0);
+  assert.equal(submits, 0, '同组高顺位只读观察不得提交');
+  assert.equal(a0.status, 'available');
+  assert.match(a0.lastResult.message, /只读观察/);
+  assert.match(a0.lastResult.message, /组内已选中第 \d+ 顺位/);
+  assert.match(a0.lastResult.message, /本目标顺位更高/);
+  assert.equal(a0.securedRank, 1, '统一 0 起顺位：替换组第 2 个成员即顺位 1');
+  assert.doesNotMatch(a0.lastResult.message, /已选中更高顺位课程/);
+  agent.searchCourse = async () => ({ matches: [{
+    teachingClassId: a0.teachingClassId, courseName: '虚构同课', choiceVisible: true,
+    capacityText: '49/50', fullFlag: '0', isFull: false, disabled: true,
+  }] });
+  await agent.checkSnipCourse(a0);
+  assert.equal(a0.securedWatch, true);
+  assert.equal(a0.status, 'locked');
+  assert.equal(a0.lastResult.diagnostic.code, 'same_course_selected_lock');
+  assert.doesNotMatch(a0.lastResult.message, /有余量/);
+  assert.ok(!a0.capacityRejected);
+  assert.equal(agent.activeCourses().includes(a0), false);
+  assert.equal(a0.nextCheckAt, null);
+  assert.equal(submits, 0);
+});
+
+test('抢课组内选中第2顺位后，0/1 保留只读顺序、3 退役，跨组同课程号仍互斥', async () => {
+  const primary = grabChoice('A0', '一', { courseNumber: 'C1', teachingClassId: 'TC-A0' });
+  primary.fallbackIds = ['A1', 'A2', 'A3'];
+  primary.status = 'manual';
+  primary.capacityRejected = true;
+  const a1 = grabChoice('A1', '二', { courseNumber: 'C1', teachingClassId: 'TC-A1', fallbackFor: 'A0', fallbackRank: 1, status: 'manual', capacityRejected: true });
+  const selected = grabChoice('A2', '三', { courseNumber: 'C1', teachingClassId: 'TC-A2', fallbackFor: 'A0', fallbackRank: 2 });
+  const a3 = grabChoice('A3', '四', { courseNumber: 'C1', teachingClassId: 'TC-A3', fallbackFor: 'A0', fallbackRank: 3 });
+  const cross = grabChoice('X0', '五', { courseNumber: 'C1', teachingClassId: 'TC-X0' });
+  const { agent, clock } = setupAgent([primary, a1, selected, a3, cross], { dryRun: false });
+  agent.running = true;
+  agent.runningModes.add('grab');
+  let submits = 0;
+  agent.attemptPreheatedEnrollment = async () => { submits += 1; return { kind: 'manual' }; };
+  agent.completeCourse(selected, bug02ExactRow(selected), true);
+
+  assert.equal(primary.status, 'queued', '首选 A0 顺位更高，保留在组内');
+  assert.equal(primary.securedWatch, true);
+  assert.equal(primary.groupCompleted, undefined);
+  assert.deepEqual(primary.fallbackIds, ['A1'], '活动组只保留更高顺位的备选');
+  assert.equal(a1.status, 'queued');
+  assert.equal(a1.securedWatch, true);
+  assert.equal(a1.fallbackFor, 'A0');
+  assert.match(primary.lastResult.message, /组内已选中第 \d+ 顺位/);
+  assert.match(primary.lastResult.message, /顺位更高/);
+  assert.equal(primary.securedRank, 2, '抢课组顺位与旧 fallbackRank 一致：A2 是第 3 个成员，顺位 2');
+  assert.equal(a3.status, 'paused', '低顺位 A3 已无意义，退役');
+  assert.equal(a3.groupCompleted, true);
+  assert.equal(cross.status, 'manual', '跨组同课程号仍走同课互斥');
+  assert.equal(cross.lastResult.diagnostic.code, 'same_course_mutex');
+
+  const startedAt = clock.now();
+  agent.searchCourse = async () => ({ matches: [] });
+  await agent.checkGrabCourse(primary);
+  await agent.checkGrabCourse(a1);
+  assert.equal(submits, 0, '组内只读观察的抢课任务不得提交');
+  assert.ok(primary.nextCheckAt >= startedAt + 20_000);
+  assert.equal(a1.nextCheckAt, primary.nextCheckAt);
+  assert.match(a1.lastResult.message, /保留只读观察/);
+});
+
+test('抢课组内同时只放行一个候选：A0 未确认满时 A1 不可用，A0 满后才轮到 A1', () => {
+  const primary = grabChoice('A0', '一', { courseNumber: 'C2' });
+  primary.fallbackIds = ['A1', 'A2'];
+  const a1 = grabChoice('A1', '二', { courseNumber: 'C2', fallbackFor: 'A0', fallbackRank: 1 });
+  const a2 = grabChoice('A2', '三', { courseNumber: 'C2', fallbackFor: 'A0', fallbackRank: 2 });
+  const { agent } = runChoices([primary, a1, a2]);
+
+  assert.equal(agent.fallbackEligible(a1), false, '首选未确认满员前备选不得进队');
+  assert.equal(agent.fallbackEligible(a2), false);
+  assert.deepEqual(agent.activeCourses(), [primary], '只有首选在发包范围');
+
+  primary.status = 'manual';
+  primary.capacityRejected = true;
+  assert.equal(agent.fallbackEligible(a1), true);
+  assert.equal(agent.fallbackEligible(a2), false, 'A1 未确认满员前 A2 不得同时可用');
+  assert.deepEqual(agent.activeCourses(), [a1], '同组同时只放行一个候选');
+
+  a1.status = 'manual';
+  a1.capacityRejected = true;
+  assert.equal(agent.fallbackEligible(a1), false);
+  assert.equal(agent.fallbackEligible(a2), true);
+  assert.deepEqual(agent.activeCourses(), [a2]);
 });
 
 test('同课不同班的跨组备选同时到期按 order 入队，尚未开抢的任务不占位', () => {
@@ -1112,6 +1446,340 @@ test('蹲课点击后页面显示已选，其他批次不算成功，迟到结�
   assert.equal(store.state.settings.termCredits, 5);
 });
 
+test('无替换蹲课逐门比较剩余学分，不够只暂停该门，其他任务继续', async () => {
+  const enough = makeGrabTask('enough', { mode: 'snip', batchCode: 'B1', term: 'T1', credit: 2, teachingPlace: '1-16周 星期一 第1-2节' });
+  const poor = makeGrabTask('poor', { mode: 'snip', batchCode: 'B1', term: 'T1', credit: 4, teachingPlace: '1-16周 星期二 第1-2节' });
+  const { agent, store } = setupAgent([enough, poor], { dryRun: false, creditTerm: 'T1', termCredits: 2, termCreditLimit: 5 });
+  agent.running = true;
+  agent.runningModes.add('snip');
+  agent.refreshSnipCourseData = async () => {};
+  agent.searchCourse = async item => ({ matches: [{ teachingClassId: item.teachingClassId, courseName: '虚构课', choiceVisible: true, capacityText: '1/50' }] });
+  agent.preflightCourseExecution = async () => ({ ok: true });
+  const submitted = [];
+  agent.attemptEnrollment = async item => {
+    submitted.push(item.id);
+    return { success: false, kind: 'manual', message: '模拟未提交' };
+  };
+  await agent.checkSnipCourse(poor);
+  assert.equal(poor.status, 'paused');
+  assert.equal(poor.lastResult.diagnostic.code, 'snip_credit_insufficient');
+  assert.match(poor.lastResult.diagnostic.title, /学分不足/);
+  assert.match(poor.lastResult.message, /学分不足/);
+  assert.deepEqual(submitted, []);
+  assert.equal(agent.snipCreditState(enough).ok, true, '另一门学分够，不能被一起停');
+  assert.equal(store.state.settings.termCredits, 2);
+});
+
+test('有替换蹲课按可并存/冲突/学分/其他已选冲突选择分支', () => {
+  const original = { batchCode: 'B1', term: 'T1', courseNumber: 'A', teachingClassId: 'TC-A', credit: 2, isMajor: '1', teachingPlace: '1-16周 星期五 第1-2节' };
+  const course = makeGrabTask('C', {
+    mode: 'snip', batchCode: 'B1', term: 'T1', courseNumber: 'C', teachingClassId: 'TC-C', credit: 2,
+    teachingPlace: '1-16周 星期四 第1-2节', replacement: { group: 'g', rank: 1, original, accountId: 'TEST-ACCOUNT' },
+  });
+  const run = (settings, selected) => {
+    const { agent } = setupAgent([course], settings);
+    agent.knownSelectedRows = selected;
+    return agent.replacementBranch(course, { original, target: null });
+  };
+  assert.equal(run({ creditTerm: 'T1', termCredits: 2, termCreditLimit: 5 }, [original]).branch, 'select-then-withdraw');
+  const conflictCourse = { ...course, teachingPlace: '1-16周 星期五 第1-2节' };
+  const { agent: conflictAgent } = setupAgent([conflictCourse], { creditTerm: 'T1', termCredits: 2, termCreditLimit: 5 });
+  conflictAgent.knownSelectedRows = [original];
+  assert.deepEqual(
+    { branch: conflictAgent.replacementBranch(conflictCourse, { original, target: null }).branch,
+      reason: conflictAgent.replacementBranch(conflictCourse, { original, target: null }).reason },
+    { branch: 'withdraw-then-select', reason: 'ab_conflict' });
+  assert.equal(run({ creditTerm: 'T1', termCredits: 5, termCreditLimit: 5 }, [original]).branch, 'withdraw-then-select',
+    '保留原课时没学分，退原课后有空间');
+  assert.equal(run({ creditTerm: 'T1', termCredits: 2, termCreditLimit: 5 }, [original]).credit.ok, true);
+  const other = { batchCode: 'B1', term: 'T1', courseNumber: 'D', teachingClassId: 'TC-D', credit: 1, teachingPlace: '1-16周 星期四 第1-2节' };
+  const otherBranch = run({ creditTerm: 'T1', termCredits: 3, termCreditLimit: 5 }, [original, other]);
+  assert.equal(otherBranch.branch, 'review');
+  assert.equal(otherBranch.code, 'snip_replacement_other_conflict');
+  assert.equal(run({}, [original]).branch, 'select-then-withdraw', '未设学分限制时按时间判断可并存');
+});
+
+test('自动转蹲课的组缺失原课时停止整组，普通无原课组仍可选目标', async () => {
+  const course = makeGrabTask('A', { mode: 'snip', replacement: { group: 'g', rank: 1 } });
+  const other = makeGrabTask('B', { mode: 'snip', replacement: { group: 'g', rank: 2 } });
+  const { agent } = setupAgent([course, other]);
+  assert.equal(agent.replacementBranch(course, {}).branch, 'select-target');
+  course.replacement.securedRank = 2;
+  assert.equal(agent.replacementBranch(course, {}).branch, 'hold');
+  agent.running = true;
+  agent.runningModes.add('snip');
+  await agent.checkSnipCourse(course);
+  assert.deepEqual([course.status, other.status], ['manual', 'manual']);
+  assert.match(course.lastResult.message, /原课信息不完整/);
+});
+
+test('同课号同名换班即使教师和时段不同、学分充足也不能直接选退', async () => {
+  const original = { batchCode: 'B1', term: 'T1', courseNumber: 'C1', courseName: '虚构课', credit: 2,
+    teachingClassId: 'A2', teacher: '王老师', teachingPlace: '1-16周 星期五 第1-2节' };
+  const course = makeGrabTask('A0', {
+    ...original, mode: 'snip', teachingClassId: 'A0', teacher: '李老师', teachingPlace: '1-16周 星期四 第1-2节',
+    replacement: { group: 'g', rank: 1, original, accountId: 'TEST-ACCOUNT' },
+  });
+  const { agent } = setupAgent([course], { dryRun: false, creditTerm: 'T1', termCredits: 2, termCreditLimit: 5 });
+  agent.running = true;
+  agent.runningModes.add('snip');
+  agent.knownSelectedRows = [original];
+  agent.refreshSnipCourseData = async () => {};
+  agent.searchCourse = async () => ({ matches: [{ teachingClassId: 'A0', courseName: '虚构课', choiceVisible: true, capacityText: '49/50' }] });
+  agent.preflightCourseExecution = async () => ({ ok: true });
+  agent.replacementSelections = async () => ({ original, target: null });
+  const actions = [];
+  agent.deleteOriginalByApi = async () => { actions.push('退A2'); return { ok: false }; };
+  agent.attemptEnrollment = async () => { actions.push('选A0'); return { kind: 'manual' }; };
+  await agent.checkSnipCourse(course);
+  assert.deepEqual(actions, []);
+  assert.match(course.lastResult.message, /同课程号/);
+});
+
+test('先退后选（H2）没有单次风险确认时 0 次退课，只保留原课并提示两门都可能丢失', async () => {
+  const build = () => {
+    const original = { batchCode: 'B1', term: 'T1', courseNumber: 'OLD', courseName: '虚构旧课', credit: 2,
+      teachingClassId: 'A2', teacher: '王老师', teachingPlace: '1-16周 星期五 第1-2节' };
+    const course = makeGrabTask('C0', {
+      mode: 'snip', batchCode: 'B1', term: 'T1', courseNumber: 'NEW', courseName: '虚构新课', credit: 2,
+      teachingClassId: 'C0', teachingPlace: '1-16周 星期五 第1-2节',
+      replacement: { group: 'g', rank: 1, original, accountId: 'TEST-ACCOUNT' },
+    });
+    const { agent } = setupAgent([course], { dryRun: false, creditTerm: 'T1', termCredits: 2, termCreditLimit: 5 });
+    agent.running = true;
+    agent.runningModes.add('snip');
+    agent.knownSelectedRows = [original];
+    agent.refreshSnipCourseData = async () => {};
+    agent.searchCourse = async () => ({ matches: [{ teachingClassId: 'C0', courseName: '虚构新课', choiceVisible: true, capacityText: '49/50' }] });
+    agent.preflightCourseExecution = async () => ({ ok: true });
+    agent.replacementSelections = async () => ({ original, target: null });
+    const actions = [];
+    agent.deleteOriginalByApi = async () => { actions.push('退原课'); return { ok: false }; };
+    agent.attemptEnrollment = async () => { actions.push('选目标'); return { kind: 'manual' }; };
+    agent.store.activeProfileId = 'test-profile';
+    return { agent, course, original, actions };
+  };
+
+  const unknown = build();
+  unknown.agent.searchCourse = async () => ({ matches: [
+    { teachingClassId: 'C0', courseName: '虚构新课', choiceVisible: true, capacityText: '可选' },
+  ] });
+  await unknown.agent.checkSnipCourse(unknown.course);
+  assert.ok(!unknown.agent.publicState().pendingReplacementConfirm);
+  assert.match(unknown.course.lastResult.message, /余量证据失效/);
+  assert.deepEqual(unknown.actions, []);
+
+  const unauthorized = build();
+  assert.equal(unauthorized.agent.replacementBranch(unauthorized.course, { original: unauthorized.original, target: null }).branch, 'withdraw-then-select');
+  await unauthorized.agent.checkSnipCourse(unauthorized.course);
+  assert.deepEqual(unauthorized.actions, [], '未授权时不得退课也不得抢目标');
+  assert.match(unauthorized.course.lastResult.message, /两门都可能丢失/);
+  assert.equal(unauthorized.agent.activeCourses().length, 0);
+  const prompt = unauthorized.agent.publicState().pendingReplacementConfirm;
+  assert.equal(unauthorized.agent.confirmReplacement({ ...prompt, epoch: -1, accept: true }), false);
+  assert.equal(unauthorized.agent.confirmReplacement({ ...prompt, profileId: 'other', accept: true }), false);
+  assert.equal(unauthorized.agent.confirmReplacement({ ...prompt, accept: false }), true);
+  assert.equal(unauthorized.agent.confirmReplacement({ ...prompt, accept: true }), false);
+  assert.equal(unauthorized.course.replacement.review, true);
+
+  const mismatched = build();
+  mismatched.course.replacement.withdrawApproved = { confirmId: 'c1', group: 'g', originalKey: 'B1|A2|', targetKey: 'B1|C0|' };
+  await mismatched.agent.checkSnipCourse(mismatched.course);
+  assert.deepEqual(mismatched.actions, [], '任务文件中的旧确认不能用于退课');
+  const old = mismatched.agent.publicState().pendingReplacementConfirm;
+  mismatched.course.teachingClassId = 'OTHER';
+  assert.equal(mismatched.agent.confirmReplacement({ ...old, accept: true }), false);
+
+  const stopped = build();
+  await stopped.agent.checkSnipCourse(stopped.course);
+  const prev = stopped.agent.publicState().pendingReplacementConfirm;
+  await stopped.agent.stop({ mode: 'snip' });
+  assert.equal(stopped.agent.confirmReplacement({ ...prev, accept: true }), false);
+
+  const stale = build();
+  await stale.agent.checkSnipCourse(stale.course);
+  assert.equal(stale.agent.confirmReplacement({ ...stale.agent.publicState().pendingReplacementConfirm, accept: true }), true);
+  stale.agent.preflightCourseExecution = async () => {
+    await stale.agent.sleep(40001);
+    return { ok: true };
+  };
+  await stale.agent.checkSnipCourse(stale.course);
+  assert.deepEqual(stale.actions, []);
+  assert.match(stale.course.lastResult.message, /余量证据失效/);
+
+  const approved = build();
+  await approved.agent.checkSnipCourse(approved.course);
+  const decision = { ...approved.agent.publicState().pendingReplacementConfirm, accept: true };
+  assert.equal(approved.agent.confirmReplacement(decision), true);
+  assert.equal(approved.agent.confirmReplacement(decision), false);
+  await approved.agent.checkSnipCourse(approved.course);
+  assert.equal(approved.agent.confirmReplacement(decision), false);
+  assert.deepEqual(approved.actions, ['退原课'], '有匹配确认才执行一次退课');
+  assert.match(approved.course.lastResult.message, /退选未确认|禁止重复退选/);
+});
+
+
+test('无替换蹲课与已选时间冲突时暂停并提示改用替换型蹲课', async () => {
+  const course = makeGrabTask('conflict', {
+    mode: 'snip', batchCode: 'B1', term: 'T1', credit: 2, teachingPlace: '1-16周 星期五 第1-2节',
+  });
+  const { agent } = setupAgent([course], { dryRun: false });
+  agent.knownSelectedRows = [
+    { batchCode: 'B1', term: 'T1', courseNumber: 'OLD', teachingClassId: 'TC-OLD', teachingPlace: '1-16周 星期五 第1-2节' },
+  ];
+  await agent.preflightCourseExecution(course);
+  assert.equal(course.status, 'paused');
+  assert.equal(course.lastResult.diagnostic.code, 'snip_needs_replacement');
+  assert.match(course.lastResult.diagnostic.title, /替换型蹲课/);
+  assert.equal(course.snipReplacementSuggested, true);
+  assert.match(course.lastResult.message, /替换型蹲课/);
+});
+
+test('两个无替换蹲课目标互相冲突时按 order 只让先者继续', async () => {
+  const first = makeGrabTask('first', { mode: 'snip', order: 1, batchCode: 'B1', term: 'T1', courseNumber: 'A', teachingClassId: 'TC-A', teachingPlace: '1-16周 星期五 第1-2节' });
+  const second = makeGrabTask('second', { mode: 'snip', order: 2, batchCode: 'B1', term: 'T1', courseNumber: 'B', teachingClassId: 'TC-B', teachingPlace: '1-16周 星期五 第1-2节' });
+  const { agent } = setupAgent([first, second], { dryRun: false });
+  agent.running = true;
+  agent.runningModes.add('snip');
+  assert.equal(agent.snipPeerConflict(second), first);
+  assert.equal(agent.snipPeerConflict(first), second);
+  agent.refreshSnipCourseData = async () => {};
+  agent.searchCourse = async item => ({ matches: [{ teachingClassId: item.teachingClassId, courseName: '虚构课', choiceVisible: true, capacityText: '1/50' }] });
+  await agent.checkSnipCourse(second);
+  assert.equal(second.status, 'paused');
+  assert.equal(second.lastResult.diagnostic.code, 'snip_peer_conflict');
+});
+
+test('退选走 deleteVolunteer.do 回执后必须完整核验原课消失', async () => {
+  const original = { batchCode: 'B1', term: 'T1', courseNumber: 'A', teachingClassId: 'TC-A', credit: 2, isMajor: '1', teachingPlace: '1-16周 星期五 第1-2节' };
+  const course = makeGrabTask('C', {
+    mode: 'snip', batchCode: 'B1', term: 'T1', courseNumber: 'C', teachingClassId: 'TC-C', credit: 2,
+    replacement: { group: 'g', rank: 1, original, accountId: 'TEST-ACCOUNT' },
+  });
+  const { agent } = setupAgent([course], { dryRun: false, creditTerm: 'T1', termCredits: 2, termCreditLimit: 5 });
+  agent.running = true;
+  agent.runningModes.add('snip');
+  agent.replacementReady = async () => true;
+  let rows = [{ ...original }];
+  let deleteCalls = 0;
+  agent.replacementSelections = async () => ({ original: rows[0] || null, target: course });
+  agent.page.evaluate = async (fn, args) => {
+    if (fn.toString().includes('deleteVolunteer.do')) {
+      deleteCalls += 1;
+      assert.equal(args.teachingClassId, 'TC-A');
+      assert.equal(args.batchCode, 'B1');
+      if (deleteCalls === 1) rows = [];
+      return { stage: 'withdraw', ok: true, code: '1', message: '退选成功' };
+    }
+    if (fn.toString().includes('studentInfo')) return 'TEST-ACCOUNT';
+    return {};
+  };
+  const blocked = await agent.deleteOriginalByApi(course, { mode: 'snip' });
+  assert.equal(blocked.ok, false);
+  assert.equal(deleteCalls, 0);
+  const result = await agent.deleteOriginalByApi(course, { mode: 'snip' }, { requireTarget: true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(deleteCalls, 1);
+  rows = [{ ...original }];
+  const still = await agent.deleteOriginalByApi(course, { mode: 'snip' }, { requireTarget: true });
+  assert.equal(still.ok, false);
+  assert.equal(still.code, 'STILL_SELECTED');
+  assert.equal(still.uncertain, true);
+});
+
+test('退选前核对原课批次/主辅修，先选后退后必须目标仍在原课消失', async () => {
+  const original = { batchCode: 'B1', term: 'T1', courseNumber: 'A', teachingClassId: 'TC-A', credit: 2, isMajor: '1', teachingPlace: '1-16周 星期五 第1-2节' };
+  const course = makeGrabTask('C', {
+    mode: 'snip', batchCode: 'B1', term: 'T1', courseNumber: 'C', teachingClassId: 'TC-C', credit: 2,
+    isMajor: '1', replacement: { group: 'g', rank: 1, original, accountId: 'TEST-ACCOUNT' },
+  });
+  const { agent } = setupAgent([course], { dryRun: false });
+  agent.running = true;
+  agent.runningModes.add('snip');
+  agent.replacementReady = async () => true;
+  let calls = 0;
+  let rows = [];
+  agent.page.evaluate = async fn => { if (fn.toString().includes('deleteVolunteer.do')) calls += 1; return {}; };
+  agent.replacementSelections = async () => ({ original: rows[0] || null, target: null });
+  const mismatch = await agent.deleteOriginalByApi({ ...course, batchCode: 'B2' }, { mode: 'snip' });
+  assert.equal(mismatch.code, 'REPLACEMENT_SCOPE');
+  const noMajor = await agent.deleteOriginalByApi({ ...course, isMajor: '', replacement: { ...course.replacement, original: { ...original, isMajor: '' } } }, { mode: 'snip' });
+  assert.equal(noMajor.code, 'ISMAJOR_MISSING');
+  rows = [];
+  agent.page.evaluate = async (fn, args) => {
+    if (fn.toString().includes('deleteVolunteer.do')) { calls += 1; assert.equal(args.batchCode, 'B1'); assert.equal(args.isMajor, '1'); return { stage: 'withdraw', ok: true, code: '1' }; }
+    return {};
+  };
+  const noTarget = await agent.deleteOriginalByApi(course, { mode: 'snip' }, { requireTarget: true });
+  assert.equal(noTarget.code, 'TARGET_MISSING');
+  agent.replacementSelections = async () => ({ original: null, target: { teachingClassId: 'TC-C' } });
+  const ok = await agent.deleteOriginalByApi(course, { mode: 'snip' }, { requireTarget: true });
+  assert.equal(ok.ok, true);
+  assert.equal(calls, 2, '批次/主辅修校验失败时不得发出退选请求');
+});
+
+test('学校返回课程已存在结果时转精确只读核验，不盲目重试', async () => {
+  const course = makeGrabTask('already-result', { mode: 'grab', batchCode: 'B1', term: 'T1', submitType: 'TJKC', courseNumber: 'C1' });
+  const { agent, store } = setupAgent([course], { dryRun: false });
+  agent.running = true;
+  agent.runningModes.add('grab');
+  agent.page.evaluate = async (fn) => {
+    const src = fn.toString();
+    if (src.includes('volunteer.do')) return { stage: 'submit', code: '2', message: '该课程已经存在选课结果中' };
+    if (src.includes('courseResult')) return { ok: true, complete: true, rows: [], code: '1', dataList: [] };
+    return 'TEST-ACCOUNT';
+  };
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [] });
+  const attempt = await agent.attemptStandardFastEnrollment(course, { result: { hasTest: false } });
+  assert.equal(attempt.kind, 'already_selected');
+  assert.equal(attempt.code, '2');
+  await agent.handlePostSubmitAttempt(course, attempt, {}, store.state, agent.runSeq);
+  assert.equal(course.status, 'pending-verification');
+  assert.equal(course.submissionInFlight, false);
+  assert.equal(course.pendingVerification.message.includes('只读') || course.pendingVerification.message.includes('复查'), true);
+});
+
+test('有替换高风险分支先退原课再选目标，成功后学分重算', async () => {
+  const original = { batchCode: 'B1', term: 'T1', courseNumber: 'A', teachingClassId: 'TC-A', credit: 2, teachingPlace: '1-16周 星期五 第1-2节' };
+  const course = makeGrabTask('C', {
+    mode: 'snip', batchCode: 'B1', term: 'T1', courseNumber: 'C', teachingClassId: 'TC-C', credit: 2,
+    teachingPlace: '1-16周 星期五 第1-2节', replacement: { group: 'g', rank: 1, original, accountId: 'TEST-ACCOUNT' },
+  });
+  // H2 必须先拿到绑定本次替换的单次风险确认，否则引擎只保留原课。
+  const { agent, store } = setupAgent([course], { dryRun: false, creditTerm: 'T1', termCredits: 2, termCreditLimit: 5 });
+  store.activeProfileId = 'test-profile';
+  agent.running = true;
+  agent.runningModes.add('snip');
+  agent.refreshSnipCourseData = async () => {};
+  agent.searchCourse = async item => ({ matches: [{ teachingClassId: item.teachingClassId, courseName: '虚构课', choiceVisible: true, capacityText: '1/50' }] });
+  agent.preflightCourseExecution = async () => ({ ok: true });
+  let rows = [{ ...original }];
+  const actions = [];
+  agent.knownSelectedRows = rows;
+  agent.replacementSelections = async () => ({ original: rows.find(row => row.teachingClassId === 'TC-A') || null, target: null });
+  agent.deleteOriginalByApi = async () => {
+    actions.push('退A');
+    rows = [];
+    agent.knownSelectedRows = rows;
+    return { ok: true, code: '1', message: '退选成功' };
+  };
+  agent.attemptEnrollment = async item => {
+    actions.push('选C');
+    rows = [{ teachingClassId: item.teachingClassId, testTeachingClassId: '', courseNumber: item.courseNumber, courseName: '虚构课', batchCode: 'B1', term: 'T1', credit: 2, teachingPlace: item.teachingPlace }];
+    agent.knownSelectedRows = rows;
+    return { kind: 'dom-selected', exactSelected: true, success: true };
+  };
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows });
+  await agent.checkSnipCourse(course);
+  assert.deepEqual(actions, []);
+  assert.equal(agent.confirmReplacement({ ...agent.publicState().pendingReplacementConfirm, accept: true }), true);
+  await agent.checkSnipCourse(course);
+  assert.deepEqual(actions, ['退A', '选C'], JSON.stringify(course.lastResult));
+  assert.equal(store.state.completed.length, 1);
+  assert.equal(store.state.completed[0].courseNumber, 'C');
+  assert.equal(store.state.settings.termCredits, 2, '退原课扣 2、选中目标加 2');
+});
+
 test('替换型蹲课按顺位先选后退，身份变化、结果不全或退选不明停止整组，演练零提交', async () => {
   for (const scenario of ['正常', '演练', '改号', '缺页', '退选不明']) {
     const original = { batchCode: 'B1', term: 'T1', courseNumber: 'A', teachingClassId: 'TC-A', teachingPlace: '1-16周 星期五 第1-2节' };
@@ -1320,7 +1988,7 @@ test('结果查询限流后暂停核验，同账号后续任务等待限流解�
   let reads = 0;
   const evaluate = agent.page.evaluate;
   agent.page.evaluate = async fn => {
-    if (!fn.toString().includes('courseResult.do')) return evaluate(fn);
+    if (!fn.toString().includes('Result.do')) return evaluate(fn);
     reads++;
     return { ok: false, rows: [], complete: false, code: '429', retryAfterMs: 45000 };
   };

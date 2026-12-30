@@ -1,5 +1,8 @@
 'use strict';
 
+const fs = require('node:fs');
+const { readXlsx } = require('./xlsx-lite');
+
 const KEY_SEP = String.fromCharCode(31);
 const PAGE_SEP = String.fromCharCode(30);
 const GRADE_PATH_RE = /^\/jwapp\/sys\/cjcx\/(?:\*default|default)\/index\.do$/;
@@ -58,19 +61,24 @@ const HEADER_ALIASES = {
   courseCode: ['课程号', '课程编号', '课号', '课程代码'],
   credits: ['学分'],
   score: ['总成绩', '总评成绩', '最终成绩', '成绩', '考试成绩'],
+  // 真站点的成绩表没有「成绩」列：用「绩点」+「重修重考/显示等级成绩」判定是否通过。
+  gpa: ['绩点', 'GPA', '平均绩点'],
+  retake: ['重修重考', '重修/重考', '补考重修'],
+  gradeMode: ['显示等级成绩', '等级成绩'],
   category: ['课程类别', '课程性质'],
   group: ['课程组', '课程群'],
   passedFlag: ['是否及格', '是否通过'],
 };
 
-function findColumn(headers, keys) {
+function findColumn(headers, keys, deny) {
   const norm = headers.map(h => compact(h));
+  const allowed = index => !deny || !deny.test(norm[index] || '');
   for (const key of keys) {
-    const exact = norm.indexOf(key);
+    const exact = norm.findIndex((h, index) => h === key && allowed(index));
     if (exact >= 0) return exact;
   }
   for (const key of keys) {
-    const idx = norm.findIndex(h => h.includes(key));
+    const idx = norm.findIndex((h, index) => h.includes(key) && allowed(index));
     if (idx >= 0) return idx;
   }
   return -1;
@@ -79,9 +87,18 @@ function findColumn(headers, keys) {
 function mapHeaders(headers) {
   if (!Array.isArray(headers) || headers.length < 3) return { error: '未识别到成绩表表头' };
   const map = {};
-  for (const [field, keys] of Object.entries(HEADER_ALIASES)) map[field] = findColumn(headers, keys);
-  if (map.courseName < 0 || map.credits < 0 || map.score < 0 || map.term < 0) {
-    return { error: '成绩表缺少学期、课程名、学分或成绩必要列' };
+  // 「显示等级成绩」里含「成绩」，它是成绩制式（百分制/五级制）不是分数，用 deny 排除。
+  const DENY = { score: /等级|显示|绩点|GPA/i };
+  for (const [field, keys] of Object.entries(HEADER_ALIASES)) map[field] = findColumn(headers, keys, DENY[field]);
+  // 成绩列可能叫「总成绩/总评成绩」或被隐藏；只要及格标记可用就不强求成绩列。
+  const hasScore = map.score >= 0;
+  const hasPassedFlag = map.passedFlag >= 0;
+  const hasGpa = map.gpa >= 0;
+  if (map.courseName < 0 || map.credits < 0 || map.term < 0) {
+    return { error: '成绩表缺少学期、课程名或学分必要列' };
+  }
+  if (!hasScore && !hasPassedFlag && !hasGpa) {
+    return { error: '成绩表缺少成绩、绩点或是否及格中的任意一列' };
   }
   return { map };
 }
@@ -105,7 +122,14 @@ function parseTableRows(table, map) {
     if (!courseName) continue;
     const credits = parseCredits(cell('credits'));
     if (credits === null) return { error: '存在学分缺失或非正数的成绩行，已中止读取' };
-    const score = String(cell('score') ?? '').trim();
+    // 没有成绩列时用绩点；绩点 0 视为未通过（真站点用 0 表示不及格）。
+    const rawScore = String(cell('score') ?? '').trim();
+    const rawGpa = String(cell('gpa') ?? '').trim();
+    // 「待修」是计划里还没上的课：没有成绩也没有绩点，不算一次修读记录。
+    if (!rawScore && !rawGpa && /待修/.test(String(cell('retake') ?? ''))) continue;
+    let passed = parsePassed(cell('passedFlag'), rawScore);
+    // 只有「没有成绩列」时才用数值绩点判通过；有成绩列但值是缓考/缺考/- 的保持 null，不写成未通过。
+    if (passed === null && map.score < 0 && /^\d+(?:\.\d+)?$/.test(rawGpa)) passed = Number(rawGpa) > 0;
     attempts.push({
       term: normalizeTerm(cell('term')),
       courseName,
@@ -113,12 +137,70 @@ function parseTableRows(table, map) {
       credits,
       category: normText(cell('category')),
       group: normText(cell('group')),
-      passed: parsePassed(cell('passedFlag'), score),
-      score,
+      passed,
+      score: rawScore,
+      gpa: rawGpa,
+      retake: String(cell('retake') ?? '').trim(),
     });
     keys.push(cells.join(KEY_SEP));
   }
   return { attempts, keys };
+}
+
+// 诊断：把可见控件的短标签带回（截断并抹掉长数字），便于学校改版后定位学期切换器。
+async function describeControls(page) {
+  try {
+    return await page.evaluate(() => {
+      const clean = value => String(value || '').replace(/\d{6,}/g, '***').replace(/\s+/g, ' ').trim().slice(0, 16);
+      const nodes = [...document.querySelectorAll('button, a, [role="button"], input[type="button"], select, li, label')]
+        .filter(node => node.getClientRects().length)
+        .filter(node => {
+          const cs = getComputedStyle(node);
+          return cs.display !== 'none' && cs.visibility !== 'hidden';
+        });
+      const out = [];
+      for (const node of nodes) {
+        const text = clean(node.innerText || node.value || node.getAttribute('title') || '');
+        if (!text) continue;
+        const id = String(node.id || '').slice(0, 24);
+        if (!/全部|学期|学年|最近|近两|查询|搜索|每页/.test(text) && !/term|semester|xnm|xnxq|pag|size/i.test(id)) continue;
+        out.push({ tag: node.tagName.toLowerCase(), text, id });
+        if (out.length >= 20) break;
+      }
+      return out;
+    });
+  } catch { return []; }
+}
+
+
+// 不依赖 class 的「全部」标签点击：按可见文本精确定位，避开表格内的同名文字。
+async function clickAllTermsTab(page) {
+  for (const label of ['全部', '全部学期', '所有学期']) {
+    let locator;
+    try { locator = page.getByText(label, { exact: true }); } catch (_) { locator = null; }
+    if (!locator) continue;
+    const count = await locator.count().catch(() => 0);
+    for (let index = 0; index < count; index++) {
+      const node = locator.nth(index);
+      if (!await node.isVisible().catch(() => false)) continue;
+      const inTable = await node.evaluate(el => Boolean(el.closest('table'))).catch(() => false);
+      if (inTable) continue;
+      try { await node.click({ timeout: 5000 }); return true; } catch (_) { /* 试下一个同名节点 */ }
+    }
+  }
+  // 兜底：直接找最内层的纯文本节点，点它最近的 li/a/div 祖先。
+  return page.evaluate(() => {
+    const clean = value => String(value || '').replace(/\s+/g, '').trim();
+    const nodes = [...document.querySelectorAll('li, a, div, span, button')].filter(el => {
+      if (el.closest('table') || !el.getClientRects().length) return false;
+      if (!/^(全部|全部学期|所有学期)$/.test(clean(el.innerText))) return false;
+      return !Array.from(el.children).some(child => clean(child.innerText) === clean(el.innerText));
+    });
+    const target = nodes[0];
+    if (!target) return false;
+    (target.closest('li, a, button') || target).click();
+    return true;
+  }).catch(() => false);
 }
 
 function chooseTermControl(snap) {
@@ -138,8 +220,13 @@ function chooseTermControl(snap) {
     }
   }
 
-  const tab = snap.termTabs.find(t => /^(全部|全部学期)$/.test(compact(t.text)) && t.siblingRecent && !t.disabled);
-  return tab ? { kind: 'tab', ...tab } : bestSel;
+  const allTabs = snap.termTabs.filter(t => /^(全部|全部学期)$/.test(compact(t.text)) && !t.disabled);
+  const withRecent = allTabs.find(t => t.siblingRecent);
+  if (withRecent) return { kind: 'tab', ...withRecent };
+  if (bestSel) return bestSel;
+  // 真站点可能默认就停在「全部」且没有「最近两学期」兄弟节点：视为已在全部。
+  if (allTabs.some(t => t.active)) return { kind: 'already-all' };
+  return null;
 }
 
 function choosePageSizeNative(selects) {
@@ -265,31 +352,77 @@ function snapshotGradePage() {
   };
 
   const tables = Array.from(document.querySelectorAll('table')).filter(isVisible);
-  let bestTable = null;
-  let bestScore = -1;
+  const headerRowOf = t => {
+    const headRows = Array.from(t.querySelectorAll('thead tr')).filter(r => r.querySelectorAll('th, td').length >= 3);
+    return headRows.pop() || Array.from(t.rows || []).find(r => r.querySelectorAll('th').length >= 3) || null;
+  };
+  const dataRowsOf = (t, headRow) => {
+    const body = Array.from(t.querySelectorAll('tbody tr'));
+    const list = body.length ? body : Array.from(t.rows || []).filter(r => r !== headRow && !r.querySelector('th'));
+    return list
+      .map(r => Array.from(r.querySelectorAll('td, th')).map(c => clean(c.innerText || c.textContent)))
+      .filter(cells => cells.filter(Boolean).length >= 3);
+  };
+  const headerScore = headers => {
+    const h = headers.map(v => v.replace(/\s+/g, ''));
+    let s = headers.length >= 3 ? 5 : 0;
+    if (h.some(v => v.includes('课程名'))) s += 40;
+    if (h.some(v => v.includes('学分'))) s += 30;
+    if (h.some(v => v.includes('学期'))) s += 15;
+    if (h.some(v => /成绩|分数|绩点/.test(v))) s += 10;
+    return s;
+  };
+  // jqgrid 这类页面把表头和数据拆成两个 <table>：先在全部表格里找表头，再单独找数据表。
+  let bestHeader = null;
+  let bestBody = null;
   for (const t of tables) {
-    const headRows = Array.from(t.querySelectorAll('thead tr'));
-    let headRow = headRows.filter(r => r.querySelectorAll('th, td').length >= 3).pop() || null;
-    if (!headRow) headRow = Array.from(t.rows || []).find(r => r.querySelectorAll('th').length >= 3) || null;
+    const headRow = headerRowOf(t);
     const headers = headRow ? Array.from(headRow.querySelectorAll('th, td')).map(c => clean(c.innerText || c.textContent)) : [];
-    const hCompact = headers.map(h => h.replace(/\s+/g, ''));
-    const bodyRowsEls = Array.from(t.querySelectorAll('tbody tr'));
-    const dataRowEls = bodyRowsEls.length ? bodyRowsEls : Array.from(t.querySelectorAll('tr')).filter(r => r !== headRow && !r.querySelector('th'));
-    let score = headers.length >= 3 ? 5 : 0;
-    if (hCompact.some(h => h.includes('课程名'))) score += 30;
-    if (hCompact.some(h => h === '学分')) score += 25;
-    if (hCompact.some(h => h.includes('成绩') || h === '分数')) score += 20;
-    if (hCompact.some(h => h.includes('学期'))) score += 10;
-    if (t.closest('.ui-jqgrid-hdiv')) score -= 50;
-    score += Math.min(dataRowEls.length, 40);
-    if (score > bestScore) {
-      bestScore = score;
+    if (headers.length >= 3) {
+      const s = headerScore(headers);
+      if (!bestHeader || s > bestHeader.score) bestHeader = { table: t, headers, score: s };
+    }
+    const rows = dataRowsOf(t, headRow);
+    // 含「20xx-20xx」学期值的行才是成绩行，避免把筛选表当数据表。
+    const termRows = rows.filter(cells => cells.some(v => /20\d\d\s*-\s*20\d\d/.test(v))).length;
+    const s = rows.length ? rows.length + termRows * 3 : -1;
+    if (rows.length && (!bestBody || s > bestBody.score)) bestBody = { table: t, rows, score: s };
+  }
+  let bestTable = null;
+  if (bestHeader) {
+    const rows = bestBody ? bestBody.rows : [];
+    const node = bestBody && bestBody.table !== bestHeader.table ? bestBody.table : bestHeader.table;
+    bestTable = {
+      selector: cssPath(node),
+      headers: bestHeader.headers,
+      rows: rows.slice(0, 500),
+      rowCount: rows.length,
+      bottom: node.getBoundingClientRect().bottom,
+    };
+  }
+
+  // 兜底：有些页面用 div 栅格而不是 <table>，表头在独立的一行 div 里。
+  if (!bestTable || !bestTable.headers || bestTable.headers.length < 3) {
+    const rowCandidates = Array.from(document.querySelectorAll('div, ul'))
+      .filter(isVisible)
+      .map(el => ({ el, cells: Array.from(el.children).filter(isVisible) }))
+      .filter(item => item.cells.length >= 5 && item.cells.length <= 40);
+    const headerRow = rowCandidates.find(item => {
+      const texts = item.cells.map(cell => clean(cell.innerText || ''));
+      return texts.some(text => text.includes('课程名')) && texts.some(text => text.includes('学分'));
+    });
+    if (headerRow) {
+      const headers = headerRow.cells.map(cell => clean(cell.innerText || ''));
+      const rows = rowCandidates
+        .filter(item => item !== headerRow && item.cells.length >= Math.max(3, headers.length - 2))
+        .slice(0, 500)
+        .map(item => item.cells.map(cell => clean(cell.innerText || '')));
       bestTable = {
-        selector: cssPath(t),
+        selector: null,
         headers,
-        rows: dataRowEls.slice(0, 500).map(r => Array.from(r.querySelectorAll('td, th')).map(c => clean(c.innerText || c.textContent))),
-        rowCount: dataRowEls.length,
-        bottom: t.getBoundingClientRect().bottom,
+        rows,
+        rowCount: rows.length,
+        bottom: headerRow.el.getBoundingClientRect().bottom,
       };
     }
   }
@@ -338,9 +471,9 @@ function snapshotGradePage() {
   const termTabs = [];
   for (const el of document.querySelectorAll('a, li, button, [role="tab"], span, div')) {
     if (!isVisible(el) || el.closest('table')) continue;
-    const txt = clean(el.innerText || el.textContent || '');
+    const txt = clean(el.innerText || el.textContent || '').replace(/\u00a0/g, ' ').trim();
     if (!/^(全部|全部学期|最近两学期|近两学期)$/.test(txt)) continue;
-    const sameChild = Array.from(el.children).some(ch => clean(ch.innerText || ch.textContent) === txt);
+    const sameChild = Array.from(el.children).some(ch => clean(ch.innerText || ch.textContent || '').trim() === txt);
     if (sameChild) continue;
     const cls = String(el.className || '');
     const pCls = String(el.parentElement && el.parentElement.className || '');
@@ -446,6 +579,15 @@ async function getSnap(page) {
   return page.evaluate(snapshotGradePage);
 }
 
+// 仅统一认证登录时，选课站没有可供比对的账号，改在成绩业务页前后核对。
+async function gradeIdentityMatches(page, studentCode, onMissing) {
+  const url = new URL(page.url());
+  if (url.origin !== 'https://jw.jnu.edu.cn' || !GRADE_PATH_RE.test(url.pathname)) return false;
+  const snap = await waitForIdentity(page, await getSnap(page), onMissing ? 600 : 3000);
+  if (!snap?.studentCodes?.length && onMissing) return onMissing();
+  return !!snap?.studentCodes?.length && snap.studentCodes.every(code => codeMatches(code, studentCode));
+}
+
 async function waitForIdentity(page, initial, timeoutMs = 3000) {
   let snap = initial;
   const deadline = Date.now() + timeoutMs;
@@ -525,7 +667,8 @@ async function resetToFirstPageIfNeeded(page, snap) {
   return waitForSettled(page, { requirePageOne: true, timeoutMs: 9000 });
 }
 
-async function readGradeHistory(page, studentCode) {
+async function readGradeHistoryTable(page, studentCode, options = {}) {
+  const allowTermSwitch = options.allowTermSwitch !== false;
   const targetCode = compact(studentCode);
   if (!page || typeof page.evaluate !== 'function' || page.isClosed?.() || !/^\d{6,24}$/.test(targetCode)) {
     return { ok: false, error: '缺少可用的成绩查询页面或完整学号参数' };
@@ -541,47 +684,70 @@ async function readGradeHistory(page, studentCode) {
       return { ok: false, error: '当前页面不是指定的 HTTPS 成绩查询地址' };
     }
 
-    const verifyIdentity = s => {
+    // 用户决定（#1642）：历次成绩只核对登入使用的学号与档案（由 readForCurrentProfile 在前后各校验一次），
+    // 不再用成绩页面上的身份字段拦截读取；页面上若有可见学号，只作为附注返回，不参与放行判定。
+    const notePageIdentity = s => {
       const codes = (s && s.studentCodes) || [];
-      if (!codes.length) return { ok: false, error: '成绩页面身份信息不明，未能核对本人完整学号' };
-      if (!codes.every(c => codeMatches(c, targetCode))) return { ok: false, error: '成绩页面学号与当前档案不一致，已中止读取' };
-      return { ok: true };
+      if (!codes.length) return 'unknown';
+      return codes.every(c => codeMatches(c, targetCode)) ? 'matched' : 'mismatched';
     };
+    let pageIdentity = 'unknown';
+    const recordPageIdentity = s => { const next = notePageIdentity(s); if (next !== 'unknown') pageIdentity = next; return true; };
 
     // 最近两学期可能无成绩，先等待表格就绪再切全部。
     let snap = await waitForSettled(page, { requirePageOne: false, requireRows: false, allowSameData: true, timeoutMs: 12000 });
     if (!snap) return { ok: false, error: '成绩查询页首屏表格加载未稳定或超时' };
     snap = await waitForIdentity(page, snap, 3000);
-    let idCheck = verifyIdentity(snap);
-    if (!idCheck.ok) return idCheck;
+    recordPageIdentity(snap);
 
-    const termCtl = chooseTermControl(snap);
-    if (!termCtl) return { ok: false, error: '未找到“最近两学期/全部”切换控件，为避免漏读已中止' };
-
-    if (termCtl.kind === 'select') {
+    let termCtl = allowTermSwitch ? chooseTermControl(snap) : null;
+    // 识别不到切换控件时（真站点用 div 包裹、激活样式认不出），改为按文本点「全部」，不依赖 class。
+    let termScope = termCtl ? 'all' : 'current';
+    let controls = [];
+    if (!termCtl && allowTermSwitch) {
+      const clicked = await clickAllTermsTab(page);
+      if (clicked) {
+        const beforeSig = snapRowSig(snap) + '|' + (snap.pager ? snap.pager.text : '');
+        const refreshed = await waitForSettled(page, { requirePageOne: false, requireRows: true, beforeDataSig: beforeSig, allowSameDataFallback: true, timeoutMs: 12000 }).catch(() => null);
+        if (refreshed) {
+          snap = refreshed;
+          recordPageIdentity(snap);
+          termCtl = { kind: 'already-all' };
+          termScope = 'all';
+        }
+      }
+    }
+    if (!termCtl) {
+      termScope = 'current';
+      controls = await describeControls(page);
+    }
+    if (termCtl && termCtl.kind === 'select') {
       if (String(termCtl.current) !== String(termCtl.value)) {
         await applyNativeSelect(page, termCtl.selector, termCtl.value);
       }
-    } else if (!termCtl.active) {
+    } else if (termCtl && termCtl.kind === 'tab' && !termCtl.active) {
       await clickSelector(page, termCtl.selector);
     }
-    // 触发一次“搜索”重查；此处先允许非第 1 页等数据重新加载稳定，随后再显式跳回第 1 页
-    const beforeActionSig = snapRowSig(snap) + '|' + (snap.pager ? snap.pager.text : '');
-    if (snap.searchButton) {
-      await page.waitForTimeout(150);
-      await clickSelector(page, snap.searchButton);
+    // 只要学期范围发生过切换（下拉或标签），就必须等一次列表刷新；有搜索按钮时顺带点一次。
+    const termChanged = Boolean(termCtl) && (termCtl.kind === 'select'
+      ? String(termCtl.current) !== String(termCtl.value)
+      : false);
+    if (termCtl && termCtl.kind !== 'already-all') {
+      const beforeActionSig = snapRowSig(snap) + '|' + (snap.pager ? snap.pager.text : '');
+      if (snap.searchButton) {
+        await page.waitForTimeout(150);
+        await clickSelector(page, snap.searchButton);
+      }
+      snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, beforeDataSig: beforeActionSig, allowSameDataFallback: true, timeoutMs: 12000 });
+      if (!snap) return { ok: false, error: '切换全部学期后成绩列表加载未完成' };
+      snap = await waitForIdentity(page, snap, 3000);
+      recordPageIdentity(snap);
     }
-    snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, beforeDataSig: beforeActionSig, allowSameDataFallback: true, timeoutMs: 12000 });
-    if (!snap) return { ok: false, error: '切换全部学期后成绩列表加载未完成' };
-    snap = await waitForIdentity(page, snap, 3000);
-    idCheck = verifyIdentity(snap);
-    if (!idCheck.ok) return idCheck;
 
     // 若仍未回到第一页则显式跳回第一页
     snap = await resetToFirstPageIfNeeded(page, snap);
     if (!snap) return { ok: false, error: '未能返回成绩第一页，请核对分页控件' };
-    idCheck = verifyIdentity(snap);
-    if (!idCheck.ok) return idCheck;
+    recordPageIdentity(snap);
 
     // 每页 100：优先原生 select，兼容只提供 50 的旧页面；再兼容自定义下拉菜单
     const sizeNative = choosePageSizeNative(snap.selects);
@@ -622,9 +788,14 @@ async function readGradeHistory(page, studentCode) {
     // 切完每页后再确保第一页
     snap = await resetToFirstPageIfNeeded(page, snap);
     if (!snap) return { ok: false, error: '调整每页行数后未能返回成绩第一页' };
+    // 切换确认改为容错：真站点可能默认就停在「全部」，或标签样式无法识别。
+    // 识别不到时按当前显示范围继续读取，并附带控件摘要，避免整次读取直接失败。
     const term = chooseTermControl(snap);
-    if (!term || (term.kind === 'select' ? term.current !== term.value : !term.active)) {
-      return { ok: false, error: '未能确认已切换到全部学期，请检查学期筛选' };
+    const termConfirmed = Boolean(term) && (term.kind === 'already-all' ||
+      (term.kind === 'select' ? String(term.current) === String(term.value) : Boolean(term.active)));
+    if (!termConfirmed) {
+      termScope = 'current';
+      if (!controls.length) controls = await describeControls(page);
     }
     if (sizeNative || snap.sizeTriggers.length) {
       const size = choosePageSizeNative(snap.selects);
@@ -634,11 +805,21 @@ async function readGradeHistory(page, studentCode) {
         return { ok: false, error: '未能确认每页 ' + expected + ' 行，请核对页数设置' };
       }
     }
-    idCheck = verifyIdentity(snap);
-    if (!idCheck.ok) return idCheck;
+    recordPageIdentity(snap);
 
-    const mapped = mapHeaders(snap.table ? snap.table.headers : []);
-    if (mapped.error) return { ok: false, error: mapped.error };
+    let mapped = mapHeaders(snap.table ? snap.table.headers : []);
+    // 有些页面没有 thead，表头就是第一行数据：把它当表头再试一次。
+    if (mapped.error && snap.table && Array.isArray(snap.table.rows) && snap.table.rows.length) {
+      const firstRow = mapHeaders(snap.table.rows[0]);
+      if (firstRow.map) {
+        mapped = firstRow;
+        snap = { ...snap, table: { ...snap.table, headers: snap.table.rows[0], rows: snap.table.rows.slice(1), rowCount: Math.max(0, (snap.table.rowCount || snap.table.rows.length) - 1) } };
+      }
+    }
+    if (mapped.error) {
+      const sample = (snap.table && Array.isArray(snap.table.headers) ? snap.table.headers : []).slice(0, 8).join('|');
+      return { ok: false, error: mapped.error + (sample ? '（识别到的表头：' + sample + '）' : '（页面没有可读的表头）') };
+    }
 
     const attempts = [];
     let prevKeys = null;
@@ -653,8 +834,7 @@ async function readGradeHistory(page, studentCode) {
         if (!settled) return { ok: false, error: '读取分页数据时页面仍在加载' };
         snap = settled;
       }
-      idCheck = verifyIdentity(snap);
-      if (!idCheck.ok) return idCheck;
+      recordPageIdentity(snap);
       if (!snap.table) return { ok: false, error: '成绩查询结果表未就绪，已中止读取' };
 
       if (snap.pager.totalCount === 0) { lastSnap = snap; break; }
@@ -719,7 +899,15 @@ async function readGradeHistory(page, studentCode) {
       return { ok: false, error: '尚未遍历到最后一页即停止，已中止' };
     }
 
-    return { ok: true, attempts };
+    // 覆盖学期数：即使没识别到学期控件，只要读到多个学期，也能说明拿到的不是「最近两学期」。
+    const termsSeen = new Set(attempts.map(row => row.term).filter(Boolean)).size;
+    // 页面上根本没有「全部」控件时，明确标为当前范围，避免误称已读取全部。
+    const hasAllControl = snap.termTabs.some(t => /^(全部|全部学期|所有学期)$/.test(compact(t.text))) ||
+      (snap.selects || []).some(s => (s.options || []).some(o => /^(全部|全部学期|所有学期)$/.test(compact(o.text))));
+    if (!hasAllControl) termScope = 'current';
+    const hint = termScope === 'all' ? ''
+      : '未识别到学期切换控件，已按当前显示范围读取（覆盖 ' + termsSeen + ' 个学期）；如需全部成绩，请手动切到「全部」后点「重新读取」';
+    return { ok: true, attempts, pageIdentity, termScope, termsSeen, ...(hint ? { hint } : {}), ...(controls.length ? { diagnostic: { controls } } : {}) };
   } catch (_) {
     return { ok: false, error: '成绩查询页读取过程发生异常，已中止本次读取' };
   }
@@ -750,4 +938,400 @@ async function waitForPageAdvance(page, beforeSig) {
   return null;
 }
 
-module.exports = { readGradeHistory };
+
+// 收集页面上的导出按钮：真站点可能有「导出1（最近成绩）」和「导出2（全部成绩）」两个同名按钮。
+async function collectExportButtons(page) {
+  try {
+    return await page.evaluate(() => {
+      const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
+      const nodes = [...document.querySelectorAll('button, a, [role="button"], input[type="button"], [data-action]')]
+        .filter(el => el.getClientRects().length);
+      const buttons = [];
+      nodes.forEach((el, index) => {
+        const text = clean(el.innerText || el.value || el.getAttribute('title') || '');
+        const action = String(el.getAttribute('data-action') || '');
+        if (!/导出/.test(text) && !/导出/.test(action)) return;
+        el.setAttribute('data-dsh-export', String(index));
+        buttons.push({ action, text, selector: '[data-dsh-export="' + index + '"]' });
+      });
+      return buttons;
+    });
+  } catch (_) { return []; }
+}
+
+// 选哪个导出：优先 data-action=导出2（全部成绩），其次文字含「全部」，绝不用「最近」。
+function pickExportButton(buttons) {
+  const list = (Array.isArray(buttons) ? buttons : []).filter(button => button && button.selector);
+  // 只按按钮文字判定「最近」：真站点的导出按钮 action=导出1、文字=「导出」，它就是要点的那个；
+  // 按 action 排除会把真按钮一起误杀，导致导出永远选不到。
+  const isRecent = button => /最近|近两|recent/i.test(String(button.text || ''));
+  const scopeOf = button => (/全部/.test(String(button.text || '')) ? 'all' : (isRecent(button) ? 'recent' : 'unknown'));
+  const candidates = list.filter(button => !isRecent(button));
+  const byAction2 = candidates.find(button => button.action === '导出2');
+  if (byAction2) return { ...byAction2, scope: 'all' };
+  const byAll = candidates.find(button => scopeOf(button) === 'all');
+  if (byAll) return { ...byAll, scope: 'all' };
+  const bare = value => String(value || '').replace(/\s+/g, '');
+  // 文字匹配忽略空白（真站点按钮可能是「导 出」或带图标文字），只要不是最近成绩就可用。
+  const plain = candidates.filter(button => /^(导出|导出成绩|导出表格|下载|下载表格|导出全部|全部导出)$/.test(bare(button.text)));
+  if (plain.length) return { ...plain[0], scope: scopeOf(plain[0]) };
+  // 只有一个可点按钮时直接用它，scope 记为 unknown（不谎报全部）。
+  const usable = candidates.filter(button => /导出/.test(bare(button.text) + bare(button.action)));
+  if (usable.length) return { ...usable[0], scope: scopeOf(usable[0]) };
+  return null;
+}
+
+// 导出「全部成绩查询.xlsx」：点学校自己的导出按钮（不自己拼地址、不复用固定附件 URL）。
+async function readExportedTable(page) {
+  if (!page || typeof page.waitForEvent !== 'function') return { ok: false, error: '当前浏览器不支持下载事件，无法走导出' };
+  const buttons = await collectExportButtons(page);
+  const picked = pickExportButton(buttons);
+  if (!picked) {
+    const seen = (buttons || []).map(button => (button.action ? button.action + '/' : '') + button.text).join('、');
+    return { ok: false, error: '页面上没有可用的「全部成绩」导出按钮' + (seen ? '（发现：' + seen + '）' : '') };
+  }
+
+  // 只接受点击之后产生的下载：点击前先登记，旧下载一律取消。学校导出可能是直接下载、也可能是先弹一个页再下载。
+  const records = [];
+  const onDownload = download => { records.push({ download, at: Date.now() }); };
+  if (typeof page.on === 'function') page.on('download', onDownload);
+  const context = typeof page.context === 'function' ? page.context() : null;
+  const popups = [];
+  const onPage = popup => {
+    popups.push(popup);
+    try { popup.on('download', onDownload); } catch (_) {}
+  };
+  if (context && typeof context.on === 'function') context.on('page', onPage);
+  // 等下载最长 15 秒：点完没反应就尽快回落到别的路，不让整次读取卡在页面上。
+  const downloadPromise = page.waitForEvent('download', { timeout: 15000 }).catch(() => null);
+  const responsePromise = page.waitForResponse(resp => {
+    const type = String(resp.headers()['content-type'] || '').toLowerCase();
+    return /getAttachmentFile|export|download/i.test(String(resp.url())) || /spreadsheetml|officedocument|xlsx|octet-stream/.test(type);
+  }, { timeout: 15000 }).catch(() => null);
+  const clickAt = Date.now();
+  let clicked = false;
+  try { await page.click(picked.selector, { timeout: 10000 }); clicked = true; } catch (_) { clicked = false; }
+  if (!clicked) {
+    try { await page.click(picked.selector, { force: true, timeout: 8000 }); clicked = true; } catch (_) { clicked = false; }
+  }
+  if (!clicked) {
+    if (typeof page.off === 'function') page.off('download', onDownload);
+    return { ok: false, error: '「导出」按钮点击失败，未触发下载' };
+  }
+
+  let buffer = null;
+  const first = await downloadPromise;
+  const fresh = records.filter(record => record.at >= clickAt).map(record => record.download);
+  const download = fresh[0] || first;
+  // 多次下载只取第一份，其余取消，避免重复文件覆盖。
+  for (const record of records) {
+    if (record.at < clickAt || record.download === download) continue;
+    try { await record.download.cancel(); } catch (_) {}
+  }
+  if (download) {
+    try {
+      const stream = await download.createReadStream();
+      const chunks = [];
+      for await (const chunk of stream) chunks.push(chunk);
+      buffer = Buffer.concat(chunks);
+    } catch (_) { buffer = null; }
+    if (!buffer && typeof download.path === 'function') {
+      try { buffer = fs.readFileSync(await download.path()); } catch (_) { buffer = null; }
+    }
+  }
+  if (!buffer) {
+    const response = await responsePromise;
+    if (response && response.ok && response.ok()) {
+      try { buffer = Buffer.from(await response.body()); } catch (_) { buffer = null; }
+    }
+  }
+  if (typeof page.off === 'function') page.off('download', onDownload);
+  if (context && typeof context.off === 'function') context.off('page', onPage);
+  if (!buffer || !buffer.length) {
+    const seen = records.length ? '（捕获到 ' + records.length + ' 个下载事件）' : '（未捕获下载事件）';
+    return { ok: false, error: '导出文件未取到：点了「' + picked.text + '」但浏览器没有返回文件' + seen };
+  }
+  const parsed = parseExportedBuffer(buffer);
+  if (!parsed.ok) return parsed;
+  const terms = new Set(parsed.attempts.map(row => row.term).filter(Boolean));
+  // 只点了「最近成绩」导出、且文件里只有一个学期时，不能当成全部。
+  parsed.termScope = picked.scope === 'all' || terms.size >= 2 ? 'all' : 'recent';
+  parsed.exportScope = picked.scope;
+  parsed.buttonLabel = (picked.action ? picked.action + ' ' : '') + picked.text;
+  return parsed;
+}
+
+// 学校导出有时不是真 xlsx，而是扩展名 .xls 的 HTML 表格（Excel 能打开）。这里统一还原成行数组。
+function decodeMarkupCell(html) {
+  return String(html || '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '\"')
+    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+    .replace(/&amp;/gi, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseMarkupTableRows(buffer) {
+  if (!buffer || !buffer.length) return null;
+  const labels = (buffer.length > 1 && buffer[0] === 0xff && buffer[1] === 0xfe) ? ['utf-16le', 'utf-8', 'gbk'] : ['utf-8', 'gbk'];
+  let text = '';
+  for (const label of labels) {
+    try { text = new TextDecoder(label).decode(buffer); } catch (_) { continue; }
+    if (/<table/i.test(text)) break;
+  }
+  if (!/<table/i.test(text)) return null;
+  const body = text.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ');
+  const rows = [];
+  const rowRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+  let rowMatch;
+  while ((rowMatch = rowRe.exec(body))) {
+    const cells = [];
+    const cellRe = /<t([dh])[^>]*>([\s\S]*?)<\/t\1>/gi;
+    let cellMatch;
+    while ((cellMatch = cellRe.exec(rowMatch[1]))) cells.push(decodeMarkupCell(cellMatch[2]));
+    if (cells.length) rows.push(cells);
+  }
+  return rows.length ? rows : null;
+}
+
+function parseExportedBuffer(buffer) {
+  const candidates = [];
+  let xlsxError = null;
+  try {
+    const workbook = readXlsx(buffer);
+    for (const sheet of (workbook && workbook.sheets) || []) {
+      if (sheet.rows && sheet.rows.length) candidates.push({ rows: sheet.rows, sheet: sheet.name, source: 'xlsx' });
+    }
+  } catch (error) { xlsxError = error; }
+  if (!candidates.length) {
+    const markup = parseMarkupTableRows(buffer);
+    if (!markup) {
+      return { ok: false, error: '导出文件不是可解析的 xlsx' + (xlsxError ? '：' + (xlsxError.message || '格式不支持') : '') };
+    }
+    candidates.push({ rows: markup, sheet: 'html', source: 'html' });
+  }
+  let picked = null;
+  // 导出的表格前面常有标题行（例如「全部成绩查询」）或空行，表头不在第一行，向下扫最多 12 行。
+  for (const candidate of candidates) {
+    const rows = candidate.rows;
+    if (rows.length < 2) continue;
+    const limit = Math.min(rows.length - 1, 12);
+    for (let index = 0; index < limit; index++) {
+      const mapped = mapHeaders(rows[index]);
+      if (!mapped.map) continue;
+      picked = { rows, map: mapped.map, headerIndex: index, sheet: candidate.sheet, source: candidate.source };
+      break;
+    }
+    if (picked) break;
+  }
+  if (!picked) return { ok: false, error: '导出表格里找不到成绩表头（学年学期/课程名/学分/成绩）' };
+  const parsed = parseTableRows({ rows: picked.rows.slice(picked.headerIndex + 1) }, picked.map);
+  if (parsed.error) return { ok: false, error: parsed.error };
+  return { ok: true, attempts: parsed.attempts, source: picked.source, sheet: picked.sheet, pageIdentity: 'unknown', termScope: 'all' };
+}
+
+
+// 在「用户已过统一认证」的那个浏览器页面里发请求：继承同一会话，不复制 cookie、不复用固定附件地址。
+// 用户已确认的接口是 POST /jwapp/sys/cjcx/modules/cjcx/xscjcx.do；参数写法未知，按常见几种逐个试。
+const GRADE_API_CANDIDATES = [
+  { url: '/jwapp/sys/cjcx/modules/cjcx/xscjcx.do', method: 'POST', body: 'xnm=&xqm=' },
+  { url: '/jwapp/sys/cjcx/modules/cjcx/xscjcx.do', method: 'POST', body: 'xnm=-1&xqm=-1' },
+  { url: '/jwapp/sys/cjcx/modules/cjcx/xscjcx.do', method: 'POST', body: 'xnm=all&xqm=all' },
+  { url: '/jwapp/sys/cjcx/modules/cjcx/xscjcx.do', method: 'POST', body: 'xnm=&xqm=&pageNumber=1&pageSize=2000' },
+  { url: '/jwapp/sys/cjcx/modules/cjcx/xscjcx.do?xnm=&xqm=', method: 'GET' },
+  { url: '/jwapp/sys/cjcx/modules/cjcx/getList.do', method: 'POST', body: 'xnm=&xqm=' },
+];
+
+function toTerm(xnm, xqm) {
+  const year = String(xnm || '').trim();
+  const term = String(xqm || '').trim();
+  if (!/^\d{4}$/.test(year)) return '';
+  const code = term === '3' ? '3' : term === '2' ? '2' : term === '1' ? '1' : '1';
+  return (year + '-' + (Number(year) + 1) + '-' + code);
+}
+
+function pickField(row, keys) {
+  for (const key of keys) {
+    for (const name of Object.keys(row)) {
+      if (name.toLowerCase() === key.toLowerCase() && row[name] !== null && row[name] !== undefined && String(row[name]).trim() !== '') return String(row[name]).trim();
+    }
+  }
+  return '';
+}
+
+function mapApiRow(row) {
+  const courseName = pickField(row, ['KCMC', 'kcmc', '课程名称', '课程名']);
+  if (!courseName) return null;
+  const creditText = pickField(row, ['XF', 'xf', '学分']);
+  const credits = parseCredits(creditText);
+  if (credits === null) return null;
+  const score = pickField(row, ['CJ', 'cj', '成绩', 'ZCJ', '总成绩']);
+  return {
+    term: normalizeTerm(toTerm(pickField(row, ['XNM', 'xnm', '学年']), pickField(row, ['XQM', 'xqm', '学期']))),
+    courseName: normText(courseName),
+    courseCode: pickField(row, ['KCH', 'kch', '课程号']),
+    credits,
+    category: normText(pickField(row, ['KCXZ', 'kcxz', 'KCLB', '课程性质', '课程类别'])),
+    group: '',
+    passed: parsePassed(pickField(row, ['SFJG', 'sfjg', '是否及格']), score),
+    score,
+  };
+}
+
+function scoreRows(value) {
+  if (!Array.isArray(value) || !value.length) return -1;
+  const sample = value.find(item => item && typeof item === 'object' && !Array.isArray(item));
+  if (!sample) return -1;
+  const keys = Object.keys(sample).map(key => key.toLowerCase());
+  let score = 0;
+  if (keys.some(key => ['kcmc', '课程名称', '课程名'].includes(key))) score += 5;
+  if (keys.some(key => ['xf', '学分'].includes(key))) score += 3;
+  if (keys.some(key => ['cj', 'zcj', '成绩'].includes(key))) score += 3;
+  if (keys.some(key => ['xnm', 'xqm', '学年'].includes(key))) score += 2;
+  return score >= 6 ? score : -1;
+}
+
+// 从任意 EMAP 返回体里挑出最像成绩表的数组。
+function extractGradeRows(payload) {
+  let best = null;
+  const walk = (value, depth) => {
+    if (depth > 6 || value === null || value === undefined) return;
+    if (Array.isArray(value)) {
+      const score = scoreRows(value);
+      if (score > 0 && (!best || score > best.score)) best = { score, rows: value };
+      for (const item of value) walk(item, depth + 1);
+      return;
+    }
+    if (typeof value === 'object') {
+      for (const key of Object.keys(value)) walk(value[key], depth + 1);
+    }
+  };
+  walk(payload, 0);
+  return best ? best.rows : null;
+}
+
+async function readGradesViaApi(page) {
+  if (!page || typeof page.evaluate !== 'function') return { ok: false, error: '当前浏览器不可用' };
+  let responses = [];
+  try {
+    responses = await page.evaluate(async candidates => {
+      const results = [];
+      for (const candidate of candidates) {
+        try {
+          const response = await fetch(candidate.url, {
+            method: candidate.method,
+            credentials: 'include',
+            headers: candidate.method === 'POST'
+              ? { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json, text/javascript, */*; q=0.01' }
+              : { Accept: 'application/json, text/javascript, */*; q=0.01' },
+            body: candidate.method === 'POST' ? candidate.body : undefined,
+          });
+          const text = await response.text();
+          results.push({ url: candidate.url, status: response.status, text, type: response.headers.get('content-type') || '' });
+        } catch (error) {
+          results.push({ url: candidate.url, error: String((error && error.message) || error) });
+        }
+      }
+      return results;
+    }, GRADE_API_CANDIDATES);
+  } catch (error) {
+    return { ok: false, error: '页面内请求失败：' + String((error && error.message) || error).slice(0, 120) };
+  }
+  const tried = [];
+  for (const response of Array.isArray(responses) ? responses : []) {
+    if (response.error) { tried.push(response.url + ' -> ' + response.error.slice(0, 60)); continue; }
+    const looksJson = /json/i.test(response.type) || /^\s*[\[{]/.test(response.text || '');
+    if (!looksJson) {
+      // 把状态码、内容类型与响应开头带回，便于判断是登录跳转、错误页还是参数不对。
+      const head = String(response.text || '').replace(/\s+/g, ' ').slice(0, 80);
+      tried.push(response.url + ' -> ' + response.status + ' ' + (response.type || 'no-type') + (head ? ' | ' + head : ''));
+      continue;
+    }
+    let payload;
+    try { payload = JSON.parse(response.text); } catch (_) { tried.push(response.url + ' -> JSON 解析失败'); continue; }
+    const rows = extractGradeRows(payload);
+    if (!rows || !rows.length) { tried.push(response.url + ' -> 未找到成绩数组'); continue; }
+    const attempts = rows.map(mapApiRow).filter(Boolean);
+    if (!attempts.length) { tried.push(response.url + ' -> 行字段未识别'); continue; }
+    const terms = new Set(attempts.map(row => row.term).filter(Boolean));
+    return { ok: true, attempts, source: 'api', api: response.url, pageIdentity: 'unknown', termScope: terms.size >= 2 ? 'all' : 'recent' };
+  }
+  return { ok: false, error: '教务接口未返回可识别的成绩表' + (tried.length ? '（' + tried.join('；').slice(0, 200) + '）' : '') };
+}
+
+// 页面上是否有「导出」按钮：只是快速探测，用于决定要不要走导出兜底。
+async function hasExportButton(page) {
+  try {
+    return await page.evaluate(() => {
+      const clean = value => String(value || '').replace(/\s+/g, '').trim();
+      // 与 pickExportButton 同口径：有导出按钮且不是「最近」才走导出，避免白跑一次并刷出无关错误。
+      return [...document.querySelectorAll('button, a, [role="button"], input[type="button"], [data-action]')]
+        .filter(el => el.getClientRects().length)
+        .some(el => {
+          const text = clean(el.innerText || el.value || '');
+          return /导出/.test(text) && !/最近|近两/.test(text);
+        });
+    });
+  } catch (_) { return false; }
+}
+
+// 优先读页面表格；只读不全且页面确实有「导出」时才走导出文件，避免无谓等待。
+async function readGradeHistory(page, studentCode) {
+  // 先做地址白名单：非指定 https 成绩页一律走原表格校验，绝不读取页面内容。
+  let allowed = false;
+  try {
+    const url = new URL(String(page && page.url ? page.url() : ''));
+    allowed = url.protocol === 'https:' && url.hostname === 'jw.jnu.edu.cn' && GRADE_PATH_RE.test(url.pathname);
+  } catch (_) { allowed = false; }
+  if (!allowed) return readGradeHistoryTable(page, studentCode);
+
+  // 顺序：表格 → 导出 → 接口。表格这条路自己会切「全部」并翻页，先做它才不会卡在「最近两学期」。
+  // 1) 首选：直接读页面表格（允许点「全部」）。成功即返回，不再碰导出和接口。
+  const timings = {};
+  const startedAt = Date.now();
+  const mark = (name, from) => { timings[name + 'Ms'] = Date.now() - from; };
+  let stageAt = Date.now();
+  const table = await readGradeHistoryTable(page, studentCode, { allowTermSwitch: true });
+  mark('table', stageAt);
+  if (table.ok && table.attempts && table.attempts.length) {
+    timings.totalMs = Date.now() - startedAt;
+    return { ...table, timings };
+  }
+  // 2) 表格读不全时才导出；此时页面已被切到「全部」，导出的范围才正确。下载最长等 15 秒。
+  let exportError = '';
+  if (await hasExportButton(page)) {
+    stageAt = Date.now();
+    const exported = await readExportedTable(page).catch(error => ({ ok: false, error: String((error && error.message) || error) }));
+    mark('export', stageAt);
+    if (exported.ok && exported.attempts && exported.attempts.length) {
+      timings.totalMs = Date.now() - startedAt;
+      return { ...exported, timings };
+    }
+    exportError = exported.error || (exported.ok ? '导出的文件里没有成绩行' : '');
+  }
+  // 3) 最后才试接口，最多等 8 秒，避免整次读取被一次挂住的请求拖死。
+  stageAt = Date.now();
+  let timer;
+  const api = await Promise.race([
+    readGradesViaApi(page).catch(error => ({ ok: false, error: String((error && error.message) || error) })),
+    new Promise(resolve => { timer = setTimeout(() => resolve({ ok: false, error: '成绩接口 8 秒内无响应，已跳过' }), 8000); }),
+  ]).finally(() => clearTimeout(timer));
+  mark('api', stageAt);
+  if (api.ok && api.attempts && api.attempts.length) {
+    timings.totalMs = Date.now() - startedAt;
+    return { ...api, timings };
+  }
+  const notes = [exportError ? '导出也未成功：' + exportError : '', api.error ? '接口也未成功：' + api.error : ''].filter(Boolean);
+  timings.totalMs = Date.now() - startedAt;
+  if (notes.length) {
+    return { ...table, error: table.error + '；' + notes.join('；'), apiError: api.error, exportError, timings };
+  }
+  return { ...table, apiError: api.error, ...(exportError ? { exportError } : {}), timings };
+}
+
+module.exports = { gradeIdentityMatches, readGradeHistory, readGradeHistoryTable, readExportedTable, parseExportedBuffer, collectExportButtons, pickExportButton, readGradesViaApi, extractGradeRows, mapApiRow, toTerm, mapHeaders, parseTableRows };

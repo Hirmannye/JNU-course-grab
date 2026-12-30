@@ -92,7 +92,7 @@ test('真实时钟预约唤醒已登入的抢课循环，按绑定范围和任�
   assert.ok(started[0] >= target);
   assert.deepEqual(submits.map(s => s.id), ['A1', 'B1']);
   assert.ok(submits[0].at >= target && submits[1].at >= target + 1000);
-  assert.deepEqual(endpoints, Array(2).fill(['volunteer.do', 'studentstatus.do', 'courseResult.do']).flat());
+  assert.deepEqual(endpoints, Array(2).fill(['volunteer.do', 'studentstatus.do', 'publicCourseResult.do']).flat());
   const records = fs.readFileSync(path.join(dir, trace.RECEIPT_FILE_NAME), 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(records.map(r => r.msg), [submitted, finished, submitted, finished]);
   assert.doesNotMatch(JSON.stringify(store.state), /【末尾】/);

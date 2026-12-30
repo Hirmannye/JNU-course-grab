@@ -8,6 +8,26 @@ const path = require('node:path');
 const { chromium } = require('playwright-core');
 const Timetable = require('../public/lib/timetable.js');
 
+const BROWSER_BLOCKED_PORTS = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+  6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+
+async function listenBrowserSafe(server) {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    await new Promise((resolve, reject) => {
+      const onError = err => { server.off('listening', onListening); reject(err); };
+      const onListening = () => { server.off('error', onError); resolve(); };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(0, '127.0.0.1');
+    });
+    if (!BROWSER_BLOCKED_PORTS.has(server.address().port)) return;
+    await new Promise(resolve => server.close(resolve));
+  }
+  throw new Error('测试本地服务未分配到浏览器可用端口');
+}
+
 function sampleCourses() {
   const all = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
   return [
@@ -203,16 +223,7 @@ test('timetable 浏览器集成：严格 CSP 外部 JS/CSS 渲染、零内联样
     res.end(htmlWithScript);
   });
 
-  for (let attempt = 0; attempt < 20; attempt++) {
-    try {
-      await new Promise((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(20000 + Math.floor(Math.random() * 20000), '127.0.0.1', resolve);
-      });
-      break;
-    } catch (e) { if (!e || e.code !== 'EADDRINUSE') throw e; }
-  }
-  if (!server.listening) throw new Error('测试本地服务端口分配失败');
+  await listenBrowserSafe(server);
 
   let browser = null;
   try {
@@ -462,9 +473,9 @@ test('workspace 双页 API 与独立课表页：七页顺序、相邻页、退�
     '/timetable.css': path.join(rootDir, 'public/timetable.css'),
     '/style.css': path.join(rootDir, 'public/style.css'),
   };
-  const pageButtons = ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'tasksPage', 'presetsPage', 'timetablePage']
+  const pageButtons = ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'grabTasksPage', 'snipTasksPage', 'presetsPage', 'timetablePage']
     .map((id, i) => `<button type="button" aria-controls="${id}"${i === 4 ? ' aria-current="page"' : ''}><span class="nav-text">${id}</span></button>`).join('');
-  const pages = ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'tasksPage', 'presetsPage', 'timetablePage']
+  const pages = ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'grabTasksPage', 'snipTasksPage', 'presetsPage', 'timetablePage']
     .map(id => `<section class="workspace-page" id="${id}" hidden>${id}</section>`).join('');
   const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/timetable.css"></head><body>
   <div id="appShell"><button id="toggleSidebarButton" aria-controls="workspaceNav"></button><div class="sidebar-pane-actions"><button id="splitViewButton"></button><button id="closeSplitButton" hidden></button><button id="swapPanesButton" hidden></button></div><nav id="workspaceNav">${pageButtons}</nav>
@@ -477,10 +488,7 @@ test('workspace 双页 API 与独立课表页：七页顺序、相邻页、退�
     if (files[req.url]) { res.writeHead(200, { 'Content-Type': req.url.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8' }); res.end(fs.readFileSync(files[req.url])); return; }
     res.writeHead(404); res.end('not found');
   });
-  for (let attempt = 0; attempt < 20; attempt++) {
-    try { await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); }); break; }
-    catch (e) { if (!e || e.code !== 'EADDRINUSE') throw e; }
-  }
+  await listenBrowserSafe(server);
   let browser = null;
   try {
     browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
@@ -526,8 +534,8 @@ test('workspace 双页 API 与独立课表页：七页顺序、相邻页、退�
       window.__panel.open('selected');
       return { changes, initial, afterProfile, afterAdjacent, afterPair, buttonsSingle, buttonsPair, swapped, afterSwap, buttonsSplit, afterSwapBack, beforeOpen };
     });
-    assert.deepEqual(api.initial.pageIds, ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'tasksPage', 'presetsPage', 'timetablePage']);
-    assert.equal(api.initial.pane1PageId, 'tasksPage', '初始页保持选课台');
+    assert.deepEqual(api.initial.pageIds, ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'grabTasksPage', 'snipTasksPage', 'presetsPage', 'timetablePage']);
+    assert.equal(api.initial.pane1PageId, 'grabTasksPage', '初始页为抢课页');
     assert.equal(api.afterProfile.pane1PageId, 'profilesPage');
     assert.deepEqual([api.afterAdjacent.split, api.afterAdjacent.pane1PageId, api.afterAdjacent.pane2PageId], [true, 'profilesPage', 'presetsPage']);
     assert.deepEqual([api.afterPair.pane1PageId, api.afterPair.pane2PageId], ['catalogPage', 'presetsPage']);
@@ -631,11 +639,11 @@ test('workspace 双页 API 与独立课表页：七页顺序、相邻页、退�
     assert.equal(singleClosed.active, 'catalogPage', '单页关闭返回上一页');
     await page.evaluate(() => window.__panel.open('selected'));
     await page.waitForFunction(() => !document.getElementById('timetablePage').hidden && document.querySelectorAll('#timetableView .tt-block').length === 1, null, { timeout: 8000 });
-    await page.evaluate(() => window.workspace.openPage('tasksPage'));
+    await page.evaluate(() => window.workspace.openPage('grabTasksPage'));
     await page.waitForFunction(() => document.getElementById('timetablePage').hidden);
     await page.evaluate(() => window.__panel.syncPage());
     const hiddenSync = await page.evaluate(() => ({ visible: !document.getElementById('timetablePage').hidden, active: document.querySelector('#workspaceNav [aria-current]')?.getAttribute('aria-controls'), children: document.getElementById('timetableView').childElementCount }));
-    assert.deepEqual(hiddenSync, { visible: false, active: 'tasksPage', children: 0 }, 'syncPage 隐藏时只清理不导航');
+    assert.deepEqual(hiddenSync, { visible: false, active: 'grabTasksPage', children: 0 }, 'syncPage 隐藏时只清理不导航');
     await page.evaluate(() => window.__panel.open('selected'));
     await page.waitForFunction(() => !document.getElementById('timetablePage').hidden && document.querySelectorAll('#timetableView .tt-block').length === 1, null, { timeout: 8000 });
     await page.evaluate(() => window.__panel.reset());
@@ -661,7 +669,7 @@ test('workspace 双页 API 与独立课表页：七页顺序、相邻页、退�
       if (!document.getElementById('pane1').hidden) throw new Error('空窗口仍显示页头');
       const emptyClass = document.getElementById('workspacePanes').classList.contains('is-empty');
       const visiblePages = [...document.querySelectorAll('.workspace-page')].filter(p => !p.hidden).length;
-      document.querySelector('#workspaceNav button[aria-controls="tasksPage"]').click();
+      document.querySelector('#workspaceNav button[aria-controls="grabTasksPage"]').click();
       const restored = window.workspace.getState();
       return { buttons, split, oneClosed, allClosed, emptyClass, visiblePages, restored };
     });
@@ -673,7 +681,7 @@ test('workspace 双页 API 与独立课表页：七页顺序、相邻页、退�
     assert.deepEqual([closeFlow.allClosed.pane1PageId, closeFlow.allClosed.pane2PageId, closeFlow.allClosed.activePageId], [null, null, null], '关闭全部为空窗口');
     assert.equal(closeFlow.emptyClass, true, '空窗口 class is-empty');
     assert.equal(closeFlow.visiblePages, 0);
-    assert.deepEqual([closeFlow.restored.split, closeFlow.restored.pane1PageId], [false, 'tasksPage'], '点击侧栏恢复单页');
+    assert.deepEqual([closeFlow.restored.split, closeFlow.restored.pane1PageId], [false, 'grabTasksPage'], '点击侧栏恢复单页');
     assert.deepEqual(errors, [], '页面零未捕获异常');
   } finally {
     if (browser) await browser.close().catch(() => {});
@@ -719,12 +727,7 @@ test('timetable-panel 学期中英文混合时仍按单学期分组、补时间�
     }
     res.writeHead(404); res.end('not found');
   });
-  for (let attempt = 0; attempt < 20; attempt++) {
-    try {
-      await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
-      break;
-    } catch (e) { if (!e || e.code !== 'EADDRINUSE') throw e; }
-  }
+  await listenBrowserSafe(server);
 
   let browser = null;
   try {
@@ -800,6 +803,79 @@ test('timetable-panel 学期中英文混合时仍按单学期分组、补时间�
     assert.deepEqual(errors, [], '页面零未捕获异常');
   } finally {
     if (browser) await browser.close().catch(() => {});
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+
+test('我的课表左侧节次标签居中不贴边，与节次表头、课表行高分隔线对齐（含打印媒体）', { timeout: 60_000 }, async t => {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge'); return; }
+
+  const jsCode = fs.readFileSync(path.join(__dirname, '../public/lib/timetable.js'), 'utf8');
+  const cssCode = fs.readFileSync(path.join(__dirname, '../public/timetable.css'), 'utf8');
+  const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><link rel="stylesheet" href="/timetable.css"></head><body><div id="host"></div><script src="/timetable.js"></script></body></html>';
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:");
+    if (req.url === '/timetable.js') { res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' }); res.end(jsCode); return; }
+    if (req.url === '/timetable.css') { res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' }); res.end(cssCode); return; }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(html);
+  });
+  await listenBrowserSafe(server);
+
+  const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    const result = await page.evaluate(rows => {
+      const host = document.getElementById('host');
+      window.Timetable.render(host, rows, 0);
+      const slots = [...host.querySelectorAll('.tt-period-slot')];
+      const centerOffsets = slots.map(s => {
+        const sr = s.getBoundingClientRect();
+        const num = s.querySelector('.tt-period-num').getBoundingClientRect();
+        return (num.top + num.bottom) / 2 - (sr.top + sr.bottom) / 2;
+      });
+      const firstSlot = slots[0].getBoundingClientRect();
+      const tag1 = slots[0].querySelector('.tt-tod-tag').getBoundingClientRect();
+      const num1 = slots[0].querySelector('.tt-period-num').getBoundingClientRect();
+      const corner = host.querySelector('.tt-corner').getBoundingClientRect();
+      const dayHead = host.querySelector('.tt-day-head').getBoundingClientRect();
+      const s4 = slots[3].getBoundingClientRect();
+      const sep5 = host.querySelector('.tt-sep-5').getBoundingClientRect();
+      return {
+        slotCount: slots.length,
+        maxCenterOffset: Math.max(...centerOffsets.map(Math.abs)),
+        minLeftInset: Math.min(tag1.left, num1.left) - firstSlot.left,
+        cornerVsDayHeadBottom: Math.abs(corner.bottom - dayHead.bottom),
+        gapHeaderToSlot1: firstSlot.top - corner.bottom,
+        bandDividerDiff: Math.abs(s4.bottom - sep5.top),
+        slotHeights: slots.map(s => s.getBoundingClientRect().height),
+      };
+    }, fridayClasses());
+
+    assert.equal(result.slotCount, 12, '全部周次显示 12 节');
+    assert.ok(result.maxCenterOffset <= 1, `节次数字垂直居中（最大偏差 ${result.maxCenterOffset}px）`);
+    assert.ok(result.minLeftInset >= 8, `节次标签不贴左边缘（内缩 ${result.minLeftInset}px）`);
+    assert.ok(result.cornerVsDayHeadBottom <= 0.6, '节次表头与周一表头底边对齐');
+    assert.ok(result.gapHeaderToSlot1 >= 3, '表头与第 1 节标签之间留有间隙不顶死');
+    assert.ok(result.bandDividerDiff <= 2, `午后分隔虚线与课表分隔线对齐（差 ${result.bandDividerDiff}px）`);
+    assert.equal(new Set(result.slotHeights).size, 1, '所有节次行高一致');
+
+    await page.emulateMedia({ media: 'print' });
+    const printOffset = await page.evaluate(() => {
+      const slots = [...document.querySelectorAll('.tt-period-slot')];
+      return Math.max(...slots.map(s => {
+        const sr = s.getBoundingClientRect();
+        const nr = s.querySelector('.tt-period-num').getBoundingClientRect();
+        return Math.abs((nr.top + nr.bottom) / 2 - (sr.top + sr.bottom) / 2);
+      }));
+    });
+    assert.ok(printOffset <= 1.5, `打印模式下节次数字同样居中（偏差 ${printOffset}px）`);
+  } finally {
+    await browser.close().catch(() => {});
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   }

@@ -104,6 +104,23 @@ test('submitVolunteerInPage reports server failure, auth, non-JSON and timeout w
   assert.equal(fetchCalls, 0);
 });
 
+test('submitVolunteerInPage keeps explicit chooseVolunteer and omits missing TJKC key', async () => {
+  const calls = [];
+  installPage(async (url, init) => { calls.push({ url, init }); return jsonResponse({ code: '1' }); });
+  await EnrollApi.submitVolunteerInPage({
+    pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassId: 'TC-A',
+    teachingClassType: 'XGXK', chooseVolunteer: '1', timeoutMs: 500,
+  });
+  const withKey = JSON.parse(new URLSearchParams(calls[0].init.body).get('addParam')).data;
+  assert.equal(withKey.chooseVolunteer, '1');
+  await EnrollApi.submitVolunteerInPage({
+    pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassId: 'TC-A',
+    teachingClassType: 'TJKC', timeoutMs: 500,
+  });
+  const withoutKey = JSON.parse(new URLSearchParams(calls[1].init.body).get('addParam')).data;
+  assert.equal(Object.prototype.hasOwnProperty.call(withoutKey, 'chooseVolunteer'), false);
+});
+
 test('readStudentStatusInPage posts studentCode and maps code/msg or auth loss', async () => {
   const calls = [];
   installPage(async (url, init) => { calls.push({ url, init }); return jsonResponse({ code: '-1', msg: '选课队列处理失败' }); });
@@ -119,6 +136,54 @@ test('readStudentStatusInPage posts studentCode and maps code/msg or auth loss',
   assert.equal(auth.ok, false);
   assert.equal(auth.auth, true);
   assert.equal(auth.code, '302');
+});
+
+test('deleteVolunteerInPage uses GET deleteVolunteer.do with timestamp and deleteParam only', async () => {
+  const calls = [];
+  installPage(async (url, init) => {
+    calls.push({ url, init });
+    return jsonResponse({ code: '1', msg: '退选成功' });
+  });
+  const res = await EnrollApi.deleteVolunteerInPage({
+    pathPrefix: '/xsxkapp/sys/xsxkapp', batchCode: 'B1', teachingClassId: 'TC-A', isMajor: '1', timeoutMs: 500,
+  });
+  assert.equal(res.stage, 'withdraw');
+  assert.equal(res.ok, true);
+  assert.equal(res.code, '1');
+  assert.equal(res.message, '退选成功');
+  assert.equal(calls.length, 1);
+  const url = new URL(calls[0].url);
+  assert.equal(url.origin + url.pathname, 'https://jwxk.example.test/xsxkapp/sys/xsxkapp/elective/deleteVolunteer.do');
+  assert.equal(calls[0].init.method, 'GET');
+  assert.equal(calls[0].init.body, undefined);
+  assert.equal(calls[0].init.headers.token, 'fake-token-for-test-only');
+  assert.equal(calls[0].init.headers['X-Requested-With'], 'XMLHttpRequest');
+  assert.deepEqual([...url.searchParams.keys()].sort(), ['deleteParam', 'timestamp']);
+  const deleteParam = JSON.parse(url.searchParams.get('deleteParam'));
+  assert.deepEqual(deleteParam.data, {
+    operationType: '2', studentCode: '20260001', electiveBatchCode: 'B1', teachingClassId: 'TC-A', isMajor: '1',
+  });
+  assert.match(url.searchParams.get('timestamp'), /^\d+$/);
+});
+
+test('deleteVolunteerInPage refuses missing isMajor without guessing and maps uncertain failures', async () => {
+  let fetched = 0;
+  installPage(async () => { fetched += 1; return jsonResponse({ code: '1' }); });
+  const missing = await EnrollApi.deleteVolunteerInPage({ batchCode: 'B1', teachingClassId: 'TC-A' });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, 'ISMAJOR_MISSING');
+  assert.equal(missing.manual, true);
+  assert.equal(fetched, 0);
+  installPage(async () => ({ type: 'opaqueredirect', status: 0, text: async () => '' }));
+  const redirect = await EnrollApi.deleteVolunteerInPage({ batchCode: 'B1', teachingClassId: 'TC-A', isMajor: '1' });
+  assert.equal(redirect.ok, false);
+  assert.equal(redirect.code, 'REDIRECT');
+  assert.equal(redirect.uncertain, true);
+  installPage(async () => jsonResponse({ code: '0', msg: '退选失败' }));
+  const failed = await EnrollApi.deleteVolunteerInPage({ batchCode: 'B1', teachingClassId: 'TC-A', isMajor: '1' });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.code, '0');
+  assert.equal(failed.receiptMessage, '退选失败');
 });
 
 function makeAgent(page, settings = {}, emit = () => {}) {
@@ -174,6 +239,7 @@ test('fast enrollment uses direct volunteer.do for typed tasks, confirms via stu
   assert.equal(calls.submit[0].batchCode, 'B1');
   assert.equal(calls.submit[0].teachingClassId, '000123');
   assert.equal(calls.submit[0].isMajor, '1');
+  assert.equal(calls.submit[0].chooseVolunteer, '1');
   assert.equal(calls.submit[0].timeoutMs, 1800);
   assert.ok(calls.status.length >= 1);
   assert.ok(calls.results.length >= 1);
@@ -598,7 +664,7 @@ test('queryCourseResults 保留教学地点与学期，供课表解析使用', a
     const pageNo = Number(new URL(url).searchParams.get('pageNumber'));
     if (pageNo > 0) return jsonResponse({ code: '1', totalCount: '3', pageSize: '50', dataList: [] });
     return jsonResponse({ code: '1', totalCount: '3', pageSize: '50', dataList: [
-      { teachingClassID: 'TC-A', testTeachingClassID: '', courseNumber: 'CN01', courseName: '虚构课甲', teacherName: '虚构教师', credit: '3', batchCode: 'B1', term: '2026-2027学年 第1学期', teachingPlace: '1-17周 星期一 第1节-第2节 虚设101' },
+      { teachingClassID: 'TC-A', testTeachingClassID: '', courseNumber: 'CN01', courseName: '虚构课甲', teacherName: '虚构教师', credit: '3', batchCode: 'B1', term: '2026-2027学年 第1学期', teachingPlace: '1-17周 星期一 第1节-第2节 虚设101', isMajor: '1', campus: '2', teachingClassType: 'XGXK', chooseVolunteer: '1', hasTest: '0' },
       { teachingClassID: 'TC-B', courseNumber: 'CN02', courseName: '虚构课乙', place: '2-16周 星期二 第5节 虚设205' },
       { teachingClassID: 'TC-C', courseNumber: 'CN03', courseName: '虚构课丙' },
     ] });
@@ -609,11 +675,31 @@ test('queryCourseResults 保留教学地点与学期，供课表解析使用', a
   const byId = Object.fromEntries(res.rows.map((row) => [row.teachingClassId, row]));
   assert.equal(byId['TC-A'].teachingPlace, '1-17周 星期一 第1节-第2节 虚设101');
   assert.equal(byId['TC-A'].term, '2026-2027学年 第1学期');
+  assert.equal(byId['TC-A'].isMajor, '1');
+  assert.equal(byId['TC-A'].campus, '2');
+  assert.equal(byId['TC-A'].teachingClassType, 'XGXK');
+  assert.equal(byId['TC-A'].chooseVolunteer, '1');
+  assert.equal(byId['TC-A'].hasTest, '0');
   assert.equal(byId['TC-A'].batchCode, 'B1');
   assert.equal(byId['TC-B'].teachingPlace, '2-16周 星期二 第5节 虚设205', 'place 作为教学地点别名保留');
   assert.equal(byId['TC-B'].term, undefined, '缺失的学期不编造字段');
   assert.equal(byId['TC-C'].teachingPlace, '');
   assert.equal(agent.findExactResultRow(grabCourse({ teachingClassId: 'TC-A', testTeachingClassId: '' }), res.rows).teachingClassId, 'TC-A');
+});
+
+test('queryCourseResults uses publicCourseResult for XGXK and courseResult for major courses', async () => {
+  const paths = [];
+  installPage(async url => {
+    paths.push(new URL(url).pathname);
+    return jsonResponse({ code: '1', totalCount: '0', dataList: [] });
+  });
+  const { agent } = makeAgent({ evaluate: (fn, arg) => fn(arg) });
+  await agent.queryCourseResults({ batchCode: 'B1', teachingClassType: 'XGXK' });
+  await agent.queryCourseResults({ batchCode: 'B1', teachingClassType: 'FANKC' });
+  assert.deepEqual(paths, [
+    '/xsxkapp/sys/xsxkapp/elective/publicCourseResult.do',
+    '/xsxkapp/sys/xsxkapp/elective/courseResult.do',
+  ]);
 });
 
 test('queryCourseResults treats manual redirect/html first page as read-only failure without throwing', async () => {

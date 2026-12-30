@@ -10,7 +10,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const PAGE_IDS = ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'tasksPage', 'presetsPage', 'timetablePage', 'settingsPage'];
+  const PAGE_IDS = ['profilesPage', 'creditsPage', 'planningPage', 'catalogPage', 'grabTasksPage', 'snipTasksPage', 'presetsPage', 'timetablePage', 'settingsPage'];
   const controllers = new WeakMap();
   const sidebarBindings = new WeakSet();
 
@@ -82,15 +82,8 @@
     }
     const pageOrder = PAGE_IDS.filter(id => pages.has(id));
 
-    // 工具栏属于活动任务页；若旧标记仍在页外，随原节点归入 tasksPage。
-    const tasksPage = pages.get('tasksPage');
-    const taskToolbar = doc.getElementById('taskToolbar');
-    if (tasksPage && taskToolbar && !tasksPage.contains(taskToolbar)) {
-      tasksPage.insertBefore(taskToolbar, tasksPage.firstChild);
-    }
-
-    // 初始页固定为选课台，避免新导航把默认落点改到档案页。
-    let initialPageId = pages.has('tasksPage') ? 'tasksPage' : null;
+    // 初始页固定为抢课工作台，避免新导航把默认落点改到档案页。
+    let initialPageId = pages.has('grabTasksPage') ? 'grabTasksPage' : null;
     if (!initialPageId) {
       for (const button of navButtons) {
         if (button.getAttribute('aria-current') === 'page') {
@@ -284,9 +277,53 @@
       if (splitter.hasPointerCapture(pointerId)) splitter.releasePointerCapture(pointerId);
     }
 
+    function makeGearSvg() {
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = doc.createElementNS(ns, 'svg');
+      svg.setAttribute('class', 'nav-icon pane-title-svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('stroke', 'currentColor');
+      svg.setAttribute('stroke-width', '1.8');
+      svg.setAttribute('stroke-linecap', 'round');
+      svg.setAttribute('stroke-linejoin', 'round');
+      svg.setAttribute('aria-hidden', 'true');
+      const circle = doc.createElementNS(ns, 'circle');
+      circle.setAttribute('cx', '12'); circle.setAttribute('cy', '12'); circle.setAttribute('r', '3.2');
+      const path = doc.createElementNS(ns, 'path');
+      path.setAttribute('d', 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 8.9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 8.9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 8.9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1.1z');
+      svg.append(circle, path);
+      return svg;
+    }
+
     function setPaneTitle(titleNode, pageId) {
       if (!titleNode) return;
-      titleNode.textContent = pageId ? labelOf(navById.get(pageId)) : '';
+      const cacheKey = pageId || '';
+      titleNode.dataset.pageId = cacheKey;
+      if (titleNode.getAttribute('data-rendered-page') === cacheKey && titleNode.querySelector('.pane-title-text')) return;
+      titleNode.setAttribute('data-rendered-page', cacheKey);
+      let iconWrap = titleNode.querySelector('.pane-title-icon');
+      if (!iconWrap) {
+        iconWrap = doc.createElement('span');
+        iconWrap.className = 'pane-title-icon';
+        iconWrap.setAttribute('aria-hidden', 'true');
+      }
+      iconWrap.replaceChildren();
+      if (pageId) {
+        const navBtn = navById.get(pageId);
+        const srcIcon = navBtn && typeof navBtn.querySelector === 'function' ? navBtn.querySelector('.nav-icon') : null;
+        let svg = srcIcon ? srcIcon.cloneNode(true) : null;
+        if (!svg && pageId === 'settingsPage') svg = makeGearSvg();
+        if (svg) {
+          svg.classList.add('pane-title-svg');
+          iconWrap.appendChild(svg);
+        }
+      }
+      iconWrap.hidden = !iconWrap.childNodes.length;
+      const textSpan = doc.createElement('span');
+      textSpan.className = 'pane-title-text';
+      textSpan.textContent = pageId ? labelOf(navById.get(pageId)) : '';
+      titleNode.replaceChildren(iconWrap, textSpan);
     }
 
     function render() {
@@ -383,7 +420,7 @@
     if (splitButton) {
       splitButton.addEventListener('click', () => {
         if (state.split) return;
-        let secondId = state.pane1PageId === 'creditsPage' ? 'tasksPage' : 'creditsPage';
+        let secondId = state.pane1PageId === 'creditsPage' ? 'grabTasksPage' : 'creditsPage';
         if (!pages.has(secondId) || secondId === state.pane1PageId) {
           secondId = pageOrder.find(id => id !== state.pane1PageId) || null;
         }

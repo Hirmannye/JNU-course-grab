@@ -97,9 +97,10 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
 
     await page.goto(`${base}/`, { waitUntil: 'domcontentloaded', timeout: 20000 });
     await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state && window.jnuWorkbench.state.courses.length === 28);
+    await page.click('[aria-controls="snipTasksPage"]');
 
-    assert.equal(await page.textContent('#settingsButton'), '时间间隔设置');
-    await page.click('#settingsButton');
+    assert.equal(await page.textContent('#snipSettingsButton'), '时间间隔设置');
+    await page.click('#snipSettingsButton');
     assert.equal(await page.textContent('#modalTitle'), '时间间隔设置');
     const gap = page.locator('#grabActionGapMs');
     assert.equal(await gap.inputValue(), '300');
@@ -107,7 +108,7 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     await gap.fill('0');
     await page.getByRole('button', { name: '保存设置' }).click();
     await gap.waitFor({ state: 'hidden' });
-    await page.click('#settingsButton');
+    await page.click('#snipSettingsButton');
     assert.equal(await gap.inputValue(), '0');
     await page.click('#modalCloseButton');
 
@@ -116,7 +117,7 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
         const r = document.querySelector(sel).getBoundingClientRect();
         return { top: r.top, bottom: r.bottom, height: r.height, width: r.width };
       };
-      const scrollBox = document.getElementById('taskTableScroll');
+      const scrollBox = document.getElementById('snipTaskTableScroll');
       return {
         innerHeight: window.innerHeight,
         docScrollHeight: document.documentElement.scrollHeight,
@@ -126,14 +127,14 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
         bgColor: getComputedStyle(document.body).backgroundColor,
         startBtn: rect('#startButton'),
         stopBtn: rect('#stopButton'),
-        activePanel: rect('.task-panel'),
-        historyPanel: rect('.history-panel'),
+        activePanel: rect('#snipTasksPage .task-panel'),
+        historyPanel: rect('#snipTasksPage .history-panel'),
         profileGroup: rect('.profile-group'),
-        listBtn: rect('#importCourseListButton'),
+        listBtn: rect('#snipImportCourseListButton'),
         scrollClient: scrollBox.clientHeight,
         scrollHeight: scrollBox.scrollHeight,
         overflowY: getComputedStyle(scrollBox).overflowY,
-        completedRows: document.getElementById('completedRows').children.length,
+        completedRows: document.getElementById('snipCompletedRows').children.length,
       };
     });
 
@@ -147,12 +148,13 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     }
     assert.ok(layout.scrollHeight > layout.scrollClient, '任务多时应为表格内部滚动');
     assert.ok(['auto', 'scroll'].includes(layout.overflowY));
-    assert.equal(layout.completedRows, 3, '已完成历史默认在首屏直接展示');
-    assert.equal(layout.bgColor, 'rgb(244, 247, 251)', '浅色背景');
+    assert.equal(layout.completedRows, 2, '蹲课页只显示蹲课已完成历史（3 条中 2 条为蹲课）');
+    assert.equal(await page.evaluate(() => document.getElementById('grabCompletedRows').children.length), 1, '另一条抢课已完成历史归抢课页');
+    assert.equal(layout.bgColor, 'rgb(249, 250, 251)', 'DSH 浅灰外壳背景 #f9fafb');
 
     for (const [button, table, other] of [
-      ['#toggleTasksButton', '#taskTableScroll', '#historyTableScroll'],
-      ['#toggleHistoryButton', '#historyTableScroll', '#taskTableScroll'],
+      ['#snipToggleTasksButton', '#snipTaskTableScroll', '#snipHistoryTableScroll'],
+      ['#snipToggleHistoryButton', '#snipHistoryTableScroll', '#snipTaskTableScroll'],
     ]) {
       const before = await page.locator(other).boundingBox();
       await page.click(button);
@@ -173,52 +175,52 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     assert.ok(await page.isVisible('#copyDiagnosticButton'));
     await page.click('#collapseDrawerInnerButton');
 
-    const toolbar = await page.locator('#taskToolbar').boundingBox();
-    const search = await page.locator('#taskSearchInput').boundingBox();
+    const toolbar = await page.locator('#snipTaskToolbar').boundingBox();
+    const search = await page.locator('#snipTaskSearchInput').boundingBox();
     assert.ok(search.x - toolbar.x < 24);
-    const status = await page.locator('#taskStatusFilter').boundingBox();
+    const status = await page.locator('#snipTaskStatusFilter').boundingBox();
     assert.ok(status.x < toolbar.x + toolbar.width / 2 && Math.abs(status.y - search.y) < 16);
-    assert.ok(await page.isVisible('#taskTableScroll thead th:first-child #selectAllCheckbox'));
+    assert.ok(await page.isVisible('#snipTaskTableScroll thead th:first-child #snipSelectAllCheckbox'));
     assert.equal(await page.locator('#openPresetsButton, #openTimetableButton, #editBudgetButton, #academicLoginButton').count(), 0, '按 #1241 移除四个旧入口按钮');
-    assert.equal(await page.locator('#taskToolbar #settingsButton').count(), 1);
-    assert.equal(await page.locator('#taskToolbar #dryRunBadge').count(), 1);
-    assert.equal(await page.locator('#taskToolbar #dryRunCheckbox:visible').count(), 0, '原复选框由按钮切换替代');
-    assert.equal(await page.locator('.top-actions #dryRunBadge, .top-actions #openCreditsButton, .top-actions #settingsButton').count(), 0);
-    assert.deepEqual(await page.locator('#taskTableScroll th:not(:first-child)').allTextContents(),
+    assert.equal(await page.locator('#snipTaskToolbar #snipSettingsButton').count(), 1);
+    assert.equal(await page.locator('#snipTaskToolbar #snipDryRunBadge').count(), 1);
+    assert.equal(await page.locator('#snipTaskToolbar #snipDryRunCheckbox:visible').count(), 0, '原复选框由按钮切换替代');
+    assert.equal(await page.locator('.top-actions #snipDryRunBadge, .top-actions #openCreditsButton, .top-actions #snipSettingsButton').count(), 0);
+    assert.deepEqual(await page.locator('#snipTaskTableScroll th:not(:first-child)').allTextContents(),
       ['顺序', '操作', '课程', '教师', '时间', '学分', '模式', '批次', '状态', '尝试', '最近结果', '下次时间', '课程号', '班号']);
     await page.click('#toggleSidebarButton');
     assert.equal(await page.getAttribute('#toggleSidebarButton', 'aria-expanded'), 'false');
     assert.equal(await page.locator('#workspaceNav .nav-text:visible').count(), 0);
-    assert.equal(await page.locator('#workspaceNav button[aria-label]:visible').count(), 7);
-    assert.deepEqual(await page.locator('#workspaceNav .nav-text').allTextContents(), ['档案管理', '学业情况', '未来规划', '课程目录', '选课台', '选课预设', '我的课表']);
-    await page.fill('#taskSearchInput', 'CN10001');
+    assert.equal(await page.locator('#workspaceNav button[aria-label]:visible').count(), 8);
+    assert.deepEqual(await page.locator('#workspaceNav .nav-text').allTextContents(), ['档案管理', '学业情况', '未来规划', '课程目录', '抢课', '蹲课', '选课预设', '我的课表']);
+    await page.fill('#snipTaskSearchInput', 'CN10001');
     await page.click('#splitViewButton');
     assert.ok(await page.isHidden('#splitViewButton'));
     await page.click('#pane2 .pane-title');
     await page.click('#openCatalogsButton');
-    assert.ok(await page.isVisible('#pane1 #tasksPage'));
+    assert.ok(await page.isVisible('#pane1 #snipTasksPage'));
     assert.ok(await page.isVisible('#pane2 #catalogPage'));
     assert.ok(await page.isHidden('#modalBackdrop'));
     await page.fill('#catKeywordInput', '保留此筛选');
-    await page.focus('#taskSearchInput');
+    await page.focus('#snipTaskSearchInput');
     await page.click('[aria-controls="planningPage"]');
     assert.ok(await page.isVisible('#pane1 #planningPage'));
     assert.equal(await page.inputValue('#pane2 #catKeywordInput'), '保留此筛选');
     await page.click('#openCatalogsButton');
     assert.ok(await page.isVisible('#pane2.is-active #catalogPage'));
     await page.click('#pane1 .pane-title');
-    await page.click('[aria-controls="tasksPage"]');
+    await page.click('[aria-controls="snipTasksPage"]');
     await page.click('#closeSplitButton');
     assert.ok(await page.isHidden('#pane2'));
-    assert.ok(await page.isVisible('#pane1 #tasksPage'));
-    assert.equal(await page.inputValue('#taskSearchInput'), 'CN10001');
+    assert.ok(await page.isVisible('#pane1 #snipTasksPage'));
+    assert.equal(await page.inputValue('#snipTaskSearchInput'), 'CN10001');
     await page.click('#splitViewButton');
     await page.focus('#pane2 .pane-title');
     await page.keyboard.press('Enter');
     await page.click('#closeSplitButton');
     assert.ok(await page.isVisible('#pane1 #creditsPage'));
-    await page.click('[aria-controls="tasksPage"]');
-    await page.fill('#taskSearchInput', '');
+    await page.click('[aria-controls="snipTasksPage"]');
+    await page.fill('#snipTaskSearchInput', '');
     await page.click('#toggleSidebarButton');
 
     await page.click('#openCatalogsButton');
@@ -359,7 +361,7 @@ test('工作台 1280×860 首屏无大图无整页滚动：任务/启动停止/�
     }
     assert.match(await page.textContent('#catalogRowCount'), /已勾选/);
 
-    await page.click('[aria-controls="tasksPage"]');
+    await page.click('[aria-controls="snipTasksPage"]');
 
     // 最小窗口 980×680 下也不出现整页纵向滚动
     await page.setViewportSize({ width: 980, height: 680 });
@@ -406,19 +408,22 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     // 1) 批量管理：加 4 个任务 -> 全选 -> 批量停用 -> 批量恢复 -> 勾选 2 个批量删除
     for (let i = 0; i < 4; i++) await api(base, '/api/courses', 'POST', { courseNumber: `B1000${i}`, teachingClassId: `BT-${i}`, mode: 'snip' });
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 4);
-    await page.check('#selectAllCheckbox');
-    assert.equal(await page.textContent('#selectedCountLabel'), '4');
-    await page.click('#batchPauseButton');
+    await page.click('[aria-controls="snipTasksPage"]');
+    await page.check('#snipSelectAllCheckbox');
+    assert.equal(await page.textContent('#snipSelectedCountLabel'), '4');
+    await page.click('#snipBatchPauseButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.every(c => c.status === 'paused'));
-    await page.check('#selectAllCheckbox');
-    await page.click('#batchResumeButton');
+    await page.check('#snipSelectAllCheckbox');
+    await page.click('#snipBatchResumeButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.every(c => c.status === 'queued'));
 
-    const boxes = page.locator('#courseRows input[data-select-id]');
+    const boxes = page.locator('#snipCourseRows input[data-select-id]');
     await boxes.nth(1).uncheck();
     await boxes.nth(3).uncheck();
-    assert.equal(await page.textContent('#selectedCountLabel'), '2', '取消勾选第 2、4 个后应剩 2 个已选');
-    await page.click('#batchDeleteButton');
+    assert.equal(await page.textContent('#snipSelectedCountLabel'), '2', '取消勾选第 2、4 个后应剩 2 个已选');
+    await page.click('#snipBatchDeleteButton');
+    await page.waitForSelector('#kcPopconfirm:not([hidden])');
+    await page.click('#kcPopconfirm .kc-pc-confirm');
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 2);
 
     // 2) 新建个人档案（保留前导零、界面脱敏）
@@ -434,7 +439,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.deepEqual(await page.locator('#profileOverview td[colspan] div').allTextContents().then(lines => lines.slice(0, 3).map(line => line.split('　')[0])),
       ['学号', '历次成绩最后查询', '学业完成最后查询']);
     assert.doesNotMatch(await page.textContent('#profileOverview'), /0099001/);
-    await page.click('[aria-controls="tasksPage"]');
+    await page.click('[aria-controls="snipTasksPage"]');
 
     // 3) 导入清单预览 + 身份确认勾选 + 候选选定具体班与实验班
     const listPayload = {
@@ -445,7 +450,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
         { name: '满额通识示例', credits: 3, category: '选修', group: '', status: '待修' },
       ],
     };
-    await page.click('#importCourseListButton');
+    await page.click('#snipImportCourseListButton');
     await page.fill('#courseListTextarea', JSON.stringify(listPayload));
     await page.getByRole('button', { name: '预览差异', exact: true }).click();
     await page.waitForSelector('#listConfirmCheckbox');
@@ -466,7 +471,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await page.getByRole('button', { name: '将所选班级加入任务表' }).click();
     await page.waitForTimeout(200);
     assert.match(await page.locator('#candidateMatchArea').textContent(), /预检未通过/, '应显示预检拦截原因');
-    assert.equal(await page.locator('#courseRows tr').count(), 0, '预检未通过时不得向新档案加入任何目标');
+    assert.equal(await page.locator('#snipCourseRows tr').count(), 0, '预检未通过时不得向新档案加入任何目标');
     assert.equal(await page.evaluate(() => window.jnuWorkbench.state.courses.length), 0);
 
     // 补上具体实验班后再次提交
@@ -482,7 +487,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.ok(st.courses.every(task => task.dryRun === true));
     assert.equal(st.settings.dryRun, true, '新加入目标后仍为默认演练');
 
-    await page.click('#importCourseListButton');
+    await page.click('#snipImportCourseListButton');
     await page.check('#listConfirmCheckbox');
     await page.click(applySelector);
     await page.getByRole('button', { name: '在课程目录中匹配清单' }).click();
@@ -504,7 +509,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.equal(await page.locator('#planningCourses tbody tr').count(), 3);
     await page.click('#planningMatchButton');
     assert.ok(await page.isChecked('#catPlannedOnly'));
-    await page.click('[aria-controls="tasksPage"]');
+    await page.click('[aria-controls="snipTasksPage"]');
     await page.click('#openCatalogsButton');
     await page.getByRole('button', { name: /载入虚构目录示例/ }).click();
     const planned = page.getByRole('checkbox', { name: '只看清单课程' });
@@ -517,7 +522,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await page.fill('#catKeywordInput', '');
     await planned.uncheck();
     assert.equal(await page.locator('[data-cat-row]').count(), 5);
-    await page.click('[aria-controls="tasksPage"]');
+    await page.click('[aria-controls="snipTasksPage"]');
 
     // 登入使用真实本地 HTTP 和调度循环，仅学校交互使用桩。
     assert.equal(await page.textContent('#startButton'), '登录');
@@ -532,28 +537,30 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.equal(service.agent.checkCourse.mock.callCount(), 0);
     assert.equal(await page.isDisabled('#startButton'), true);
     assert.equal(await page.isDisabled('#stopButton'), false);
-    assert.equal(await page.isDisabled('#startGrabButton'), false);
-    assert.equal(await page.isDisabled('#startSnipButton'), false);
-    const batches = await api(base, '/api/catalogs/context', 'POST', { profileId: st.activeProfileId });
-    assert.equal(batches.context.batches.length, 1);
+    const grabControls = await page.locator('#grabTasksPage .mode-run-bar button').allTextContents();
+    assert.deepEqual(grabControls.slice(0, 3), ['预约抢课', '开始抢课', '停止']);
+    const snipControls = await page.locator('#snipTasksPage .mode-run-bar button').allTextContents();
+    assert.deepEqual(snipControls.slice(0, 3), ['预约蹲课', '开始蹲课', '停止']);
 
-    // 分模式独立运行/停止按钮与任务行快速切换
-    const controls = await page.locator('.mode-run-bar button').allTextContents();
-    assert.deepEqual(controls, [
-      '预约抢课', '开始抢课', '结束抢课',
-      '预约蹲课', '开始蹲课', '结束蹲课',
-      '加入预设', '替换型蹲课', '全部折叠备选', '全部展开备选',
-    ]);
+    await page.click('[aria-controls="snipTasksPage"]');
+    assert.equal(await page.isDisabled('#startSnipButton'), false);
     await page.click('#startSnipButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.runtime.snipRunning === true && window.jnuWorkbench.state.runtime.grabRunning === false);
     assert.equal(await page.locator('#stopSnipButton').isDisabled(), false);
-    assert.equal(await page.locator('#startGrabButton').isDisabled(), false);
+
+    await page.click('[aria-controls="grabTasksPage"]');
+    assert.equal(await page.isDisabled('#startGrabButton'), false);
     assert.equal(await page.locator('#stopGrabButton').isDisabled(), true);
     await page.click('#startGrabButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.runtime.snipRunning && window.jnuWorkbench.state.runtime.grabRunning);
+    assert.equal(await page.locator('#startGrabButton').isDisabled(), true);
+
+    await page.click('[aria-controls="snipTasksPage"]');
     await page.click('#stopSnipButton');
     await page.waitForFunction(() => !window.jnuWorkbench.state.runtime.snipRunning && window.jnuWorkbench.state.runtime.grabRunning);
     assert.equal(await page.locator('#stopSnipButton').isDisabled(), true);
+
+    await page.click('[aria-controls="grabTasksPage"]');
     assert.equal(await page.locator('#stopGrabButton').isDisabled(), false);
     await page.click('#stopGrabButton');
     await page.waitForFunction(() => !window.jnuWorkbench.state.runtime.running);
@@ -568,15 +575,19 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     });
     const switchButton = page.locator(`[data-action="toggle-mode"][data-id="${beforeSwitch.id}"]`);
     page.removeAllListeners('dialog');
-    let question;
-    page.once('dialog', dialog => { question = dialog.message(); return dialog.dismiss(); });
+    await page.click('[aria-controls="snipTasksPage"]');
     await switchButton.click();
+    await page.waitForSelector('#kcPopconfirm:not([hidden])');
+    const question = await page.textContent('#kcPcDetail');
     assert.match(question, /北京时间/);
     assert.ok(question.includes(beforeSwitch.teachingClassId));
+    await page.click('#kcPopconfirm .kc-pc-cancel');
+    await page.waitForSelector('#kcPopconfirm[hidden]', { state: 'attached' });
     assert.equal(service.store.state.courses.find(c => c.id === beforeSwitch.id).mode, 'snip');
-    page.on('dialog', dialog => dialog.accept());
-    const switchRequest = page.waitForRequest(req => req.url().endsWith('/mode') && req.method() === 'PATCH');
     await switchButton.click();
+    await page.waitForSelector('#kcPopconfirm:not([hidden])');
+    const switchRequest = page.waitForRequest(req => req.url().endsWith('/mode') && req.method() === 'PATCH');
+    await page.click('#kcPopconfirm .kc-pc-confirm');
     assert.equal((await switchRequest).postDataJSON().mode, 'grab');
     await page.waitForFunction(id => {
       const c = window.jnuWorkbench.state.courses.find(x => x.id === id);
@@ -591,6 +602,7 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.equal(switched.courseNumber, beforeSwitch.courseNumber);
     assert.equal(switched.teachingClassId, beforeSwitch.teachingClassId);
     assert.equal(switched.batchCode, beforeSwitch.batchCode);
+    await page.click('[aria-controls="grabTasksPage"]');
     await page.click(`[data-action="toggle-mode"][data-id="${beforeSwitch.id}"]`);
     await page.waitForFunction(id => {
       const c = window.jnuWorkbench.state.courses.find(x => x.id === id);
@@ -601,7 +613,8 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     assert.equal(service.agent.activeProfileInfo().profileId, st.activeProfileId);
     assert.equal(firstDir, path.join(runtimeDir, 'profiles', st.activeProfileId, 'browser-profile'));
     service.agent.log('info', '虚构档案甲的日志');
-    await page.fill('#taskSearchInput', 'SIM');
+    await page.click('[aria-controls="snipTasksPage"]');
+    await page.fill('#snipTaskSearchInput', 'SIM');
     await page.click('[aria-controls="profilesPage"]');
     await page.click('#newProfileButton');
     await page.fill('#npName', '虚构档案乙');
@@ -613,15 +626,15 @@ test('工作台批量多选/全选/批量删除/停用恢复、档案新建与�
     await page.click('[aria-controls="planningPage"]');
     assert.equal(await page.locator('#planningCourses tbody tr').count(), 0);
     assert.ok(await page.isDisabled('#planningMatchButton'));
-    await page.click('[aria-controls="tasksPage"]');
-    assert.equal(await page.locator('#taskSearchInput').inputValue(), '');
-    assert.equal(await page.locator('#courseRows tr').count(), 0);
+    await page.click('[aria-controls="snipTasksPage"]');
+    assert.equal(await page.locator('#snipTaskSearchInput').inputValue(), '');
+    assert.equal(await page.locator('#snipCourseRows tr').count(), 0);
     await page.click('#openCatalogsButton');
     assert.equal(await planned.isVisible(), false, '新档案没有上一份清单');
-    await page.click('[aria-controls="tasksPage"]');
-    await page.click('#importCourseListButton');
+    await page.click('[aria-controls="snipTasksPage"]');
+    await page.click('#snipImportCourseListButton');
     assert.equal(await page.locator('#courseListTextarea').inputValue(), '');
-    await page.setInputFiles('#courseListFileInput', {
+    await page.setInputFiles('#snipCourseListFileInput', {
       name: 'list.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(listPayload)),
     });
     await page.check('#listConfirmCheckbox');
@@ -715,7 +728,7 @@ test('待核验任务在工作台显示核验与清标记入口，点击核验�
     await page.click('[data-action="verify"][data-id="pending-ui-1"]');
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 0 && window.jnuWorkbench.state.completed.length === 1);
     assert.equal(submits, 0, '整个待核验处理过程选课提交次数必须为 0');
-    assert.match(await page.textContent('#completedRows'), /PEND01/);
+    assert.match(await page.textContent('#grabCompletedRows'), /PEND01/);
 
     await page.close();
   } finally {
@@ -748,7 +761,7 @@ test('首选备选内联展开折叠：默认展开、单组与全部切换、�
   const f1b = await mk('FBA003', 'T103');
   const p2 = await mk('FBA004', 'T104');
   const f2a = await mk('FBA005', 'T105');
-  const u1 = await mk('U1001', 'U1', 'snip');
+  const u1 = await mk('U1001', 'U1', 'grab');
   await api(base, `/api/courses/${p1.id}`, 'PATCH', { profileId, fallbackIds: [f1a.id, f1b.id] });
   await api(base, `/api/courses/${p2.id}`, 'PATCH', { profileId, fallbackIds: [f2a.id] });
 
@@ -763,18 +776,18 @@ test('首选备选内联展开折叠：默认展开、单组与全部切换、�
     await page.goto(`${base}/`, { waitUntil: 'domcontentloaded', timeout: 20000 });
     await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.courses.length === 6);
 
-    const rowCount = () => page.locator('#courseRows tr').count();
+    const rowCount = () => page.locator('#grabCourseRows tr').count();
     const toggle = id => page.locator(`[data-action="toggle-fallbacks"][data-id="${id}"]`);
-    const rowIds = () => page.locator('#courseRows tr[data-row-id]').evaluateAll(rows => rows.map(r => r.getAttribute('data-row-id')));
+    const rowIds = () => page.locator('#grabCourseRows tr[data-row-id]').evaluateAll(rows => rows.map(r => r.getAttribute('data-row-id')));
 
     // 1) 默认展开，首选显示备选数量箭头，备选显示缩进连线与顺位，无「另需」，保留「备选」设置入口
     assert.equal(await rowCount(), 6);
     assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'true');
     assert.match(await toggle(p1.id).textContent(), /备选\s*2/);
     assert.match(await toggle(p2.id).textContent(), /备选\s*1/);
-    assert.match(await page.locator(`#courseRows tr[data-row-id="${f1b.id}"]`).textContent(), /└─\s*顺位\s*2/);
-    assert.equal(await page.locator(`#courseRows tr[data-fallback-for="${p1.id}"]`).count(), 2);
-    assert.doesNotMatch(await page.textContent('#courseRows'), /另需/);
+    assert.match(await page.locator(`#grabCourseRows tr[data-row-id="${f1b.id}"]`).textContent(), /└─\s*顺位\s*2/);
+    assert.equal(await page.locator(`#grabCourseRows tr[data-fallback-for="${p1.id}"]`).count(), 2);
+    assert.doesNotMatch(await page.textContent('#grabCourseRows'), /另需/);
     assert.equal(await page.locator(`[data-action="fallback"][data-id="${p1.id}"]`).isEnabled(), true);
 
     // 2) 单组展开/收起 + 键盘 Enter/Space 操作与焦点保持
@@ -794,42 +807,42 @@ test('首选备选内联展开折叠：默认展开、单组与全部切换、�
     // 3) 隐藏备选的选择行为：折叠时清除组内备选勾选，全选只选可见行
     await page.check(`[data-select-id="${f1a.id}"]`);
     await page.check(`[data-select-id="${p1.id}"]`);
-    assert.equal(await page.textContent('#selectedCountLabel'), '2');
+    assert.equal(await page.textContent('#grabSelectedCountLabel'), '2');
     await toggle(p1.id).click();
-    assert.equal(await page.textContent('#selectedCountLabel'), '1', '折叠后隐藏的备选不再计入已选');
-    await page.check('#selectAllCheckbox');
-    const selectedSet = await page.evaluate(() => Array.from(window.jnuWorkbench.selectedIds));
+    assert.equal(await page.textContent('#grabSelectedCountLabel'), '1', '折叠后隐藏的备选不再计入已选');
+    await page.check('#grabSelectAllCheckbox');
+    const selectedSet = await page.evaluate(() => Array.from(window.jnuWorkbench.selectedIdsByMode.grab));
     assert.ok(selectedSet.includes(p1.id) && selectedSet.includes(u1.id));
     assert.ok(!selectedSet.includes(f1a.id) && !selectedSet.includes(f1b.id), '全选不包含折叠隐藏的备选');
-    assert.equal(await page.isChecked('#selectAllCheckbox'), true);
-    await page.uncheck('#selectAllCheckbox');
+    assert.equal(await page.isChecked('#grabSelectAllCheckbox'), true);
+    await page.uncheck('#grabSelectAllCheckbox');
 
     // 4) 全部折叠 / 全部展开按钮
-    await page.click('#collapseAllFallbacksButton');
+    await page.click('#grabCollapseAllFallbacksButton');
     assert.deepEqual(await rowIds(), [p1.id, p2.id, u1.id]);
     assert.equal(await toggle(p2.id).getAttribute('aria-expanded'), 'false');
-    await page.click('#expandAllFallbacksButton');
+    await page.click('#grabExpandAllFallbacksButton');
     assert.equal(await rowCount(), 6);
     assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'true');
     assert.equal(await toggle(p2.id).getAttribute('aria-expanded'), 'true');
 
     // 5) 搜索命中已折叠组内的备选时仍显示，清除搜索后恢复折叠
     await toggle(p1.id).click();
-    await page.fill('#taskSearchInput', 'FBA003');
+    await page.fill('#grabTaskSearchInput', 'FBA003');
     assert.deepEqual(await rowIds(), [f1b.id]);
     assert.equal(await toggle(p1.id).count(), 0);
     await page.check(`[data-select-id="${f1b.id}"]`);
-    await page.fill('#taskSearchInput', '');
-    assert.equal(await page.textContent('#selectedCountLabel'), '0');
+    await page.fill('#grabTaskSearchInput', '');
+    assert.equal(await page.textContent('#grabSelectedCountLabel'), '0');
     assert.deepEqual(await rowIds(), [p1.id, p2.id, f2a.id, u1.id]);
-    await page.fill('#taskSearchInput', 'FBA00');
+    await page.fill('#grabTaskSearchInput', 'FBA00');
     assert.deepEqual(await rowIds(), [p1.id, p2.id, f2a.id]);
     assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'false');
     await toggle(p1.id).click();
     assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'true');
     assert.deepEqual(await rowIds(), [p1.id, f1a.id, f1b.id, p2.id, f2a.id]);
-    await page.fill('#taskSearchInput', '');
-    await page.click('#expandAllFallbacksButton');
+    await page.fill('#grabTaskSearchInput', '');
+    await page.click('#grabExpandAllFallbacksButton');
 
     // 6) 倒计时刷新按 data-row-id 定位，折叠/展开后均不串行
     await page.evaluate(({ fid, future }) => {
@@ -844,21 +857,21 @@ test('首选备选内联展开折叠：默认展开、单组与全部切换、�
     assert.match(await page.locator(`tr[data-row-id="${f2a.id}"] .countdown-cell`).textContent(), /^10m0s$|^9m59s$/);
 
     // 7) SSE 刷新（后端 PATCH 广播 state）保留该组折叠状态
-    await page.click('#collapseAllFallbacksButton');
+    await page.click('#grabCollapseAllFallbacksButton');
     await api(base, `/api/courses/${p1.id}`, 'PATCH', { paused: true });
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.find(c => c.teachingClassId === 'T101')?.status === 'paused');
     assert.equal(await rowCount(), 3);
     assert.equal(await toggle(p1.id).getAttribute('aria-expanded'), 'false');
-    await page.click('#expandAllFallbacksButton');
+    await page.click('#grabExpandAllFallbacksButton');
 
     // 8) 切档重置折叠集合并禁用无分组时的全部按钮
-    await page.click('#collapseAllFallbacksButton');
+    await page.click('#grabCollapseAllFallbacksButton');
     assert.equal(await page.evaluate(() => window.jnuWorkbench.collapsedFallbackIds.size), 2);
     await api(base, '/api/profiles', 'POST', { displayName: '空档案', accountId: '009911', activate: true });
     await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state?.courses.length === 0);
     assert.equal(await page.evaluate(() => window.jnuWorkbench.collapsedFallbackIds.size), 0);
-    assert.equal(await page.locator('#collapseAllFallbacksButton').isDisabled(), true);
-    assert.equal(await page.locator('#expandAllFallbacksButton').isDisabled(), true);
+    assert.equal(await page.locator('#grabCollapseAllFallbacksButton').isDisabled(), true);
+    assert.equal(await page.locator('#grabExpandAllFallbacksButton').isDisabled(), true);
 
     assert.deepEqual(errors, [], '不得有浏览器脚本或 CSP 报错');
     await page.close();
@@ -885,10 +898,10 @@ test('整组删除：全选含首选与 3 个备选可批量删除，部分组�
   const f1 = await mk('GRP002', 'G102');
   const f2 = await mk('GRP003', 'G103');
   const f3 = await mk('GRP004', 'G104');
-  const plain = await mk('PLN001', 'P101', 'snip');
+  const plain = await mk('PLN001', 'P101', 'grab');
   const p2 = await mk('GRP005', 'G105');
   const f4 = await mk('GRP006', 'G106');
-  const plain2 = await mk('PLN002', 'P102', 'snip');
+  const plain2 = await mk('PLN002', 'P102', 'grab');
   await api(base, `/api/courses/${p1.id}`, 'PATCH', { profileId, fallbackIds: [f1.id, f2.id, f3.id] });
   await api(base, `/api/courses/${p2.id}`, 'PATCH', { profileId, fallbackIds: [f4.id] });
 
@@ -907,9 +920,14 @@ test('整组删除：全选含首选与 3 个备选可批量删除，部分组�
     const count = () => page.evaluate(() => window.jnuWorkbench.state.courses.length);
     const ids = () => page.evaluate(() => window.jnuWorkbench.state.courses.map(c => c.id).sort());
     const toggle = id => page.locator(`[data-action="toggle-fallbacks"][data-id="${id}"]`);
+    const confirmBatchDelete = async () => {
+      await page.click('#grabBatchDeleteButton');
+      await page.waitForSelector('#kcPopconfirm:not([hidden])');
+      await page.click('#kcPopconfirm .kc-pc-confirm');
+    };
     const deleteAndWaitError = async () => {
       await page.evaluate(() => { document.getElementById('toast').textContent = ''; });
-      await page.click('#batchDeleteButton');
+      await confirmBatchDelete();
       await page.waitForFunction(() => document.getElementById('toast').textContent.includes('请展开并勾选'));
       return page.textContent('#toast');
     };
@@ -922,35 +940,37 @@ test('整组删除：全选含首选与 3 个备选可批量删除，部分组�
 
     // 2) 折叠后全选：只勾可见行；删除折叠隐藏的备选需明确确认，取消确认则一个也不删
     await toggle(p1.id).click();
-    await page.check('#selectAllCheckbox');
-    const visibleSelection = await page.evaluate(() => Array.from(window.jnuWorkbench.selectedIds).sort());
+    await page.check('#grabSelectAllCheckbox');
+    const visibleSelection = await page.evaluate(() => Array.from(window.jnuWorkbench.selectedIdsByMode.grab).sort());
     assert.deepEqual(visibleSelection, [p1.id, p2.id, f4.id, plain.id, plain2.id].sort(), '全选只覆盖可见行');
     await page.evaluate(() => {
-      window.__origConfirm = window.confirm;
-      window.__lastConfirm = '';
-      window.confirm = msg => { window.__lastConfirm = String(msg); return false; };
+      window.__nativeConfirmCalls = 0;
+      const orig = window.confirm;
+      window.confirm = (...args) => { window.__nativeConfirmCalls++; return orig.apply(window, args); };
     });
-    await page.click('#batchDeleteButton');
-    await page.waitForFunction(() => window.__lastConfirm !== '');
-    assert.match(await page.evaluate(() => window.__lastConfirm), /3\s*个[^。]*备选/, '确认框明确写出将带上的 3 个备选');
+    await page.click('#grabBatchDeleteButton');
+    await page.waitForSelector('#kcPopconfirm:not([hidden])');
+    assert.match(await page.textContent('#kcPcDetail'), /3\s*个[^。]*备选/, '气泡确认明确写出将带上的 3 个备选');
+    await page.click('#kcPopconfirm .kc-pc-cancel');
+    await page.waitForSelector('#kcPopconfirm[hidden]', { state: 'attached' });
     assert.equal(await count(), 8, '取消确认时折叠隐藏的备选不得被删');
-    await page.evaluate(() => { window.confirm = window.__origConfirm; });
+    assert.equal(await page.evaluate(() => window.__nativeConfirmCalls), 0, '不得调用原生 window.confirm');
     await toggle(p1.id).click();
-    assert.equal(await page.locator(`#courseRows tr[data-fallback-for="${p1.id}"]`).count(), 3, '取消确认后隐藏备选仍保留');
+    assert.equal(await page.locator(`#grabCourseRows tr[data-fallback-for="${p1.id}"]`).count(), 3, '取消确认后隐藏备选仍保留');
     // 表头全选框此时可能处于半选，逐个取消勾选更可靠
     for (const id of [p1.id, p2.id, f4.id, plain.id, plain2.id]) await page.uncheck(`[data-select-id="${id}"]`);
-    assert.equal(await page.textContent('#selectedCountLabel'), '0');
+    assert.equal(await page.textContent('#grabSelectedCountLabel'), '0');
 
     // 3) 整组 + 普通任务一起勾选：批量删除成功，其它组不受影响
     for (const id of [p1.id, f1.id, f2.id, f3.id, plain.id]) await page.check(`[data-select-id="${id}"]`);
-    assert.equal(await page.textContent('#selectedCountLabel'), '5');
-    await page.click('#batchDeleteButton');
+    assert.equal(await page.textContent('#grabSelectedCountLabel'), '5');
+    await confirmBatchDelete();
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 3);
     assert.deepEqual(await ids(), [p2.id, f4.id, plain2.id].sort(), '整组与普通任务一起删除');
 
     // 4) 全选剩余单备选组和普通任务，整组删除
-    await page.check('#selectAllCheckbox');
-    await page.click('#batchDeleteButton');
+    await page.check('#grabSelectAllCheckbox');
+    await confirmBatchDelete();
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 0);
     // 前两步的拦截是预期内的 409，浏览器会记一条资源加载消息，这里只放行它
     const unexpected = errors.filter(line => !/Failed to load resource.*409/.test(line));
@@ -990,11 +1010,12 @@ test('P7 折叠组删除确认：确认连带隐藏备选、取消不删、待�
     page.on('dialog', d => d.accept());
     const count = () => page.evaluate(() => window.jnuWorkbench.state.courses.length);
     const clickDeleteAndRead = async (answer, expectFn) => {
-      await page.evaluate(([ok]) => {
-        window.confirm = () => ok;
-        document.getElementById('toast').textContent = '';
-      }, [answer]);
-      await page.click('#batchDeleteButton');
+      await page.evaluate(() => { document.getElementById('toast').textContent = ''; });
+      await page.click('#grabBatchDeleteButton');
+      if (answer) {
+        await page.waitForSelector('#kcPopconfirm:not([hidden])');
+        await page.click('#kcPopconfirm .kc-pc-confirm');
+      }
       await page.waitForFunction(expectFn, null, { timeout: 8000 });
       return page.textContent('#toast');
     };
@@ -1005,15 +1026,14 @@ test('P7 折叠组删除确认：确认连带隐藏备选、取消不删、待�
     // 1) 只勾折叠后的甲首选：确认框列出 2 个隐藏备选；取消后 6 条全留
     await page.click(`[data-action="toggle-fallbacks"][data-id="${pA.id}"]`);
     await page.check(`[data-select-id="${pA.id}"]`);
-    await page.evaluate(() => {
-      window.__msg = '';
-      window.confirm = msg => { window.__msg = String(msg); return false; };
-      document.getElementById('toast').textContent = '';
-    });
-    await page.click('#batchDeleteButton');
+    await page.evaluate(() => { document.getElementById('toast').textContent = ''; });
+    await page.click('#grabBatchDeleteButton');
+    await page.waitForSelector('#kcPopconfirm:not([hidden])');
+    const confirmMsg = await page.textContent('#kcPcDetail');
+    await page.click('#kcPopconfirm .kc-pc-cancel');
     await page.waitForFunction(() => (document.getElementById('toast').textContent || '').includes('未删除'));
-    assert.match(await page.evaluate(() => window.__msg), /2\s*个[^。]*备选/);
-    assert.match(await page.evaluate(() => window.__msg), /共删除\s*3\s*个|共\s*3\s*个/);
+    assert.match(confirmMsg, /2\s*个[^。]*备选/);
+    assert.match(confirmMsg, /共删除\s*3\s*个|共\s*3\s*个/);
     assert.equal(await count(), 6, '取消确认零删除');
 
     // 2) 确认后只把甲组首选+2 隐藏备选整组删除，其余组与独立任务不动
@@ -1027,7 +1047,7 @@ test('P7 折叠组删除确认：确认连带隐藏备选、取消不删、待�
     await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.some(c => c.pendingVerification));
     await page.click(`[data-action="toggle-fallbacks"][data-id="${pB.id}"]`);
     await page.check(`[data-select-id="${pB.id}"]`);
-    const pendingToast = await clickDeleteAndRead(true, () => (document.getElementById('toast').textContent || '').includes('核验'));
+    const pendingToast = await clickDeleteAndRead(false, () => (document.getElementById('toast').textContent || '').includes('核验'));
     assert.match(pendingToast, /核验/);
     assert.equal(await count(), 3, '含待核验备选的折叠组不得删除');
 
@@ -1036,11 +1056,13 @@ test('P7 折叠组删除确认：确认连带隐藏备选、取消不删、待�
     service.agent.store.save();
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 3 && !window.jnuWorkbench.state.courses.some(c => c.pendingVerification));
-    await page.fill('#taskSearchInput', '乙组首选虚构');
+    await page.fill('#grabTaskSearchInput', '乙组首选虚构');
     await page.evaluate(() => window.jnuWorkbench.renderTaskTable());
     await page.check(`[data-select-id="${pB.id}"]`);
-    await page.evaluate(() => { window.confirm = () => true; document.getElementById('toast').textContent = ''; });
-    await page.click('#batchDeleteButton');
+    await page.evaluate(() => { document.getElementById('toast').textContent = ''; });
+    await page.click('#grabBatchDeleteButton');
+    await page.waitForSelector('#kcPopconfirm:not([hidden])');
+    await page.click('#kcPopconfirm .kc-pc-confirm');
     await page.waitForFunction(() => (document.getElementById('toast').textContent || '').includes('请展开并勾选'));
     assert.equal(await count(), 3, '筛选导致的部分组选择不得自动带上隐藏备选');
     assert.equal(await page.evaluate(fid => window.jnuWorkbench.state.courses.some(c => c.id === fid), fb1.id), true);
@@ -1084,8 +1106,9 @@ test('活动与已完成表显示教师/学分/上课时间，新建档案学号
     page.on('dialog', d => { dialogs++; d.dismiss(); });
     await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.some(c => c.teachingClassId === 'SH101'));
+    await page.click('[aria-controls="snipTasksPage"]');
 
-    const activeRow = page.locator('#courseRows tr', { has: page.locator('[data-select-id]') }).first();
+    const activeRow = page.locator('#snipCourseRows tr', { has: page.locator('[data-select-id]') }).first();
     assert.equal(await activeRow.locator('td').count(), 15);
     assert.equal(await activeRow.locator('.task-teacher').textContent(), '测试教师甲');
     assert.equal(await activeRow.locator('.task-credit').textContent(), '2.5');
@@ -1095,15 +1118,15 @@ test('活动与已完成表显示教师/学分/上课时间，新建档案学号
     assert.match(await activeRow.locator('.task-place').textContent(), /1-8周 星期一 第3节-第4节 测试楼201/);
     // tu2abv（#1261）：顺序列宽加大、左大拖手柄→数字输入→右竖排上下箭头，课程收窄、教师与时间加宽且完整换行显示
     const colLayout = await page.evaluate(() => {
-      const table = document.querySelector('#tasksPage table[aria-label="活动任务表"]');
+      const table = document.querySelector('#snipTasksPage table[aria-label="活动任务表"]');
       const ths = [...table.querySelectorAll('thead th')].map(th => th.getBoundingClientRect().width);
-      const cell = document.querySelector('#courseRows tr .order-cell');
+      const cell = document.querySelector('#snipCourseRows tr .order-cell');
       const handle = cell.querySelector('[data-order-drag]').getBoundingClientRect();
       const input = cell.querySelector('[data-order-input]').getBoundingClientRect();
       const up = cell.querySelector('[data-order-up]').getBoundingClientRect();
       const down = cell.querySelector('[data-order-down]').getBoundingClientRect();
-      const tc = document.querySelector('#courseRows tr .task-teacher');
-      const pl = document.querySelector('#courseRows tr .task-place');
+      const tc = document.querySelector('#snipCourseRows tr .task-teacher');
+      const pl = document.querySelector('#snipCourseRows tr .task-place');
       const ws = el => { const cs = getComputedStyle(el); return { ws: cs.whiteSpace, te: cs.textOverflow, ov: cs.overflow, fitsW: el.scrollWidth <= el.clientWidth + 2 }; };
       return {
         th2: ths[1], th4: ths[3], th5: ths[4], th6: ths[5],
@@ -1127,9 +1150,9 @@ test('活动与已完成表显示教师/学分/上课时间，新建档案学号
     assert.equal(colLayout.teacherStyle.fitsW, true);
     assert.equal(colLayout.placeStyle.fitsW, true);
     assert.equal(dialogs, 0, '活动表渲染不得弹拦截弹窗');
-    assert.equal((await page.locator('#courseRows').textContent()).includes('已停止自动任务'), false);
+    assert.equal((await page.locator('#snipCourseRows').textContent()).includes('已停止自动任务'), false);
 
-    const histRow = page.locator('#completedRows tr').first();
+    const histRow = page.locator('#snipCompletedRows tr').first();
     const histText = await histRow.textContent();
     assert.match(histText, /已完成虚构课/);
     assert.match(histText, /完成教师乙/);
@@ -1321,16 +1344,17 @@ test('目录差异提示、活动任务排序（上下移/单条序号/拖拽）
     page.setDefaultTimeout(12000);
     page.on('dialog', d => d.accept());
     await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
-    await page.waitForFunction(() => document.getElementById('taskCatalogAlert') && !document.getElementById('taskCatalogAlert').hidden);
-    assert.match(await page.textContent('#taskCatalogAlert'), /1 项课程号\/课名与最新目录不一致/);
-    assert.match(await page.textContent('#taskCatalogAlert'), /1 项未在本机目录快照中匹配到/);
-    assert.match(await page.textContent('#taskCatalogAlert'), /OLD001→NEW001/);
-    const t1Row = page.locator(`#courseRows tr[data-row-id="${t1}"]`);
-    const t2Row = page.locator(`#courseRows tr[data-row-id="${t2}"]`);
+    await page.click('[aria-controls="snipTasksPage"]');
+    await page.waitForFunction(() => document.getElementById('snipTaskCatalogAlert') && !document.getElementById('snipTaskCatalogAlert').hidden);
+    assert.match(await page.textContent('#snipTaskCatalogAlert'), /1 项课程号\/课名与最新目录不一致/);
+    assert.match(await page.textContent('#snipTaskCatalogAlert'), /1 项未在本机目录快照中匹配到/);
+    assert.match(await page.textContent('#snipTaskCatalogAlert'), /OLD001→NEW001/);
+    const t1Row = page.locator(`#snipCourseRows tr[data-row-id="${t1}"]`);
+    const t2Row = page.locator(`#snipCourseRows tr[data-row-id="${t2}"]`);
     assert.equal(await t1Row.locator('.catalog-issue-tag.mismatch').isVisible(), true);
     assert.equal(await t2Row.locator('.catalog-issue-tag.missing').isVisible(), true);
     await page.setViewportSize({ width: 980, height: 680 });
-    const visibleRows = await page.locator('#taskTableScroll').evaluate(table => {
+    const visibleRows = await page.locator('#snipTaskTableScroll').evaluate(table => {
       const top = table.querySelector('thead').getBoundingClientRect().bottom;
       const bottom = Math.min(table.getBoundingClientRect().top + table.clientHeight, innerHeight);
       return [...table.querySelectorAll('tbody tr')].filter(row => {
@@ -1340,10 +1364,10 @@ test('目录差异提示、活动任务排序（上下移/单条序号/拖拽）
     });
     assert.ok(visibleRows >= 2, '最小窗口出现目录警告时仍需完整显示两行任务，实际 ' + visibleRows);
     await page.setViewportSize({ width: 1280, height: 860 });
-    await page.click('#recheckCatalogIssuesButton');
-    assert.equal(await page.locator('#taskCatalogAlert:not([hidden])').count(), 1);
+    await page.click('#snipRecheckCatalogIssuesButton');
+    assert.equal(await page.locator('#snipTaskCatalogAlert:not([hidden])').count(), 1);
 
-    const domCourseNumbers = () => page.evaluate(() => Array.from(document.querySelectorAll('#courseRows tr')).map(tr => tr.querySelector('.task-course-number')?.textContent));
+    const domCourseNumbers = () => page.evaluate(() => Array.from(document.querySelectorAll('#snipCourseRows tr')).map(tr => tr.querySelector('.task-course-number')?.textContent));
 
     await page.click(`[data-order-down="${t1}"]`);
     await page.waitForFunction(() => window.jnuWorkbench.visibleCourses().map(c => c.courseNumber).join(',') === 'C200,OLD001,C300');
@@ -1384,7 +1408,7 @@ test('目录差异提示、活动任务排序（上下移/单条序号/拖拽）
     assert.ok(saved, '预设已落库');
     assert.deepEqual(saved.targets.map(t => t.courseNumber), ['C200', 'OLD001', 'C300'], '预设第 2 项上移后排在首位');
     assert.deepEqual(saved.targets.map(t => t.order), [1, 2, 3], '预设保存时 order 按新顺序 1..N');
-    await page.click(`[data-preset-item="${saved.presetId}"]`);
+    await page.selectOption('#presetListBox', saved.presetId);
     await page.waitForFunction(expected => {
       const vals = Array.from(document.querySelectorAll('.preset-target-row .cn-id-input')).map(i => i.value);
       return vals.join(',') === expected.join(',');
@@ -1429,7 +1453,7 @@ test('预设部分加入活动任务仅预检所选行，并保留原预设和�
   await page.goto(base);
   await page.click('#openPresetsNavButton');
   assert.ok(await page.isVisible('#presetsPage'));
-  await page.click('[data-preset-item="' + preset.presetId + '"]');
+  await page.selectOption('#presetListBox', preset.presetId);
   await page.uncheck('#presetSelectAll');
   assert.ok(await page.isDisabled('#presetApplyButton'));
   const choices = page.locator('#presetTargetsBody input[data-preset-select]');
@@ -1478,7 +1502,7 @@ test('筛选隐藏部分组时整组排序映射回全量槽位，隐藏组相�
     page.on('dialog', d => d.accept());
     await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 6);
-    await page.fill('#taskSearchInput', '普通课');
+    await page.fill('#grabTaskSearchInput', '普通课');
     await page.evaluate(() => window.jnuWorkbench.renderTaskTable());
     const visBefore = await page.evaluate(() => window.jnuWorkbench.visibleCourses().map(c => c.id));
     assert.deepEqual(visBefore, [pa.id, pc.id], '搜索只显示 A、C 两组首选（备选名称不含关键字不显示）');
@@ -1790,9 +1814,9 @@ test('目录直投预设：按档案记忆与重载恢复、PUT去重与默认�
     assert.ok(await page.isHidden('#modalBackdrop'), '打开预设独立页不弹模态窗');
     assert.equal(await page.getAttribute('#workspaceNav [aria-current]', 'aria-controls'), 'presetsPage');
     await page.waitForSelector('#presetsPage .preset-layout');
-    await page.click('#workspaceNav button[aria-controls="tasksPage"]');
-    assert.ok(await page.isVisible('#tasksPage'));
-    assert.equal(await page.getAttribute('#workspaceNav [aria-current]', 'aria-controls'), 'tasksPage');
+    await page.click('#workspaceNav button[aria-controls="grabTasksPage"]');
+    assert.ok(await page.isVisible('#grabTasksPage'));
+    assert.equal(await page.getAttribute('#workspaceNav [aria-current]', 'aria-controls'), 'grabTasksPage');
     await page.click('#openCatalogsButton');
     await page.getByRole('button', { name: /载入虚构目录示例/ }).click();
     await page.waitForSelector('#catalogRowsBody tr [data-cat-row]');
@@ -1833,7 +1857,7 @@ test('目录直投预设：按档案记忆与重载恢复、PUT去重与默认�
     });
     await page.waitForFunction(() => document.querySelectorAll('#presetsPage #presetTargetsBody tr').length === 2);
     assert.match(await page.innerText('#presetsPage #presetTargetsBody'), new RegExp(added.teachingClassId), '右页预设立即显示本次新增行');
-    assert.equal(await page.locator('#presetsPage .preset-item.active').getAttribute('data-preset-item'), directPreset.presetId);
+    assert.equal(await page.inputValue('#presetListBox'), directPreset.presetId);
     assert.equal(await page.evaluate(() => document.getElementById('catalogRowsBody')?.dataset.kcKeepBody), 'same', 'openPair 后目录 tbody 原节点保留未重建');
     assert.equal(await page.inputValue('#catKeywordInput'), 'SIM', '投入预设后原搜索筛选保持');
     assert.equal(await page.inputValue('#catalogPager select'), '10', '投入预设后原每页行数保持');
@@ -1886,7 +1910,7 @@ test('目录直投预设：按档案记忆与重载恢复、PUT去重与默认�
     // 另验管理预设主入口 #openPresetsNavButton 随时可打开预设独立页（含多个已保存预设项）
     await page.click('#openPresetsNavButton');
     assert.ok(await page.isVisible('#presetsPage'));
-    assert.ok((await page.locator('#presetsPage [data-preset-item]').count()) >= 2);
+    assert.ok((await page.locator('#presetListBox option').count()) >= 2);
     await page.click('#openCatalogsButton');
     await page.waitForSelector('#catalogRowsBody');
 

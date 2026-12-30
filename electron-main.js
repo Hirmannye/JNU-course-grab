@@ -3,6 +3,32 @@ const path = require('node:path');
 const { app, BrowserWindow, dialog, ipcMain, screen, shell } = require('electron');
 
 const APP_NAME = '暨大选课工作台';
+// 自绘标题栏：外壳配色同时染窗口顶部，原生最小化/最大化/关闭按钮保留为覆盖层。
+const TITLEBAR_HEIGHT = 36;
+const DEFAULT_SHELL_COLOR = '#f9fafb';
+const HAS_TITLEBAR_OVERLAY = process.platform === 'win32';
+
+function shellInk(hex) {
+  const [red, green, blue] = hex.slice(1).match(/../g).map(pair => {
+    const channel = parseInt(pair, 16) / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue < 0.36 ? '#ffffff' : '#1f2328';
+}
+
+function applyShellColor(value) {
+  const color = typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : DEFAULT_SHELL_COLOR;
+  if (!mainWindow || mainWindow.isDestroyed()) return color;
+  mainWindow.setBackgroundColor(color);
+  if (HAS_TITLEBAR_OVERLAY && typeof mainWindow.setTitleBarOverlay === 'function') {
+    try {
+      mainWindow.setTitleBarOverlay({ color, symbolColor: shellInk(color), height: TITLEBAR_HEIGHT });
+    } catch (error) {
+      console.warn('系统标题栏不支持自定义配色，保留默认外观: ' + error.message);
+    }
+  }
+  return color;
+}
 app.setName(APP_NAME);
 if (process.platform === 'win32') app.setAppUserModelId('io.github.hirmannye.jnu-course-grab');
 
@@ -36,6 +62,7 @@ app.on('second-instance', () => {
 });
 
 function registerDesktopHandlers() {
+  ipcMain.on('jnu:shell-color', (event, color) => applyShellColor(color));
   ipcMain.handle('jnu:get-paths', () => ({ familyDir, runtimeDir, exchangeDir }));
   ipcMain.handle('jnu:open-text-file', async (event, options = {}) => {
     const win = BrowserWindow.fromWebContents(event.sender) || mainWindow;
@@ -85,7 +112,11 @@ async function createWindow() {
     minWidth: Math.min(980, workArea.width),
     minHeight: Math.min(680, workArea.height),
     show: false,
-    backgroundColor: '#f4f7fb',
+    backgroundColor: DEFAULT_SHELL_COLOR,
+    ...(HAS_TITLEBAR_OVERLAY ? {
+      titleBarStyle: 'hidden',
+      titleBarOverlay: { color: DEFAULT_SHELL_COLOR, symbolColor: shellInk(DEFAULT_SHELL_COLOR), height: TITLEBAR_HEIGHT },
+    } : {}),
     icon: path.join(__dirname, 'build', 'icon.png'),
     autoHideMenuBar: true,
     title: APP_NAME,

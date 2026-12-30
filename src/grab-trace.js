@@ -18,6 +18,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { MAX_FALLBACKS } = require('../public/lib/course-rules');
 
 // 北京时间 2026-12-29 00:00:00 == UTC 2026-12-28T16:00:00Z
 const TRACE_DAY_START_MS = Date.UTC(2026, 11, 28, 16, 0, 0, 0);
@@ -100,7 +101,8 @@ function buildRecord(course, event, details, now) {
   const record = { t: now, seq: nextSeq(alias), task: alias, event };
   if (course?.fallbackFor) {
     record.primary = taskAlias({ id: course.fallbackFor });
-    if ([1, 2, 3].includes(course.fallbackRank)) record.rank = course.fallbackRank;
+    const rank = course.fallbackRank;
+    if (Number.isInteger(rank) && rank >= 1 && rank <= MAX_FALLBACKS) record.rank = rank;
   }
   if (['prepare', 'submit', 'confirm', 'status'].includes(details.stage)) record.stage = details.stage;
   const attempts = pickSeq(details?.attempt) ?? readAttempts(course);

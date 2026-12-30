@@ -1,6 +1,6 @@
 # 暨大选课工作台 · JNU-course-grab
 
-Windows 本地应用。网页和 Electron 共用一套 JavaScript 工作台与 Express 服务，Playwright 控制独立浏览器。工作台可用 114 的培养方案和历次成绩 JSON 临时核算学分，Excel 导入与清单生成由 114 工具负责。
+Windows 本地应用。网页和 Electron 共用一套 JavaScript 工作台与 Express 服务，Playwright 控制独立浏览器。工作台可用 114 培养方案和学校历次成绩核算学分，支持导入学校成绩 XLSX。
 
 [使用与数据格式](README.md) · [操作树与接口](DESIGN.md) · [运行、依赖与打包](package.json) · [发布版本与附件](https://github.com/Hirmannye/JNU-course-grab/releases) · [诊断样本规则](test/fixtures/README.md)
 
@@ -34,9 +34,12 @@ Windows 本地应用。网页和 Electron 共用一套 JavaScript 工作台与 E
 
 1. 优先消除歧义。按钮写清动作和对象，区分查询、保存到本机、加入任务、启动和实际提交。长说明放在悬停提示，并为键盘用户保留可访问名称或说明。影响真实提交、删除范围或数据完整性的关键信息应直接可见。
 2. 删除重复标签和内部字段。校区可用时只显示黑色粗体校区名，代码放入提示。界面用「蹲课」「定时抢课」，技术标识留给代码与协议。
-3. 删除等不可逆操作用红色，启用和应用生效用绿色，风险操作用黄色，投入预设和保存到私人档案用蓝色。保留明确文字、禁用状态和键盘焦点。
+3. 按钮默认无填充（白底统一描边），实心只用于指定强调且不在行内混杂：浅蓝实心 `#2f6fed`（`.btn-fill`）用于弹窗主确认（`openModal` 自动标记、每弹窗至多 1 个）；绿色实心 `#167344`（`.btn-fill-green`）仅用于顶栏「登录」「从选课系统读取并保存」「开始抢课」「开始蹲课」和学业完成面板的「重新读取学业完成情况」各 1 个（后者用 16px 转向箭头图标+文字、比常规按钮高一档：内边距 9/16、字号 13.5px）；成功用绿字、风险用琥珀字、删除用红字的无填充样式区分，主按钮类 `.primary` 同为无填充；文件导入导出用上下箭头图标文字按钮（图标 16px、间距 6–8px、`currentColor` 装饰伪元素、高度与内边距同纯文字按钮）。删除等不可逆操作用红字红边，启用和应用生效用绿色实心，风险/停止用琥珀字描边；蓝色保留给焦点框、链接与状态提示。外壳采用浅灰外圈与侧栏同色、内部圆角白色主面板，靠色块区分而非一圈分割线。保留明确文字、禁用状态和键盘焦点。
 4. 常规流程最多三级（主页面 → 弹窗 → 折叠区），特殊流程最多四级。优先用并排页面对照信息。子操作可返回来源并保留同档案草稿、勾选和顺序。修改流程时同步 `DESIGN.md` 的操作树、程序调用关系、接口和数据归属。
-5. 目录左侧为课程群和筛选，中间搜索，右侧翻页和每页数量。勾选后直接投入当前档案上次选择的预设，未选时提示选择或新建。默认定时抢课，沿用预设学期和时间。预设可勾选子集加入任务，保持首选与备选关系。培养方案缺口在学业页默认折叠，支持与目录分屏对照。
+5. 目录左侧为课程群和筛选，中间搜索，右侧翻页和每页数量。顶栏批次下拉（`#liveCatalogBatchSelect`）的宽度由 `app.js` 的 `fitCatalogBatchWidth` 按最长批次名量出（`--batch-select-width`，上限 620px），单行显示、不折行；放不下时整条工具条换行，不压缩批次名。勾选后直接投入当前档案上次选择的预设，未选时提示选择或新建。默认定时抢课，沿用预设学期和时间。预设可勾选子集加入任务，保持首选与备选关系。培养方案缺口在学业页默认折叠，支持与目录分屏对照。
+6. 风险与删除确认统一使用气泡确认 Popconfirm（`public/lib/popconfirm.js` 的 `window.Popconfirm.show`，工作台内走 `await confirmFn(msg, { title, detail, danger, anchor })`），禁止再调原生 `window.confirm`。白底圆角 10px、1px 描边、大投影、宽 260px、箭头指向触发元素；顶部图标 + 加粗问题，下方一行浅灰说明；底部取消 Ghost + 确认实心（普通 `#2f6fed`、危险 `#c0283d`）。点击外部、Esc 或取消关闭并返回 `false`，确认返回 `true`；非模态、悬于底层弹窗之上，Esc 只关气泡不关底层弹窗。
+7. 备选清单不固定三门：每组备选上限统一读 `Rules.MAX_FALLBACKS`（`fallback-drag.js` 与 `app.js` 不另设默认常量，99 不含首选 0 级），超限前端禁用加号并中文提示。显示编号为 `组号-优先级`（首选 `0`，备选按序 `1..99`；仅作显示，身份用 `fallbackFor`/`fallbackIds`/`fallbackRank` 或预设 `fallbackForOrder`）。0 级首选跨组优先于所有 1/2/3…（同优先级按用户组序），不设「空手组保选」层。添加备选支持行内「＋ 备选」加号弹窗（预设内独立目标、任务表候选或手动录入，保留连续勾选状态）、任务弹窗加号栏，以及拖到目标行中央热区停留满 3 秒松手挂备选（按用户 #1825 恢复，`createHoverTimer` / `DEFAULT_HOVER_MS=3000`，课程格内悬浮倒计时胶囊绝对定位不撑行，未满松手不挂并提示，离开行 `dragleave` 立即取消；`window.__fallbackHoverMs` 仅供测试缩短时长）；拖拽三热区共用 `fallback-drag.js` 的 `resolveDropZone`（上/下边缘 `edge=min(max(8,0.22h),16)`px 为插前/插后 2px 插入分割线 `box-shadow` 零位移，行中央为 `attach` 挂备选），首选按组块移动、备选同组或跨组移动，挂备选与跨组并入仅限同学期定时抢课（禁止混入蹲课、禁止首选带整组并入、上限读 `Rules.MAX_FALLBACKS`）。跨组移动先 PATCH 旧首选移除再 PATCH 新首选追加，禁止嵌套与跨组重复归属，运行中不改备选。状态展示（复用现有字段、不加持久字段、观察优先，不改写运行 `status`）：非待核验时 `securedWatch` 优先显示「只读观察」（`securedRank` 放悬停提示）；其次 `groupCompleted` 且暂停显示「组内已选，其余退役」、`status='retry-wait'` 显示「等待重试」、活动态 `capacityRejected` 显示「满员轮询」；倒计时列仍由 `nextCheckText` 按 `nextCheckAt` 显示。替换分流规则：组内完全不同课程（课程号与课程名均不同）且保留已选学分够、时间/条件可并存时 H1（先选后退）直接生效免授权；同课程号同名平行班禁止 H1，只有先退本组原课可行时才弹 H2 风险确认（否留原课/是立即开始）。
+8. 页面左上角标题（`.pane-title`）为「浅色圆角色块图标（26px，圆角 7px；低窗口 24px）+ 加粗墨色标题文字（15.5px/800）」，文字放在 `.pane-title-text` 内以保持 `textContent` 纯文字；图标由 `workspace.js` 的 `setPaneTitle` 从对应侧栏按钮 `.nav-icon` 克隆纯 SVG（设置页用内置齿轮 SVG，`aria-hidden="true"`），并写 `data-page-id`。**禁止**再给标题加底部 `box-shadow` 下划线/轮廓线。侧栏与标题图标配色共用 CSS 变量 `--page-icon-color` / `--page-icon-bg`（按页面分色：档案蓝、学业紫、未来青蓝、目录琥珀、抢课朱橙、蹲课翠绿、预设玫粉、课表靛蓝，设置用中性灰）；图标装饰色不影响按钮「实心仅用于指定强调」规则。
 
 ## 按改动定位与验证
 
@@ -52,6 +55,7 @@ Windows 本地应用。网页和 Electron 共用一套 JavaScript 工作台与 E
 | 快照、预设、预约、HTTP/SSE | `src/plan-library.js`、`src/server.js`、`public/app.js` | `server.test.js`、`profiles-api.test.js`、`preset-catalog-appointment.test.js` |
 | 调度、演练与结果核验 | `src/course-agent.js`、`src/enroll-api.js` | `preset-scheduling.test.js`、`course-agent.test.js`、`course-agent-safety.test.js`、`enroll-api.test.js` |
 | 工作台交互和布局 | `public/index.html`、`public/style.css`、`public/catalog-page.css`、`public/lib/workspace.js`、`public/app.js` | `workbench-ui.test.js`、`preset-catalog-appointment.test.js`。实看双页焦点、筛选、长表滚动和预设直投，覆盖 980×680、1280×860 及大屏 |
+| 设置页外观配色 | `public/lib/appearance.js`、`public/appearance.css`、`public/app.js`、`src/server.js`、`src/store.js` | `appearance.test.js`、`profiles-api.test.js`，核对切档、重启、深色对比度与保存失败回滚 |
 | 桌面桥接、启动或分发 | `electron-main.js`、`preload.js`、`scripts/start-web.js`、`package.json` | 按受影响入口验证启动、退出、文件对话框及数据目录。打包变更运行 `npm run build:win -- --publish never`，核对 `dist/` 下安装版与便携版 |
 
 收尾运行 `npm run check`（语法）和 `npm test`（离线回归）。浏览器用例需要本机 Edge，可用 `PLAYWRIGHT_EDGE_PATH` 指定可执行文件。核对跳过数，分别说明实际运行的检查、失败或跳过项和未验证范围。改入口、格式或用户操作时同步 README，改表内路径或命令时同步本文件。
@@ -79,7 +83,7 @@ Windows 本地应用。网页和 Electron 共用一套 JavaScript 工作台与 E
 - **演练与核验**。新档案默认演练，演练提交次数必须为零。受理后以批次、教学班和实验班精确匹配结果为准。已受理但结果未确认时保留待核验状态，重启后只核验，防止重复提交。
 - **预约**。按北京时间展示，持久化时间带时区。一次预约只覆盖绑定的档案与任务。重启已过期或执行条件发生变化时需要本人重新确认。
 
-- **登录与查询**。同一档案复用受控浏览器和登录检查。教务首页由本人手动登录，学业与成绩分别直达查询页。历次成绩切换到全部学期，保持「是否有效」为「是」，优先每页 100 条，兼容 50 条，从首页读至末页，核对身份、条数与重修记录。
+- **登录与查询**。同一档案复用受控浏览器和登录检查。顶栏登录进入统一认证，抢课和蹲课启动进入选课系统，学业、成绩和课表分别直达对应教务页。本人完成认证后自动续读。课表每次主动读取均刷新页面并核对学号和目标学期。历次成绩切换到全部学期，保持「是否有效」为「是」，优先每页 100 条，兼容 50 条，从首页读至末页，核对身份、条数与重修记录。
 
 ## 所有支线合入 main 的流程
 

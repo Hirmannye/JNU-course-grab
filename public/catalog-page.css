@@ -18,7 +18,8 @@
 }
 @container catalog (max-width: 1050px) {
   #liveCatalogBar, .catalog-results .filter-inline { gap: 4px; }
-  #liveCatalogBar .btn, .catalog-results .btn { padding-inline: 6px; }
+  #liveCatalogBar .btn { padding-inline: 4px; }
+  .catalog-results .btn { padding-inline: 6px; }
   #catalogPage .catalog-workspace { --sources-width: 162px; }
   #catalogPage .catalog-workspace:has(.catalog-sources:not([open])) { --sources-width: 36px; }
   #catalogPage #liveCatalogStatus { flex-basis: auto; }

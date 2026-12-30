@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 const { chromium } = require('playwright-core');
@@ -6,8 +7,10 @@ const CourseRules = require('../public/lib/course-rules');
 const { validCredits } = require('./store');
 const { traceGrab } = require('./grab-trace');
 const CatalogReader = require('./catalog-reader');
-const { readAcademicProgress, readGrades, academicPages, academicHome } = require('./academic-progress');
+const { readAcademicProgress, readGrades, academicPages, academicHome, academicTargets, isAcademicLogin } = require('./academic-progress');
+const { readSchoolTimetable } = require('./school-timetable');
 const EnrollApi = require('./enroll-api');
+const TaskGroups = require('./task-groups');
 
 const { TERMINAL_TASK_STATUSES } = CourseRules;
 // 备选和已选互斥检查兼容学期代码与中文名称。
@@ -16,6 +19,7 @@ const selectionKey = row => [row.batchCode, row.teachingClassId, row.testTeachin
 const DEFAULT_MAX_ATTEMPTS = 8;
 const SUBMIT_TYPE_ROTATION = ['QXKC', 'XGXK', 'FANKC', 'TJKC'];
 
+const LOGIN_URL = 'https://icas.jnu.edu.cn/cas/login';
 const PORTALS = Object.freeze({
   standard: {
     id: 'standard',
@@ -80,6 +84,13 @@ function scrubLogData(value, depth = 0) {
     return out;
   }
   return '';
+}
+
+function browserCasSucceeded() {
+  if (!['https://icas.jnu.edu.cn', 'https://auth4.jnu.edu.cn'].includes(location.origin)) return false;
+  if ([...document.querySelectorAll('input[type=password]')].some(field => field.getClientRects().length)) return false;
+  return /成功登录|登录成功|已登录|成功登入|退出登录|log in successful/i.test(document.body?.innerText || '') ||
+    !!document.querySelector('a[href*="/cas/logout"]');
 }
 
 function nowIso() {
@@ -155,21 +166,24 @@ function isCourseDueAt(course, nowMs = Date.now(), ignoreBatchOpenTime = false) 
 
 // 先判断目标是否到达执行时间，再按用户指定 order 处理符合条件的目标（#125）。
 // 未带 order 的旧任务保持原 grab 优先与稳定数组顺序。
-function sortDueCourses(courses, nowMs = Date.now(), ignoreBatchOpenTime = false) {
+// 抢课与蹲课统一顺位：先组内 rank（共用 0 起），再用户组序（order），最后模式与原始位置。
+// 未到执行时间的任务在过滤阶段就被剔除，因此不会挡住其他组；无分组任务沿用原 order 规则。
+function sortDueCourses(courses, nowMs = Date.now(), ignoreBatchOpenTime = false, options = {}) {
+  const { groups, byId } = options?.groupIndex || TaskGroups.buildGroups(courses);
   return (Array.isArray(courses) ? courses : [])
     .map((course, index) => ({ course, index }))
     .filter(({ course }) => isCourseDueAt(course, nowMs, ignoreBatchOpenTime))
-    .sort((a, b) => {
-      const ao = taskOrderValue(a.course);
-      const bo = taskOrderValue(b.course);
-      if (ao !== null && bo !== null && ao !== bo) return ao - bo;
-      if (ao !== null && bo === null) return -1;
-      if (ao === null && bo !== null) return 1;
-      const am = taskModeOf(a.course);
-      const bm = taskModeOf(b.course);
-      if (am !== bm) return (am === 'grab' ? 0 : 1) - (bm === 'grab' ? 0 : 1);
-      return a.index - b.index;
-    })
+    .map(({ course, index }) => ({
+      course,
+      index,
+      key: {
+        ...TaskGroups.scheduleKeyOf(course,
+          TaskGroups.rankOf(course) === 0 ? taskOrderValue(course) : groups.get(TaskGroups.groupIdOf(course))?.order ?? taskOrderValue(course),
+          byId.get(course.fallbackFor)),
+        index,
+      },
+    }))
+    .sort((a, b) => TaskGroups.compareSchedule(a.key, b.key))
     .map(({ course }) => course);
 }
 
@@ -267,7 +281,7 @@ const DIAGNOSTIC_CATALOG = {
   browser_missing: ['error', '浏览器', '未找到可用浏览器', '请安装 Edge、Chrome 或 Playwright Chromium 后重试。'],
   clock_skew: ['warn', '预约时间', '本机与学校时间偏差较大', '请核对电脑时间并检查预约时间。'],
   batch_changed: ['warn', '选课批次', '批次信息需要确认', '请重新读取目录，核对批次、校区与选课时间后重新创建任务。'],
-  idle: ['info', '本机程序', '等待登录', '点击右上角“登录”，在浏览器中完成学校统一认证。'],
+  idle: ['info', '本机程序', '等待登录', '点击顶栏“登录”，在浏览器中完成学校统一认证。'],
   starting: ['info', '本机程序', '正在启动', '正在打开可见的受控浏览器。'],
   ready: ['ok', '运行正常', '选课系统已就绪', '可读取课程目录，或在活动任务栏启动抢课、蹲课。'],
   grab_preheated: ['ok', '抢课预热', '教学班已预热', '到达设定时间后将跳过搜索，直接调用学校页面的选课逻辑。'],
@@ -295,7 +309,22 @@ const DIAGNOSTIC_CATALOG = {
   max_attempts: ['warn', '尝试上限', '已达到设置的最大尝试次数', '达到尝试上限后自动停止该目标重试，请在任务表中核对最后未受理原因。'],
   deadline_reached: ['warn', '批次截止', '已超过批次截止时间', '批次窗口已结束，程序停止对该目标的提交。'],
   rate_limited: ['warn', '频率限制', '学校提示请求过于频繁，正在退避', '已按服务端等待时间与退避间隔延迟下次请求，并受尝试上限与批次截止约束。'],
-  same_course_mutex: ['warn', '同课互斥', '同一课程存在多个目标班号，已互斥拦截', '为避免同一课程误选多个教学班，同一课程在一轮执行中只允许一个明确确认的教学班目标。'],
+  same_course_mutex: ['warn', '同课互斥', '同一课程存在多个目标班号，已互斥拦截', '请核对其他任务组的同课目标和待核验结果。'],
+  same_course_selected_lock: ['warn', '同课已选', '同课已选不能同时持有，换班请先退原课', '已保留原课并停止轮询。'],
+  secured_watch: ['info', '顺序任务组', '保留已选班，按顺位观察余量', '只读查询期间保留已选班。'],
+  snip_credit_insufficient: ['warn', '蹲课学分', '学分不足，该门蹲课已暂停', '请核对剩余学分、在途预留和任务学期；其他蹲课仍会继续。'],
+  snip_credit_unknown: ['warn', '蹲课学分', '学分信息未知，该门蹲课已暂停', '请先核对学期、学分上限、已选学分和本门学分，不能当作学分足够。'],
+  snip_peer_conflict: ['warn', '蹲课冲突', '多个无替换蹲课目标互相冲突', '按任务顺序只保留先者；请调整顺序或改用替换型蹲课。'],
+  snip_needs_replacement: ['warn', '蹲课冲突', '与已选课程冲突，建议改用替换型蹲课', '程序只暂停冲突课程，不会自动退选；请设置替换型蹲课的原课与候选。'],
+  snip_replacement_other_conflict: ['warn', '替换型蹲课', '目标班与其它已选课程冲突，退原课也无法解决', '请核对已选课程和目标班；不要仅靠退原课处理此冲突。'],
+  snip_original_withdrawn: ['warn', '替换型蹲课', '原课已退选，正在核对目标班', '若目标班未选上会转人工核对；不允许重复退选或回复原课。'],
+  snip_preflight_blocked: ['warn', '蹲课预检', '执行前检查未通过，该门已暂停', '请查看冲突课程、上课时间和班号后调整任务。'],
+  snip_replacement_scope: ['warn', '替换型蹲课', '替换范围或学期批次不一致', '请重新同步原课，按同一学期和批次重新设置替换关系。'],
+  snip_replacement_ismajor: ['warn', '替换型蹲课', '目标班与原课主辅修标记不一致', '请核对批次和替换关系，勿自动退选。'],
+  snip_replacement_time_unknown: ['warn', '替换型蹲课', '时间信息不完整，无法安全判断', '请核对目标班和原课的上课时间后再执行。'],
+  snip_target_selected: ['warn', '替换型蹲课', '目标班已在已选结果中', '请核对后解除或调整替换关系，避免重复操作。'],
+  snip_original_missing: ['warn', '替换型蹲课', '原课不在已选结果中', '请重新同步已选课程并核对原课，再设置替换关系。'],
+  snip_replacement_no_credit: ['warn', '替换型蹲课', '退原课后学分仍不足', '请核对学分上限与已选学分，不能自动退原课。'],
 };
 
 function makeDiagnostic(code, detail = '', technical = '') {
@@ -372,6 +401,7 @@ class CourseAgent {
     this.sleep = sleepFn || sleep;
     this.now = nowFn || (() => Date.now());
     this.runSeq = 0;
+    this.replacementConfirms = new Map();
     this.lateResults = [];
     this.identityWarning = null;
     this.knownSelectedRows = [];
@@ -386,7 +416,6 @@ class CourseAgent {
     this.grabPausedUntil = 0;
     this.pendingRecheckMs = 30_000;
     this.context = null;
-    this.academicHomePage = null;
     this.page = null;
     this.running = false;
     this.keepBrowserOpen = false;
@@ -397,6 +426,7 @@ class CourseAgent {
     this.grabWarmups = new Map();
     this.fallbackQueue = new Set();
     this.runTaskIds = null;
+    this.autoSnipIds = null;
     this.runningModes = new Set();
     this.modeGenerations = new Map([['snip', 0], ['grab', 0]]);
     this.entryWarmupAttempts = new Map();
@@ -457,8 +487,10 @@ class CourseAgent {
     const activeModes = this.runningModesList();
     const running = activeModes.length > 0 || this.running || this.runtime.running;
     const runningState = this.runningModesPatch(activeModes.length || !running ? activeModes : ['snip', 'grab']);
+    const pending = [...this.replacementConfirms.values()].find(entry => !entry.accepted && this.currentReplacement(entry));
     return {
       ...snapshot,
+      pendingReplacementConfirm: pending?.prompt || null,
       timetableSelectedCourses: [...timetable.values()],
       runtime: { ...this.runtime, running, loginOnly: this.keepBrowserOpen && !running, ...runningState },
       runningModes: runningState.runningModes,
@@ -493,6 +525,7 @@ class CourseAgent {
   }
 
   updateRuntime(patch) {
+    if (patch.login === 'ok' || patch.browser === 'closed') this.loginTarget = null;
     Object.assign(this.runtime, patch);
     this.emit('state', this.publicState());
   }
@@ -615,26 +648,36 @@ class CourseAgent {
     };
   }
 
+  inRunScope(course) {
+    if (this.runTaskIds && !this.runTaskIds.has(course.id)) return false;
+    const mode = this.modeOf(course);
+    return this.modeRunning(mode) && (mode !== 'snip' || !this.autoSnipIds || this.autoSnipIds.has(course.id));
+  }
+
   runCourses() {
-    const courses = Array.isArray(this.store.state.courses) ? this.store.state.courses : [];
-    return courses.filter(course => {
-      if (this.runTaskIds && !this.runTaskIds.has(course.id)) return false;
-      return this.modeRunning(this.modeOf(course));
-    });
+    return (this.store.state.courses || []).filter(course => this.inRunScope(course));
   }
 
   fallbackReady(course) {
+    // 只读观察的任务永远不进发包准备，即便它在 activeCourses() 里参与余量轮询。
+    if (course.securedWatch) return false;
     if (!course.fallbackFor || course.pendingVerification) return this.fallbackEligible(course);
     return this.activeCourses().includes(course);
   }
 
   activeCourses() {
-    const active = this.runCourses().filter(item => !TERMINAL_TASK_STATUSES.has(item.status) && this.fallbackEligible(item) && !this.replacementBlocked(item));
-    const candidates = active.filter(item => item.fallbackFor && !item.pendingVerification && !this.isDryRun(item));
+    return this.withGroupPass(() => this.activeCoursesPass());
+  }
+
+  activeCoursesPass() {
+    const active = this.runCourses().filter(item => !TERMINAL_TASK_STATUSES.has(item.status) &&
+      (item.securedWatch || this.fallbackEligible(item)) && !this.replacementBlocked(item));
+    const candidates = active.filter(item => item.fallbackFor && !item.securedWatch && !item.pendingVerification && !this.isDryRun(item));
     // 恢复运行时保留退避中的备选，只有实际入队的任务才占用时段。
     const current = candidates.filter(item => this.fallbackQueue.has(item));
     const retries = candidates.filter(item => item.status === 'retry-wait' || item.status === 'full');
-    const due = sortDueCourses(candidates, this.now(), this.store.state.settings.ignoreBatchOpenTime);
+    const due = sortDueCourses(candidates, this.now(), this.store.state.settings.ignoreBatchOpenTime,
+      { groupIndex: this.groupIndexOf() });
     const queue = [];
     const waiting = new Set();
     for (const item of new Set([...current, ...retries, ...due])) {
@@ -647,9 +690,75 @@ class CourseAgent {
     return active.filter(item => !waiting.has(item));
   }
 
+  // 组内顺位：替换型蹲课用 replacement.rank（1..n），抢课组用首选 0、备选 fallbackRank 1..n。
+  orderedGroupOf(course) {
+    // 抢课与蹲课共用统一组模型：组长取 groupIdOf，顺位统一 0 起（蹲课旧 1 起自动换算）。
+    const group = TaskGroups.groupIdOf(course);
+    let rank = TaskGroups.rankOf(course);
+    if (rank == null && course.fallbackFor) rank = TaskGroups.rankOf(course, this.groupIndexOf().byId.get(group));
+    if (!group || rank === null) return null;
+    return { group: String(group), rank, kind: TaskGroups.modeOf(course) === 'grab' ? 'fallback' : 'replacement' };
+  }
+
+  // 组索引按「一次调度轮」构建：activeCourses 期间只建一次，避免每个成员各建一遍。
+  groupIndexOf() {
+    if (this._groupPass) return this._groupPass;
+    const index = TaskGroups.buildGroups(this.store.state.courses);
+    // 只有调度轮内才缓存：轮外重建，避免切档/删任务后仍持有旧对象。
+    if (this._passActive) this._groupPass = index;
+    return index;
+  }
+
+  // 一轮调度只建一次组索引；轮内所有资格/顺位判定共用同一份。
+  withGroupPass(run) {
+    if (this._passActive) return run();
+    const previousPass = this._groupPass;
+    this._passActive = true;
+    this._groupPass = null;
+    try {
+      return run();
+    } finally {
+      this._passActive = false;
+      this._groupPass = previousPass;
+    }
+  }
+
+  // 组内队首：跳过明确满员/确认冲突/锁定/退役，保留在途与待核验成员作为队首等待。
+  groupHead(groupId) {
+    const index = this.groupIndexOf();
+    const group = index.groups.get(String(groupId));
+    if (!group) return null;
+    return TaskGroups.headOf(group, index.byId, {
+      // 只有明确容量拒绝才算满员；status=full 单独不足以放行下一顺位。
+      isFull: course => Boolean(course.capacityRejected),
+      isConflict: course => Boolean(course.fallbackConflict),
+      // 锁定（同课已选）不跳过：它要挡住本组后续顺位，不能顺手放行备选。
+      isLocked: () => false,
+      // 只有整组已收束的成员算出局；普通 manual/paused 成员要挡住组内后续顺位，而不是被跳过。
+      isRetired: course => Boolean(course.groupCompleted),
+    });
+  }
+
+  holdSecuredWatch(course, selectedRank, courseNumber = '') {
+    course.securedWatch = true;
+    course.securedRank = Number(selectedRank) || 0;
+    course.status = 'queued';
+    course.nextCheckAt = 0;
+    const target = courseNumber ? ' ' + courseNumber : '';
+    const message = '组内已选中第 ' + (Number(selectedRank) || 0) + ' 顺位' + target + '，本目标顺位更高，仅只读观察，不自动提交';
+    course.lastResult = {
+      checkedAt: nowIso(),
+      message,
+      diagnostic: makeDiagnostic('secured_watch', '组内高顺位保留只读观察', courseNumber),
+    };
+    return course;
+  }
+
   // 同一组只放行第一个未满员且未与已选课冲突的目标。
   fallbackEligible(course) {
     if (course.pendingVerification) return true;
+    if (course.locked) return false;
+    if (course.securedWatch) return false;
     if (course.capacityRejected || course.fallbackConflict || course.groupCompleted) return false;
     const tasks = this.store.state.courses;
     if (course.fallbackIds?.length) {
@@ -660,11 +769,9 @@ class CourseAgent {
     const primary = tasks.find(item => item.id === course.fallbackFor);
     if (!primary?.capacityRejected || primary.status === 'paused' || primary.pendingVerification || !termMatches(primary.term, course.term) ||
         !primary.fallbackIds?.includes(course.id) || (this.runTaskIds && !this.runTaskIds.has(primary.id))) return false;
-    for (const id of primary.fallbackIds) {
-      if (id === course.id) break;
-      const earlier = tasks.find(item => item.id === id);
-      if (!earlier || (!earlier.capacityRejected && !earlier.fallbackConflict)) return false;
-    }
+    // 组内严格有序由统一组模型判定：只有队首可放行，前序未满员/未冲突的成员会自然抢占队首。
+    const head = this.groupHead(primary.id);
+    if (!head || head !== course) return false;
     return !tasks.some(other => {
       if (this.modeOf(other) !== 'grab' || other.capacityRejected || other.groupCompleted || !termMatches(other.term, course.term)) return false;
       if (other === course) return false;
@@ -701,8 +808,26 @@ class CourseAgent {
 
   resolveFallbacks(selected) {
     const group = selected.fallbackFor || selected.id;
+    const primary = selected.fallbackFor ? this.store.state.courses.find(item => item.id === group) : selected;
+    const selectedRank = TaskGroups.rankOf(selected, primary) ?? 0;
+    const retained = new Set();
+    this.fallbackQueue.delete(selected);
     for (const item of this.store.state.courses) {
       if (item.id === group || item.fallbackFor === group) {
+        // 组内高顺位候选是用户更想上的目标：保留只读观察顺序，不静默退、不自动提交。
+        const rank = TaskGroups.rankOf(item, primary);
+        if (item.pendingVerification || item.submissionInFlight || item.verifyBeforeRetry) {
+          retained.add(item.id);
+          continue;
+        }
+        this.fallbackQueue.delete(item);
+        this.grabWarmups.delete(item.id);
+        this.entryWarmupAttempts.delete(item.id);
+        if (rank != null && rank < selectedRank && item.capacityRejected && item.status !== 'paused' && !item.fallbackConflict) {
+          retained.add(item.id);
+          this.holdSecuredWatch(item, selectedRank, selected.courseNumber);
+          continue;
+        }
         item.status = 'paused';
         item.groupCompleted = true;
         item.lastResult = { checkedAt: nowIso(), message: '组内已选中 ' + selected.courseNumber + '，其余目标暂停' };
@@ -711,9 +836,10 @@ class CourseAgent {
         delete item.fallbackRank;
         delete item.capacityRejected;
         delete item.fallbackConflict;
-        this.grabWarmups.delete(item.id);
-        this.entryWarmupAttempts.delete(item.id);
-      } else if (item.fallbackFor && termMatches(item.term, selected.term) && !item.pendingVerification && !item.verifyBeforeRetry &&
+        delete item.securedWatch;
+        delete item.securedRank;
+        delete item.securedPlan;
+      } else if (item.fallbackFor && termMatches(item.term, selected.term) && !item.pendingVerification && !item.verifyBeforeRetry && !item.submissionInFlight &&
                  (!this.runTaskIds || this.runTaskIds.has(item.id))) {
         const relation = CourseRules.scheduleRelation(item, selected);
         if (item.courseNumber === selected.courseNumber || relation === 'conflict') {
@@ -724,11 +850,28 @@ class CourseAgent {
         }
       }
     }
+    if (primary && retained.has(group)) {
+      primary.fallbackIds = (primary.fallbackIds || []).filter(id => retained.has(id));
+      const row = this.selectionSession().verified.get(selectionKey(selected))?.row;
+      if (primary.securedWatch && row && !this.isDryRun(selected)) {
+        primary.securedPlan = {
+          group, accountId: this.activeProfileInfo()?.accountId,
+          original: { ...row, credit: Number(row.credit), isMajor: selected.isMajor },
+          securedRank: selectedRank,
+        };
+      }
+    }
   }
 
   stopGrabAtLimit() {
     const { creditTerm, termCredits, termCreditLimit } = this.store.state.settings;
     if (!creditTerm || termCredits < termCreditLimit || !this.modeRunning('grab') || this.isDryRun()) return;
+    // 达限后保留已选组的观察机会，其他抢课照常停止。
+    const active = this.runCourses();
+    for (const primary of active.filter(item => item.securedWatch && item.securedPlan)) {
+      const chain = [primary, ...active.filter(item => item.fallbackFor === primary.id)];
+      if (this.moveSecuredGroup(chain)) this.store.save();
+    }
     this.modeGenerations.set('grab', this.modeGeneration('grab') + 1);
     this.runningModes.delete('grab');
     this.grabWarmups.clear();
@@ -768,6 +911,263 @@ class CourseAgent {
     return false;
   }
 
+  // 蹲课专用学分检查：只暂停当前这一门，绝不调用 stopGrabAtLimit 影响抢课/其他蹲课。
+  snipCreditState(course) {
+    const { settings, courses } = this.store.state;
+    if (!settings.creditTerm) return { ok: true, unrestricted: true };
+    if (!CourseRules.sameTerm(course.term, settings.creditTerm) ||
+        !validCredits(settings.termCreditLimit) || !validCredits(settings.termCredits) ||
+        !validCredits(course.credit) || !(Number(course.credit) > 0)) {
+      return { ok: false, code: 'snip_credit_unknown', message: '学期、学分上限、已选学分或本门学分未知，不能当作学分足够，请先核对学分' };
+    }
+    const remaining = Math.round(settings.termCreditLimit * 100) - Math.round(settings.termCredits * 100);
+    const needed = Math.round(course.credit * 100);
+    let reserved = 0;
+    for (const other of courses) {
+      if (other === course || other.id === course.id) continue;
+      if (other.term && !CourseRules.sameTerm(other.term, settings.creditTerm)) continue;
+      if (!(other.creditPending || other.pendingVerification || other.verifyBeforeRetry || other.submissionInFlight)) continue;
+      reserved += validCredits(other.credit) && other.credit ? Math.round(other.credit * 100) : remaining;
+    }
+    const available = remaining - reserved;
+    if (needed > available) {
+      return { ok: false, code: 'snip_credit_insufficient', needed, available,
+        message: '学分不足：本门需 ' + (needed / 100) + '，当前剩余可用 ' + (available / 100) + '（已扣除在途/待核验预留）' };
+    }
+    return { ok: true, remaining, available, needed };
+  }
+
+  applySnipCreditGate(course) {
+    const check = this.snipCreditState(course);
+    if (check.ok) return true;
+    const diagnostic = makeDiagnostic(check.code, check.message);
+    course.status = 'paused';
+    course.nextCheckAt = this.now() + 5 * 60_000;
+    course.lastError = check.message;
+    course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message: check.message, diagnostic };
+    this.persistAndEmit();
+    this.updateRuntime({ diagnostic });
+    this.log('warn', course.courseNumber + '：' + check.message + '；该门已暂停，其他蹲课继续');
+    return false;
+  }
+
+  snipPeerConflict(course) {
+    return this.runCourses().find(other => other !== course && this.modeOf(other) === 'snip' && !other.replacement &&
+      !TERMINAL_TASK_STATUSES.has(other.status) && termMatches(other.term, course.term) &&
+      (other.courseNumber === course.courseNumber || CourseRules.scheduleRelation(course, other) === 'conflict')) || null;
+  }
+
+  // 有替换时分别计算“保留原课再选目标”和“先退原课再选目标”的学分空间。
+  replacementCreditRoom(course, dropOriginal) {
+    const { settings, courses } = this.store.state;
+    const original = course.replacement?.original;
+    if (!settings.creditTerm) return { ok: true, unrestricted: true };
+    if (!CourseRules.sameTerm(course.term, settings.creditTerm) ||
+        !validCredits(settings.termCreditLimit) || !validCredits(settings.termCredits) ||
+        !validCredits(course.credit) || !(Number(course.credit) > 0)) {
+      return { ok: false, code: 'snip_credit_unknown', message: '学期、学分上限、已选学分或目标班学分未知，不能自动退原课' };
+    }
+    let base = Math.round(settings.termCredits * 100);
+    if (dropOriginal) {
+      if (!original || !validCredits(original.credit) || !(Number(original.credit) > 0)) {
+        return { ok: false, code: 'snip_original_credit_unknown', message: '原课学分未知，无法重算退原课后的学分' };
+      }
+      base -= Math.round(original.credit * 100);
+    }
+    const remaining = Math.round(settings.termCreditLimit * 100) - base;
+    const needed = Math.round(course.credit * 100);
+    let reserved = 0;
+    for (const other of courses) {
+      if (other === course || other.id === course.id || other === original) continue;
+      if (other.term && !CourseRules.sameTerm(other.term, settings.creditTerm)) continue;
+      if (!(other.creditPending || other.pendingVerification || other.verifyBeforeRetry || other.submissionInFlight)) continue;
+      reserved += validCredits(other.credit) && other.credit ? Math.round(other.credit * 100) : remaining;
+    }
+    const available = remaining - reserved;
+    return needed <= available
+      ? { ok: true, needed, available }
+      : { ok: false, code: 'snip_credit_insufficient', needed, available,
+          message: '学分不足：本门需 ' + (needed / 100) + '，' + (dropOriginal ? '退原课后' : '保留原课时') + '剩余可用 ' + (available / 100) };
+  }
+
+  otherSelectedConflicts(course, exclude = []) {
+    const skip = exclude.filter(Boolean);
+    return this.knownSelectedRows.filter(row => row.batchCode === course.batchCode &&
+      !skip.some(item => item === row || CourseRules.isExactResultMatch(row, item)) &&
+      (row.courseNumber === course.courseNumber || CourseRules.scheduleRelation(course, row) !== 'clear'));
+  }
+
+  // 有替换两分支：H1 保留原课先选目标（退后才退原课）；H2 先退原课再选目标。
+  replacementBranch(course, selections) {
+    const plan = course.replacement;
+    const original = plan?.original;
+    if (!plan) return { branch: 'select-target' };
+    if (selections?.target) return { branch: 'hold', code: 'snip_target_selected', message: '目标班已在已选结果中，请核对后解除替换' };
+    if (!original && (plan.selectFirstOnly || plan.securedRank != null)) {
+      return { branch: 'hold', message: '原课信息不完整，已停止替换' };
+    }
+    if (!original) return { branch: 'select-target' };
+    if (!selections?.original) return { branch: 'hold', code: 'snip_original_missing', message: '原课不在已选结果中，请重新同步后再处理替换' };
+    if (!termMatches(course.term, original.term) || String(course.batchCode) !== String(original.batchCode)) {
+      return { branch: 'review', code: 'snip_replacement_scope', message: '目标班与原课不在同一学期/批次，请重新设置替换关系' };
+    }
+    if (original.isMajor && course.isMajor && String(original.isMajor) !== String(course.isMajor)) {
+      return { branch: 'review', code: 'snip_replacement_ismajor', message: '目标班与原课主辅修标记不一致，请核对批次与替换关系' };
+    }
+    if (!String(course.courseNumber || '').trim() || !String(original.courseNumber || '').trim()) {
+      return { branch: 'review', message: '课程号缺失，已保留原课，请核对课程信息' };
+    }
+    const parallel = String(course.courseNumber).trim() === String(original.courseNumber).trim();
+    const abRelation = CourseRules.scheduleRelation(course, original);
+    if (plan.securedRank != null || plan.selectFirstOnly || parallel) {
+      const { creditTerm, termCredits } = this.store.state.settings;
+      const name = String(course.courseName || '').trim();
+      const originalName = String(original.courseName || '').trim();
+      const live = selections.original;
+      if (!name || !originalName || parallel !== (name === originalName) ||
+          !course.term || !original.term || !course.batchCode || !original.teachingClassId ||
+          course.teachingClassId === original.teachingClassId ||
+          !creditTerm || !validCredits(original.credit) || !original.credit || termCredits < original.credit ||
+          original.testTeachingClassId || !['0', '1'].includes(String(original.isMajor || course.isMajor)) ||
+          (live.credit != null && Number(live.credit) !== original.credit) ||
+          (live.isMajor && live.isMajor !== (original.isMajor || course.isMajor)) ||
+          (live.teachingPlace && CourseRules.scheduleRelation(course, live) !== abRelation)) {
+        return { branch: 'hold', message: (parallel ? '同课程号换班，' : '') + '请核对两门课程、学分及原课退选条件，已保留原课' };
+      }
+    }
+    const targetSchedule = CourseRules.meetingsOfTarget(course);
+    const originalSchedule = CourseRules.meetingsOfTarget(original);
+    if (!targetSchedule.ok || targetSchedule.partial || !originalSchedule.ok || originalSchedule.partial) {
+      return { branch: 'review', code: 'snip_replacement_time_unknown', message: '目标班或原课的上课时间不完整，无法证明可并存或退课后不冲突' };
+    }
+    const otherConflicts = this.otherSelectedConflicts(course, [original]);
+    if (otherConflicts.length) {
+      return { branch: 'review', code: 'snip_replacement_other_conflict',
+        message: '目标班与除原课外的已选课程冲突（' + otherConflicts.map(row => row.courseNumber || row.teachingClassId).join('、') + '），退原课也无法解决' };
+    }
+    const creditWithOriginal = this.replacementCreditRoom(course, false);
+    if (!parallel && abRelation === 'clear' && creditWithOriginal.ok) {
+      return { branch: 'select-then-withdraw', credit: creditWithOriginal };
+    }
+    if (plan.selectFirstOnly) return { branch: 'hold', message: '两门课无法同时选中，已保留原课' };
+    const creditAfterDrop = this.replacementCreditRoom(course, true);
+    if (creditAfterDrop.ok) {
+      return { branch: 'withdraw-then-select', credit: creditAfterDrop,
+        reason: parallel ? 'same_course_parallel' : abRelation !== 'clear' ? 'ab_conflict' : 'credit_insufficient' };
+    }
+    return { branch: 'review', code: creditAfterDrop.code || 'snip_replacement_no_credit',
+      message: creditAfterDrop.message || '退原课后学分仍不足，不能自动退课' };
+  }
+
+  adjustTermCreditsForOriginal(original) {
+    const settings = this.store.state.settings;
+    if (termMatches(original?.term, settings.creditTerm) && validCredits(original?.credit) && Number(original.credit) > 0) {
+      settings.termCredits = Math.max(0, Number((Number(settings.termCredits) - Number(original.credit)).toFixed(2)));
+    }
+  }
+
+  // 确认只属于本次运行，任务文件中的字段不能授权退课。
+  currentReplacement(entry) {
+    const { course, plan, token, prompt } = entry;
+    return this.running && this.modeRunning('snip') && this.modeTokenValid(token) &&
+      this.store.activeProfileId === prompt.profileId && this.findStoredTask(course) === course &&
+      course.replacement === plan && plan.group === prompt.groupKey && !plan.review &&
+      plan.accountId === this.activeProfileInfo()?.accountId && course.term === prompt.term &&
+      plan.original && selectionKey(plan.original) === entry.originalKey && selectionKey(course) === entry.targetKey &&
+      !TERMINAL_TASK_STATUSES.has(course.status) && !this.isDryRun(course) && this.store.state.settings.autoConfirm;
+  }
+
+  requestReplacementConfirm(course, token, reason) {
+    const plan = course.replacement;
+    const prompt = {
+      confirmId: randomUUID(), profileId: this.store.activeProfileId, epoch: token.runSeq,
+      groupKey: plan.group, term: course.term, targetId: course.id, reason,
+      original: (plan.original.courseName || plan.original.courseNumber) + ' ' + plan.original.teachingClassId,
+      target: (course.courseName || course.courseNumber) + ' ' + course.teachingClassId,
+    };
+    const entry = { course, plan, token, prompt, originalKey: selectionKey(plan.original), targetKey: selectionKey(course) };
+    if (!prompt.profileId || !this.currentReplacement(entry)) {
+      return this.holdReplacement(course, '无法确认本次替换，已保留原课。先退后选时两门都可能丢失');
+    }
+    this.replacementConfirms.set(plan.group, entry);
+    course.status = 'queued';
+    course.lastResult.message = '等待确认先退后选，退课后名额可能被别人抢走，两门都可能丢失';
+    this.persistAndEmit();
+  }
+
+  confirmReplacement({ groupKey, confirmId, profileId, epoch, accept }) {
+    const entry = this.replacementConfirms.get(groupKey);
+    if (!entry || entry.accepted || typeof accept !== 'boolean' || !this.currentReplacement(entry) ||
+        entry.prompt.confirmId !== confirmId || entry.prompt.profileId !== profileId || entry.prompt.epoch !== epoch) return false;
+    if (accept) {
+      entry.accepted = true;
+      entry.course.nextCheckAt = 0;
+      this.persistAndEmit();
+    } else {
+      this.replacementConfirms.delete(groupKey);
+      this.holdReplacement(entry.course, '已取消先退后选，保留原课');
+    }
+    return true;
+  }
+
+  // 真实退选：GET deleteVolunteer.do；收到成功回执后仍用完整已选结果核验原课确实消失。
+  async deleteOriginalByApi(course, token, { requireTarget = false, approval, expiresAt } = {}) {
+    const original = course.replacement?.original;
+    if (!original) return { ok: false, code: 'NO_ORIGINAL', message: '没有可退的原课' };
+    const courseBatch = String(course.batchCode || '').trim();
+    const originalBatch = String(original.batchCode || '').trim();
+    if (!courseBatch || !originalBatch || courseBatch !== originalBatch) {
+      return { ok: false, code: 'REPLACEMENT_SCOPE', manual: true, message: '原课批次与当前目标批次不一致或缺失，停止退选，请重新同步原课' };
+    }
+    if (course.term && original.term && !termMatches(course.term, original.term)) {
+      return { ok: false, code: 'REPLACEMENT_SCOPE', manual: true, message: '原课学期与目标学期不一致，停止退选，请重新同步原课' };
+    }
+    const originalIsMajor = String(original.isMajor ?? '').trim();
+    const courseIsMajor = String(course.isMajor ?? '').trim();
+    if (originalIsMajor && courseIsMajor && originalIsMajor !== courseIsMajor) {
+      return { ok: false, code: 'REPLACEMENT_ISMAJOR_MISMATCH', manual: true, message: '原课与目标班主辅修标记不一致，停止退选，请核对批次' };
+    }
+    const isMajor = originalIsMajor || courseIsMajor;
+    if (!isMajor) {
+      return { ok: false, code: 'ISMAJOR_MISSING', manual: true, message: '原课主辅修标记缺失，样本不外推默认值，停止退选' };
+    }
+    if (String(original.testTeachingClassId || '').trim()) {
+      return { ok: false, code: 'TEST_CLASS_UNSUPPORTED', manual: true, message: '原课含实验班，样本未覆盖实验班退课，停止退选请人工核对' };
+    }
+    if (!await this.replacementReady(course, token)) return { ok: false, code: 'NOT_READY', message: '登录身份、自动确认或替换计划已变化，未发送退选' };
+    if (!requireTarget && (!approval?.accepted || !this.currentReplacement(approval) || approval.course !== course || !(this.now() <= expiresAt))) {
+      return { ok: false, code: 'CONFIRM_EXPIRED', message: '替换确认或余量已过期，已保留原课' };
+    }
+    if (!this.page || typeof this.page.evaluate !== 'function') return { ok: false, code: 'NO_PAGE', uncertain: true, message: '受控页面不可用，未发送退选' };
+    const args = {
+      pathPrefix: '/xsxkapp/sys/xsxkapp',
+      batchCode: originalBatch,
+      teachingClassId: String(original.teachingClassId || ''),
+      isMajor,
+      timeoutMs: 1800,
+    };
+    const evaluator = this.page.evaluate(EnrollApi.deleteVolunteerInPage, args)
+      .catch(error => ({ stage: 'withdraw', ok: false, code: 'NETWORK', uncertain: true, message: (error && error.message) || '退选请求异常' }));
+    const reply = await waitForSubmit(evaluator, 3500, '退选请求超时无响应');
+    if (!reply) return { ok: false, code: 'NO_REPLY', uncertain: true, message: '退选请求无回应，禁止重复退选' };
+    if (reply.pagePending) return { ok: false, code: 'TIMEOUT', uncertain: true, message: '退选请求仍在途，结果未知，禁止重复退选' };
+    if (reply.auth) {
+      this.markSelectionUnavailable('退选时登录失效');
+      this.updateRuntime({ login: 'unknown' });
+      return { ok: false, code: '302', auth: true, uncertain: true, message: '退选时登录失效，结果未知，禁止重复退选' };
+    }
+    if (String(reply.code) !== '1') {
+      return { ok: false, code: String(reply.code || 'UNKNOWN'), uncertain: true, message: reply.message || '退选回执未成功，结果需只读核验' };
+    }
+    const after = await this.replacementSelections(course, token);
+    if (!after) return { ok: false, code: 'VERIFY_UNAVAILABLE', uncertain: true, message: '退选回执成功，但已选结果无法完整核验，禁止重复退选' };
+    if (after.original) return { ok: false, code: 'STILL_SELECTED', uncertain: true, message: '退选回执成功，但原课仍在已选结果中，禁止重复退选' };
+    if (requireTarget && !after.target) {
+      return { ok: false, code: 'TARGET_MISSING', uncertain: true, message: '退选回执成功，但目标班不在已选结果中，不能确认先选后退完成' };
+    }
+    return { ok: true, code: '1', message: reply.message || '原课已退选', after };
+  }
+
   get browserActive() {
     return this.keepBrowserOpen || this.running;
   }
@@ -776,9 +1176,13 @@ class CourseAgent {
     return this.running || Boolean(this.loopPromise && !this.keepBrowserOpen);
   }
 
-  async login() {
-    if (this.browserActive) return;
+  async login(target) {
+    if (this.browserActive) {
+      if (target && !this.running && !this.loginTarget && this.runtime.login !== 'ok') this.loginTarget = target;
+      return;
+    }
     this.requireIdleLoop();
+    this.loginTarget = target;
     const retry = this.runtime.login === 'denied';
     this.keepBrowserOpen = true;
     this.updateRuntime({ login: 'unknown', message: '正在打开登录页面', diagnostic: makeDiagnostic('starting') });
@@ -794,6 +1198,7 @@ class CourseAgent {
     if (this.running) {
       const added = [];
       const requested = startMode ? [startMode] : ['snip', 'grab'];
+      if (requested.includes('snip')) this.autoSnipIds = null;
       for (const item of requested) {
         if (!this.runningModes.has(item)) {
           this.runningModes.add(item);
@@ -818,6 +1223,7 @@ class CourseAgent {
     } else {
       this.runTaskIds = null;
     }
+    this.autoSnipIds = null;
     this.runningModes = new Set(startMode ? [startMode] : ['snip', 'grab']);
     if (this.runTaskIds && !startMode) {
       this.runningModes = new Set(this.runCourses().map(course => this.modeOf(course)));
@@ -848,6 +1254,7 @@ class CourseAgent {
   }
 
   finishTasks() {
+    this.replacementConfirms.clear();
     this.running = false;
     this.runningModes.clear();
     this.runTaskIds = null;
@@ -859,6 +1266,7 @@ class CourseAgent {
 
   async stop({ mode, logout = false } = {}) {
     const stopMode = this._normalizeRunMode(mode);
+    if (!stopMode || stopMode === 'snip') this.replacementConfirms.clear();
     if (stopMode) {
       const wasRunning = this.modeRunning(stopMode);
       this.modeGenerations.set(stopMode, this.modeGeneration(stopMode) + 1);
@@ -876,10 +1284,10 @@ class CourseAgent {
         this.updateRuntime({ running: true, ...this.runningModesPatch(), currentCourseId: null, message: `已停止${label}模式；${remaining}模式继续运行` });
         return;
       }
-      if (this.keepBrowserOpen) {
-        this.finishTasks();
-        return;
-      }
+      // 停止模式只暂停任务，不关闭登录窗口；退出浏览器由顶栏“登出停止”负责。
+      this.keepBrowserOpen = true;
+      this.finishTasks();
+      return;
     }
     if (!stopMode) {
       for (const item of ['snip', 'grab']) this.modeGenerations.set(item, this.modeGeneration(item) + 1);
@@ -901,7 +1309,6 @@ class CourseAgent {
     }
     await this.context?.close().catch(() => {});
     this.stoppingBrowser = false;
-    this.academicHomePage = null;
     this.clearBrowserSessionRestore();
     this.context = null;
     this.page = null;
@@ -1005,6 +1412,7 @@ class CourseAgent {
     return this.store.state.courses.find(other => {
       if (other.id === course.id || String(other.courseNumber || '').trim() !== cn || String(other.batchCode || '') !== bc) return false;
       if (other.submissionInFlight || other.pendingVerification || other.verifyBeforeRetry || other.status === 'pending-verification') return true;
+      if (course.replacement?.group && course.replacement.group === other.replacement?.group) return false;
       if (other.fallbackFor && !this.fallbackQueue.has(other)) return false;
       if (TERMINAL_TASK_STATUSES.has(other.status)) return false;
       const otherCreated = Date.parse(other.createdAt) || 0;
@@ -1027,9 +1435,13 @@ class CourseAgent {
       return { ok: false, rows: [], transient: true, code: 'NO_PAGE', message: '未连接选课页面，无法核验结果' };
     }
     const prefix = '/xsxkapp/sys/xsxkapp';
+    // 样本证明通识选修（XGXK）的已选结果在 publicCourseResult.do，专业课在 courseResult.do。
+    const type = String(course?.resultEndpoint || course?.teachingClassType || course?.submitType || '').toUpperCase();
+    const endpoint = type === 'XGXK' ? '/elective/publicCourseResult.do' : '/elective/courseResult.do';
     try {
-      const result = await this.page.evaluate(async ({ pathPrefix, batchCode }) => {
+      const result = await this.page.evaluate(async ({ pathPrefix, batchCode, endpoint }) => {
         const s = v => v === null || v === undefined ? '' : String(v);
+        // 结果端点：专业课 courseResult.do；通识选修 publicCourseResult.do。
         let info = null;
         try { info = JSON.parse(sessionStorage.getItem('studentInfo') || 'null'); } catch (_) { info = null; }
         const studentCode = info && info.code ? String(info.code) : '';
@@ -1050,7 +1462,7 @@ class CourseAgent {
           const timer = setTimeout(() => ctrl.abort(), REQ_TIMEOUT);
           let res = null;
           try {
-            res = await fetch(`${origin}${pathPrefix}/elective/courseResult.do?${qs.toString()}`, {
+            res = await fetch(`${origin}${pathPrefix}${endpoint}?${qs.toString()}`, {
               method: 'GET', credentials: 'include', cache: 'no-store', redirect: 'manual',
               headers: { token, language, 'X-Requested-With': 'XMLHttpRequest' },
               signal: ctrl.signal,
@@ -1110,6 +1522,12 @@ class CourseAgent {
                 teacher: s(r.teacher !== undefined ? r.teacher : (r.teacherName !== undefined ? r.teacherName : '')),
                 credit: r.credit === undefined || r.credit === null ? null : r.credit,
                 batchCode: s(r.batchCode || r.electiveBatchCode || batchCode),
+                // 结果页原行保留主辅修、校区、课型和志愿值；目录 null 不得映射成提交空值。
+                isMajor: s(r.isMajor),
+                campus: s(r.campus),
+                teachingClassType: s(r.teachingClassType),
+                chooseVolunteer: r.chooseVolunteer === null || r.chooseVolunteer === undefined ? null : s(r.chooseVolunteer),
+                hasTest: s(r.hasTest),
               };
               row.teachingPlace = s(r.teachingPlace !== undefined ? r.teachingPlace
                 : (r.place !== undefined ? r.place : (r.time !== undefined ? r.time : '')));
@@ -1150,7 +1568,7 @@ class CourseAgent {
           ok: complete, rows, complete, pages,
           ...(complete ? {} : { incompleteReasons }),
         };
-      }, { pathPrefix: prefix, batchCode: course.batchCode || '' });
+      }, { pathPrefix: prefix, batchCode: course.batchCode || '', endpoint });
       if (result?.code === '429') {
         const waitMs = retryDelayMs(result) || this.pendingRecheckMs;
         this.grabPausedUntil = Math.max(this.grabPausedUntil, this.now() + waitMs);
@@ -1161,8 +1579,21 @@ class CourseAgent {
     }
   }
 
+  async enterSelectionForRead() {
+    if (this.enteringSelection) return this.enteringSelection;
+    if (this.runtime.page !== 'cas' || this.runtime.login !== 'ok' || this.running) return true;
+    this.enteringSelection = this.recoverLogin(true);
+    try { return await this.enteringSelection; }
+    finally { this.enteringSelection = null; }
+  }
+
   async catalogFrame() {
-    if (!this.browserActive) return { stage: 'task', error: '任务已停止，请点击右上角“登录”打开选课系统' };
+    if (!this.browserActive) {
+      // 有页面但浏览器已不在：任务已停止；从没打开过浏览器：提示直接点击读取并完成统一认证。
+      if (this.page) return { stage: 'task', error: '任务已停止，请点击顶栏「登录」或直接点击读取按钮重新进入' };
+      return { stage: 'task', error: '尚未登录，可直接点击「从选课系统读取并保存」完成统一认证' };
+    }
+    if (!await this.enterSelectionForRead()) return { stage: 'page', error: '选课系统暂未就绪，请确认开放时间后重试' };
     const page = this.page;
     if (!page || page.isClosed?.()) return { stage: 'page', error: '受控浏览器未启动或页面已关闭，请重新登录' };
     if (!page.frames) return { frame: page };
@@ -1212,40 +1643,15 @@ class CourseAgent {
     return result;
   }
 
-  async openAcademicLogin() {
-    if (this.openingAcademic) return { ok: false, error: '正在打开教务系统，请稍候' };
-    const profile = this.store.profile;
-    this.openingAcademic = true;
-    try {
-      await this.ensureContext(true);
-      const context = this.context;
-      if (!context || this.store.profile !== profile) return { ok: false, error: '当前档案已变化，请重新登录' };
-      if (!this.academicHomePage || this.academicHomePage.isClosed()) {
-        this.academicHomePage = await context.newPage();
-        academicPages.add(this.academicHomePage);
-      }
-      const page = this.academicHomePage;
-      await page.bringToFront();
-      await page.goto(academicHome, { waitUntil: 'domcontentloaded', timeout: 30000 });
-      if (context !== this.context || this.store.profile !== profile) return { ok: false, error: '当前档案已变化，请重新登录' };
-      return { ok: true };
-    } catch {
-      return { ok: false, error: '教务系统打开失败，请检查浏览器和网络后重试' };
-    } finally {
-      this.openingAcademic = false;
-    }
-  }
-
   async closeAcademicLogin() {
     const pages = this.context?.pages().filter(page => academicPages.has(page)) || [];
-    this.academicHomePage = null;
     await Promise.all(pages.map(page => page.close().catch(() => {})));
   }
 
   async readAcademicRecord(read) {
     const context = this.context;
     const accountId = this.store.profile?.accountId;
-    if (!context || !accountId || this.openingAcademic) return { ok: false, error: '请先点击「登录」并在浏览器中完成学校统一认证' };
+    if (!context || !accountId) return { ok: false, error: '请先点击「登录」并在浏览器中完成学校统一认证' };
     const result = await read(context, accountId);
     if (context !== this.context || accountId !== this.store.profile?.accountId) {
       return { ok: false, error: '教务窗口或档案已变化，请重新查询' };
@@ -1253,14 +1659,76 @@ class CourseAgent {
     return result;
   }
 
-  readAcademicProgress(includeDetails = false) {
-    return this.readAcademicRecord((context, accountId) => readAcademicProgress(context, accountId, includeDetails));
+  async readSchoolTimetable(term, options = {}) {
+    const read = () => this.readAcademicRecord((context, accountId) => readSchoolTimetable(context, accountId, term));
+    return this.retryAfterLogin(read, await read(), options);
   }
 
-  readGradeHistory() {
+  async readAcademicProgress(includeDetails = false, options = {}) {
+    const read = () => this.readAcademicRecord((context, accountId) => readAcademicProgress(context, accountId, includeDetails));
+    const result = await read();
+    // 只有用户主动点击（allowLogin）才自动拉起统一认证并续读一次；存档读取、自动刷新一律不碰浏览器。
+    return this.retryAfterLogin(read, result, options);
+  }
+
+  // 读取结果需要统一认证时：仅在用户主动点击（allowLogin）时自动拉起登录并续读一次。
+  async retryAfterLogin(read, result, options = {}) {
+    if (!result || result.ok || result.code !== 'NEED_LOGIN' || options.allowLogin !== true) return result;
+    // 首次登录由工作台发起，停止后到达的旧查询不能重新启动浏览器。
+    if (!this.browserActive) return result;
+    const profile = this.store.profile;
+    const accountId = profile?.accountId;
+    const authPage = this.context?.pages().reverse().find(page =>
+      academicPages.has(page) && !page.isClosed() && isAcademicLogin(page.url()));
+    const run = this.runSeq;
+    const current = () => this.browserActive && this.runSeq === run && this.runtime.login !== 'denied' &&
+      this.store.profile === profile && profile?.accountId === accountId && !authPage?.isClosed();
+    try { await this.login(); } catch { return result; }
+    await authPage?.bringToFront?.().catch(() => {});
+    const ready = await this.waitForLogin(options.loginTimeoutMs || 60_000, current, authPage);
+    if (!current()) return { ok: false, error: '登录已停止或档案已变化，请重新查询' };
+    if (!ready) return { ...result, error: '请在浏览器里完成统一认证后重试' };
+    return read();
+  }
+
+  async waitForLogin(timeoutMs, current, authPage) {
+    const deadline = this.now() + timeoutMs;
+    while (current() && this.now() < deadline) {
+      if (!authPage) {
+        if (this.runtime.login === 'ok') return true;
+      } else if ((authPage.url().startsWith(academicHome) && !isAcademicLogin(authPage.url())) ||
+          await authPage.evaluate?.(browserCasSucceeded).catch(() => false)) return true;
+      await this.sleep(500);
+    }
+    return false;
+  }
+
+  async readGradeHistory(options = {}) {
     if (this.readingGrades) return { ok: false, error: '历次成绩正在读取，请稍候' };
     this.readingGrades = true;
-    return this.readAcademicRecord(readGrades).finally(() => { this.readingGrades = false; });
+    try {
+      // 有选课会话时沿用原账号核对，否则由教务成绩页核对。
+      const expected = String(this.activeProfileInfo()?.accountId || '').trim();
+      const profile = this.store.profile;
+      const read = async () => {
+        const run = this.runSeq;
+        const current = () => this.runSeq === run && this.store.profile === profile && profile?.accountId === expected;
+        const before = await this.getSessionStudentCode();
+        if (!expected || !current() || (before && before !== expected)) {
+          return { ok: false, error: '请先使用当前档案对应的账号完成统一认证' };
+        }
+        if (!before && !this.context) return { ok: false, code: 'NEED_LOGIN', retryable: true, error: '请先完成统一认证' };
+        const result = await this.readAcademicRecord((context, id) => readGrades(context, id, !before));
+        const after = result.ok && await this.getSessionStudentCode();
+        if ((result.ok && (before || after) && after !== expected) || !current()) {
+          return { ok: false, error: '档案或登录身份已变化，请重新查询' };
+        }
+        return result;
+      };
+      return await this.retryAfterLogin(read, await read(), options);
+    } finally {
+      this.readingGrades = false;
+    }
   }
 
   readTermCredits() {
@@ -1300,16 +1768,17 @@ class CourseAgent {
       ? state.timetableSelectedCourses : [];
   }
 
-  async syncSelectedCourses(batchCode) {
+  async syncSelectedCourses(batchCode, teachingClassType = '') {
     const state = this.store.state;
     const run = this.runSeq;
     const profile = this.activeProfileInfo();
+    if (this.browserActive && !await this.enterSelectionForRead()) return { ok: false, error: '选课系统暂未就绪，请稍后重试' };
     const isCurrent = () => this.browserActive && run === this.runSeq && this.store.state === state && this.activeProfileInfo() === profile;
     if (!isCurrent() || !await this.sessionIdentityMatchesProfile() || !isCurrent()) {
       return { ok: false, error: '请点击“登录”并使用当前档案对应的账号' };
     }
     const order = ++this.selectionReadSeq;
-    const result = await this.queryCourseResults({ batchCode });
+    const result = await this.queryCourseResults({ batchCode, teachingClassType });
     if (!result?.ok || !result.complete || !Array.isArray(result.rows)) return { ok: false, error: '已选结果读取不完整，请稍后重试' };
     if (!isCurrent() || !await this.sessionIdentityMatchesProfile() || !isCurrent()) {
       return { ok: false, error: '档案或登录身份已变化，请重新同步' };
@@ -1353,18 +1822,7 @@ class CourseAgent {
     if (this.store.state.settings.keepAlive !== true || this.now() < this.nextSessionCheckAt) return;
     const run = this.runSeq;
     this.nextSessionCheckAt = this.now() + 60_000;
-    if (!this.browserActive) {
-      const page = this.academicHomePage;
-      if (!page || page.isClosed() || this.openingAcademic || !page.url().startsWith(academicHome)) return;
-      const expired = await page.evaluate(async () => {
-        const response = await fetch('/', { cache: 'no-store', redirect: 'manual', signal: AbortSignal.timeout(8000) });
-        return response.status === 401 || response.status === 403;
-      }).catch(() => false);
-      if (expired && page === this.academicHomePage && !this.browserActive) {
-        this.updateRuntime({ login: 'manual', message: '请重新登录教务系统', diagnostic: makeDiagnostic('auth_manual') });
-      }
-      return;
-    }
+    if (!this.browserActive || this.runtime.page === 'cas') return;
     const result = await this.readCatalogContext();
     if (!this.browserActive || run !== this.runSeq) return;
     if (result.auth) {
@@ -1691,24 +2149,25 @@ class CourseAgent {
 
   async ensureBrowser() {
     if (this.context && this.page && !this.page.isClosed()) return;
-    await this.ensureContext(false);
+    await this.ensureContext();
     if (!this.context || !this.browserActive) return;
     if (!this.page || this.page.isClosed()) this.page = await this.context.newPage();
-    await this.page.goto(this.portalConfig().startUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(error => {
+    if (this.running || this.loginTarget) return;
+    await this.page.goto(LOGIN_URL, { waitUntil: 'commit', timeout: 30_000 }).catch(error => {
       this.log('warn', '首次打开入口失败，稍后重试');
       this.setDiagnostic('site_network', error.message);
     });
   }
 
-  async ensureContext(academicFirst) {
+  async ensureContext() {
     if (this.launchingBrowser) return this.launchingBrowser;
     if (this.context) return;
-    this.launchingBrowser = this.launchBrowser(academicFirst);
+    this.launchingBrowser = this.launchBrowser();
     try { await this.launchingBrowser; }
     finally { this.launchingBrowser = null; }
   }
 
-  async launchBrowser(academicFirst) {
+  async launchBrowser() {
     const profile = this.store.profile;
     const browser = this.findBrowser();
     if (!browser) throw Object.assign(new Error('未找到 Edge、Chrome 或 Playwright Chromium'), { code: 'browser_missing' });
@@ -1727,7 +2186,7 @@ class CourseAgent {
         '--proxy-bypass-list=<-loopback>;*.jnu.edu.cn;jnu.edu.cn',
       ],
     });
-    if (this.store.profile !== profile || (!this.browserActive && !this.openingAcademic) || this.stoppingBrowser) {
+    if (this.store.profile !== profile || !this.browserActive || this.stoppingBrowser) {
       await launchedContext.close();
       return;
     }
@@ -1742,7 +2201,6 @@ class CourseAgent {
       clearInterval(watchdog);
       if (this.context !== launchedContext) return;
       this.context = null;
-      this.academicHomePage = null;
       this.page = null;
       this.grabWarmups.clear();
       this.entryWarmupAttempts.clear();
@@ -1773,11 +2231,6 @@ class CourseAgent {
     // 持久 Profile 可能恢复上次关闭时的标签。始终新建一个干净页面并关闭全部恢复页。
     const freshPage = await this.context.newPage();
     await this.keepOnlyPage(freshPage, '浏览器启动清理');
-    if (academicFirst) {
-      academicPages.add(freshPage);
-      this.academicHomePage = freshPage;
-      this.page = null;
-    }
     this.context.on('page', candidate => {
       candidate.setDefaultTimeout(DEFAULT_TIMEOUT);
       candidate.waitForLoadState('domcontentloaded', { timeout: 5_000 }).catch(() => null).then(async () => {
@@ -1812,7 +2265,8 @@ class CourseAgent {
         this.updateRuntime({ browserTabs: this.context.pages().filter(page => !page.isClosed()).length });
       }).catch(() => {});
     });
-    this.log('info', `使用${browser.source}：${browser.label}，入口：${portal.label}`, { executablePath, startUrl: portal.startUrl });
+    const startUrl = this.running || this.loginTarget === 'selection' ? portal.startUrl : academicTargets[this.loginTarget] || LOGIN_URL;
+    this.log('info', `使用${browser.source}：${browser.label}`, { executablePath, startUrl });
     this.updateRuntime({ browser: 'open', browserName: browser.label, portal: portal.id, portalLabel: portal.label, browserTabs: 1, message: `${browser.label} 已打开` });
   }
 
@@ -1868,7 +2322,63 @@ class CourseAgent {
     return true;
   }
 
-  async recoverLogin() {
+  async waitForCas() {
+    const run = this.runSeq;
+    const current = () => this.browserActive && this.runSeq === run && this.page && !this.page.isClosed();
+    if (!current()) return false;
+    if (!isAcademicLogin(this.page.url())) {
+      await this.page.goto(LOGIN_URL, { waitUntil: 'commit', timeout: 15000 }).catch(() => {});
+    }
+    this.updateRuntime({ login: 'manual', page: 'cas', message: '请在浏览器中完成统一认证', diagnostic: makeDiagnostic('auth_manual') });
+    while (current() && !this.running && !this.loginTarget) {
+      const ready = await this.page.evaluate(browserCasSucceeded).catch(() => false);
+      if (ready && current()) {
+        this.updateRuntime({ login: 'ok', page: 'cas', message: '统一认证成功', diagnostic: makeDiagnostic('ready') });
+        return true;
+      }
+      await this.sleep(500);
+    }
+    return false;
+  }
+
+  async waitForAcademicLogin(target) {
+    const page = this.page;
+    const run = this.runSeq;
+    const current = () => this.browserActive && this.runSeq === run && this.page === page && !page.isClosed() && !this.running;
+    academicPages.add(page);
+    this.updateRuntime({ login: 'manual', page: 'cas', message: '请在浏览器中完成统一认证，完成后自动读取' });
+    const openTarget = () => page.goto(target, { waitUntil: 'commit', timeout: 30000 }).catch(() => {});
+    await openTarget();
+    const entry = target.split('#')[0];
+    let redirected = false;
+    while (current()) {
+      // 部分统一认证流程登录后停在成功页或教务首页，补跳一次原业务入口。
+      const url = page.url();
+      if (!redirected && (isAcademicLogin(url) || (url.startsWith(academicHome) && !url.startsWith(entry)))) {
+        const signedIn = isAcademicLogin(url) ? await page.evaluate(browserCasSucceeded).catch(() => false) : true;
+        if (signedIn && current()) {
+          redirected = true;
+          await openTarget();
+          continue;
+        }
+      }
+      const ready = await page.evaluate(expected => {
+        if (location.origin + location.pathname !== expected) return false;
+        if ([...document.querySelectorAll('input[type=password]')].some(field => field.getClientRects().length)) return false;
+        return Boolean(window.CURRENT_PYFACX_USERID || window.pageMeta?.params?.USERID || window.pageMeta?.params?.XH ||
+          document.querySelector('table, .bh-tab, #emap-container, [id^="emap"]') || /更改学期|我的课表/.test(document.body?.innerText));
+      }, entry).catch(() => false);
+      if (ready && current()) {
+        this.updateRuntime({ login: 'ok', page: 'cas', message: '已进入教务系统', diagnostic: makeDiagnostic('ready') });
+        return true;
+      }
+      await this.sleep(500);
+    }
+    return false;
+  }
+
+  async recoverLogin(forRead = false) {
+    if (!forRead && this.enteringSelection) return this.enteringSelection;
     const portal = this.portalConfig();
     const initialDenied = await this.accessDeniedText();
     if (initialDenied) {
@@ -1877,36 +2387,58 @@ class CourseAgent {
     }
     if (await this.isSelectionApp()) {
       this.markSelectionReady('检测到有效选课页面');
-      this.updateRuntime({ login: 'ok', diagnostic: makeDiagnostic('ready') });
+      this.updateRuntime({ login: 'ok', page: 'selection', diagnostic: makeDiagnostic('ready') });
       return true;
     }
 
+    if (!forRead && !this.running && this.runtime.login !== 'ok') {
+      if (!this.loginTarget && await this.waitForCas()) return true;
+      if (!this.browserActive) return false;
+      const target = academicTargets[this.loginTarget];
+      if (!this.running && target && await this.waitForAcademicLogin(target)) return true;
+    }
+    if (!forRead && !this.running && this.loginTarget !== 'selection') return this.runtime.login === 'ok';
+    if (academicPages.has(this.page)) this.page = await this.context.newPage();
+    const run = this.runSeq;
     this.markSelectionUnavailable('未检测到有效选课页面');
-    this.updateRuntime({ login: 'recovering', message: '正在恢复登录', diagnostic: makeDiagnostic('auth_recovering') });
+    if (!forRead) this.updateRuntime({ login: 'recovering', message: '正在进入选课系统', diagnostic: makeDiagnostic('auth_recovering') });
     // 页面外壳可能仍停留在选课域名，但后台 Session 已失效；必须重新打开入口，
     // 不能只根据 URL 前缀判断仍处于有效系统。
-    await this.page.goto(portal.startUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
-    await this.clickFirstVisible([
-      frame => frame.getByRole('button', { name: LOGIN_ENTRY_NAME }),
-      frame => frame.getByRole('link', { name: LOGIN_ENTRY_NAME }),
-      frame => frame.getByText(LOGIN_ENTRY_NAME),
-    ]).catch(() => false);
+    const current = () => this.browserActive && run === this.runSeq;
+    const openPortal = async () => {
+      await this.page.goto(portal.startUrl, { waitUntil: 'domcontentloaded', timeout: forRead ? 10000 : 30000 }).catch(() => {});
+      if (!current() || !this.page.url().startsWith(portal.startUrl)) return;
+      await this.clickFirstVisible([
+        frame => frame.getByRole('button', { name: LOGIN_ENTRY_NAME }),
+        frame => frame.getByRole('link', { name: LOGIN_ENTRY_NAME }),
+        frame => frame.getByText(LOGIN_ENTRY_NAME),
+      ]).catch(() => false);
+    };
+    await openPortal();
 
-    const deadline = Date.now() + 30 * 60_000;
+    const deadline = Date.now() + (forRead ? 10000 : 30 * 60_000);
     let announcedManual = false;
-    while (this.browserActive && Date.now() < deadline) {
+    let redirected = false;
+    while (current() && Date.now() < deadline) {
       const denied = await this.accessDeniedText();
       if (denied) {
+        if (forRead) return false;
         this.haltForAccessDenied(denied);
         return false;
       }
+      if (!redirected && isAcademicLogin(this.page.url()) && await this.page.evaluate(browserCasSucceeded).catch(() => false)) {
+        if (!current()) return false;
+        redirected = true;
+        await openPortal();
+        continue;
+      }
       if (await this.enterSelectionIfNeeded()) {
         this.markSelectionReady('登录或开始选课后进入');
-        this.updateRuntime({ login: 'ok', message: '登录已恢复', diagnostic: makeDiagnostic('ready', '已自动重新进入选课系统。') });
+        this.updateRuntime({ login: 'ok', page: 'selection', message: '已进入选课系统', diagnostic: makeDiagnostic('ready') });
         this.log('success', '登录状态已恢复');
         return true;
       }
-      if (!announcedManual) {
+      if (!forRead && !announcedManual) {
         announcedManual = true;
         this.updateRuntime({ login: 'manual', message: '请在浏览器中完成人工登录', diagnostic: makeDiagnostic('auth_manual') });
         this.log('warn', '需要人工登录、验证码或统一认证；完成后将自动继续');
@@ -1921,7 +2453,7 @@ class CourseAgent {
   async maintainGrabReadiness(courses) {
     const now = Date.now();
     const futureGrab = courses.filter(course =>
-      this.modeOf(course) === 'grab' && course.startAt && new Date(course.startAt).getTime() > now,
+      this.modeOf(course) === 'grab' && !course.securedWatch && course.startAt && new Date(course.startAt).getTime() > now,
     );
     const waitingGrab = futureGrab.length > 0;
     if (!waitingGrab || Date.now() - this.lastGrabReadinessRefreshAt < GRAB_READINESS_REFRESH_MS) return;
@@ -2044,7 +2576,11 @@ class CourseAgent {
     }
     const bodySelector = split ? '#splitSchoolBody' : '#schoolBody';
     const body = this.page.locator(bodySelector);
-    const before = await body.innerHTML().catch(() => '');
+    const before = await body.evaluateHandle(el => ({ first: el.querySelector('.cv-row'), html: el.innerHTML }));
+    const changed = ({ selector, previous }) => {
+      const list = document.querySelector(selector);
+      return Boolean(list && (list.querySelector('.cv-row') !== previous.first || list.innerHTML !== previous.html));
+    };
     const queryResponse = this.page.waitForResponse(
       response => isCourseSearchResponse(response, this.portalConfig().hostname),
       { timeout: 8_000 },
@@ -2054,15 +2590,16 @@ class CourseAgent {
         return { type: 'response', ok: response.ok(), status: response.status(), signals: responseSignals(payload) };
       })
       .catch(() => null);
-    if (split && await button.isVisible().catch(() => false)) await button.click();
-    else await input.press('Enter');
-
-    const domChanged = this.page.waitForFunction(
-      ({ selector, previous }) => document.querySelector(selector)?.innerHTML !== previous,
-      { selector: bodySelector, previous: before },
-      { timeout: 8_000 },
-    ).then(() => ({ type: 'dom' })).catch(() => null);
-    const refreshSignal = await Promise.race([queryResponse, domChanged]);
+    let refreshSignal, domChanged;
+    try {
+      if (split && await button.isVisible().catch(() => false)) await button.click();
+      else await input.press('Enter');
+      domChanged = this.page.waitForFunction(changed, { selector: bodySelector, previous: before }, { timeout: 8_000 })
+        .then(() => ({ type: 'dom' })).catch(() => null);
+      refreshSignal = await Promise.race([queryResponse, domChanged]);
+    } finally {
+      await before.dispose().catch(() => {});
+    }
     if (!refreshSignal) {
       const denied = await this.accessDeniedText();
       if (denied) {
@@ -2086,11 +2623,7 @@ class CourseAgent {
         if ([302, 401].includes(refreshSignal.status)) throw new Error(`登录状态失效：学校网站返回 HTTP ${refreshSignal.status}`);
         throw new Error(`课程搜索请求失败，学校网站返回 HTTP ${refreshSignal.status}`);
       }
-      await this.page.waitForFunction(
-        ({ selector, previous }) => document.querySelector(selector)?.innerHTML !== previous,
-        { selector: bodySelector, previous: before },
-        { timeout: 4_000 },
-      ).catch(() => null);
+      if (!await domChanged) throw new Error('课程搜索结果无法确认刷新，请核对选课页面');
     }
     const paged = await this.collectStandardCoursePages(course, bodySelector);
     return { ...paged, durationMs: Date.now() - searchStartedAt };
@@ -2101,48 +2634,47 @@ class CourseAgent {
     await sleep(120);
     const rows = this.page.locator(`${bodySelector} .cv-row`);
     const results = [];
-    const count = Math.min(await rows.count().catch(() => 0), 100);
-    for (let i = 0; i < count; i++) {
-      const row = rows.nth(i);
-      const result = await row.evaluate(el => {
-        const text = selector => (el.querySelector(selector)?.innerText || '').replace(/\s+/g, ' ').trim();
-        const setting = el.querySelector('.cv-setting-col');
-        const choice = el.querySelector('.cv-choice');
-        const fullFlag = choice?.getAttribute('isFull') ?? null;
-        const settingText = (setting?.innerText || '').replace(/\s+/g, ' ').trim();
-        const choiceVisible = Boolean(choice && getComputedStyle(choice).display !== 'none' &&
-          getComputedStyle(choice).visibility !== 'hidden' && choice.getClientRects().length);
-        const alreadySelected = Boolean(
-          setting?.classList.contains('cv-selected') ||
-          /已选|已获得|已中选|选课成功/.test(settingText),
-        );
-        return {
-          courseNumber: text('.cv-school-number-col'),
-          courseName: text('.cv-school-title-col'),
-          teachingClassId: text('.cv-school-jxbid-col, .cv-school-index-col'),
-          teacher: text('.cv-school-teacher-col'),
-          capacityText: text('.cv-school-capcity-col'),
-          settingText,
-          settingClass: setting?.className || '',
-          choiceExists: Boolean(choice),
-          choiceVisible,
-          choiceText: (choice?.innerText || '').trim(),
-          fullFlag,
-          isFull: fullFlag === '1' || /已满|人数已满|不可选/.test(text('.cv-school-capcity-col')),
-          alreadySelected,
-          disabled: !choice || !choiceVisible || choice.classList.contains('cv-disabled') || choice.hasAttribute('disabled') || choice.getAttribute('aria-disabled') === 'true',
-          hasTest: choice?.getAttribute('hasTest') === '1',
-          isConflict: choice?.getAttribute('isConflict') === '1',
-        };
-      });
+    const items = await rows.evaluateAll(elements => elements.slice(0, 100).map(el => {
+      const text = selector => (el.querySelector(selector)?.innerText || '').replace(/\s+/g, ' ').trim();
+      const setting = el.querySelector('.cv-setting-col');
+      const choice = el.querySelector('.cv-choice');
+      const fullFlag = choice?.getAttribute('isFull') ?? null;
+      const settingText = (setting?.innerText || '').replace(/\s+/g, ' ').trim();
+      const choiceVisible = Boolean(choice && getComputedStyle(choice).display !== 'none' &&
+        getComputedStyle(choice).visibility !== 'hidden' && choice.getClientRects().length);
+      const alreadySelected = Boolean(
+        setting?.classList.contains('cv-selected') ||
+        /已选|已获得|已中选|选课成功/.test(settingText),
+      );
+      return {
+        courseNumber: text('.cv-school-number-col'),
+        courseName: text('.cv-school-title-col'),
+        teachingClassId: text('.cv-school-jxbid-col, .cv-school-index-col'),
+        teacher: text('.cv-school-teacher-col'),
+        capacityText: text('.cv-school-capcity-col'),
+        settingText,
+        settingClass: setting?.className || '',
+        choiceExists: Boolean(choice),
+        choiceVisible,
+        choiceText: (choice?.innerText || '').trim(),
+        fullFlag,
+        isFull: fullFlag === '1' || /已满|人数已满|不可选/.test(text('.cv-school-capcity-col')),
+        alreadySelected,
+        disabled: !choice || !choiceVisible || choice.classList.contains('cv-disabled') || choice.hasAttribute('disabled') || choice.getAttribute('aria-disabled') === 'true',
+        hasTest: choice?.getAttribute('hasTest') === '1',
+        isConflict: choice?.getAttribute('isConflict') === '1',
+      };
+    }));
+    for (const [i, result] of items.entries()) {
       if (result.courseNumber === course.courseNumber || result.courseNumber.startsWith(`${course.courseNumber}[`)) {
         if (!course.teachingClassId || result.teachingClassId === course.teachingClassId) {
+          const row = rows.nth(i);
           results.push({ row, choice: row.locator('.cv-choice').first(), ...result });
         }
       }
     }
     const signature = await this.page.locator(bodySelector).innerHTML().catch(() => '');
-    return { matches: results, totalRows: count, signature: signature.slice(0, 50_000) };
+    return { matches: results, totalRows: items.length, signature: signature.slice(0, 50_000) };
   }
 
   async advanceStandardCoursePage(bodySelector, previousSignature) {
@@ -2369,7 +2901,7 @@ class CourseAgent {
 
   scheduleNext(course, failed = false, opts = {}) {
     const settings = this.store.state.settings || {};
-    if (this.modeOf(course) === 'grab') {
+    if (this.modeOf(course) === 'grab' && !course.securedWatch) {
       const startAt = course.startAt ? new Date(course.startAt).getTime() : 0;
       if (!settings.ignoreBatchOpenTime && startAt > this.now()) {
         course.status = 'scheduled';
@@ -2424,9 +2956,13 @@ class CourseAgent {
 
   replacementBlocked(course) {
     if (!course.replacement || course.pendingVerification) return false;
+    const entry = this.replacementConfirms.get(course.replacement.group);
+    if (entry && !this.currentReplacement(entry)) this.replacementConfirms.delete(course.replacement.group);
+    else if (entry && (!entry.accepted || entry.course !== course)) return true;
     return course.replacement.review || this.store.state.courses.some(other =>
       other !== course && other.replacement?.group === course.replacement.group &&
-      (other.pendingVerification || other.submissionInFlight || other.verifyBeforeRetry));
+      (other.pendingVerification || other.submissionInFlight || other.verifyBeforeRetry ||
+       (course.securedWatch && other.replacement.securedRank != null && !other.securedWatch)));
   }
 
   holdReplacement(course, message) {
@@ -2452,7 +2988,7 @@ class CourseAgent {
 
   async replacementSelections(course, token) {
     if (!await this.replacementReady(course, token)) return null;
-    const result = await this.syncSelectedCourses(course.batchCode);
+    const result = await this.syncSelectedCourses(course.batchCode, course.teachingClassType || course.submitType || '');
     if (!result.ok || !await this.replacementReady(course, token)) return null;
     const rows = this.knownSelectedRows.filter(row => row.batchCode === course.batchCode);
     const matches = target => rows.find(row => row.courseNumber === target.courseNumber &&
@@ -2467,43 +3003,9 @@ class CourseAgent {
   }
 
   async withdrawOriginal(course, token) {
-    const original = course.replacement.original;
-    const page = this.page;
-    const entries = page.getByText(/^(已选课程|选课结果|我的已选课程)$/).filter({ visible: true });
-    if (await entries.count() === 1) await entries.click({ timeout: 2000 });
-    const row = page.locator('tr:visible, .cv-row:visible')
-      .filter({ has: page.getByText(original.courseNumber, { exact: true }) })
-      .filter({ has: page.getByText(original.teachingClassId, { exact: true }) });
-    const button = row.getByText(/^(退课|退选)$/).filter({ visible: true });
-    // 核对期间学校可能重绘表格，原按钮失效时停止，避免重新定位到另一行。
-    const control = await button.elementHandle({ timeout: 3000 });
-    try {
-      if (!await this.replacementReady(course, token)) return false;
-      const matches = await control.evaluate((node, expected) => {
-        const entry = node.closest('tr, .cv-row');
-        if (!entry || !node.isConnected || !/^(退课|退选)$/.test(node.innerText.trim())) return false;
-        const fields = entry.querySelectorAll('td, [role=cell], .cv-school-number-col, .cv-school-jxbid-col, .cv-school-index-col, [data-batch-code]');
-        const cells = Array.from(fields, field => field.innerText.trim());
-        const batch = entry.getAttribute('data-batch-code');
-        return (batch ? batch === expected.batch : cells.includes(expected.batch)) && expected.ids.every(id => cells.includes(id));
-      }, { batch: course.batchCode, ids: [original.courseNumber, original.teachingClassId, original.testTeachingClassId].filter(Boolean) });
-      if (!matches) return false;
-      await control.click({ timeout: 2000 });
-    } finally {
-      await control.dispose();
-    }
-    const dialog = page.locator('#cvDialog:visible, [role=dialog]:visible, dialog[open]').filter({ hasText: /退课|退选/ });
-    await dialog.waitFor({ state: 'visible', timeout: 2500 }).catch(() => {});
-    if (await dialog.count()) {
-      if (!await this.replacementReady(course, token)) return false;
-      const text = await dialog.innerText();
-      const ids = text.split(/[^a-zA-Z0-9_-]+/);
-      if (!ids.includes(original.teachingClassId) || !/确认|确定/.test(text) || /失败|禁止|不能|不可退/.test(text)) return false;
-      const confirm = dialog.getByText(/^(确认|确定|确认退课|确认退选)$/).filter({ visible: true });
-      await confirm.click({ timeout: 2000 });
-    }
-    const after = await this.replacementSelections(course, token);
-    return !!after?.target && !after.original;
+    // 退选走学校真实接口 deleteVolunteer.do，不再模拟页面点击与确认弹窗。
+    const result = await this.deleteOriginalByApi(course, token, { requireTarget: true });
+    return result.ok;
   }
 
   async finishReplacement(course, token) {
@@ -2525,15 +3027,15 @@ class CourseAgent {
       return false;
     }
     delete course.replacement.review;
-    if (termMatches(course.term, state.settings.creditTerm) && Number(original.credit) > 0) {
-      state.settings.termCredits = Math.max(0, Number((state.settings.termCredits - Number(original.credit)).toFixed(2)));
-    }
+    this.adjustTermCreditsForOriginal(original);
     return true;
   }
 
   completeCourse(course, result, alreadySelected = false, verifiedRow = result, replaced = false) {
     this.grabWarmups.delete(course.id);
     this.entryWarmupAttempts.delete(course.id);
+    // 先捕获组顺位：后面 replacement 会被删除，但同组高顺位判定仍需要它。
+    const selectedOrder = this.orderedGroupOf(course);
     const index = this.store.state.courses.findIndex(item => item.id === course.id);
     if (index < 0) return false;
     if (this.store.state.courses[index] !== course) return false;
@@ -2548,11 +3050,19 @@ class CourseAgent {
       for (const item of this.store.state.courses) {
         if (item === course || item.replacement?.group !== group) continue;
         if (item.replacement.rank < rank) {
-          item.replacement.original = this.selectionSession().verified.get(selectionKey(course))?.row || {
+          const row = this.selectionSession().verified.get(selectionKey(course))?.row || {
             ...verifiedRow, courseNumber: course.courseNumber, term: course.term, batchCode: course.batchCode,
           };
+          item.replacement.original = { ...row, isMajor: course.isMajor ?? row.isMajor };
+          if (item.replacement.securedRank != null) {
+            item.replacement.original.credit = Number(row.credit);
+            item.replacement.securedRank = rank - 1;
+            this.holdSecuredWatch(item, rank - 1, course.courseNumber);
+          }
         } else {
           delete item.replacement;
+          delete item.securedWatch;
+          delete item.securedRank;
           item.status = 'manual';
           item.lastResult = { checkedAt: nowIso(), message: '已选中更高顺位的 ' + course.courseNumber + '，停止此候选' };
         }
@@ -2563,7 +3073,7 @@ class CourseAgent {
     const { settings, completed } = this.store.state;
     const newlySelected = !alreadySelected || course.creditPending;
     if (CourseRules.sameTerm(course.term, settings.creditTerm) && newlySelected &&
-        !completed.some(row => CourseRules.sameTerm(row.term, course.term) && row.courseNumber === course.courseNumber)) {
+        (replaced || !completed.some(row => CourseRules.sameTerm(row.term, course.term) && row.courseNumber === course.courseNumber))) {
       const credit = Number(result.credit) > 0 ? Number(result.credit) : course.credit;
       if (validCredits(credit) && credit > 0) {
         settings.termCredits = Number((settings.termCredits + credit).toFixed(2));
@@ -2582,10 +3092,18 @@ class CourseAgent {
     delete course.verifyBeforeRetry;
     this.store.state.courses.splice(index, 1);
     this.resolveFallbacks(course);
-    // 成功任务移出活动表后，同批次的另一班仍需互斥。
+    // 成功任务移出活动表后，跨组同课程号仍需互斥；同一任务组中顺位更高的候选
+    // 保留只读观察，不能因为同课不同班被误锁。
     for (const other of this.runCourses()) {
       if (!course.courseNumber || other.courseNumber !== course.courseNumber || (other.batchCode || '') !== (course.batchCode || '')) continue;
-      if (TERMINAL_TASK_STATUSES.has(other.status) || other.pendingVerification || other.submissionInFlight) continue;
+      if (TERMINAL_TASK_STATUSES.has(other.status) || other.pendingVerification || other.submissionInFlight || other.verifyBeforeRetry) continue;
+      const otherOrder = this.orderedGroupOf(other);
+      const sameGroupHigher = Boolean(selectedOrder && otherOrder && otherOrder.kind === selectedOrder.kind &&
+        otherOrder.group === selectedOrder.group && otherOrder.rank < selectedOrder.rank);
+      if (sameGroupHigher) {
+        if (!other.securedWatch) this.holdSecuredWatch(other, selectedOrder.rank, course.courseNumber);
+        continue;
+      }
       other.status = 'manual';
       other.lastResult = { checkedAt: nowIso(), message: '同一批次已选该课程，请核对目标班号', diagnostic: makeDiagnostic('same_course_mutex', course.courseNumber) };
     }
@@ -2847,6 +3365,9 @@ class CourseAgent {
         isMajor: course.isMajor === undefined || course.isMajor === null ? '1' : String(course.isMajor),
         needBook: course.needBook === undefined || course.needBook === null ? '' : String(course.needBook),
         campus: course.campus === undefined || course.campus === null ? '' : String(course.campus),
+        chooseVolunteer: submitType === 'XGXK'
+          ? (String(course.chooseVolunteer ?? '').trim() || '1')
+          : String(course.chooseVolunteer ?? '').trim(),
         timeoutMs: 1800,
       };
       const evaluator = this.page.evaluate(EnrollApi.submitVolunteerInPage, args)
@@ -3095,8 +3616,9 @@ class CourseAgent {
         return;
       }
       if (check.verified) {
-        const replace = !!course.replacement?.original && !alreadySelected;
+        const replace = !!course.replacement?.original && !course.replacement.originalWithdrawn && !alreadySelected;
         if (replace && !await this.finishReplacement(course, modeToken)) return;
+        const replaced = replace || (!!course.replacement?.original && course.replacement?.originalWithdrawn === true);
         this.completeCourse(course, {
           ...fallbackMatch,
           credit: check.row.credit,
@@ -3104,7 +3626,7 @@ class CourseAgent {
           teachingClassId: course.teachingClassId,
           testTeachingClassId: course.testTeachingClassId || '',
           teacher: fallbackMatch?.teacher || course.teacher || '',
-        }, alreadySelected, check.row, replace);
+        }, alreadySelected, check.row, replaced);
         return;
       }
       if (alreadySelected || kind === 'processing' || kind === 'dom-selected') {
@@ -3144,6 +3666,13 @@ class CourseAgent {
       return;
     }
     if (kind === 'full') {
+      if (course.replacement?.securedRank != null && !course.replacement.originalWithdrawn &&
+          !attempt.accepted && !attempt.success && CourseRules.isCapacityRejection(msg)) {
+        this.holdSecuredWatch(course, course.replacement.securedRank, course.replacement.original.courseNumber);
+        this.scheduleNext(course);
+        this.persistAndEmit();
+        return;
+      }
       const alternatives = this.store.state.courses.filter(item => item.fallbackFor && termMatches(item.term, course.term) &&
         (!this.runTaskIds || this.runTaskIds.has(item.id)));
       const affectsGroup = course.fallbackFor || course.fallbackIds?.length || alternatives.some(item =>
@@ -3186,9 +3715,27 @@ class CourseAgent {
     this.updateRuntime({ diagnostic: course.lastResult.diagnostic });
   }
 
+  checkChoiceLock(course, matches) {
+    if (matches.some(row => !row.alreadySelected && row.choiceExists === false)) {
+      this.requireTaskReview(course, 'page_changed', '教学班缺少选择按钮，请核对页面');
+      return true;
+    }
+    if (!course.courseNumber || !course.teachingClassId || !matches.some(row => !row.alreadySelected &&
+        row.teachingClassId === course.teachingClassId && (row.choiceExists || row.choiceVisible) &&
+        (row.disabled || row.isConflict))) return false;
+    const { verified } = this.selectionSession();
+    const selected = [...this.knownSelectedRows, ...Array.from(verified.values(), entry => entry.row)];
+    if (!selected.some(row => row.batchCode === course.batchCode && row.courseNumber === course.courseNumber &&
+        row.teachingClassId && row.teachingClassId !== course.teachingClassId && (!row.term || termMatches(course.term, row.term)))) return false;
+    delete course.capacityRejected;
+    course.nextCheckAt = null;
+    this.requireTaskReview(course, 'same_course_selected_lock', '同课已选不能同时持有，换班请先退原课');
+    return true;
+  }
+
   requireTaskReview(course, code, message) {
     const diagnostic = makeDiagnostic(code, message);
-    course.status = 'manual';
+    course.status = code === 'same_course_selected_lock' ? 'locked' : 'manual';
     course.lastResult = { checkedAt: nowIso(), message, diagnostic };
     this.persistAndEmit();
     this.updateRuntime({ diagnostic });
@@ -3242,7 +3789,9 @@ class CourseAgent {
       return { ok: false };
     }
 
-    const selected = this.knownSelectedRows.filter(row => row.batchCode === course.batchCode);
+    const replacementOriginal = course.replacement?.original;
+    const selected = this.knownSelectedRows.filter(row => row.batchCode === course.batchCode &&
+      !(replacementOriginal && CourseRules.isExactResultMatch(row, replacementOriginal)));
     if (course.teachingPlace || course.place || selected.length) {
       const target = { ...course, teachingPlace: course.teachingPlace || course.place };
       const pf = CourseRules.preflightPlanTargets([target], { selectedCourses: selected });
@@ -3256,9 +3805,25 @@ class CourseAgent {
         return { ok: false };
       }
       if (blocking.length && !this.isDryRun(course)) {
-        course.status = 'permanent-failed';
-        course.nextCheckAt = this.now() + 86_400_000;
-        course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message: '执行前检查拦截：' + blocking[0].message, diagnostic: makeDiagnostic('course_blocked', blocking[0].message) };
+        if (this.modeOf(course) !== 'snip') {
+          course.status = 'permanent-failed';
+          course.nextCheckAt = this.now() + 86_400_000;
+          course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message: '执行前检查拦截：' + blocking[0].message, diagnostic: makeDiagnostic('course_blocked', blocking[0].message) };
+          this.persistAndEmit();
+          return { ok: false };
+        }
+        const conflict = blocking.some(item => ['time_conflict', 'course_already_selected', 'already_selected', 'same_course_mutex'].includes(item.code));
+        const code = course.replacement ? 'snip_replacement_other_conflict'
+          : (conflict ? 'snip_needs_replacement' : 'snip_preflight_blocked');
+        const message = course.replacement
+          ? '目标班与已选课程仍有冲突，退原课也无法解决：' + blocking[0].message
+          : (conflict
+            ? '与已选课程冲突，请改用替换型蹲课并设置原课与候选：' + blocking[0].message
+            : '执行前检查未通过：' + blocking[0].message);
+        course.status = 'paused';
+        course.nextCheckAt = this.now() + 5 * 60_000;
+        course.snipReplacementSuggested = !!conflict && !course.replacement;
+        course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message, blocking, diagnostic: makeDiagnostic(code, message, JSON.stringify(blocking)) };
         this.persistAndEmit();
         return { ok: false };
       }
@@ -3295,7 +3860,7 @@ class CourseAgent {
     return true;
   }
 
-  async checkGrabCourse(course) {
+  async checkGrabCourse(course, pages) {
     if (!course || !this.findStoredTask(course)) return;
     const runModeToken = this.modeToken(this.modeOf(course));
     if (!this.modeTokenValid(runModeToken)) return;
@@ -3308,6 +3873,7 @@ class CourseAgent {
     if (course.pendingVerification || course.status === 'pending-verification') {
       return this.recheckPendingCourse(course, this.store.state, runModeToken);
     }
+    if (course.securedWatch) return this.checkSecuredWatch(course, runModeToken, pages);
     if (!this.fallbackReady(course) || !this.checkFallbackSchedule(course)) return;
     if (!course.verifyBeforeRetry && !this.checkCreditBudget(course)) return;
     // 同一开关也覆盖「任务开抢时间」等待：开启后立即进入提交（默认关闭，保持原行为）。
@@ -3421,10 +3987,10 @@ class CourseAgent {
     await this.handlePostSubmitAttempt(course, attempt, warmup.result, stateRef, token, runModeToken);
   }
 
-  async checkCourse(course) {
+  async checkCourse(course, snipPages) {
     if (!course || TERMINAL_TASK_STATUSES.has(course.status)) return;
-    if (this.modeOf(course) === 'grab') return this.checkGrabCourse(course);
-    return this.checkSnipCourse(course);
+    if (this.modeOf(course) === 'grab') return this.checkGrabCourse(course, snipPages);
+    return this.checkSnipCourse(course, snipPages);
   }
 
   async refreshSnipCourseData() {
@@ -3435,7 +4001,7 @@ class CourseAgent {
     }
 
     this.updateRuntime({ message: '蹲课：正在刷新最新课程数据' });
-    this.markSelectionUnavailable('蹲课每轮主动刷新页面');
+    this.markSelectionUnavailable('蹲课恢复选课页面');
     const reloadError = await this.page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 })
       .then(() => null)
       .catch(error => error);
@@ -3451,23 +4017,187 @@ class CourseAgent {
     }
   }
 
-  async checkSnipCourse(course) {
+  async checkSnipFull(course, pages, token) {
+    const { term, batchCode, campus, teachingClassType, isMajor } = course;
+    if (!this.selectionReady || !this.context || !this.activeProfileInfo()?.accountId ||
+        !term || !batchCode || !campus || !course.courseNumber || !course.teachingClassId ||
+        course.hasTest || course.testTeachingClassId || !['0', '1'].includes(isMajor) ||
+        !CatalogReader.KNOWN_TYPES.includes(teachingClassType)) return null;
+
+    const started = this.now();
+    // 推荐班通常一页可覆盖整批，其他类别按课程号缩小查询范围。
+    const courseNumber = teachingClassType === 'TJKC' ? '' : course.courseNumber;
+    const key = JSON.stringify([term, batchCode, campus, teachingClassType, isMajor, courseNumber, this.selectionGeneration, token.generation]);
+    const current = () => this.modeTokenValid(token) && this.findStoredTask(course) === course && course.status === 'checking';
+    let sourceFrame;
+    const result = await this.readForCurrentProfile(async frame => {
+      const cached = pages.get(key);
+      if (cached && cached.frame === frame && this.now() - cached.at < SNIP_ACTION_GAP_MS) return cached.data;
+      await this.throttle('snip');
+      if (!current()) return null;
+      sourceFrame = frame;
+      return frame.evaluate(CatalogReader.fetchCatalogPagesInPage, {
+        pathPrefix: CATALOG_PATH, term, batchCode, campus, teachingClassType,
+        pageSize: CatalogReader.PAGE_SIZE, maxPages: 1, concurrency: 1, snipQuery: { courseNumber, isMajor },
+      });
+    });
+    if (!current()) return null;
+    if (!result?.ok) {
+      if (isAccessDeniedMessage(result?.error)) this.haltForAccessDenied(result.error);
+      throw new Error(result?.auth ? '登录状态失效，请重新登录' : result?.error || '余量查询失败');
+    }
+    const matches = CatalogReader.snipFullMatches(result, course);
+    if (matches && sourceFrame) pages.set(key, { data: result, frame: sourceFrame, at: this.now() });
+    return matches && { matches, totalRows: result.rows.length, pagesScanned: 1, durationMs: this.now() - started };
+  }
+
+  moveSecuredGroup(chain) {
+    const primary = chain[0];
+    const plan = primary.securedPlan;
+    if (!plan?.original || !plan.accountId || plan.accountId !== this.activeProfileInfo()?.accountId ||
+        primary.id !== plan.group || !Array.isArray(primary.fallbackIds) || chain.length !== primary.fallbackIds.length + 1 ||
+        !chain.every(item => item.securedWatch && !item.pendingVerification && !item.submissionInFlight &&
+          !item.verifyBeforeRetry && !TERMINAL_TASK_STATUSES.has(item.status) && !this.isDryRun(item))) return false;
+    const ranks = chain.map(item => TaskGroups.rankOf(item, primary));
+    if (ranks.includes(null) || new Set(ranks).size !== chain.length) return false;
+    // 单独启动抢课时，自动转入蹲课的范围仅限本次转换的组。
+    if (!this.modeRunning('snip')) {
+      this.autoSnipIds = new Set();
+      this.runningModes.add('snip');
+      this.modeGenerations.set('snip', this.modeGeneration('snip') + 1);
+    }
+    for (const [index, item] of chain.entries()) {
+      this.autoSnipIds?.add(item.id);
+      item.replacement = { ...plan, rank: ranks[index] + 1 };
+      item.mode = 'snip';
+      item.startAt = null;
+      delete item.securedPlan;
+      delete item.fallbackIds;
+      delete item.fallbackFor;
+      delete item.fallbackRank;
+      delete item.capacityRejected;
+    }
+    return true;
+  }
+
+  queueSecuredReplacement(chain, target) {
+    const primary = chain[0];
+    const plan = primary.securedPlan || primary.replacement;
+    if (!plan?.original || plan.securedRank == null || !plan.accountId || plan.accountId !== this.activeProfileInfo()?.accountId ||
+        this.isDryRun(target) || !this.store.state.settings.autoConfirm || !this.running) return;
+    const { branch } = this.replacementBranch({ ...target, replacement: plan }, { original: plan.original });
+    if (branch !== 'select-then-withdraw' && branch !== 'withdraw-then-select') return;
+    if (primary.securedPlan && !this.moveSecuredGroup(chain)) return;
+    delete target.securedWatch;
+    delete target.securedRank;
+    target.status = 'queued';
+    target.nextCheckAt = 0;
+    const message = branch === 'withdraw-then-select' ? '已转替换蹲课，核对余量后等待本人确认先退后选' : '已转替换蹲课，核验新课选中后再退原课';
+    target.lastResult = { checkedAt: nowIso(), message };
+  }
+
+  // 同一轮从组内最高顺位开始，只有明确满员才继续查下一班。
+  async checkSecuredWatch(course, token, pages = new Map()) {
+    const order = this.orderedGroupOf(course);
+    const chain = this.runCourses().filter(item => {
+      if (!item.securedWatch || TERMINAL_TASK_STATUSES.has(item.status)) return false;
+      const peer = this.orderedGroupOf(item);
+      return peer.kind === order.kind && peer.group === order.group;
+    }).sort((a, b) => this.orderedGroupOf(a).rank - this.orderedGroupOf(b).rank);
+    if (chain[0] !== course) {
+      if (chain[0]) course.nextCheckAt = chain[0].nextCheckAt;
+      return;
+    }
+    const current = item => this.modeTokenValid(token) && this.findStoredTask(item) === item &&
+      item.securedWatch && !TERMINAL_TASK_STATUSES.has(item.status) && !item.pendingVerification &&
+      !item.submissionInFlight && !item.verifyBeforeRetry && !this.replacementBlocked(item);
+    if (!chain.every(current)) return;
+    this.scheduleNext(course);
+    for (const item of chain) {
+      item.status = 'queued';
+      item.nextCheckAt = course.nextCheckAt;
+      item.lastResult = { checkedAt: nowIso(), message: '保留只读观察，等待更高顺位明确满员', diagnostic: makeDiagnostic('secured_watch') };
+    }
+    for (const item of chain) {
+      if (!current(item)) return;
+      item.status = 'checking';
+      item.lastError = null;
+      let search;
+      try {
+        search = await this.checkSnipFull(item, pages, token);
+        if (!current(item)) return;
+        if (!search) search = await this.searchCourse(item);
+      } catch (error) {
+        if (!current(item)) return;
+        item.status = 'queued';
+        item.lastResult = { checkedAt: nowIso(), message: '只读观察暂不可用', diagnostic: classifyError(error) };
+        break;
+      }
+      if (!current(item)) return;
+      const matches = (search.matches || []).filter(row => row.teachingClassId === item.teachingClassId).map(assessCourseResult);
+      if (this.checkChoiceLock(item, matches)) return;
+      const full = matches.length > 0 && matches.every(result => result.reliable && result.isFull && !result.alreadySelected);
+      const available = matches.some(result => result.available);
+      const locked = matches.some(result => result.reliable && !result.alreadySelected && result.remaining > 0 &&
+        (result.disabled || result.isConflict || result.choiceVisible === false));
+      let result = '余量待核对';
+      item.status = 'not-found';
+      if (available) {
+        result = '当前有余量';
+        item.status = 'available';
+      } else if (full) {
+        result = '已满员';
+        item.status = 'full';
+      } else if (locked) {
+        result = '有余量，当前不可选';
+        item.status = 'queued';
+      }
+      const message = '组内已选中第 ' + item.securedRank + ' 顺位，本目标顺位更高，班号 ' + item.teachingClassId + ' ' + result + '，仅只读观察';
+      item.lastResult = {
+        checkedAt: nowIso(), message, diagnostic: makeDiagnostic('secured_watch', message),
+        matches: matches.map(({ row, choice, ...summary }) => summary),
+        timing: { searchMs: search.durationMs, pagesScanned: search.pagesScanned },
+      };
+      if (available && matches.length === 1 && matches[0].choiceExists !== false && chain.every(current)) {
+        this.queueSecuredReplacement(chain, item);
+      }
+      if (!full) break;
+    }
+    this.persistAndEmit();
+  }
+
+  async checkSnipCourse(course, snipPages = new Map()) {
     if (!course || !this.findStoredTask(course) || this.replacementBlocked(course)) return;
     const runModeToken = this.modeToken(this.modeOf(course));
     if (!this.modeTokenValid(runModeToken)) return;
     if (course.pendingVerification || course.status === 'pending-verification') {
       return this.recheckPendingCourse(course, this.store.state, runModeToken);
     }
+    if (course.replacement?.securedRank != null && !course.replacement.original) {
+      return this.holdReplacement(course, '原课信息不完整，已停止替换');
+    }
+    if (course.securedWatch) return this.checkSecuredWatch(course, runModeToken, snipPages);
+    // 单次确认在重查前消费，查询失败、重新满员或退选回执不明均不能复用。
+    const approval = this.replacementConfirms.get(course.replacement?.group);
+    if (approval) this.replacementConfirms.delete(approval.prompt.groupKey);
     if (this.needsLabChoice(course)) return;
     this.updateRuntime({ currentCourseId: course.id, lastCheckAt: nowIso(), message: this.isDryRun(course) ? `演练只读检查 ${course.courseNumber}` : `正在检查 ${course.courseNumber}` });
     course.status = 'checking';
     course.lastError = null;
     this.store.save();
-    await this.refreshSnipCourseData();
+    let search = approval ? null : await this.checkSnipFull(course, snipPages, runModeToken);
     if (!this.modeTokenValid(runModeToken)) return this.abortStoppedModeCheck(course, runModeToken);
-    const search = await this.searchCourse(course);
+    if (this.findStoredTask(course) !== course || course.status !== 'checking') return;
+    if (!search) {
+      snipPages.clear();
+      if (!this.selectionReady || !await this.isSelectionApp()) await this.refreshSnipCourseData();
+      if (!this.modeTokenValid(runModeToken)) return this.abortStoppedModeCheck(course, runModeToken);
+      if (this.findStoredTask(course) !== course || course.status !== 'checking') return;
+      search = await this.searchCourse(course);
+    }
     if (!this.modeTokenValid(runModeToken)) return this.abortStoppedModeCheck(course, runModeToken);
-    if (!this.store.state.courses.some(item => item.id === course.id)) return;
+    if (this.findStoredTask(course) !== course || course.status !== 'checking') return;
+    const observedAt = this.now();
     const matches = search.matches;
     if (!matches.length) {
       course.status = 'not-found';
@@ -3483,10 +4213,7 @@ class CourseAgent {
       return;
     }
 
-    if (matches.some(row => !row.alreadySelected && !row.isFull && row.choiceExists === false)) {
-      this.requireTaskReview(course, 'page_changed', '教学班缺少选择按钮，请核对页面');
-      return;
-    }
+    if (this.checkChoiceLock(course, matches)) return;
     const summaries = matches.map(assessCourseResult);
     const publicMatches = summaries.map(({ row, choice, ...result }) => result);
 
@@ -3511,6 +4238,22 @@ class CourseAgent {
       return;
     }
 
+    // 无替换蹲课每轮先逐门核对学分：不够只暂停该门，其他蹲课继续。
+    if (!course.replacement && !this.applySnipCreditGate(course)) return;
+    if (!course.replacement) {
+      const peer = this.snipPeerConflict(course);
+      if (peer && (Number(peer.order) || 0) < (Number(course.order) || 0)) {
+        const message = '与其他无替换蹲课目标冲突（' + (peer.courseNumber || peer.teachingClassId) + '），请调整顺序或改用替换型蹲课';
+        const diagnostic = makeDiagnostic('snip_peer_conflict', message);
+        course.status = 'paused';
+        course.nextCheckAt = this.now() + 5 * 60_000;
+        course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message, diagnostic };
+        this.persistAndEmit();
+        this.updateRuntime({ diagnostic });
+        return;
+      }
+    }
+
     const available = summaries.find(result => result.available);
     const blocked = !available && summaries.some(result => result.isConflict || (!result.isFull && result.disabled));
     const diagnostic = makeDiagnostic(
@@ -3527,6 +4270,9 @@ class CourseAgent {
       diagnostic,
       timing: { searchMs: search.durationMs, pagesScanned: search.pagesScanned },
     };
+    if (!available && course.replacement?.securedRank != null && summaries.every(result => result.isFull)) {
+      this.holdSecuredWatch(course, course.replacement.securedRank, course.replacement.original.courseNumber);
+    }
     if (!available) this.scheduleNext(course, false);
     this.store.save();
     this.updateRuntime({ diagnostic });
@@ -3567,6 +4313,44 @@ class CourseAgent {
         this.holdReplacement(course, '请核对登录学号、自动确认及原课和目标班的已选状态，再解除替换重新设置');
         return;
       }
+      const branch = this.replacementBranch(course, before);
+      if (branch.branch === 'hold' || branch.branch === 'review') {
+        this.holdReplacement(course, branch.message || '替换计划无法安全执行，请核对后解除替换');
+        return;
+      }
+      if (branch.branch === 'select-target' && !this.applySnipCreditGate(course)) return;
+      if (branch.branch === 'withdraw-then-select') {
+        // 高风险分支：原课与目标冲突或保留原课时学分不够，必须先退原课再抢目标。
+        // 退选回执成功仍要完整核验原课消失；退选不明立即停组只读核对，绝不重复退选。
+        const expiresAt = observedAt + 2000 * (Number(this.store.state.settings.snipMinSeconds) || 20);
+        if (this.now() > expiresAt || (approval && (!approval.accepted || !this.currentReplacement(approval))) ||
+            matches.length !== 1 || available.teachingClassId !== course.teachingClassId || !(available.remaining > 0)) {
+          return this.holdReplacement(course, '确认或余量证据失效，已保留原课，请重新观察');
+        }
+        if (!approval) return this.requestReplacementConfirm(course, runModeToken, branch.reason);
+        const withdrawal = await this.deleteOriginalByApi(course, runModeToken, { approval, expiresAt });
+        if (!this.modeTokenValid(runModeToken) || this.findStoredTask(course) !== course) return;
+        if (!withdrawal.ok) {
+          this.holdReplacement(course, (withdrawal.message || '原课退选未确认') + '；替换组已停止，请只读核对，禁止重复退选');
+          return;
+        }
+        course.replacement.originalWithdrawn = true;
+        this.adjustTermCreditsForOriginal(course.replacement.original);
+        const afterDrop = await this.replacementSelections(course, runModeToken);
+        if (!this.modeTokenValid(runModeToken) || this.findStoredTask(course) !== course) return;
+        if (!afterDrop || afterDrop.target || afterDrop.original) {
+          this.holdReplacement(course, '原课已退选，但目标班/已选结果复核不一致，请只读核对，禁止重复退选');
+          return;
+        }
+        course.lastResult = {
+          ...(course.lastResult || {}), checkedAt: nowIso(),
+          message: '原课已退选，立即选目标班 ' + course.teachingClassId,
+          diagnostic: makeDiagnostic('snip_original_withdrawn', '已核验原课退选，立即选目标班'),
+        };
+        this.persistAndEmit();
+      }
+    } else if (!this.applySnipCreditGate(course)) {
+      return;
     }
     const { row: _row, choice: _choice, ...availableData } = available;
     this.log('success', `${course.courseNumber} 发现本人确认的教学班可选`, availableData);
@@ -3589,6 +4373,11 @@ class CourseAgent {
     }
     course.lastResult.timing.attemptMs = this.now() - attemptStartedAt;
     await this.handlePostSubmitAttempt(course, attempt, available, stateRef, token, runModeToken);
+    if (course.replacement?.originalWithdrawn && this.findStoredTask(course) === course &&
+        !course.pendingVerification && course.status !== 'verifying' && !TERMINAL_TASK_STATUSES.has(course.status) &&
+        !this.knownSelectedRows.some(row => CourseRules.isExactResultMatch(row, course))) {
+      this.holdReplacement(course, '原课已退选，但目标班未确认选上（' + (course.lastResult?.message || '未返回成功') + '）：请人工核对，不能恢复原课');
+    }
   }
 
   haltForCreditLimit(course, message, evidence = []) {
@@ -3620,21 +4409,26 @@ class CourseAgent {
 
   async processDueCourses(due) {
     const run = this.runSeq;
-    const groups = new Map();
-    for (const course of due) {
-      if (!course.replacement) continue;
-      const { group } = course.replacement;
-      if (!groups.has(group)) groups.set(group, []);
-      groups.get(group).push(course);
-    }
-    for (const queue of groups.values()) queue.sort((a, b) => b.replacement.rank - a.replacement.rank);
-    if (groups.size) due = due.map(item => item.replacement ? groups.get(item.replacement.group).pop() : item);
-    for (const course of due) {
+    const snipPages = new Map();
+    const blockedGroups = new Set();
+    const batch = [...new Set(due)];
+    const candidates = sortDueCourses(batch, this.now(), this.store.state.settings.ignoreBatchOpenTime,
+      { groupIndex: this.groupIndexOf() });
+    // 已满首选可能在本轮备选成功后转为只读观察，到队尾再核对其新状态。
+    const waiting = batch.filter(item => item.capacityRejected && item.status === 'manual');
+    for (const course of [...candidates, ...waiting]) {
+      if (course.fallbackFor && !course.pendingVerification && blockedGroups.has(course.fallbackFor)) continue;
       if (!this.running || run !== this.runSeq) break;
-      if (this.findStoredTask(course) !== course || !this.modeRunning(this.modeOf(course))) continue;
-      if ((this.runTaskIds && !this.runTaskIds.has(course.id)) || !isCourseDueAt(course, this.now(), this.store.state.settings.ignoreBatchOpenTime)) continue;
+      if (this.findStoredTask(course) !== course || TERMINAL_TASK_STATUSES.has(course.status) ||
+          course.groupCompleted || !this.inRunScope(course)) continue;
+      if (!isCourseDueAt(course, this.now(), this.store.state.settings.ignoreBatchOpenTime)) continue;
       try {
-        await this.checkCourse(course);
+        await this.checkCourse(course, snipPages);
+        // 首选满员时若备选未能入队，等下一轮再按其他组的结果评估。
+        if (course.capacityRejected && course.fallbackIds?.length &&
+            ![...this.fallbackQueue].some(item => item.fallbackFor === course.id)) {
+          blockedGroups.add(course.id);
+        }
       } catch (error) {
         if (!this.running || this.findStoredTask(course) !== course) continue;
         if (course.submissionInFlight) {
@@ -3661,17 +4455,11 @@ class CourseAgent {
   }
 
   async runLoop(reopen = false) {
-    if (reopen && this.page && !this.page.isClosed()) {
-      await this.page.goto(this.portalConfig().startUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    if (reopen && !this.running && !this.loginTarget && this.page && !this.page.isClosed()) {
+      await this.page.goto(LOGIN_URL, { waitUntil: 'commit', timeout: 30_000 });
       if (!this.browserActive) return;
     }
     await this.ensureBrowser();
-    if (this.keepBrowserOpen && this.context && (!this.academicHomePage || this.academicHomePage.isClosed())) {
-      const context = this.context;
-      this.openAcademicLogin().then(result => {
-        if (!result.ok && this.context === context && this.keepBrowserOpen) this.log('warn', result.error);
-      });
-    }
     while (this.browserActive) {
       try {
         if (!this.running && this.runtime.login === 'ok') {
@@ -3692,7 +4480,7 @@ class CourseAgent {
         if (!this.running) continue;
         let active = this.activeCourses();
         if (!active.length) {
-          if (this.runTaskIds) {
+          if (this.runTaskIds && !this.replacementConfirms.size) {
             this.finishTasks();
             continue;
           }
@@ -3700,11 +4488,11 @@ class CourseAgent {
           await this.sleep(1_000);
           continue;
         }
-        await this.preheatGrabAfterEntry(active.filter(course => !course.pendingVerification && !this.isDryRun(course)));
+        await this.preheatGrabAfterEntry(active.filter(course => !course.pendingVerification && !course.securedWatch && !this.isDryRun(course)));
         if (!this.running) continue;
         active = this.activeCourses();
         if (!active.length) {
-          if (this.runTaskIds) {
+          if (this.runTaskIds && !this.replacementConfirms.size) {
             this.finishTasks();
             continue;
           }
@@ -3714,7 +4502,7 @@ class CourseAgent {
         }
         await this.maintainGrabReadiness(active);
         if (!this.running) continue;
-        await this.preheatGrabCourses(active.filter(course => !course.pendingVerification));
+        await this.preheatGrabCourses(active.filter(course => !course.pendingVerification && !course.securedWatch));
         if (!this.running) continue;
         active = this.activeCourses();
         const now = this.now();
@@ -3727,7 +4515,7 @@ class CourseAgent {
           }
           // 退避中的 grab 保留 course.nextCheckAt，不再强制清零立即重发
         }
-        const due = sortDueCourses(active, now, this.store.state.settings.ignoreBatchOpenTime);
+        const due = active.filter(course => isCourseDueAt(course, now, this.store.state.settings.ignoreBatchOpenTime));
         if (!due.length) {
           if (active.every(course => course.nextCheckAt - this.now() > 15_000)) await this.checkIdleSession();
           const waitMs = Math.max(250, Math.min(...active.map(course => course.nextCheckAt - this.now()), 1_000));

@@ -10,6 +10,7 @@
   'use strict';
 
   const CANDIDATE_STATUS = ['待修', '待重修'];
+  const MAX_FALLBACKS = 99;
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   function isObj(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
@@ -494,6 +495,53 @@
   }
 
   // 备选紧跟首选，只引用本清单的顺序，不携带档案里的任务 ID。
+  function modeSwitchGroup(primary, courses) {
+    let members;
+    if (primary.mode === 'grab' && !primary.fallbackFor && Array.isArray(primary.fallbackIds)) {
+      const children = courses.filter(item => item.fallbackFor === primary.id);
+      const byId = new Map(children.map(item => [item.id, item]));
+      if (children.length !== primary.fallbackIds.length || new Set(primary.fallbackIds).size !== children.length) return null;
+      members = [primary, ...primary.fallbackIds.map(id => byId.get(id))];
+      if (members.some((item, rank) => !item || item.replacement || (rank && (item.fallbackIds?.length ||
+          (item.fallbackRank != null && item.fallbackRank !== rank))))) return null;
+    } else if (primary.mode === 'snip' && primary.replacement?.group && primary.replacement.rank === 1) {
+      members = courses.filter(item => item.replacement?.group === primary.replacement.group)
+        .sort((a, b) => a.replacement.rank - b.replacement.rank);
+      if (members.some((item, rank) => item.replacement.rank !== rank + 1 || item.replacement.original ||
+          item.replacement.review || item.replacement.originalWithdrawn || item.fallbackFor || item.fallbackIds?.length)) return null;
+    } else return null;
+    if (members.length < 2 || members.length > MAX_FALLBACKS + 1 || members.some(item =>
+      item.mode !== primary.mode || item.securedWatch || item.securedPlan || item.groupCompleted || item.creditPending ||
+      item.pendingVerification || item.needsVerification || item.verifyBeforeRetry || item.submissionInFlight ||
+      ['checking', 'verifying', 'pending-verification', 'locked'].includes(item.status))) return null;
+    return members;
+  }
+
+
+  // 静态顺序调整（预设表与活动任务表共用）：首选移动整组，备选只在自己组内换顺位；
+  // 到边界（首组再上移、末组再下移、首个备选再上移、末个备选再下移）返回 null，调用方按禁用处理。
+  function stepGroups(groups, item, delta) {
+    if (!Array.isArray(groups) || (delta !== -1 && delta !== 1)) return null;
+    const gi = groups.findIndex(group => Array.isArray(group) && group.includes(item));
+    if (gi < 0) return null;
+    const group = groups[gi];
+    const rank = group.indexOf(item);
+    const next = groups.slice();
+    if (rank === 0) {
+      const target = gi + delta;
+      if (target < 0 || target >= groups.length) return null;
+      next[gi] = groups[target];
+      next[target] = group;
+      return next;
+    }
+    const target = rank + delta;
+    if (target < 1 || target >= group.length) return null;
+    const copy = group.slice();
+    const moved = copy.splice(rank, 1)[0];
+    copy.splice(target, 0, moved);
+    next[gi] = copy;
+    return next;
+  }
   function fallbackPlanError(targets, mode) {
     if (!targets.some(t => t.fallbackForOrder !== undefined)) return '';
     let primary;
@@ -511,8 +559,13 @@
         continue;
       }
       if (!primary || target.fallbackForOrder !== primaryOrder) return '备选必须紧跟所属首选，不能嵌套或跨组';
-      if (order - primaryOrder > 3) return '每个首选最多三个备选';
-      if (storedTaskMode(mode || primary.mode) !== 'grab' || storedTaskMode(mode || target.mode) !== 'grab') return '只有抢课目标可以设置备选';
+      if (order - primaryOrder > MAX_FALLBACKS) return '每个首选最多 ' + MAX_FALLBACKS + ' 个备选';
+      const groupMode = storedTaskMode(mode || primary.mode);
+      if (!groupMode || groupMode !== storedTaskMode(mode || target.mode)) return '首选与备选必须使用同一模式';
+      if (groupMode === 'snip') {
+        if (primary.batchCode && target.batchCode && primary.batchCode !== target.batchCode) return '替换蹲课组必须使用同一批次';
+        if (primary.term && target.term && !sameTerm(primary.term, target.term)) return '替换蹲课组必须使用同一学期';
+      }
     }
     return '';
   }
@@ -597,6 +650,8 @@
       for (let j = i + 1; j < prepared.length; j++) {
         if (blockers.length >= limit) return { ok: false, blockers: blockers.slice(0, limit) };
         const a = prepared[i], b = prepared[j];
+        // 同组候选互为替代；已选课程和其他组仍参与预检。
+        if (b.t.fallbackForOrder === (a.t.fallbackForOrder || i + 1)) continue;
         // 抢课备选与其它抢课目标的互斥由执行时的满员和核验结果决定。
         if ((a.t.fallbackForOrder || b.t.fallbackForOrder) &&
             storedTaskMode(o.mode || a.t.mode) === 'grab' && storedTaskMode(o.mode || b.t.mode) === 'grab') continue;
@@ -648,7 +703,7 @@
     if (isCapacityRejection(m)) return 'full';
     if (/未开放|(?:不|未)在选课(?:开放)?时间|非选课时间|时间未到/.test(m)) return 'not_open';
     if (/不可选|冲突|不符合|无权限|受限|参数错误|非法|不能选|不允许|资格|专业受限/.test(m)) return 'permanent';
-    if (/已经?选(?:择|修|中|过)?(?:了)?(?:该|此|本|这)(?:门|个)?(?:课程|课|教学班)|已选过|课程已选|重复选课|不可重复选择|^(?:您)?已经?选(?:择|修|中)?[！!。]?$/.test(m)) return 'already_selected';
+    if (/已经?选(?:择|修|中|过)?(?:了)?(?:该|此|本|这)(?:门|个)?(?:课程|课|教学班)|该课程已经存在选课结果中|已经存在选课结果|已选过|课程已选|重复选课|不可重复选择|^(?:您)?已经?选(?:择|修|中)?[！!。]?$/.test(m)) return 'already_selected';
     if (isQueueBusyMessage(m) || /排队中|正在排队|处理中|正在处理|请勿重复提交|等待处理/.test(m)) return 'processing';
     if (o.event === 'status' && c === '0') return 'processing';
     if (/稍后重试/.test(m)) return 'rate_limit';
@@ -829,6 +884,7 @@
           teacherName: course.teacherName,
           credits: course.credits,
           ...(row.fallbackOnly ? { fallbackOnly: true } : {}),
+          ...(row.localClassId ? { localClassId: true } : {}),
           teachingPlace: course.teachingPlace,
           meetings: meetingsOf(course.teachingPlace),
           sources: source ? [source] : [],
@@ -1106,7 +1162,7 @@
         if (seen.has(keyOf(primary))) {
           duplicates.push(primary);
           if (!children.length) continue;
-          if (!group || storedTaskMode(group[0].mode) !== 'grab') return { error: '该首选已是备选或蹲课目标，请先调整原预设' };
+          if (!group || storedTaskMode(group[0].mode) !== storedTaskMode(primary.mode)) return { error: '该首选已是备选或模式不同，请先调整原预设' };
         } else {
           group = [{ ...primary }];
           groups.push(group);
@@ -1118,7 +1174,7 @@
           if (group.slice(1).some(row => keyOf(row) === key)) duplicates.push(child);
           else if (seen.has(key)) return { error: '备选已在其它组或已是首选，请先调整原预设' };
           else {
-            if (group.length >= 4) return { error: '合并后同一首选超过三个备选，请先调整原预设' };
+            if (group.length - 1 >= MAX_FALLBACKS) return { error: '合并后同一首选超过 ' + MAX_FALLBACKS + ' 个备选，请先调整原预设' };
             group.push({ ...child });
             seen.add(key);
             added.push(child);
@@ -1412,14 +1468,17 @@
     return { picked, pickedCredits, unmatched, rows };
   }
 
-  // 手选 114 student-academic-record v1 归并：有课号按 courseCode 去重；无课号逐行保留空 courseNumber 供本人参考，绝不按名抵扣。
+  // 有课号按 courseCode 去重，无课号逐行保留供本人参考。
   function academicRecordCourses(record) {
-    if (!isObj(record) || record.schemaVersion !== 1 || record.kind !== 'student-academic-record') {
-      throw new Error('成绩记录必须是 student-academic-record v1 JSON');
+    if (!Array.isArray(record)) {
+      if (!isObj(record) || record.schemaVersion !== 1 || record.kind !== 'student-academic-record') {
+        throw new Error('成绩记录必须是 student-academic-record v1 JSON');
+      }
+      if (!record.recordId) throw new Error('成绩记录缺少 recordId');
+      record = record.attempts;
     }
-    if (!record.recordId) throw new Error('成绩记录缺少 recordId');
-    if (!Array.isArray(record.attempts)) throw new Error('成绩记录 attempts 必须是数组');
-    for (const a of record.attempts) if (!isObj(a)) throw new Error('成绩记录 attempts 元素必须是对象');
+    if (!Array.isArray(record)) throw new Error('成绩记录 attempts 必须是数组');
+    for (const a of record) if (!isObj(a)) throw new Error('成绩记录 attempts 元素必须是对象');
 
     const readCredits = (v) => {
       if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
@@ -1428,7 +1487,7 @@
     };
     const slots = [];
     const byCode = new Map();
-    for (const a of record.attempts) {
+    for (const a of record) {
       const rawCode = a.courseCode;
       const code = typeof rawCode === 'string' ? rawCode.trim() : (typeof rawCode === 'number' && Number.isFinite(rawCode) ? String(rawCode) : '');
       let slot = code ? byCode.get(code) : null;
@@ -1452,8 +1511,11 @@
 
   return {
     CANDIDATE_STATUS,
+    MAX_FALLBACKS,
+    modeSwitchGroup,
+  stepGroups,
     DEFAULT_GRAB_ACTION_GAP_MS: 300,
-    TERMINAL_TASK_STATUSES: new Set(['paused', 'manual', 'permanent-failed', 'max-attempts', 'deadline']),
+    TERMINAL_TASK_STATUSES: new Set(['paused', 'manual', 'locked', 'permanent-failed', 'max-attempts', 'deadline']),
     storedTaskMode,
     taskModeName: storedTaskMode,
     sameTerm,

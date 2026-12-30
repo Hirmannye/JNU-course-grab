@@ -1,6 +1,6 @@
 # 暨大选课工作台 · 操作树与接口设计
 
-工作台负责在当前档案中选班、制定预设、调度任务和核验结果。用户在受控浏览器中人工登录，学业与成绩入口读取学校数据。114 负责产生培养方案、清单与成绩文件。工作台可在本地核算，学校成绩查询结果仅供本次查看与核算。
+工作台负责在当前档案中选班、制定预设、调度任务和核验结果。用户在受控浏览器中人工登录，学业、成绩和课表按档案保存在本机。工作台可用 114 培养方案和成绩存档核算。
 
 从第 3 节定位页面操作，第 4 节追踪弹窗返回路径，第 7 节核对接口，第 9 节处理失败。版本目标和验收记录见 [项目清单](TODO.md)。
 
@@ -8,7 +8,7 @@
 
 1. [设计原则与层级规则](#1-设计原则与层级规则)
 2. [全站骨架：侧栏、顶栏、双页、抽屉](#2-全站骨架侧栏顶栏双页抽屉)
-3. [七页操作树](#3-七页操作树)
+3. [八页操作树](#3-八页操作树)
 4. [预设与预约共用分支](#4-预设与预约共用分支)
 5. [共用登录、成绩、学业与学分读取](#5-共用登录成绩学业与学分读取)
 6. [提交判定、目录直投与数据流](#6-提交判定目录直投与数据流)
@@ -17,6 +17,8 @@
 9. [失败与恢复矩阵](#9-失败与恢复矩阵)
 10. [文案与颜色规范](#10-文案与颜色规范)
 11. [最小验证命令](#11-最小验证命令)
+12. [三方核算：成绩 × 学业完成 × 培养方案](#12-三方核算成绩--学业完成--培养方案)
+13. [成绩页真实结构（实测，供改版时对照）](#13-成绩页真实结构实测供改版时对照)
 
 ---
 
@@ -35,9 +37,9 @@
 
 - **L1 主页面**：七个侧栏页面之一；双页时两个 L1 并排。
 - **L2 弹窗/对话框**：通用单例 `#modalBackdrop`（`openModal(title, bodyNodes, footNodes, onDismiss = null)` / `closeModal()` / `dismissModal()`）；`dismissModal()` 关闭后触发 `onDismiss` 用于“返回上一层”，`closeModal()` 不触发。
-- **L3 弹窗内折叠**：`<details>`（批次清单、培养方案缺口、历次成绩里的 114 参考等）与弹窗内切换视图（清单导入第 1/2 步）。
+- **L3 弹窗内折叠**：`<details>`（批次清单、培养方案缺口、学业面板的本地成绩参考等）与弹窗内切换视图（清单导入第 1/2 步）。
 - **L4 弹窗内弹窗（例外）**：只允许可返回、可取消、保留上一层草稿的临时层。当前实现通过 `openModal` 第 4 参 `onDismiss` 实现返回（如预设预约、预设导入、取消新建档案）；弹窗替换必须提供返回并保留草稿。
-- **原生 `confirm()`**：只用于风险确认（关闭默认演练、删除/清空、不完整目录确认、清待核验），是一次性确认层，不算新增导航层级；不得用它承载主流程。
+- **气泡确认（Popconfirm）**：风险确认（关闭默认演练、删除/清空、不完整目录确认、清待核验、模式转抢课、替换蹲课等）统一用 `window.Popconfirm.show`（非模态浮层，一次性确认层，不算新增导航层级），不用原生 `window.confirm`，也不得用它承载主流程。
 
 ### 1.2 当前 DOM 并发层数结论
 
@@ -56,14 +58,17 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 │  ├─ 学业情况 #creditsPage
 │  ├─ 未来规划 #planningPage
 │  ├─ 课程目录 #catalogPage
-│  ├─ 选课台 #tasksPage（初始页）
+│  ├─ 抢课 #grabTasksPage（初始页，仅 grab 模式任务）
+│  ├─ 蹲课 #snipTasksPage（仅 snip 模式任务）
 │  ├─ 选课预设 #presetsPage
 │  ├─ 我的课表 #timetablePage
-│  └─ 设置 #openSettingsButton（灰色侧栏底部）→ 独立页 #settingsPage
+│  └─ 设置 #openSettingsButton（侧栏底部）→ 独立页 #settingsPage
+│     ├─ 外观配色 #appearanceSettings → 浅色色卡、圆形色轮、色号、无限制调色、恢复默认
+│     └─ 常规开关 #preferenceSwitches
 ├─ 顶栏（topbar）
+│  ├─ 登录 #startButton ｜ 登出停止 #stopButton ｜ 展开日志/诊断 #toggleDrawerButton
 │  ├─ 当前档案下拉 #profileSelect
-│  ├─ 引擎 #runtimeStatus ｜ 登录 #loginStatus ｜ 学分 #termCreditChip ｜ 预约 #appointmentBadge
-│  └─ 登录 #startButton ｜ 登出停止 #stopButton ｜ 展开日志/诊断 #toggleDrawerButton
+│  └─ 引擎 #runtimeStatus ｜ 登录 #loginStatus ｜ 学分 #termCreditChip ｜ 预约 #appointmentBadge
 ├─ 工作区 #workspacePanes
 │  ├─ #pane1（.pane-title + 页面）
 │  └─ #pane2（点 #splitViewButton 才出现；#closeSplitButton 关闭）
@@ -80,58 +85,64 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | 引擎 chip `#runtimeStatus` | 只读状态 | 显示引擎是否运行（`snip`/`grab` 模式由各页按钮控制） | 状态来自 `/api/state` + SSE `/api/events` |
 | 登录 `#loginStatus` | 只读 | 与引擎各自显示状态，正常为绿，等待、停止或未知为黄 | `/api/state` 与 SSE |
 | 预约 chip `#appointmentBadge`（button） | 点击 | 打开“管理预约”/预约弹窗 | `GET /api/appointment` + `GET /api/state` |
-| 登录 `#startButton` | 点击 | 在当前档案的受控浏览器中打开选课与教务页面，由本人登录 | `POST /api/login` |
+| 登录 `#startButton` | 点击 | 打开统一认证，由本人登录 | `POST /api/login` |
 | 登出停止 `#stopButton` | 点击 | 停止任务，清理受控浏览器登录状态并关闭 | `POST /api/stop` |
 | 展开日志/诊断 `#toggleDrawerButton` | 展开/收起 | 健康状态（浏览器/登录/选课页/结果）、脱敏日志、复制诊断、清空显示 | 数据来自 `/api/state` + SSE；纯前端展示 |
 
 ### 2.2 侧栏与双页
 
-- 七个页面是**同一份 DOM 在 `#pane1`/`#pane2` 间移动**，不是复制；每个 pane 有 `.pane-title`，点击 pane 标题可聚焦该页（`.is-active`）。
+- 八个页面是各自独立的 DOM 容器，在 `#pane1`/`#pane2` 间移动；`grabTasksPage` 与 `snipTasksPage` 各有完整工具栏、列表与历史区，不共享节点、无重复 id。每个 pane 有 `.pane-title`，点击 pane 标题可聚焦该页（`.is-active`）。
 - 侧栏提供单页、双页与交换。点击或键盘聚焦决定下次替换哪一侧。双页分隔条可拖动至 20%–80%，方向键微调，双击均分，Esc 撤销拖动。分隔条中心定位、指针捕获释放与取消行为沿用 Quilt DOM 的实现方式（niko-dellic/quilt，e0faf29，packages/dom/src/renderer.ts）。
 - 每侧页头 × 只关闭本页，保留另一页。全部关闭后隐藏页头，侧栏任选页面恢复单页。
 - 页面切换钩子（`renderWorkspace`）：隐藏 `profilesPage` 清空 `#profileOverview`；隐藏 `creditsPage` 清空 `#creditBudget`；隐藏 `catalogPage` 调用 `clearCatalogPage()`；并刷新倒计时。
 
 ---
 
-## 3. 七页操作树
+## 3. 八页操作树
 
 每页按“页面从上到下”的顺序列主入口；缩进即层级。`→` 后是结果/接口。详细接口见 §7，失败恢复见 §9。
 
-### 3.1 选课台（`#tasksPage`）
+### 3.1 抢课页与蹲课页（`#grabTasksPage` / `#snipTasksPage`，原选课台拆分 #1445）
+
+- **两页独立 DOM 与状态**：每页内部元素用唯一前缀 id（如 `grabCourseRows`/`snipCourseRows`、`grabTaskSearchInput`/`snipTaskSearchInput`）加规范 `data-ui` 键；`app.js` 用 `_taskUi(mode, key)` 和 `visibleCourses(mode)` 按模式渲染两份表，一次 `renderTaskTable()` 同时刷新两页，保证双页并排时都实时更新。勾选集合为 `selectedIdsByMode = { grab, snip }`，搜索、状态筛选、备选折叠、批量停用/恢复/删除、加入预设、导出历史均只作用于本页勾选与本模式任务。旧模式值经 `Rules.storedTaskMode` 归一（rush→grab 上抢课页，watch→snip 上蹲课页）。
+- **已完成历史**：按 `mode` 分到各自页（导出只导出本页筛选结果）；因后端 `DELETE /api/completed` 为全量清空，两页「清空」确认文案明确说明会清空包含抢课与蹲课的全部历史。
+- **行内单按钮双向转换**：每行仅一个 `data-action="toggle-mode"` 按钮（抢课行「改为蹲课」、蹲课行「改为抢课」），调 `toggleTaskMode` → `PATCH /api/courses/:id/mode`（body `{ mode, profileId, startAt? }`）。抢→蹲不弹确认立即移动两页；蹲→抢确认北京时间开抢时间。受保护状态禁用并双重拦截：待核验（`pendingVerification`/`needsVerification`/待核验状态）、`verifyBeforeRetry`、`submissionInFlight`、`checking`/`verifying`、首选/备选分组（`fallbackFor`/`fallbackIds`）、替换成员 `replacement`；按钮 title 写明禁用原因。后端 `patchCourse` 另有校验。
+- **预约与设置/添加**：预约入口按入口 `mode` 取本模式勾选集（`selectedIdsByMode[wantMode]`），本页 0 勾选时绑定本模式全部任务，不受另一页勾选串扰造成空交集；`openAppointmentModal` 仅在 `presetsPage` 可见时推断 `fromPreset`，并用 `_apptOpenSeq` 序号令牌拦截异步在途的旧打开请求。两页「时间间隔设置」共用全局设置弹窗，演练徽标双页同步；「添加教学班」弹窗默认模式取入口所在页。「加入预设」取本页勾选并跳转预设独立页草稿（不带另一页目标）。
+- **双页并排**：抢课页「并排蹲课」与蹲课页「并排抢课」按钮调用 `workspace.openAdjacentPage(other, { side: 'right' })`，直接形成左抢右蹲（或左蹲右抢）并排；侧栏「双页」按钮、`#splitViewButton` 原逻辑保留。
+- **无替换蹲课冲突与诊断码提示（对接后端 #1474 契约）**：当蹲课任务 `status==='paused'` 且 `lastResult.diagnostic.code==='snip_needs_replacement'`（或 `snipReplacementSuggested===true`，排除待核验保护）时，前端自动弹出一次「无替换蹲课遇到课程冲突」弹窗（`_maybePromptSnipConflict`）：说明仅暂停这几门、不自动退选；主按钮「设置替换型蹲课」预选这批冲突任务到 `selectedIdsByMode.snip` 并跳转蹲课页直接调用现有 `configureReplacement(ids)`。防刷屏规则：弹出前即按 `id|code|checkedAt` 记录到 `snipConflictPromptedKeys` 去重（同一结果重复 SSE/关闭弹窗不重弹，`checkedAt` 更新才视为新事件），已有其他弹窗打开时 500ms 延迟重试且不覆盖他窗；切档清空去重集与定时器，`destroy()` 清理定时器。其余 5 个提示码（`snip_credit_insufficient`、`snip_credit_unknown`、`snip_peer_conflict`、`snip_replacement_other_conflict`、`snip_original_withdrawn`）不自动弹窗，在该行状态列显示中文短标签（`.snip-diag-hint`）并在 `title`/最近结果列展示后端完整中文原因。
 
 每页按“页面从上到下”的顺序列主入口；缩进即层级。`→` 后是结果/接口。详细接口见 §7，失败恢复见 §9。
 
 ```text
-选课台（L1）
-├─ 工具栏第一行
-│  ├─ 导入清单（title 说明导入课程清单文件…）→ 弹窗“导入课程清单”（L2，见下）
-│  ├─ 时间间隔设置 #settingsButton
-│  └─ 演练切换按钮 #dryRunBadge（关闭需确认）→ PATCH /api/settings
-├─ 工具栏第二行：搜索框 + 状态筛选 + 批量操作
-│  ├─ 停用选中（黄）/ 恢复选中（绿）→ POST /api/courses/batch {action:pause|resume}
-│  ├─ 批量删除（红，确认；仅本地任务，不退选）→ POST /api/courses/batch-delete
-│  └─ 添加教学班 → 弹窗“手动添加任务”（L2）→ POST /api/courses
-├─ 活动任务面板（可折叠 #toggleTasksButton，显示 #activeCountBadge）
-│  ├─ 模式运行栏
-│  │  ├─ 预约抢课 / 预约蹲课 → 预约弹窗（L2，见 §4.2）
-│  │  ├─ 开始抢课 / 结束抢课（绿 / 黄）→ POST /api/start | /api/stop {mode:'grab'}
-│  │  ├─ 开始蹲课 / 结束蹲课（绿 / 黄）→ POST /api/start | /api/stop {mode:'snip'}
-│  │  ├─ 加入预设（蓝 primary；有勾选任务）→ 弹窗“加入预设”（L2）→ 并入已有或新建预设（见 §4.1）
-│  │  ├─ 替换型蹲课 → 设置顺位与原课，或解除整组替换关系
-│  │  └─ 全部折叠备选 / 全部展开备选（纯前端）
-│  └─ 任务行（每条课程/备选组）
-│     ├─ 勾选、拖拽或 ↑↓ 或 order 输入 → POST /api/courses/reorder 或 PATCH /api/courses/:id {order}
-│     ├─ 待核验行：核验 → POST /api/courses/:id/verify；清标记（黄，确认）→ POST /api/courses/:id/clear-pending
-│     ├─ 普通行：停用（黄）/ 恢复（绿）→ PATCH /api/courses/:id {paused}
-│     ├─ 抢课首选行：备选 → 弹窗“首选 <课程号> / <教学班>”（L2，设 1–3 个备选）→ PATCH /api/courses/:id {fallbackIds}
-│     ├─ 改为蹲课 / 改为抢课 → PATCH /api/courses/:id/mode（转抢课需确认开抢时间）
-│     ├─ 备选组展开/折叠（L3 折叠，纯前端）
-│     └─ 删除（红 soft；仅本地任务；单删不弹二次确认，title 说明不退选）→ DELETE /api/courses/:id
-├─ 已完成历史面板（可折叠）
-│  ├─ 搜索 #completedSearchInput；导出 #exportCompletedButton（本地 JSON）
-│  ├─ 清空（红 soft，确认）→ DELETE /api/completed
-│  └─ 记录行 #completedRows（只读）
-└─ 空状态提示 / 待核验横幅
+抢课页 #grabTasksPage（L1，仅 grab 任务） / 蹲课页 #snipTasksPage（L1，仅 snip 任务）
+├─ 本页工具栏
+│  ├─ 导入清单（本页 data-ui="importCourseListButton"）→ 弹窗“导入课程清单”（L2，见下）
+│  ├─ 时间间隔设置（本页 settingsButton）→ 弹窗“时间间隔设置”（L2）
+│  └─ 演练切换徽标（本页 dryRunBadge，双页同步，关闭需确认）→ PATCH /api/settings
+├─ 本页筛选与批量行
+│  ├─ 本页搜索框 + 状态筛选（仅过滤本模式列表）
+│  ├─ 停用选中 / 恢复选中 → 仅批量处理本页勾选任务 POST /api/courses/batch-status {ids, action}
+│  ├─ 批量删除（红，确认；仅本页勾选及折叠组内确认补充的本地任务，不退选）→ POST /api/courses/batch-delete
+│  └─ 添加教学班 → 弹窗（L2，模式默认本页 mode）→ POST /api/courses
+├─ 本页活动任务面板（可折叠 toggleTasksButton，显示 activeCountBadge）
+│  ├─ 本模式运行栏（按钮文案：停止）
+│  │  ├─ 抢课页：预约抢课 / 开始抢课（绿）/ 停止（黄，只暂停任务不关登录窗）→ POST /api/appointment 弹窗 或 /api/start|stop {mode:'grab'}
+│  │  ├─ 蹲课页：预约蹲课 / 开始蹲课（绿）/ 停止（黄，只暂停任务不关登录窗）→ POST /api/appointment 弹窗 或 /api/start|stop {mode:'snip'}
+│  │  ├─ 加入预设（仅本页勾选目标）→ 进入预设页合并草稿（见 §4.1）
+│  │  ├─ 蹲课页专属：替换型蹲课（#snipPreviewButton）→ 按本页蹲课勾选设置顺位与原课，或解除整组
+│  │  ├─ 全部折叠备选 / 全部展开备选（仅本模式备选组）
+│  │  └─ 并排蹲课（抢课页）/ 并排抢课（蹲课页）→ workspace.openAdjacentPage 双页并排
+│  └─ 本模式任务行
+│     ├─ 勾选 / ↑↓ / order 输入 → 本页勾选隔离，首选整组排序、备选组内排序 POST /api/courses/reorder
+│     ├─ 拖拽三热区（`resolveDropZone`）：上/下边缘热区（插前 `before`/插后 `after`，2px 分割线）→ 首选整组插入或备选同组/跨组移入（备选拖到首选下缘线即成为其第 1 备选；后端 `fallbackIds` 同步更新顺位）；行中央热区（`attach`）停留满 3 秒出现绿色就绪胶囊后松手 → `assignTaskFallback` 挂入该首选备选末尾（未满松手不挂并提示，离开行取消；仅抢课页同学期可挂，蹲课页中央显示不可挂原因）
+│     ├─ 行首 `组号-优先级` 徽章（如 `1-0` 首选、`1-1` 备选；无备选也为 `G-0` 格式）
+│     ├─ 待核验行：核验 → POST /api/courses/:id/verify；清标记（确认）→ POST /api/courses/:id/clear-pending（转换按钮禁用）
+│     ├─ 普通行：停用 / 恢复 → PATCH /api/courses/:id {paused}
+│     ├─ 抢课首选行：备选 → 弹窗动态备选清单（加号添加、↑↓、拖拽分割线排序、移除）→ PATCH /api/courses/:id {fallbackIds}
+│     ├─ 单按钮 改为蹲课（抢课行）/ 改为抢课（蹲课行）→ PATCH /api/courses/:id/mode {mode, profileId, startAt?}（受保护态禁用）
+│     └─ 删除（仅本地任务；分组禁用）→ DELETE /api/courses/:id
+├─ 本模式已完成历史面板（本页搜索/导出；清空确认提示含两种模式）→ DELETE /api/completed
+└─ 空状态提示 / 本模式目录核对横幅
 ```
 
 **弹窗：导入课程清单（`openCourseListModal`）**
@@ -151,23 +162,27 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 **弹窗：手动添加任务（`openQuickAddModal`）**
 
-- 字段：课程号、教学班号（非课程号，必填）、所需实验班号（本人指定）、上课时间地点（可选）、学分（启用学分上限时必填）、模式（蹲课/定时抢课）、开抢时间（仅抢课）、学期/批次（可选）。
+- 字段：课程号、教学班号（非课程号，必填）、所需实验班号（本人指定）、上课时间地点（可选）、学分（启用学分上限时必填）、模式（蹲课/定时抢课，默认取入口所在页模式，仍可手动改）、开抢时间（仅抢课）、学期/批次（可选）。
 - 按钮“核对并加入任务”（绿 success）→ `POST /api/courses`（带 `confirmed:true`、`profileId`）；成功提示“已加入本地计划（未向学校提交）”。不会自动选首个实验班。
 
-**弹窗：备选（`openFallbackModal`）**
+**弹窗：备选清单（`openFallbackModal`）**
 
-- 首选 `<课程号> / <教学班>`；备选 1–3 下拉，可设“无”；保存 → `PATCH /api/courses/:id {profileId, fallbackIds}`；可解除分组。备选仅在首选明确满员后才按顺位尝试。
+- 标题「备选清单 · 首选 `<课程号> / <教学班>`」。动态列表 `#fallbackEditList`（`.fallback-edit-row[data-fallback-edit-id]`）展示全部备选，徽标 `优先级 1..N`；每行支持 `↑`（`.fallback-move-up`）、`↓`（`.fallback-move-down`）、`移除`（`.fallback-edit-remove`）及拖拽上下半区 2px 插入线排序。
+- 底部加号添加栏：`#fallbackCandidateSelect` 选同学期可用抢课任务 + `#fallbackAddButton`（`＋ 添加`）；达到 `Rules.MAX_FALLBACKS`（99）时禁用添加并提示超限，不静默截断。
+- 保存按钮 `#saveFallbacks` → `PATCH /api/courses/:id { profileId, fallbackIds }`（一次提交完整有序数组，后端写 `fallbackRank` 并暂停移出成员）；全部移除后保存即解除分组。备选仅在首选明确满员后才按顺位尝试；0 级首选跨组优先于所有 1/2/3… 顺位，无「空手组保选」特殊插队。
 
 **替换型蹲课（`configureReplacement`）**
 
-- 停止后按勾选顺位绑定同一学期、同一批次的独立蹲课任务，确认原课或至少两个候选。已绑定组须先解除才能改模式或删除。
+- 停止后按勾选顺位绑定同一学期、同一批次的独立蹲课任务，确认原课或至少两个候选。绑定原课后须先解除才能手动改模式。删除前须解除替换组。
+- 活动表按 `replacement.group` 合并候选，按 `replacement.rank` 升序显示，徽章优先级为顺位减一。组序取首选的顺序号，筛选和折叠沿用完整列表的组号。首选移动整组，备选箭头与边缘拖动限于组内，直接编辑数字写入整组顺序号。预设和活动表共用 Rules.stepGroups，唯一备选的两个箭头均禁用。活动表筛选隐藏的组保留原槽位。
 - 正式执行时先核对身份和完整已选，选中新班并核验后，精确匹配原课所在行的课程、教学班、实验班与批次，再执行退选并重新查询。保留更高顺位，把新班作为下一次替换的原课。身份变化、结果缺页、退选不明或中途重启时转人工核对。演练零提交。
 
 **弹窗：时间间隔设置（`openSettingsModal`）**
 
-- 选课台配置蹲课最短和最长间隔、抢课动作间隔及自动确认，修改后点击「保存设置」。
+- 抢课页或蹲课页工具栏「时间间隔设置」配置蹲课最短和最长间隔、抢课动作间隔及自动确认，修改后点击「保存设置」。
 - 侧栏底部「设置」提供每分钟检查登录、跳过批次和开抢时间等待、关闭普通提交学号提示、隐藏默认工作区。独立设置页支持单页和双页，每行左侧为名称与说明，右侧为即时保存的开关。保存期间锁定列表，失败恢复原值，切档后忽略上个档案的响应。跳过等待仍遵守截止时间和重试间隔。
-- 关闭默认演练需 confirm（风险黄）；保存 → `PATCH /api/settings`。
+- 设置页首次从 `state.appearance` 初始化外观。七张色卡和色轮共享 `public/lib/appearance.js` 的规则。色轮中心白、外圈彩色，对径色相相差 180°。默认将取色限制在 HSL 明度 91%–95%、饱和度 ≤60%，另允许默认浅灰。开启无限制调色后可调明度，关闭时自动收回到浅色范围。指针拖动实时预览，松开才保存，取消拖动恢复原色。色卡、键盘、色号和开关按操作顺序保存，失败回到最近一次成功值。
+- 关闭默认演练需 Popconfirm 气泡确认（危险红实心）；保存 → `PATCH /api/settings`。
 
 **失败/恢复要点**：提交结果只认精确核验；`待核验` 行只允许“核验/清标记”；`清标记` 必须人工确认“已到官网核对未选上”；停止/切档时在途提交保留为待核验；登录失效、429 限流、批次截止均有专门状态与退避（§6、§9）。
 
@@ -180,15 +195,15 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 │  └─ 核对学分 → 弹窗“学分核对与编辑”（L2，见下）
 ├─ 学校学业记录
 │  ├─ 本地学业存档 → 读取当前档案及学号的学业完成明细
-│  ├─ 学业完成查询 → 弹窗“学业完成与修读建议”（L2）→ POST /api/academic-progress {profileId, includeDetails:true}；失败回退本地存档
-│  ├─ 历次成绩查询 → 弹窗“历次成绩”（L2）→ POST /api/grade-history {profileId}
+│  ├─ 学业完成查询 → 页内「学业完成与修读建议」→ 优先读取本机存档，主动重读时查询学校
+│  ├─ 历次成绩查询 → 弹窗“历次成绩”（L2）→ POST /api/grade-history 先查本地，缺档再查学校
 │  └─ （由目录渲染追加）折叠面板“按培养方案缺口选课” #catalogGaps（L2 折叠，默认 hidden，见 §3.5 说明）
 ├─ 学分核算（全部本地文件，不上传）
 │  ├─ 选择培养方案（curriculum-plan v1）→ 局部变量 program
-│  ├─ 选择历次成绩并核算（student-academic-record v1）→ 本地 CreditEngine/PlannerPreview → 预览 #auditPreview
+│  ├─ 导入学校 XLSX → 预览、确认 → POST /api/grade-history/import → 历次成绩 → 按方案核算
 │  ├─ 打开核算文件（credit-audit v1）→ 仅本地预览
 │  └─ 清除预览 → 清 #auditPreview，重置 program
-└─ 学业完成弹窗内的折叠：预选首选 details、114 成绩参考 details（L3）
+└─ 学业完成面板内的折叠：预选首选 details、本地成绩参考 details（L2）
 ```
 
 **学分核对与编辑（学业情况 → 核对学分 → `openCreditModal`）**
@@ -199,19 +214,20 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 **弹窗：历次成绩（`openGradeHistory(program, cb)`）**
 
-- 需当前档案；打开即“正在读取全部学期的成绩…” → `POST /api/grade-history {profileId}`。
-- 成功：显示“全部学期 · 共 N 条成绩”+ 表格（学期/课程号/课程/类别/学分/成绩/通过情况；`passed=null` 显示“待核对”），保留重修/补考各次尝试，不去重。
+- 当前档案优先读取 `grades.json`。缺少存档或点击「重新读取」时，先完成认证，再发 `POST /api/grade-history {profileId, accountId}`。
+- `GradeViews.render` 依次显示已通过学分表、历次成绩（默认，原七列，保留补考重修）、学生最好成绩表（按历次成绩推算）、学期 × 课程群已修学分、培养方案。交叉表只计首次通过，缺课程群的单列，行列合计均为去重学分。培养方案列出毕业学分、类别和知识群要求及课程，缺项明确提示。
 - 若学分页已选培养方案且成绩数据完整：出现 `按方案 <programId> 核算` → 本地生成 student-academic-record 调 `CreditEngine`/`PlannerPreview`，渲染到 `#auditPreview` 并关弹窗。
-- 失败：弹窗内显示错误（例如请先登录教务系统），不返回残缺 attempts；可 `重新读取`。
+- 查询失败时显示红色错误提示，可点「重新读取」重试。
 
-**弹窗：学业完成与修读建议（`openAcademicDetails`）**
+**页内面板「学业完成与修读建议」（`openAcademicDetails`、`#academicPanel`）**
 
-- `POST /api/academic-progress {profileId, includeDetails:true}`；成功原子写 `profiles/<profileId>/academic-progress.json`；失败回退 `GET /api/academic-progress?profileId=` 并标注“查询失败 · 显示本地存档”。
-- 内容：总要求/已修/本学期已选/待修 totals；分类行；有节点明细时：分类筛选、预设筛选、推荐班次目录、`核对 114 成绩` 文件、`去目录选班`；明细表选择行更新 detail/passed。
-- `去目录选班` → 关闭弹窗 → `openCatalogPage(false, {progress, groupId, catalogId, presetId, historical})`：带学业分类与预设进入目录页；可选默认“只看可选”。
+- `POST /api/academic-progress {profileId, includeDetails:true}` 主动重读。学校计算时间更新后原子写入 `profiles/<profileId>/academic-progress.json`。失败时用 `GET /api/academic-progress?profileId=` 回退本机存档并显示红色错误。
+- 内容：总要求/已修/本学期已选/待修 totals；分类行；有节点明细时：分类筛选、预设筛选、推荐班次目录、`核对本地成绩`、`去目录选班`；明细表选择行更新 detail/passed。
+- 顶部操作区的 `#academicRefreshButton` 标为「重新读取学业完成情况」：绿色实心（`.btn-fill-green`）+ 16px 转向箭头图标文字按钮，内边距 9/16、字号 13.5px 比常规按钮大一档；点击以 `{profileId, includeDetails:true}` 主动向学校查询，只有学校上次计算时间更新才替换本地存档。
+- `去目录选班` → `openCatalogPage(false, {progress, groupId, catalogId, presetId, historical})`：带学业分类与预设进入目录页；可选默认“只看可选”。
 - 无档案：提示先新建档案。
 
-**失败/恢复要点**：成绩/学业依赖教务系统（jw）登录；未登录或登录失效 → 错误显示在弹窗内并提示先点顶栏“登录”；切档/关窗后旧响应丢弃；学业查询失败不覆盖本地存档；成绩不落盘；本地预览文件 >2 MiB 或格式错误只提示、不清空已有预览（见 §9）。
+**失败与恢复**。查询学校数据前先完成学校统一认证。切档或关窗后丢弃旧响应。学业查询失败时显示红色错误并回退本机存档。成绩查询失败时保留上次存档。本地预览文件超过 2 MiB 或格式错误时保留已有预览（见 §9）。
 
 ### 3.3 未来规划（`#planningPage`）
 
@@ -219,19 +235,23 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 未来规划（L1）
 ├─ 理想学习计划
 │  ├─ 选择 planFile（ideal-study-plan v1）→ 仅本地解析预览 #planPreview
-│  └─ 清除预览 → 清空 #planPreview
+│  ├─ 本期预设对比 → 选计划学期或候选清单 → 同学期首选、缺课、学分差异、额外课程
+│  ├─ 目录匹配 → 按所选学期、规范化课程名和学分筛课，带入目标预设
+│  └─ 清除预览、切档或修改学号 → 清空预览和临时计划筛选
 └─ 当前档案的候选清单
    ├─ 显示候选数 #candidateCount、清单表 #planningCourses
    ├─ 导入候选清单 → 弹窗“导入课程清单”（同 §3.1）
    └─ 匹配课程目录 → openCatalogPage(true)：跳目录页并只显示清单课程
 ```
 
-- 本页不直接写服务端；导入清单/目录匹配复用任务页与目录页的接口。
+- 计划预览仅驻留在本次工作台内存。优先匹配选课学期，待定占位单独计数，备选班不抵扣缺课。同名但学分不同的课程单列核对。
+- 学业、规划和目录共用当前档案的预设。选择预设时沿用 `PUT /api/presets/selection/current` 保存选择，学业页只显示学校选课学期的预设，也可切到“仅看学校进度”。
 
 ### 3.4 档案管理（`#profilesPage`）
 
 ```text
 档案管理（L1）
+├─ 当前档案联动 → 学期与学分、候选与预设数、学业存档时间 → 学业完成 / 与本期预设对比 / 培养方案推荐目录
 ├─ 本机档案
 │  ├─ 当前档案名 #profileLabel
 │  ├─ 新建个人档案 → 弹窗“新建个人档案”（L2）→ POST /api/profiles → 创建并激活
@@ -253,6 +273,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 ```text
 课程目录（L1）
 ├─ 目录工具条（静态）
+│  ├─ 培养方案推荐 → GET /api/academic-progress?profileId=当前档案 → 按缺口课程号、同学期预设及可选条件筛选目录快照
 │  ├─ 批次清单折叠处用一个按钮切换左侧或上方
 │  └─ 最大化 / 还原 #catalogMaximize
 ├─ 目录工作区（renderCatalogPage 生成）
@@ -260,7 +281,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 │  │  ├─ 校区信息 #liveCatalogCampusInfo（深色粗体 #1f2937/700 显示校区名，如“番禺校区”，无“校区：”前缀；无校区名时显示“校区待查询”或“校区 <代码>”，title 为校区代码）
 │  │  ├─ 状态 #liveCatalogStatus（如“已加载 N 个批次”）
 │  │  ├─ 刷新批次 → POST /api/catalogs/context（只读，不保存）
-│  │  ├─ 批次下拉 #liveCatalogBatchSelect；课型下拉 #liveCatalogTypeSelect（TJKC/XGXK/FANKC/QXKC，默认 XGXK）
+│  │  ├─ 批次下拉 #liveCatalogBatchSelect（宽度按最长批次名自动测算，单行，上限 620px）；课型下拉 #liveCatalogTypeSelect（TJKC/XGXK/FANKC/QXKC，默认 XGXK）
 │  │  ├─ 查询本批次已选课 #syncSelectedButton → POST /api/selected-courses/sync {profileId,batchCode}
 │  │  ├─ 从选课系统读取并保存 → POST /api/catalogs/read（保存快照到个人目录库）
 │  │  └─ 公告 #liveCatalogNotice（读取/同步状态，role=status）
@@ -271,7 +292,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 │  │  ├─ 删除全部快照（红 soft，确认）→ POST /api/catalogs/batch-delete
 │  │  └─ 快照列表 #catalogSourceList（勾选 / 导出 / 删除；单个删除有确认 → DELETE /api/catalogs/:id）
 │  ├─ 筛选行
-│  │  ├─ 分类/课程群 #catAcademicGroup（有学业存档或从学业弹窗带入时启用）
+│  │  ├─ 分类/课程群 #catAcademicGroup（有学业存档或从学业面板带入时启用）
 │  │  ├─ 只看可选 #catAvailableOnly / 只看清单课程 #catPlannedOnly / 隐藏已选 / 隐藏冲突 / 隐藏已满
 │  │  ├─ 关键词 #catKeywordInput，紧接课程群和筛选项
 │  │  ├─ 左侧分页与勾选数：每页 10/20/50/100/全部/自定义（默认 20）、上一页/下一页、#catalogRowCount、已勾选数
@@ -289,7 +310,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 1. `checkedCatalogTargets()` 从勾选集合取目标：跳过已选课程；跳过“含实验班但未选定具体实验班”；缺课型不猜；返回 `{targets, skipped, keys}`。
 2. 无当前档案 → 打开选课预设页（内部提示先新建档案）。
-3. 已选预设 → 合并目标（学期不一致 toast 提示；重复跳过）；目录不完整时原生 confirm 确认并标 `catalogConfirmed`；写 `PUT /api/presets/:id`（带 `expectedUpdatedAt`）；成功后清除已投入项的勾选，openPair 保持左侧目录并立即刷新右侧对应预设。已有草稿按预设 ID 合入新增行，保留编辑内容与勾选，切档清空。
+3. 已选预设 → 合并目标（学期不一致 toast 提示；重复跳过）；目录不完整时 Popconfirm 气泡确认并标 `catalogConfirmed`；写 `PUT /api/presets/:id`（带 `expectedUpdatedAt`）；成功后清除已投入项的勾选，openPair 保持左侧目录并立即刷新右侧对应预设。已有草稿按预设 ID 合入新增行，保留编辑内容与勾选，切档清空。
 4. 未选预设 → “请选择预设”弹窗 → 用勾选课程新建预设 → 预设编辑器草稿（`_catalogKeys`）→ 保存 `POST /api/presets`。
 
 **弹窗：目录快照导入预览（`handleCatalogSnapshotImport`）**
@@ -321,9 +342,13 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
    │  │  ├─ 按此预设预约 → 弹窗“按预设预约”（L3；关闭/返回走“返回预设”，onDismiss 重开管理弹窗并保留草稿）
    │  │  └─ 删除（确认；危险红）→ DELETE /api/presets/:id
    │  ├─ 从当前任务导入目标 / 手动加一行 / 实验班列显隐
-   │  ├─ 目标表：勾选、序、拖动/上移/下移、课程信息、课号·班号、模式、批次·课型、实验班、操作（移出预设）
-   │  │  ├─ 首选/备选组排序（首选决定整组顺位，备选组内排序；首选明确满员后才尝试备选）
-   │  │  └─ 必填列只读；实验班/备选可编辑
+   │  ├─ 目标表：勾选、组序（含拖柄）、操作、课程名称、上课时间与地点、教师、学分、模式、课程号、班号、批次、课型、实验班
+   │  │  ├─ 左侧操作列按行提供改为备选、变更归属、添加备选、上移、下移和移出预设
+   │  │  ├─ 首选行「＋ 备选」按钮 → `openPresetFallbackPicker`（L2 弹窗：勾选预设内独立目标 / 任务表未入组候选，或手动录入教学班；连续录入保留勾选；超限拒绝）→ 插入到该首选正下方连续排 rank
+   │  │  ├─ 三热区拖拽（`planEditor` + `public/lib/fallback-drag.js`，按用户 #1825 恢复中央停留挂备选）：上/下边缘热区（`before`/`after`，`edge=min(max(8,0.22h),16)`px）仅高亮 2px 分割线（`.drop-line-before` / `.drop-line-after`），松手即按线位置插入、不启动计时：首选按组块在组间移动，备选同组调序或跨组插入，备选拖到首选上缘线脱离为独立首选组、拖到首选下半区线立即插为该组第 1 备选；行中央热区（`attach`）高亮目标组（`.drop-attach-group`/`.drop-attach`）并在课程格内悬浮倒计时胶囊（`.drop-countdown`，`position:absolute` 不撑行），连续 `dragover` 同组不重置计时，满 3 秒（`.is-ready`）松手挂入该组首选备选末尾，未满松手不挂并 toast 提示，离开行 `dragleave` 或移至分割线热区立即取消；挂备选与跨组并入经 `canAttachFallback` 校验（仅同学期定时抢课、禁蹲课混入、禁首选带组并入、禁重复班号、≤99 上限），重绘/切档/`destroy()` 通过 `onCleanup` 释放计时器；`window.__fallbackHoverMs` 仅供测试缩短时长；所有落点同步连续重排 `fallbackForOrder`/`order`
+   │  │  ├─ 编号与上限：`.plan-priority-badge` 显示 `组号-优先级`（首选 `G-0`、备选 `G-1..G-99`，无备选也带 `G-0`），统一上限 `Rules.MAX_FALLBACKS = 99`（共享常量），满员组禁用加号并在拖拽中央热区提示超限原因
+   │  │  ├─ 布局、行高与行点击（#1824/#1826，t3klgy）：`table-layout: fixed` 总宽 1478px，课程/时间/教师/编号各自独立列；常规行高 40px；课程名 14px 加粗（`#111827`）；操作格固定五槽位（归属下拉或空占位 78px ｜ ＋备选或空占位 48px ｜ ↑ 24px ｜ ↓ 24px ｜ 移出 34px，gap 4px，内宽 224px，格内边距左 6 右 18，列宽 248px），首选/备选/蹲课行的 ↑↓移出 x 坐标完全一致、备选与蹲课自动空出对应槽位；移出按钮右缘与课程名输入框左缘净空白约 28px；上课时间与地点列宽 300px，允许换行完整显示（`white-space:normal`、`text-overflow:clip`，无省略号截断，常见两行时行高约 42.2px、超长自然撑高完整容纳），教师列单行省略可悬停/聚焦看原文；点击行内非按钮/下拉/勾选框/可编辑输入/拖柄的任意位置（含只读课程名、时间文本、组序徽章、单元格空白，非折叠选区除外）切换该行勾选，直接点勾选框只原生切换一次；980、1920 与双页窄栏均在 `.preset-table-scroll` 表内横滚且左侧勾选/组序/操作列首屏可见；备选蓝线强调在课程名称格左缘
+   │  │  └─ 必填列只读；手填行可编辑（保存后锁定）；组序仅作显示，idx/order/fallbackForOrder 仍按原逻辑处理
    │  └─ 校验：名称/学期/默认批次/至少一个目标/课程名/课型/学分>0/含实验班需具体实验班号；错误显示在 #presetMsgBox 或 toast
    └─ 关闭按钮 → closeModal
 ```
@@ -361,6 +386,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 入口：侧栏“我的课表” ｜ 选课预设“查看课表”（带草稿）
 └─ 独立课表页（L1）
    ├─ 顶部：标题“我的课表”、学期 #timetableTerm、周次 #timetableWeek
+   │  ├─ 读取课表 #readSchoolTimetable → POST /api/school-timetable → 更改、选择学期、确定、核验、保存
    │  ├─ 读取学分 #readTimetableCredits → POST /api/term-credits（仅本次预览，不保存、不再开弹窗）
    │  ├─ 导出离线 HTML #exportTimetableButton
    │  ├─ 打印课表 #printTimetableButton
@@ -368,10 +394,11 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
    ├─ 依次为本期已选、活动已选、只看首选、选课预设和过往学期，默认来源仅本期已选
    ├─ 只看首选 #timetablePrimaryOnly（默认勾选）
    ├─ 状态 #timetableStatus；周视图 #timetableView（并排冲突标红，点击/键盘看详情）
-   └─ 空已选提示“可在目录中点击‘查询本批次已选课’”
+   └─ 空已选提示“请点击「读取课表」”
 ```
 
-- 课表数据来自 `/api/state`（已选、活动任务、预设、settings），冲突/学分由 `public/lib/timetable.js` 本地计算；导出 HTML 为本地生成文件。 完整查询按批次保存本期已选，核验成功后补入；切换学号隔离旧记录。实时核验独立查询。过往学期按需合并本地学业、当前查询成绩和唯一匹配的目录，缺时间单列。
+- `timetable-panel.js` 优先读取当前档案中学期最新的数据。同学期优先教务课表，否则用 `/api/state` 中按学号隔离的已选快照。选课核验成功时写入快照，批次完整同步时更新。过往学期合并学业和已加载的成绩，缺时间时单列。课表冲突和学分由 `timetable.js` 计算。
+- `readSchoolTimetable` 每次刷新教务课表。指定学期时点击「更改」、选择学期并确认，等待目标学期稳定。前后核对学号和学期，只有学校明确显示无课才允许清空该学期。缺班号的本地标识只用于合并时段。明细模式按列名读取，分页时核对记录范围、总条数、总页数与重复行。页码先于课程行更新时等待新数据，缺页或学期、身份变化时放弃整次结果。
 
 ---
 
@@ -381,14 +408,17 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 | 入口 | 打开的系统 | 本地接口 | 当前行为 |
 | --- | --- | --- | --- |
-| 顶栏「登录」 `#startButton` | 选课与教务 | `POST /api/login` | 启动或复用当前档案的受控浏览器，本人完成学校认证 |
+| 顶栏「登录」 | 统一认证 | `POST /api/login` | 打开或复用当前档案浏览器 |
+| 目录、已选、学分、学业、历次成绩、课表 | 选课系统或对应的教务查询页 | `POST /api/login {profileId, target}` | 本人认证后继续原读取，停在认证成功页或教务首页时补跳一次教务目标页 |
+
+- `waitForSchoolLogin` 通过登录响应与 SSE 等待 `runtime.login` 变为 `ok`，成功后继续原查询并保留登录窗口。等待期间切档、改学号、关闭查询、停止登录、未获授权或等待满 30 分钟时取消续读。进入目录只刷新批次。查看本地存档直接读取本机文件。
 
 - **共用上下文**：`CourseAgent.ensureContext(true)` 启动持久化 Chromium（`chromium.launchPersistentContext(activeProfileDir(), …)`），选课页与教务页共用同一 context/cookie；`academicPages`（WeakSet）标记教务页，不随选课主页清理被关闭；选课登录与教务登录的凭证缓存由学校站点决定，程序不导出 cookie/token。
 - **身份校验**：`readAcademicRecord()` 读取前校验当前档案与页面登录学号；读取中若档案或登录身份变化，返回“档案或登录身份已变化，请重新查询”。普通提交的学号提示可关闭，学业查询、已选同步和替换退选仍需核对身份（`identityWarning` SSE 脱敏去重提示，不写任务字段）。
 - **看门狗/保活**：`src/course-agent.js` 在浏览器启动后每 60 秒触发一次看门狗；仅在引擎未运行（`!running`）且满足 `!browserActive || runtime.login === 'ok'` 时调用 `checkIdleSession()`，而 `checkIdleSession()` 先要求设置 `keepAlive`（UI：“每分钟检查登录状态”）开启并按 60 秒节流。
   - **选课浏览器活跃**：只读调用 `readCatalogContext()` 检查选课系统登录；失效时标记选课登录不可用并提示重新登入；若发现学校与本机时钟相差 ≥5 秒，记录时钟偏差诊断。
-  - **选课浏览器未运行但教务首页独立打开**：只读请求 `academicHomePage` 的教务首页（`fetch('/', {cache:'no-store', redirect:'manual'})`，超时 8 秒）；返回 401/403 时将运行状态标记为需人工登录并提示“请重新登录教务系统”。教务首页须仍打开且 URL 以 `https://jw.jnu.edu.cn/` 开头。
-  - 任务调度循环在全部任务均未到期且距下次检查 >15 秒时也会调用 `checkIdleSession()`。顶栏“登录” chip 只反映选课系统；教务登录状态由查询弹窗错误与上述提示体现。
+  - 仅统一认证或教务查询期间跳过选课保活。启动蹲课或抢课时进入选课系统。
+  - 任务调度循环在全部任务均未到期且距下次检查 >15 秒时也会调用 `checkIdleSession()`。
 - **切档/停止**：`agent.stop()` 停引擎并关闭受控浏览器；`browser-profile` 按档案目录隔离（默认工作区用 `profileDir`）；切换档案先停引擎再切存储，旧档案任务/回包不会写入新档案。
 - **安全**：`EnrollApi` 只在选课页面上下文读取 `sessionStorage` 的 `studentInfo/token/currentCampus` 调学校接口，不回传本地 API；错误与日志不输出数字学号。
 
@@ -397,19 +427,23 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 流程：`openGradeHistory`（`public/app.js`）→ `POST /api/grade-history {profileId}`（`src/server.js`）→ `CourseAgent.readGradeHistory` → `academic-progress.readGrades(context, studentCode)` → `openAcademicPage(context, gradesEntry, '#/cjcx')` → `readGradeHistory(page, studentCode)`。
 
 - **入口地址**：`gradesEntry = 'https://jw.jnu.edu.cn/jwapp/sys/cjcx/*default/index.do'`；已有同源同 pathname 的教务页则复用，否则新开并 `goto(entry + '#/cjcx')`。
-- **读取前校验**：页面必须在 HTTPS `jw.jnu.edu.cn` 且 pathname 匹配 `GRADE_PATH_RE`（`/jwapp/sys/cjcx/(*default|default)/index.do`）；学号 6–24 位纯数字，并与页面/参数中的完整学号逐页核对；部分星号、无法确认、他人学号一律拒绝；错误文案不回显数字学号。
+- **身份核对**。检查成绩页域名和路径，核对当前档案与已登录学号。成绩页未提供学号且缺选课会话时，查询前后通过同一教务上下文中的学业完成页复核。无法确认或身份不符时终止。
 - **全量步骤**：等待加载遮罩（`.loading-mask`/`block-mask`/`blockUI`/`aria-busy`）消失与表格稳定（≥260ms）→ 顶部学期控件切“全部/全部学期”（需与最近两学期同容器）→ 点搜索 → 回到第 1 页 → 每页优先 100 条，兼容 50 条（兼容原生 select 与自定义 portal 菜单）→ 翻页读完：支持下一页箭头/`seek-next`/页码输入/总记录数与总页数核对；每页再核身份。
+- **读取顺序**：表格（先切「全部」并翻页读全）→ 导出（仅当表格读不全；下载最长 15 秒）→ 接口（最多 8 秒）。表格必须排在最前，否则页面会停在「最近两学期」、导出的范围也不对。
+- **真页面结构**：jqGrid 把表头与表体拆成两个 `<table>`；通过判定用「绩点」（0 不及格），「显示等级成绩」是百分制/五级制，不是分数列。
 - **失败即整体失败**：重复页、页码回退、总记录数不一致、未到末页却无下一页、超安全页数 → `{ok:false, error}`，**不返回部分 attempts**。
-- **成功返回**：`{ok:true, attempts:[{term, courseCode, courseName, category, credits, score, passed}]}`；`score` 保留字符串原样；`passed` 为 true/false/null（null 显示“待核对”）；保留重修/补考各次尝试，不去重（仅合并相邻页边界重叠）。
-- 历次成绩弹窗可按已选培养方案调用 `CreditEngine` 核算。本次查询的学期、课程号、课程名和学分可供过往课表匹配，改号和切档时清空。档案只记录成功查询时间。
+- **随档案保存**：成功读取后把 `attempts` 整体写入 `<档案目录>/grades.json`（`{ accountId, profileId, savedAt, termScope, attempts }`），原子替换、不做增量合并；读取失败、学号/档案不符、空结果都不改动上次成功存档。`POST /api/grade-history { profileId, preferSaved: true }` 只读本机：有存档返回 `source:'local'`，没有可用存档（含损坏、学号不符）返回 `{ ok:true, source:'empty', attempts:[], savedAt:null }`，**不会自动去学校读**，由前端决定是否登录后重读。
+- **导入学校导出文件**：`POST /api/grade-history/import { profileId, accountId, xlsxBase64, confirm }`。`confirm:false` 只预览（`{ok:true, attempts, termScope:'all'}`，不落盘）；`confirm:true` 必须带与当前档案一致的 `accountId`，解析后原子替换 `grades.json` 并返回 `savedAt`。文件 20MB、解压 64MB 上限，解析失败/超限/学号不符一律不改动旧存档。
+- **成功返回**：`{ok:true, attempts:[{term, courseCode, courseName, category, group, credits, score, gpa, retake, passed}]}`；`score` 保留字符串原样（无成绩列时为空，改由 `gpa` 表示）；`passed` 为 true/false/null（null 显示“待核对”，如缓考/缺考）；保留重修/补考各次尝试，不去重（仅合并相邻页边界重叠）。
+- 历次成绩弹窗可按已选培养方案调用 `CreditEngine` 核算。本次查询的学期、课程号、课程名和学分可供过往课表匹配，改号和切档时清空。成功查询时间按档案单独记录。
 
 ### 5.3 学业完成与修读建议（`src/academic-progress.js`）
 
-- 入口：学分页 `学业完成查询` → `openAcademicDetails()` → `POST /api/academic-progress {profileId, includeDetails:true}`。
+- 在学业页点击「学业完成查询」，`openAcademicDetails()` 优先显示本机存档。点击「重新读取学业完成情况」发起 `POST /api/academic-progress {profileId, includeDetails:true}`。
 - `CourseAgent.readAcademicProgress` 校验档案身份后调用 `readAcademicProgress(context, studentCode, includeDetails)`：复用/新开教务页 `academicEntry = 'https://jw.jnu.edu.cn/jwapp/sys/xywccx/*default/index.do'`（`#/xywccx`）；异步等待页面就绪、核对身份、点击进入详情、读取分类与节点（含 `currentCredits` 等）。
 - 成功且 `includeDetails`：按档案、学号与学校计算时间比对，仅更新较新结果。服务端原子写 `profiles/<profileId>/academic-progress.json`（`profileId` + `accountId` + `savedAt` + `progress`）；`GET /api/academic-progress?profileId=` 只读当前活动档案的本地存档。
-- 查询失败：弹窗回退显示本地存档并标注“查询失败 · 显示本地存档”，不覆盖旧存档；切档/重开时旧响应丢弃（请求代次 + 档案校验）。
-- 弹窗内 `去目录选班`：携带 `{progress, groupId, catalogId, presetId, historical}` 关闭弹窗并调用 `openCatalogPage(false, academic)`，目录页据此填充分类下拉、默认只看可选、选中预设。
+- 读取失败时面板显示红色错误和本机存档。切档、收起或重开面板后丢弃旧响应。
+- 面板内 `去目录选班`：携带 `{progress, groupId, catalogId, presetId, historical}` 调用 `openCatalogPage(false, academic)`，目录页据此填充分类下拉、默认只看可选、选中预设。
 - 无节点明细时显示分类列表与“学校未返回分类明细…”说明，不臆造节点。
 
 ### 5.4 学分读取（`POST /api/term-credits`）
@@ -451,31 +485,8 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 ### 6.3 任务运行与提交判定（`src/course-agent.js`、`src/enroll-api.js`）
 
 - **调度**：`/api/start`（可带 `mode`）或 `/api/start-mode` 启动；按 order 与模式优先级调度；首选与备选组绑定，首选明确满员后才允许备选顺位；默认演练 `dryRun` 时只读核对、**0 次提交**。
+- **蹲课余量**。每轮 `processDueCourses` 经 `checkSnipFull` 核对当前档案和批次，复用目录接口读取第 0 页，最多 50 条。推荐班共查，其他课型按课程号查。同页仅在本轮同一会话、学期、批次、校区、主辅修与课型内复用 1.5 秒。读取总数完整、课程号和班号唯一匹配、`isFull=1` 且 `numberOfSelected=classCapacity>0` 时，按满员调度。已选、冲突、实验班、缺页或可选信号转页面核对。登录或请求失败中止该次判断，停止或切档丢弃迟到结果。
 - **抢课直投**：`attemptStandardFastEnrollment` / `attemptStandardEnrollment` → 页面上下文 `EnrollApi.submitVolunteerInPage` 向学校 `.../elective/volunteer.do` 提交（带页面 `sessionStorage` 的 `studentInfo/token/currentCampus`、批次、教学班、实验班等参数）；`readStudentStatusInPage` 查 `studentstatus.do`。页面层只回传 `stage/code/message/receiptMessage` 与 `queueState`，**不在页面层判成功**。
-- **蹲课**：`attemptStandardEnrollment` 经 Playwright 点击学校页面按钮（唯一精确匹配教学班/实验班，缺实验班转人工，不点重复按钮/不猜）；配合只读核验。
-- **成功唯一标准**：`verifyCourseResult` 只读精确核验 `findExactResultRow`（匹配批次 `batchCode`、教学班 `teachingClassId`、实验班 `testTeachingClassId`，必要时学期）命中后 `completeCourse` 才移入已完成；`code=1`“添加选课成功”只代表学校受理，仍必须精确核验。
-
-| 学校回执/状态（`classifyReceipt` + 原有 `classifyFailure`） | 判定 | 程序行为 |
-| --- | --- | --- |
-| `code=1`「添加选课成功」 | accepted（非最终成功） | 轮询/只读精确核验；命中才完成 |
-| 状态查询 `code=0`（如 `query...`） | `processing`（`queueState=pending`） | 继续等待/查询，不判成功、不重发 |
-| 状态查询 `code=1` / `code=-1` | `queueState=finished` / `failed` | finished 仍需精确核验；failed 按失败分类处理 |
-| 显式容量：「教学班人数已满」「超过课容量」「超出课容量」等 | `full` | 若为抢课且有备选组且 code ∈ {-1, 0, 2} → `capacityRejected=true`、状态转人工、`activeCourses()` 放行下一备选；非显式容量文案（如“系统队列已满”）不误切，仍走有界重试 |
-| `code=2`「上次提交的选课还没有处理完，请稍后」 | 未受理 `processing` 且 `attempt.queueBusy=true` | 不置成功、不换备选、不清尝试数、保留 `creditPending`；`scheduleBoundedRetry(...verifyBeforeRetry:true)` → `retry-wait`；下次先只读 `verifyCourseResult({timeoutMs:0})`，命中→完成不重发；核验不完整→待核验；完整未命中且窗口/次数允许才重试；诊断 `site_rejected` |
-| 通用 processing（如「正在处理请勿重复提交」） | `processing` | 原待核验/只读核验路径，不重复提交 |
-| 开放时间/批次未开始（「当前未在选课开放时间」等） | `temporary`/窗口外 | 尊重批次开放时间与 `ignoreBatchOpenTime` 设置，窗口内重试或等待 |
-| 429 / 限流 | `rate_limit` | 遵守 Retry-After/退避；抢课暂停全局 `next`，不并发轰炸 |
-| 302/登录页/登录失效 | `auth` | 标记登录不可用，提示重新登入；不把登录页当结果 |
-| TIMEOUT / NETWORK / BAD_JSON / 缺失响应 | `ambiguous` | 先有界只读宽限核验（`noResponseGraceMs` 默认 8s、轮询 1s、`requireFinalRead`）：命中→完成不重发；核验失败/不完整→`pending-verification` 只读；完整查询明确未命中且窗口内→`verifiedMiss` + `verifyBeforeRetry` 才间隔重试 |
-| 已选/重复/其他实验班 | 原分类（`already_selected` 等） | 其他实验班或已选但未精确命中→保持待核验，不降格成功、不重复提交 |
-
-- **待核验**：只允许只读重查（`verify` 或调度器重查），绝不发起新提交；`清标记` 需本人 confirm“已到官网核对未选上”。
-- **防重复**：`submissionInFlight` 落盘；停止/切档时在途提交转待核验或保留迟到结果；`verifyBeforeRetry`；同课互斥（`same_course_mutex`）；`runSeq`/`modeToken` 使旧模式旧回包失效；429 队列暂停；`attempts`/`maxAttempts`/截止时间控制。
-- **身份提示**：`identityWarning` 仅脱敏去重提示，不拦截发送、不写任务字段；`sessionIdentityMatchesProfile` 记录身份核对结果；提交后核验与同步前仍核对身份。
-- **诊断**：`lastResult` 含 `diagnostic`（如 `course_full`、`site_rejected`、`deadline_reached`、`course_blocked`、`fallback_review`）；右侧日志抽屉可看脱敏日志并“复制诊断”。
-- **实战日追踪**：`src/grab-trace.js` 仅在 2026-12-29 北京时间窗口写时间线与回执（任务 12 位 hex 别名、白名单字段、局部遮盖、体积上限）；原始业务回执仅存本机 runtime，不进 Git、不在群聊/文档中回显。
-
----
 
 ## 7. 接口与路径核对表
 
@@ -499,7 +510,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | --- | --- | --- |
 | 目录快照和预设 | [plan-library.js](src/plan-library.js) 的 `register` 和 `savePreset` | 导入预览、按档案保存、选择当前预设和更新冲突检查 |
 | 任务、预约、运行状态 | [server.js](src/server.js) → [course-agent.js](src/course-agent.js) | 校验档案与任务范围、调度、推送状态和日志 |
-| 教务登录与查询 | [server.js](src/server.js) → `openAcademicLogin`、`readGradeHistory` 和 [academic-progress.js](src/academic-progress.js) | 登录上下文、本人身份校验、学业存档和临时成绩 |
+| 教务登录与查询 | [server.js](src/server.js) → `CourseAgent.login`、`readGradeHistory`、`readSchoolTimetable` 和 [academic-progress.js](src/academic-progress.js) | 复用本人登录上下文、核对身份，按档案保存学业、成绩和课表 |
 | 个人档案 | [server.js](src/server.js) → [profile.js](src/profile.js)、[store.js](src/store.js) | 创建、切换、导入导出及持久化 |
 
 **状态 / 引擎 / 设置**
@@ -508,7 +519,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | --- | --- | --- |
 | `GET /api/state` | 完整状态 + 最近日志 | 首次加载与兜底刷新；同时有 SSE |
 | `GET /api/events` | SSE 推送 `state` / `log` | 保留最近 200 条日志。发送前若该连接已积压至少 1 MiB，服务端断开该连接。EventSource 重连后收到最新状态，断连期间的日志事件不回放。 |
-| `POST /api/login` | 打开选课系统登录 | 受控浏览器人工登录 |
+| `POST /api/login` | 可选 `profileId`、`target`（selection、grades、academic、timetable） | 未指定目标时打开统一认证 |
 | `POST /api/start` | 启动引擎（可带 mode） | 兼容旧入口 |
 | `POST /api/start-mode` | 按模式启动（snip/grab） | 前端 `bindModeButton` 使用 |
 | `POST /api/stop` | 停止引擎并清理当前浏览器登录状态 | 顶栏「登出停止」 |
@@ -556,8 +567,10 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | --- | --- |
 | `POST /api/selected-courses/sync` | 查询本批次已选课（`{profileId, batchCode}`；写 `#liveCatalogNotice`） |
 | `POST /api/term-credits` | 读取选课页学期学分/上限（`{profileId}`） |
-| `POST /api/academic-login` | 打开教务系统首页（共用 context；`{profileId}`） |
-| `POST /api/grade-history` | 读取全部学期成绩（`{profileId}`） |
+| `POST /api/academic-login` | 统一认证兼容入口（`{profileId}`） |
+| `POST /api/grade-history` | `{profileId, accountId?, preferSaved?}`，本地读取或从学校查询成绩 |
+| `POST /api/grade-history/import` | `{profileId, accountId, xlsxBase64, confirm}`，预览或确认导入 |
+| `POST /api/school-timetable` | `{profileId, accountId?, term?, preferSaved?}`，本地默认最新学期，学校默认教务当前学期。返回 `source, term, courses, savedAt, terms`，无存档时 `source=empty` |
 | `POST /api/academic-progress` | 学业完成查询（`{profileId, includeDetails:true}`；成功写存档） |
 | `GET /api/academic-progress?profileId=` | 读取当前档案本地学业存档 |
 
@@ -600,7 +613,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 - 本地服务只监听 `127.0.0.1`（`src/server.js` `startServer`），并带 Origin 守卫：拒绝外部网页 Origin 调用本地 `/api/*`（本机同源页面除外）。
 - 安全响应头：CSP `default-src 'self'`、`X-Content-Type-Options`、`Referrer-Policy`；请求体 JSON 上限：`/api/catalogs` 12 MB，其余 512 KB。
-- 不上传云端、无遥测；所有档案、任务、目录、预设、学业存档只在本机，历次成绩仅在内存展示/核算、不落盘。学校站点只经受控浏览器访问，且使用本人人工登录态。
+- 档案、任务、目录、预设、学业、成绩和课表保存在本机。学校站点通过本人登录的受控浏览器访问。
 
 ### 8.2 本地文件布局（`src/store.js`、`src/plan-library.js`、`src/course-agent.js`）
 
@@ -616,6 +629,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | `profiles/<profileId>/catalogs/` | 目录快照 JSON（按档案隔离） |
 | `profiles/<profileId>/presets/` | 选课预设 JSON（按档案隔离） |
 | `profiles/<profileId>/query-times.json` | 当前档案对应学号的成绩与学业完成最后成功查询时间，读取本地存档时保留 |
+| `profiles/<profileId>/school-timetable.json` | `accountId`、`profileId`、`updatedAt` 和各学期的 `savedAt`、`courses`，按学期原子更新 |
 | `profiles/<profileId>/academic-progress.json` | 最近一次成功的学业完成存档（`profileId`、`accountId`、`savedAt`、`progress`） |
 | `profiles/<profileId>/browser-profile/` | 该档案的 Chromium 持久化 profile（cookie/登录态/缓存） |
 | `<runtime>/grab-*.log`（实战日） | 仅 2026-12-29 北京时间窗口的脱敏追踪/回执（仅本机） |
@@ -702,9 +716,9 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | 任务加入预设 | 加入预设 | 弹窗标题同名；可新建或并入已有预设 |
 | 目录 | 投入预设 / 导入快照 / 删除全部快照 / 查询本批次已选课 | 投入预设蓝 `.btn.primary`；删除全部快照红 soft 且确认；弹窗“目录快照导入预览” |
 | 目录实时条 | 校区名（如“番禺校区”）深色粗体；状态“已加载 N 个批次” | 无“校区：”前缀；无校区名时显示“校区待查询/校区 <代码>”，title 为校区代码 |
-| 课表 | 我的课表 / 查看课表 / 读取学分 / 导出离线 HTML / 打印课表 | 读取学分仅本次预览、不保存；从预设编辑器打开“查看课表”时带未保存草稿 |
+| 课表 | 我的课表 / 查看课表 / 读取课表 / 读取学分 / 导出离线 HTML / 打印课表 | 读取学分仅本次预览、不保存；从预设编辑器打开“查看课表”时带未保存草稿 |
 | 学分弹窗 | 学分核对与编辑 / 重新读取 | 学业情况“核对学分” |
-| 学业与成绩 | 本地学业存档 / 学业完成查询 / 历次成绩查询 | 历次成绩供本次查看、核算与过往课表匹配，不保存；学业完成成功写本地存档 |
+| 学业与成绩 | 本地学业存档 / 学业完成查询 / 历次成绩查询 / 导入学校 XLSX | 成绩和学业按档案保存，成绩用于核算和过往课表匹配 |
 | 未选预设 | 请选择预设 | 返回选择 / 用勾选课程新建预设 |
 | 预约 | 管理预约 / 按预设预约 / 预约抢课 / 预约蹲课 / 取消预约 | 取消预约红 `.btn.danger`；从预设打开时带“返回预设” |
 | 日志抽屉 | 清空显示 | 仅清空前端日志显示，不影响任务 |
@@ -745,3 +759,38 @@ git diff --check
 ~~~
 
 最终验收按 [AGENTS.md](AGENTS.md) 执行全量回归和内存检查。
+
+## 12. 三方核算：成绩 × 学业完成 × 培养方案
+
+纯前端模块 `public/lib/three-way-reconcile.js`（UMD，零依赖，`window.ThreeWayReconcile`）。只消费现有读取结果，不新增接口：
+
+| 来源 | 取法 | 关键字段 |
+|---|---|---|
+| 历次成绩 | `POST /api/grade-history` | `attempts[]`：`courseName/courseCode/credits/term/category/group/passed` |
+| 学业完成 | `GET /api/academic-progress`（或存档） | `requiredCredits/earnedCredits/currentCredits/categories[]` |
+| 培养方案 | 规划导入的 `credit-audit`，或 `program`（requirements[].match） | `totals/requirements[].required/earned/remaining` |
+
+入口：`reconcileFromSources({ attempts, progress, audit?, program?, gradeYear })`，优先级 `audit > program > record-only`；返回
+`{ totals, modules[], termTotals[], items[], level, source }`。
+
+判定码：`missing_required`、`school_vs_record_diff`、`school_vs_planner_diff`、`unclassified_course`、`english_exclusive_pair`（大学英语高级/中级二选一）、`needs_recognition`（26 级起重修通识需课程认定）、`duplicate_attempt`、`attribute_mismatch`、`term_all_failed`、`planner_warning`、`plan_term_mismatch`。
+
+约束：只用虚构数据做回归；二选一的重复学分既不进总学分也不进任何模块；缺学校数据时差额保持 `null`，不臆造。
+
+
+## 13. 成绩页真实结构（实测，供改版时对照）
+
+页面：`jw.jnu.edu.cn/jwapp/sys/cjcx/*default/index.do#/cjcx`，标签「最近两学期 / 全部」，工具条按钮只有 `导出`、`最好成绩`、`历次成绩`、`双学位成绩`。
+
+| 事实 | 影响 |
+|---|---|
+| 表格是 jqgrid：表头在 `.ui-jqgrid-hdiv` 的 table，数据在 `.ui-jqgrid-bdiv` 的 table，是两个 table | 表头和数据必须分别取再合并，不能当一张表找 |
+| 列：操作、学年学期、课程名、课程号、课序号、课程类别、课程性质、学分、学时、修读方式、是否主修、考试日期、绩点、重修重考、显示等级成绩 | 没有「总成绩」「是否及格」；通过判定用绩点 |
+| 绩点 0 表示不及格，>0 通过；缓考/缺考无法判定 | 不应把无法判定写成「未通过」 |
+| 「显示等级成绩」的值为百分制/五级制 | 它是成绩制式，不是分数列，必须从成绩列候选中排除 |
+| 导出按钮只有一个：`data-action=导出1`、文字「导出」 | 不存在 `导出2`；「最近」只能按文字判断，按 action 排除会误杀真按钮 |
+| 导出文件可能是 xlsx（表头前有「全部成绩查询」标题行），也可能是扩展名 .xls 的 HTML 表格 | 两种都要能解析；表头向下扫最多 12 行 |
+
+读取顺序：**表格 → 导出 → 接口**。表格这条路自己会点「全部」并翻页，必须排在最前，否则页面会停在「最近两学期」、导出的范围也不对；表格读不全时才导出（下载最长等 15 秒），最后才试接口（最多 8 秒）。三者都失败时错误里带「识别到的表头」和「点了哪个按钮/是否捕获下载」。
+
+走不走导出由同一个口径决定：页面上存在文字含「导出」且不含「最近/近两」的可见按钮才走；只有「导出最近成绩」时直接跳过，不产生无关错误。

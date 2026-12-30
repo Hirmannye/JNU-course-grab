@@ -18,7 +18,7 @@
     "start:web": "node src/server.js",
     "desktop": "electron .",
     "build:win": "electron-builder --win nsis portable",
-    "check": "node --check electron-main.js && node --check preload.js && node --check scripts/start-web.js && node --check scripts/check-school.js && node --check src/server.js && node --check src/course-agent.js && node --check src/store.js && node --check src/profile.js && node --check src/plan-library.js && node --check src/catalog-schema.js && node --check src/catalog-reader.js && node --check src/academic-progress.js && node --check src/grade-history.js && node --check src/enroll-api.js && node --check public/lib/course-rules.js && node --check public/lib/credit-engine.js && node --check public/lib/planner-preview.js && node --check public/lib/past-term-courses.js && node --check public/lib/timetable.js && node --check public/lib/timetable-panel.js && node --check public/lib/workspace.js && node --check public/app.js",
+    "check": "node --check electron-main.js && node --check preload.js && node --check scripts/start-web.js && node --check scripts/check-school.js && node --check scripts/capture-ui.js && node --check scripts/smoke-ui.js && node --check src/server.js && node --check src/course-agent.js && node --check src/task-groups.js && node --check src/xlsx-lite.js && node --check src/store.js && node --check src/profile.js && node --check src/plan-library.js && node --check src/catalog-schema.js && node --check src/catalog-reader.js && node --check src/catalog-refresh.js && node --check src/grab-trace.js && node --check src/academic-progress.js && node --check src/school-timetable.js && node --check src/grade-history.js && node --check src/enroll-api.js && node --check public/lib/course-rules.js && node --check public/lib/credit-engine.js && node --check public/lib/planner-preview.js && node --check public/lib/three-way-reconcile.js && node --check public/lib/past-term-courses.js && node --check public/lib/timetable.js && node --check public/lib/timetable-panel.js && node --check public/lib/workspace.js && node --check public/lib/tooltip.js && node --check public/lib/popconfirm.js && node --check public/lib/fallback-drag.js && node --check public/lib/appearance.js && node --check public/lib/grade-views.js && node --check public/app.js",
     "check:school": "node scripts/check-school.js",
     "capture-ui": "node scripts/capture-ui.js",
     "test": "node --test"
@@ -54,6 +54,8 @@
       "public/style.css",
       "public/catalog-page.css",
       "public/timetable.css",
+      "public/appearance.css",
+      "public/grade-views.css",
       "public/icon.png",
       "build/icon.png",
       "package.json"
