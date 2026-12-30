@@ -1196,7 +1196,10 @@ body, .app-shell, .main-shell { background: var(--shell-bg, #f9fafb); }
   left: 0;
   top: 0;
   transform: translate3d(var(--pc-x, 0px), var(--pc-y, 0px), 0);
-  width: 260px;
+  width: min(260px, calc(100vw - 20px));
+  max-height: calc(100dvh - 20px);
+  display: flex;
+  flex-direction: column;
   box-sizing: border-box;
   background: #ffffff;
   border: 1px solid #e2e8f0;
@@ -1230,7 +1233,7 @@ body, .app-shell, .main-shell { background: var(--shell-bg, #f9fafb); }
   border-bottom: 6px solid #ffffff;
 }
 .kc-pc[data-placement="center"] .kc-pc-arrow { display: none; }
-.kc-pc-head { display: flex; align-items: center; gap: 8px; margin: 0; }
+.kc-pc-head { flex: none; display: flex; align-items: center; gap: 8px; margin: 0; }
 .kc-pc-icon {
   width: 18px;
   height: 18px;
@@ -1267,11 +1270,13 @@ body, .app-shell, .main-shell { background: var(--shell-bg, #f9fafb); }
 }
 .kc-pc.is-danger .kc-pc-detail {
   white-space: normal;
-  overflow: visible;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
   overflow-wrap: anywhere;
 }
 .kc-pc-detail[hidden] { display: none; }
-.kc-pc-foot { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 12px; }
+.kc-pc-foot { flex: none; display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 12px; }
 .kc-pc-btn {
   min-height: 28px;
   padding: 4px 12px;

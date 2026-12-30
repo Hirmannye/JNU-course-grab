@@ -55,11 +55,11 @@
 
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:9c5dfa357b119e0e500344ad4b3065bbc8b0e0aaab61c21bd833b60b686b3189 -->
+<!-- coderabbit-ai-generated-section:v1:86c3af45929e648529cfa3ef833c1006a7d35a3b5048e4531b429cfd7b5c576f -->
 
 ## Done · 已完成与证据
 
-- [x] PR #1 审查修复：替换风险提示完整显示；成绩读取前后核对教务会话；缺页和无效行不替换成绩或课表快照；XLSX 限制列号和工作簿单元格数。受影响的 Node 与 Chromium 离线用例通过，包含可视风险文字、模拟教务身份、课表保存保护和 XLSX 预算检查。真实学校会话和长时间桌面运行仍待验证。
+- [x] PR #1 审查修复：替换风险提示完整显示；成绩读取前后核对教务会话；课表识别有明确截断或缺页时保留快照；成绩接口跳过校验失败的候选，所有候选均失败时保留存档；XLSX 限制列号和工作簿单元格数。受影响的 Node 与 Chromium 离线用例通过，包含可视风险文字、模拟教务身份、课表保存保护和 XLSX 预算检查。真实学校会话和长时间桌面运行仍待验证。
 
 <!-- /coderabbit-ai-generated:v1 -->
 

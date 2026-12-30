@@ -82,6 +82,7 @@ function buildHtml(opts = {}) {
     lieTotalCount: opts.lieTotalCount || null,
     lieTotalPages: opts.lieTotalPages || null,
     lateMs: opts.lateMs || 200,
+    allDelay: opts.allDelay,
     maskMs: opts.maskMs || 100,
     noAllTab: !!opts.noAllTab,
     keepPageOnQuery: !!opts.keepPageOnQuery,
@@ -140,7 +141,9 @@ function buildHtml(opts = {}) {
       mask.style.display = 'block';
       const req = { term: state.term, size: state.size, page: state.page };
       timerMask = setTimeout(() => { mask.style.display = 'none'; }, CFG.maskMs);
-      timerRows = setTimeout(() => { renderRows(req); }, CFG.lateMs);
+      if (req.term !== 'all' || CFG.allDelay !== -1) {
+        timerRows = setTimeout(() => { renderRows(req); }, req.term === 'all' ? CFG.allDelay ?? CFG.lateMs : CFG.lateMs);
+      }
     }
     function renderRows(req) {
       const list = filtered();
@@ -384,38 +387,45 @@ test('readGradeHistory 加固版离线回归（模拟 EMAP 标签页/箭头分�
       assert.equal(r.ok, true, '教务同源 CURRENT_PYFACX_USERID 可核对：' + JSON.stringify(r));
     } finally { await cu.context.close(); }
   });
-
-  await t.test('缺“全部”控件按当前范围读取；重复页、总数不符仍失败且不输出部分成绩', async () => {
-    const a = await pageFor(browser, { noAllTab: true, initPage: 1 });
-    try {
-      const r = await readGradeHistoryTable(a.page, FAKE_STUDENT);
-      assert.equal(r.ok, true, '找不到学期切换控件时不再中止：' + JSON.stringify(r.error || ''));
-      assert.equal(r.termScope, 'current', '按当前显示范围读取并标注范围');
-    } finally { await a.context.close(); }
-
-    // 标签被替换成不可点击后，学期切换确认改为容错：按当前范围读取并标注 termScope，不再整次失败。
-    const stuck = await pageFor(browser, { initPage: 1 });
-    try {
-      await stuck.page.locator('#termTabs li[data-v="all"]').evaluate(el => el.replaceWith(el.cloneNode(true)));
-      const result = await readGradeHistoryTable(stuck.page, FAKE_STUDENT);
-      assert.equal(result.ok, true);
-      assert.equal(result.termScope, 'current');
-    } finally { await stuck.context.close(); }
-
-    const b = await pageFor(browser, { repeatPage: true, initPage: 1 });
-    try {
-      const r = await readGradeHistoryTable(b.page, FAKE_STUDENT);
-      assert.equal(r.ok, false);
-      assert.equal('attempts' in r, false);
-    } finally { await b.context.close(); }
-
-    const c = await pageFor(browser, { lieTotalCount: 120, lieTotalPages: 2, initPage: 1 });
-    try {
-      const r = await readGradeHistoryTable(c.page, FAKE_STUDENT);
-      assert.equal(r.ok, false);
-    } finally { await c.context.close(); }
-  });
 });
+
+test('缺“全部”控件按当前范围读取；重复页、总数不符仍失败且不输出部分成绩', { timeout: 60000 }, async t => {
+  const exe = findEdgeExecutable();
+  if (!exe) return t.skip('未找到本机 Edge/Chrome');
+  const browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+  t.after(() => browser.close());
+  const a = await pageFor(browser, { noAllTab: true, initPage: 1 });
+  try {
+    const r = await readGradeHistoryTable(a.page, FAKE_STUDENT);
+    assert.equal(r.ok, true, '找不到学期切换控件时不再中止：' + JSON.stringify(r.error || ''));
+    assert.equal(r.termScope, 'current', '按当前显示范围读取并标注范围');
+    assert.equal(await a.page.evaluate(() => !!window.__decoyClicked), false);
+  } finally { await a.context.close(); }
+
+  // 找到真实学期控件但切换没有刷新时，不返回未经确认的成绩。
+  const stuck = await pageFor(browser, { initPage: 1 });
+  try {
+    await stuck.page.locator('#termTabs li[data-v="all"]').evaluate(el => el.replaceWith(el.cloneNode(true)));
+    const result = await readGradeHistoryTable(stuck.page, FAKE_STUDENT);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'GRADE_REFRESH_UNCONFIRMED');
+    assert.equal(result.attempts, undefined);
+  } finally { await stuck.context.close(); }
+
+  const b = await pageFor(browser, { repeatPage: true, initPage: 1 });
+  try {
+    const r = await readGradeHistoryTable(b.page, FAKE_STUDENT);
+    assert.equal(r.ok, false);
+    assert.equal('attempts' in r, false);
+  } finally { await b.context.close(); }
+
+  const c = await pageFor(browser, { lieTotalCount: 120, lieTotalPages: 2, initPage: 1 });
+  try {
+    const r = await readGradeHistoryTable(c.page, FAKE_STUDENT);
+    assert.equal(r.ok, false);
+  } finally { await c.context.close(); }
+});
+
 test('jqgrid 式表头/表体分表：真站点结构也能读全（表头取自表头表，数据取自表体表）', { timeout: 120_000 }, async t => {
   const exe = findEdgeExecutable();
   if (!exe) { t.skip('未找到本机 Edge/Chrome，浏览器用例跳过'); return; }
@@ -446,4 +456,34 @@ test('页面有「导出」按钮时也先读表格并切到全部，不先等�
     assert.ok(elapsed < 15000, '耗时 ' + elapsed + 'ms，说明没有在等导出下载');
     assert.equal(await page.locator('#termTabs li.active').textContent(), '全部');
   } finally { await context.close(); }
+});
+
+test('切换全部学期必须等新列表：迟到、内容相同及无刷新', { timeout: 45000 }, async t => {
+  const exe = findEdgeExecutable();
+  if (!exe) return t.skip('未找到本机 Edge/Chrome');
+  const browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+  t.after(() => browser.close());
+  for (const kind of ['late', 'same', 'never']) {
+    const all = makeRows(16);
+    const rows = kind === 'same' ? all.map(row => ({ ...row, recent: true })) : all;
+    const { context, page } = await pageFor(browser, {
+      rows, initSize: 100, initPage: 1, maskMs: 100,
+      allDelay: kind === 'never' ? -1 : 1900, withExport: kind === 'never',
+    });
+    try {
+      assert.ok(await page.evaluate(() => window.__queries[0].shownRows > 0));
+      const result = await readGradeHistory(page, FAKE_STUDENT);
+      if (kind === 'never') {
+        assert.equal(result.ok, false);
+        assert.equal(result.code, 'GRADE_REFRESH_UNCONFIRMED');
+        assert.equal(result.attempts, undefined);
+        assert.equal(result.timings.exportMs, undefined);
+      } else {
+        assert.equal(result.ok, true, result.error);
+        assert.equal(result.termScope, 'all');
+        assert.equal(result.attempts.length, rows.length);
+        assert.ok(await page.evaluate(() => window.__queries.some(query => query.term === 'all')));
+      }
+    } finally { await context.close(); }
+  }
 });

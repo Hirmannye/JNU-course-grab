@@ -303,6 +303,23 @@ test('Popconfirm 浏览器实测：视觉规范、箭头指向、三种关闭、
     assert.equal(await page.evaluate(() => window.__nativeConfirmCalls), 0, '工作台全程 0 次原生 window.confirm');
     assert.deepEqual(nativeDialogs, [], '工作台全程 0 次原生 dialog 事件');
 
+    await page.setViewportSize({ width: 400, height: 240 });
+    await page.evaluate(() => {
+      window.__longConfirmation = window.Popconfirm.show({
+        title: '删除分组？', detail: '长课程名称'.repeat(180) + '说明结束', danger: true,
+      });
+    });
+    const detail = page.locator('#kcPcDetail');
+    assert.ok(await detail.evaluate(node => node.scrollHeight > node.clientHeight));
+    const buttons = await page.locator('#kcPopconfirm .kc-pc-foot').boundingBox();
+    assert.ok(buttons.y >= 0 && buttons.y + buttons.height < 240, '两个按钮保持在视口内');
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'kcPcDetail');
+    await detail.evaluate(node => { node.scrollTop = node.scrollHeight; });
+    assert.ok(await detail.evaluate(node => node.scrollTop + node.clientHeight >= node.scrollHeight - 1));
+    await page.click('#kcPopconfirm .kc-pc-confirm');
+    assert.equal(await page.evaluate(() => window.__longConfirmation), true);
+
     await page.evaluate(() => document.querySelectorAll('[data-pc-fixture]').forEach(el => el.remove()));
     assert.deepEqual(errors, [], '零 pageerror / 零 CSP 或控制台错误');
     await context.close();

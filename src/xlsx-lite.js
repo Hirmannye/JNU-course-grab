@@ -84,7 +84,7 @@ function parseSheet(xml, shared, budget = { remaining: MAX_CELLS }) {
   const rows = [];
   for (const rowMatch of String(xml || '').matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
     const cells = [];
-    for (const cellMatch of rowMatch[1].matchAll(/<c\b([^>]*)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+    for (const cellMatch of rowMatch[1].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
       const attrs = cellMatch[1] || '';
       const body = cellMatch[2] || '';
       const ref = /(?:^|\s)r="([A-Z]+)\d+"/.exec(attrs);
@@ -123,7 +123,7 @@ function readXlsx(buffer) {
   const entries = readZipEntries(buffer);
   const sharedXml = readZipFile(buffer, entries, 'xl/sharedStrings.xml');
   const shared = sharedXml
-    ? [...sharedXml.toString('utf8').matchAll(/<si>([\s\S]*?)<\/si>/g)].map(match => textOf(match[1]))
+    ? [...sharedXml.toString('utf8').matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g)].map(match => textOf(match[1]))
     : [];
   const names = sheetNames(buffer, entries);
   const sheets = [];

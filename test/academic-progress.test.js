@@ -54,7 +54,11 @@ test('学业完成查询核对本人、复用标签、按学期读取汇总与�
        <label>学期范围<select id="termRange"><option>最近两学期</option><option>全部</option></select></label>
        <table><thead><tr><th>学年学期</th><th>课程号</th><th>课程名</th><th>学分</th><th>总成绩</th></tr></thead>
        <tbody><tr><td>2025-2026学年 第2学期</td><td>0001</td><td>虚构课程</td><td>2</td><td>78</td></tr></tbody></table>
-       <div class="pagination">第 1/1 页 共 1 条<select aria-label="每页行数"><option>10</option><option>50</option></select></div>` });
+       <div class="pagination">第 1/1 页 共 1 条<select aria-label="每页行数"><option>10</option><option>50</option></select></div>
+       <script>document.querySelector('#termRange').addEventListener('change', () => {
+         const body = document.querySelector('tbody');
+         body.replaceWith(body.cloneNode(true));
+       });</script>` });
     if (url.searchParams.has('details')) return route.fulfill({ contentType: 'text/html', body:
       `<script>
         window.CURRENT_PYFACX_USERID = '009955';

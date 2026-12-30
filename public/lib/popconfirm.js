@@ -208,6 +208,7 @@
     bubble.hidden = false;
     bubble.classList.add('is-open');
     positionBubble(anchor);
+    detailEl.scrollTop = 0;
     try { cancelBtn.focus({ preventScroll: true }); } catch (_) {}
 
     cancelBtn.addEventListener('click', () => close(false), { signal: ac.signal });
@@ -216,7 +217,11 @@
     bubble.addEventListener('keydown', event => {
       if (event.key !== 'Tab') return;
       event.preventDefault();
-      const next = docRef.activeElement === cancelBtn ? confirmBtn : cancelBtn;
+      const targets = [cancelBtn, confirmBtn];
+      if (!detailEl.hidden && detailEl.scrollHeight > detailEl.clientHeight) targets.push(detailEl);
+      const index = targets.indexOf(docRef.activeElement);
+      const next = targets[(index + (event.shiftKey ? targets.length - 1 : 1)) % targets.length];
+      if (next === detailEl) detailEl.tabIndex = -1;
       try { next.focus({ preventScroll: true }); } catch (_) {}
     }, { signal: ac.signal });
 

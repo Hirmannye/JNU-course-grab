@@ -126,3 +126,30 @@ test('XLSX 列号上限和跨表单元格预算包含空白补位', () => {
   assert.equal(readXlsx(workbook(withinBudget)).sheets[0].rows.length, 31);
   assert.throws(() => readXlsx(workbook(withinBudget, withinBudget)), /单元格数量/);
 });
+
+test('空单元格的两种写法都保留后续列和两条成绩', () => {
+  const row = (n, name, empty) => '<row><c r="A' + n + '"><v>2025-2026-1</v></c>' + empty +
+    '<c r="C' + n + '"><v>' + name + '</v></c><c r="D' + n + '"><v>2</v></c>' +
+    '<c r="E' + n + '"><v>90</v></c></row>';
+  const header = ['学年学期', '备注', '课程名', '学分', '成绩'].map(name => '<c><v>' + name + '</v></c>').join('');
+  for (const cell of ['<c r="B2" s="1"/>', '<c r="B2" s="1"></c>']) {
+    const buffer = makeZip([{ name: 'xl/worksheets/sheet1.xml',
+      data: '<row>' + header + '</row>' + row(2, '虚构数学', cell) + row(3, '虚构英语', '') }]);
+    assert.deepEqual(readXlsx(buffer).sheets[0].rows[1], ['2025-2026-1', '', '虚构数学', '2', '90']);
+    const result = parseExportedBuffer(buffer);
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(result.attempts.map(attempt => attempt.courseName), ['虚构数学', '虚构英语']);
+  }
+});
+
+test('空共享字符串的两种写法都保留后续索引', () => {
+  for (const empty of ['<si/>', '<si></si>']) {
+    const buffer = makeZip([
+      { name: 'xl/sharedStrings.xml', data: '<sst><si><t>虚构数学</t></si>' + empty +
+        '<si><t>虚构代数</t></si><si><t>虚构英语</t></si></sst>' },
+      { name: 'xl/worksheets/sheet1.xml', data: '<row>' + [0, 1, 2, 3]
+        .map(index => '<c t="s"><v>' + index + '</v></c>').join('') + '</row>' },
+    ]);
+    assert.deepEqual(readXlsx(buffer).sheets[0].rows[0], ['虚构数学', '', '虚构代数', '虚构英语']);
+  }
+});

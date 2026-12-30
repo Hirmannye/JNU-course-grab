@@ -173,32 +173,23 @@ async function describeControls(page) {
 }
 
 
-// 不依赖 class 的「全部」标签点击：按可见文本精确定位，避开表格内的同名文字。
+// 无法识别样式时按学期文案定位，避免点击筛选区外的同名按钮。
 async function clickAllTermsTab(page) {
-  for (const label of ['全部', '全部学期', '所有学期']) {
-    let locator;
-    try { locator = page.getByText(label, { exact: true }); } catch (_) { locator = null; }
-    if (!locator) continue;
-    const count = await locator.count().catch(() => 0);
-    for (let index = 0; index < count; index++) {
-      const node = locator.nth(index);
-      if (!await node.isVisible().catch(() => false)) continue;
-      const inTable = await node.evaluate(el => Boolean(el.closest('table'))).catch(() => false);
-      if (inTable) continue;
-      try { await node.click({ timeout: 5000 }); return true; } catch (_) { /* 试下一个同名节点 */ }
-    }
-  }
-  // 兜底：直接找最内层的纯文本节点，点它最近的 li/a/div 祖先。
   return page.evaluate(() => {
     const clean = value => String(value || '').replace(/\s+/g, '').trim();
-    const nodes = [...document.querySelectorAll('li, a, div, span, button')].filter(el => {
-      if (el.closest('table') || !el.getClientRects().length) return false;
-      if (!/^(全部|全部学期|所有学期)$/.test(clean(el.innerText))) return false;
-      return !Array.from(el.children).some(child => clean(child.innerText) === clean(el.innerText));
+    const nodes = [...document.querySelectorAll('li, a, div, span, button, [role="tab"]')];
+    const target = nodes.find(el => {
+      if (el.closest('table, [disabled], [aria-disabled="true"]') || !el.getClientRects().length) return false;
+      const label = clean(el.innerText);
+      if (!/^(全部|全部学期|所有学期)$/.test(label)) return false;
+      if (Array.from(el.children).some(child => clean(child.innerText) === label)) return false;
+      if (label !== '全部') return true;
+      const control = el.closest('li, a, button, [role="tab"]') || el;
+      const group = control.parentElement;
+      return group && group !== document.body && /最近两学期|近两学期/.test(clean(group.innerText));
     });
-    const target = nodes[0];
     if (!target) return false;
-    (target.closest('li, a, button') || target).click();
+    (target.closest('li, a, button, [role="tab"]') || target).click();
     return true;
   }).catch(() => false);
 }
@@ -356,12 +347,18 @@ function snapshotGradePage() {
     const headRows = Array.from(t.querySelectorAll('thead tr')).filter(r => r.querySelectorAll('th, td').length >= 3);
     return headRows.pop() || Array.from(t.rows || []).find(r => r.querySelectorAll('th').length >= 3) || null;
   };
+  // Identical values can come from a fresh render. Track data row nodes, not pager or filter controls.
+  const identities = window.__jnuGradeRowIdentities ??= { nodes: new WeakMap(), next: 0 };
+  const rowIdentity = node => {
+    if (!identities.nodes.has(node)) identities.nodes.set(node, ++identities.next);
+    return identities.nodes.get(node);
+  };
   const dataRowsOf = (t, headRow) => {
     const body = Array.from(t.querySelectorAll('tbody tr'));
     const list = body.length ? body : Array.from(t.rows || []).filter(r => r !== headRow && !r.querySelector('th'));
     return list
-      .map(r => Array.from(r.querySelectorAll('td, th')).map(c => clean(c.innerText || c.textContent)))
-      .filter(cells => cells.filter(Boolean).length >= 3);
+      .map(node => ({ node, cells: Array.from(node.querySelectorAll('td, th')).map(c => clean(c.innerText || c.textContent)) }))
+      .filter(({ cells }) => cells.filter(Boolean).length >= 3);
   };
   const headerScore = headers => {
     const h = headers.map(v => v.replace(/\s+/g, ''));
@@ -384,7 +381,7 @@ function snapshotGradePage() {
     }
     const rows = dataRowsOf(t, headRow);
     // 含「20xx-20xx」学期值的行才是成绩行，避免把筛选表当数据表。
-    const termRows = rows.filter(cells => cells.some(v => /20\d\d\s*-\s*20\d\d/.test(v))).length;
+    const termRows = rows.filter(({ cells }) => cells.some(v => /20\d\d\s*-\s*20\d\d/.test(v))).length;
     const s = rows.length ? rows.length + termRows * 3 : -1;
     if (rows.length && (!bestBody || s > bestBody.score)) bestBody = { table: t, rows, score: s };
   }
@@ -395,7 +392,9 @@ function snapshotGradePage() {
     bestTable = {
       selector: cssPath(node),
       headers: bestHeader.headers,
-      rows: rows.slice(0, 500),
+      rows: rows.slice(0, 500).map(row => row.cells),
+      rowIds: rows.length ? rows.slice(0, 500).map(row => rowIdentity(row.node))
+        : Array.from(node.querySelectorAll('tbody tr')).slice(0, 500).map(rowIdentity),
       rowCount: rows.length,
       bottom: node.getBoundingClientRect().bottom,
     };
@@ -413,14 +412,15 @@ function snapshotGradePage() {
     });
     if (headerRow) {
       const headers = headerRow.cells.map(cell => clean(cell.innerText || ''));
-      const rows = rowCandidates
+      const dataRows = rowCandidates
         .filter(item => item !== headerRow && item.cells.length >= Math.max(3, headers.length - 2))
-        .slice(0, 500)
-        .map(item => item.cells.map(cell => clean(cell.innerText || '')));
+        .slice(0, 500);
+      const rows = dataRows.map(item => item.cells.map(cell => clean(cell.innerText || '')));
       bestTable = {
         selector: null,
         headers,
         rows,
+        rowIds: dataRows.map(item => rowIdentity(item.el)),
         rowCount: rows.length,
         bottom: headerRow.el.getBoundingClientRect().bottom,
       };
@@ -595,6 +595,10 @@ function snapRowSig(snap) {
   return snap.table.rows.map(r => r.join(KEY_SEP)).join(PAGE_SEP);
 }
 
+function gradeRenderSignature(snap) {
+  return JSON.stringify([snapRowSig(snap), snap.table?.rowIds]);
+}
+
 async function waitForSettled(page, options = {}) {
   await page.waitForTimeout(220);
   const timeoutMs = options.timeoutMs || 10000;
@@ -602,7 +606,6 @@ async function waitForSettled(page, options = {}) {
   const deadline = Date.now() + timeoutMs;
   let lastSig = null;
   let stableSince = 0;
-  let sawDifferent = !options.beforeDataSig;
   while (Date.now() < deadline) {
     let snap = null;
     try { snap = await getSnap(page); } catch (_) {}
@@ -611,23 +614,25 @@ async function waitForSettled(page, options = {}) {
     const tableOk = !!(snap && snap.table) && (options.requireRows === false || hasDataRows || isEmptyResult);
     if (snap && !snap.loading && tableOk) {
       const sig = snapRowSig(snap) + '|' + (snap.pager ? snap.pager.text : '');
-      if (sig !== options.beforeDataSig) sawDifferent = true;
       const pageOk = !requirePageOne || isFirstPage(snap.pager);
-      if (pageOk) {
-        if (sig === lastSig) {
+      const fresh = !options.beforeRefresh || gradeRenderSignature(snap) !== options.beforeRefresh;
+      if (pageOk && fresh) {
+        const stableSig = options.beforeRefresh ? JSON.stringify([sig, snap.table.rowIds]) : sig;
+        if (stableSig === lastSig) {
           if (!stableSince) stableSince = Date.now();
           else {
             const ms = Date.now() - stableSince;
-            if (ms >= 420 && sawDifferent) return snap;
-            if (ms >= 420 && options.allowSameData) return snap;
-            if (ms >= 1400 && options.allowSameDataFallback !== false) return snap;
+            if (ms >= 420) return snap;
           }
         } else {
-          lastSig = sig;
+          lastSig = stableSig;
           stableSince = Date.now();
         }
+        await page.waitForTimeout(110);
+        continue;
       }
     }
+    lastSig = null;
     await page.waitForTimeout(110);
   }
   return null;
@@ -686,53 +691,50 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
     const recordPageIdentity = s => { const next = notePageIdentity(s); if (next !== 'unknown') pageIdentity = next; return true; };
 
     // 最近两学期可能无成绩，先等待表格就绪再切全部。
-    let snap = await waitForSettled(page, { requirePageOne: false, requireRows: false, allowSameData: true, timeoutMs: 12000 });
+    let snap = await waitForSettled(page, { requirePageOne: false, requireRows: false, timeoutMs: 12000 });
     if (!snap) return { ok: false, error: '成绩查询页首屏表格加载未稳定或超时' };
     snap = await waitForIdentity(page, snap, 3000);
     recordPageIdentity(snap);
 
-    let termCtl = allowTermSwitch ? chooseTermControl(snap) : null;
-    // 识别不到切换控件时（真站点用 div 包裹、激活样式认不出），改为按文本点「全部」，不依赖 class。
+    const termCtl = allowTermSwitch ? chooseTermControl(snap) : null;
     let termScope = termCtl ? 'all' : 'current';
     let controls = [];
-    if (!termCtl && allowTermSwitch) {
-      const clicked = await clickAllTermsTab(page);
-      if (clicked) {
-        const beforeSig = snapRowSig(snap) + '|' + (snap.pager ? snap.pager.text : '');
-        const refreshed = await waitForSettled(page, { requirePageOne: false, requireRows: true, beforeDataSig: beforeSig, allowSameDataFallback: true, timeoutMs: 12000 }).catch(() => null);
-        if (refreshed) {
-          snap = refreshed;
-          recordPageIdentity(snap);
-          termCtl = { kind: 'already-all' };
-          termScope = 'all';
-        }
-      }
-    }
+    const refreshFailure = { ok: false, code: 'GRADE_REFRESH_UNCONFIRMED', error: '切换全部学期后成绩列表加载未完成' };
+    const beforeRefresh = gradeRenderSignature(snap);
+    const waitForRefresh = () => waitForSettled(page, {
+      requirePageOne: false, requireRows: true, beforeRefresh, timeoutMs: 12000,
+    });
     if (!termCtl) {
-      termScope = 'current';
-      controls = await describeControls(page);
-    }
-    if (termCtl && termCtl.kind === 'select') {
-      if (String(termCtl.current) !== String(termCtl.value)) {
-        await applyNativeSelect(page, termCtl.selector, termCtl.value);
+      // 识别不到切换控件时，尝试通过文本定位「全部」。
+      if (allowTermSwitch && await clickAllTermsTab(page)) {
+        snap = await waitForRefresh();
+        if (!snap) return refreshFailure;
+        recordPageIdentity(snap);
+        termScope = 'all';
+      } else {
+        controls = await describeControls(page);
       }
-    } else if (termCtl && termCtl.kind === 'tab' && !termCtl.active) {
-      await clickSelector(page, termCtl.selector);
-    }
-    // 只要学期范围发生过切换（下拉或标签），就必须等一次列表刷新；有搜索按钮时顺带点一次。
-    const termChanged = Boolean(termCtl) && (termCtl.kind === 'select'
-      ? String(termCtl.current) !== String(termCtl.value)
-      : false);
-    if (termCtl && termCtl.kind !== 'already-all') {
-      const beforeActionSig = snapRowSig(snap) + '|' + (snap.pager ? snap.pager.text : '');
+    } else if (termCtl.kind !== 'already-all') {
+      const changing = termCtl.kind === 'select' ? String(termCtl.current) !== String(termCtl.value)
+        : termCtl.kind === 'tab' && !termCtl.active;
+      if (changing && termCtl.kind === 'select') await applyNativeSelect(page, termCtl.selector, termCtl.value);
+      else if (changing) await clickSelector(page, termCtl.selector);
       if (snap.searchButton) {
         await page.waitForTimeout(150);
         await clickSelector(page, snap.searchButton);
       }
-      snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, beforeDataSig: beforeActionSig, allowSameDataFallback: true, timeoutMs: 12000 });
-      if (!snap) return { ok: false, error: '切换全部学期后成绩列表加载未完成' };
-      snap = await waitForIdentity(page, snap, 3000);
-      recordPageIdentity(snap);
+      if (changing || snap.searchButton) {
+        snap = await waitForRefresh();
+        if (!snap) return refreshFailure;
+        if (changing) {
+          const selected = chooseTermControl(snap);
+          const allSelected = selected?.kind === 'select' ? String(selected.current) === String(selected.value)
+            : selected?.kind === 'already-all' || (selected?.kind === 'tab' && selected.active);
+          if (!allSelected) return refreshFailure;
+        }
+        snap = await waitForIdentity(page, snap, 3000);
+        recordPageIdentity(snap);
+      }
     }
 
     // 若仍未回到第一页则显式跳回第一页
@@ -746,7 +748,7 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
     if (sizeNative) {
       if (sizeNative.current !== sizeNative.value) {
         await applyNativeSelect(page, sizeNative.selector, sizeNative.value);
-        snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, allowSameData: true, timeoutMs: 10000 });
+        snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, timeoutMs: 10000 });
         if (!snap) return { ok: false, error: '切换每页 ' + sizeNative.value + ' 行后成绩列表未稳定' };
       }
     } else if (snap.sizeTriggers && snap.sizeTriggers.length) {
@@ -759,7 +761,7 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
         if (opt) {
           if (String(opt.text).trim() !== current) {
             await clickSelector(page, opt.selector);
-            snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, allowSameData: true, timeoutMs: 10000 });
+            snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, timeoutMs: 10000 });
             if (!snap) return { ok: false, error: '选择每页 ' + (String(opt.text).match(/^(\d+)/) || [])[1] + ' 后成绩列表未稳定' };
           }
           const match = /^(\d+)/.exec(String(opt.text));
@@ -821,7 +823,7 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
 
     while (true) {
       if (snap.loading) {
-        const settled = await waitForSettled(page, { requirePageOne: false, allowSameData: true, timeoutMs: 10000 });
+        const settled = await waitForSettled(page, { requirePageOne: false, timeoutMs: 10000 });
         if (!settled) return { ok: false, error: '读取分页数据时页面仍在加载' };
         snap = settled;
       }
@@ -1352,6 +1354,7 @@ async function readGradeHistory(page, studentCode) {
   let stageAt = Date.now();
   const table = await readGradeHistoryTable(page, studentCode, { allowTermSwitch: true });
   mark('table', stageAt);
+  if (table.code === 'GRADE_REFRESH_UNCONFIRMED') return { ...table, timings };
   if (table.ok && table.attempts && table.attempts.length) {
     timings.totalMs = Date.now() - startedAt;
     return { ...table, timings };
