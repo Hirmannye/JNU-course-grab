@@ -57,6 +57,10 @@ test('Tooltip/Popover 浏览器实测：样式参数、延迟淡入、翻转、�
   if (!exe) { t.skip('未找到本机 Edge/Chrome，跳过浏览器用例'); return; }
 
   const service = await startServer(0);
+  t.after(async () => {
+    await service.shutdown().catch(() => {});
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
   const base = `http://127.0.0.1:${service.port}`;
   const origStart = service.agent.start.bind(service.agent);
   const origStop = service.agent.stop.bind(service.agent);
@@ -69,6 +73,7 @@ test('Tooltip/Popover 浏览器实测：样式参数、延迟淡入、翻转、�
     chromiumSandbox: true,
     args: ['--no-proxy-server'],
   });
+  t.after(async () => { await browser.close().catch(() => {}); });
   const errors = [];
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
@@ -295,8 +300,56 @@ test('Tooltip/Popover 浏览器实测：样式参数、延迟淡入、翻转、�
   } finally {
     service.agent.start = origStart;
     service.agent.stop = origStop;
-    await browser.close();
-    await service.shutdown();
-    fs.rmSync(runtimeDir, { recursive: true, force: true });
   }
+});
+
+test('Tooltip 恢复 title：提示期间业务新设置的 title 不被旧缓存覆盖，未改动时正常恢复', { timeout: 60_000 }, async t => {
+  const exe = findEdgeExecutable();
+  if (!exe) { t.skip('未找到本机 Edge/Chrome，跳过浏览器用例'); return; }
+  const http = require('node:http');
+  const rootDir = path.join(__dirname, '..');
+  const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"></head><body>' +
+    '<button id="bizBtn" type="button" title="收起侧栏">收起</button>' +
+    '<button id="plainBtn" type="button" title="原始提示">普通</button>' +
+    '<script src="/lib/tooltip.js"></script></body></html>';
+  const server = http.createServer((req, res) => {
+    if (req.url === '/' || req.url.startsWith('/?')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(html); return; }
+    if (req.url === '/lib/tooltip.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      fs.createReadStream(path.join(rootDir, 'public/lib/tooltip.js')).pipe(res);
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.closeAllConnections?.(); server.close(resolve); }));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
+  t.after(async () => { await browser.close().catch(() => {}); });
+  const page = await browser.newPage({ viewport: { width: 1024, height: 768 } });
+  await page.goto(base, { waitUntil: 'load' });
+  await page.waitForFunction(() => Boolean(window.Tooltip));
+
+  const result = await page.evaluate(async () => {
+    const biz = document.getElementById('bizBtn');
+    const plain = document.getElementById('plainBtn');
+    biz.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+    const stashedAway = !biz.hasAttribute('title');
+    biz.setAttribute('title', '展开侧栏');
+    biz.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 20));
+    const afterBiz = biz.getAttribute('title');
+
+    plain.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+    const plainStashed = !plain.hasAttribute('title');
+    plain.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 20));
+    return { stashedAway, afterBiz, plainStashed, afterPlain: plain.getAttribute('title') };
+  });
+  assert.deepEqual(result, {
+    stashedAway: true,
+    afterBiz: '展开侧栏',
+    plainStashed: true,
+    afterPlain: '原始提示',
+  });
 });

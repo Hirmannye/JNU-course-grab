@@ -33,18 +33,19 @@ test('页面左上角标题：同步侧栏彩色图标、无底部轮廓线、�
   const exe = findEdgeExecutable();
   if (!exe) { t.skip('未找到本机 Edge，跳过浏览器用例'); return; }
 
-  const service = await startServer(0);
-  const base = `http://127.0.0.1:${service.port}`;
-  service.agent.start = async () => { throw new Error('离线测试禁止启动学校浏览器'); };
-
-  const browser = await chromium.launch({
-    executablePath: exe,
-    headless: true,
-    chromiumSandbox: true,
-    args: ['--no-proxy-server'],
-  });
+  let service = null;
+  let browser = null;
   const errors = [];
   try {
+    service = await startServer(0);
+    const base = `http://127.0.0.1:${service.port}`;
+    service.agent.start = async () => { throw new Error('离线测试禁止启动学校浏览器'); };
+    browser = await chromium.launch({
+      executablePath: exe,
+      headless: true,
+      chromiumSandbox: true,
+      args: ['--no-proxy-server'],
+    });
     const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
     await context.route('**/*', route => {
       const url = route.request().url();
@@ -165,8 +166,8 @@ test('页面左上角标题：同步侧栏彩色图标、无底部轮廓线、�
     assert.deepEqual(errors, [], '零 pageerror / 零 CSP 错误');
     await context.close();
   } finally {
-    await browser.close().catch(() => {});
-    await service.shutdown().catch(() => {});
+    if (browser) await browser.close().catch(() => {});
+    if (service) await service.shutdown().catch(() => {});
     fs.rmSync(runtimeDir, { recursive: true, force: true });
   }
 });

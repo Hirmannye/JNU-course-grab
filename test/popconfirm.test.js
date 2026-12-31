@@ -53,6 +53,10 @@ test('Popconfirm 浏览器实测：视觉规范、箭头指向、三种关闭、
   if (!exe) { t.skip('未找到本机 Edge/Chrome，跳过浏览器用例'); return; }
 
   const service = await startServer(0);
+  t.after(async () => {
+    await service.shutdown().catch(() => {});
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
   const base = `http://127.0.0.1:${service.port}`;
   const origStart = service.agent.start.bind(service.agent);
   service.agent.start = async () => { throw new Error('离线 Popconfirm 测试禁止启动真实学校浏览器'); };
@@ -72,6 +76,7 @@ test('Popconfirm 浏览器实测：视觉规范、箭头指向、三种关闭、
     chromiumSandbox: true,
     args: ['--no-proxy-server'],
   });
+  t.after(async () => { await browser.close().catch(() => {}); });
   const errors = [];
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
@@ -325,8 +330,5 @@ test('Popconfirm 浏览器实测：视觉规范、箭头指向、三种关闭、
     await context.close();
   } finally {
     service.agent.start = origStart;
-    await browser.close().catch(() => {});
-    await service.shutdown().catch(() => {});
-    fs.rmSync(runtimeDir, { recursive: true, force: true });
   }
 });

@@ -58,6 +58,14 @@
   #timetablePage .schedule-head select { max-width: 150px; }
 }
 @media print {
+  html:has(#timetablePage:not([hidden])), body:has(#timetablePage:not([hidden])) { height: auto !important; overflow: visible !important; background: white !important; }
+  body:has(#timetablePage:not([hidden])) .work-area,
+  body:has(#timetablePage:not([hidden])) .workbench { display: block !important; width: 100% !important; height: auto !important; overflow: visible !important; padding: 0 !important; margin: 0 !important; }
+  body:has(#timetablePage:not([hidden])) #workspacePanes,
+  body:has(#timetablePage:not([hidden])) #workspacePanes.is-split { display: block !important; width: 100% !important; overflow: visible !important; }
+  body:has(#timetablePage:not([hidden])) .workspace-pane:not(:has(#timetablePage)),
+  body:has(#timetablePage:not([hidden])) .workspace-splitter { display: none !important; }
+  body:has(#timetablePage:not([hidden])) .workspace-pane:has(#timetablePage) { display: block !important; width: 100% !important; overflow: visible !important; border: 0 !important; box-shadow: none !important; }
   body:has(#timetablePage:not([hidden])) .sidebar,
   body:has(#timetablePage:not([hidden])) .topbar,
   body:has(#timetablePage:not([hidden])) .pane-head,

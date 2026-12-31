@@ -1076,7 +1076,10 @@
         const generation = profileGeneration;
         const opening = api('/api/login', 'POST', { profileId: this.state?.activeProfileId, target })
           .then(next => {
-            if (generation === profileGeneration && !lifecycle.signal.aborted) return this.applyActionState(next, seq);
+            if (generation !== profileGeneration || lifecycle.signal.aborted) return;
+            return this.applyActionState(next, seq).then(() => {
+              if (generation === profileGeneration && !lifecycle.signal.aborted) this.maybePromptIdentityMismatch(this.state || next);
+            });
           });
         this._openingLogin = opening;
         try { await opening; }
@@ -1141,12 +1144,16 @@
           const button = $(id);
           if (!button) return;
           button.addEventListener('click', async () => {
+            const profileId = this.state?.activeProfileId;
             try {
               const sseSeqBefore = this._sseStateSeq || 0;
-              const next = await api(path, 'POST', { mode });
+              const next = await this.runWithIdentityRetry(() => api(path, 'POST', { mode }), { profileId, anchor: button });
+              if (lifecycle.signal.aborted || this.state?.activeProfileId !== profileId) return;
               await this.applyActionState(next, sseSeqBefore);
               this.toast(message);
-            } catch (e) { this.toast(e.message, true); }
+            } catch (e) {
+              if (!lifecycle.signal.aborted && this.state?.activeProfileId === profileId) this.toast(e.message, true);
+            }
           });
         };
         bindModeButton('startSnipButton', '/api/start', 'snip', '已开始蹲课任务');
@@ -1241,6 +1248,98 @@
           if (ev.target === $('modalBackdrop')) this.dismissModal();
         });
 
+      },
+
+      isIdentityMismatchError(error) {
+        return Boolean(error && error.status === 409 && (error.body?.code === 'IDENTITY_MISMATCH' || error.code === 'IDENTITY_MISMATCH'));
+      },
+
+      _identityKeyOf(info) {
+        return [info?.profileId || '', info?.expected || '', info?.actual || '', info?.at || '', info?.stage || ''].join('|');
+      },
+
+      async confirmIdentityMismatch(info = {}, opts = {}) {
+        const activeId = this.state?.activeProfileId;
+        if (!info || info.profileId !== activeId || lifecycle.signal.aborted) return false;
+        if (this.state?.settings?.disableIdentityWarning) return false;
+        if (this._identityPromptPromise) return this._identityPromptPromise;
+        const generation = profileGeneration;
+        const task = (async () => {
+          const go = await confirmFn('当前登录学号与档案学号不一致', {
+            title: '登录学号与档案学号不一致',
+            detail: '当前登录学号 ' + (info.actual || '（未能识别）') + '，档案学号 ' + (info.expected || '（未填写）') + '。继续操作会把学校会话里的已选与课表写入当前档案。',
+            danger: true,
+            cancelText: '取消并返回',
+            confirmText: '关闭检验继续',
+            anchor: opts.anchor,
+          });
+          if (lifecycle.signal.aborted || generation !== profileGeneration || this.state?.activeProfileId !== activeId) return false;
+          if (!go) {
+            if (opts.fromState) this._identityCancelled = { pair: [info.profileId, info.expected, info.actual].join('|'), at: Date.now() };
+            return false;
+          }
+          try {
+            const s = this.state?.settings || {};
+            const next = await api('/api/settings', 'PATCH', {
+              portal: s.portal || 'standard',
+              snipMinSeconds: Number(s.snipMinSeconds) || 20,
+              snipMaxSeconds: Number(s.snipMaxSeconds) || 30,
+              autoConfirm: s.autoConfirm !== false,
+              autoPickExperiment: s.autoPickExperiment === true,
+              disableIdentityWarning: true,
+            });
+            if (lifecycle.signal.aborted || generation !== profileGeneration || this.state?.activeProfileId !== activeId) return false;
+            if (next && next.settings) this.renderState(next);
+            else if (this.state?.settings) this.state.settings.disableIdentityWarning = true;
+            return true;
+          } catch (error) {
+            if (!lifecycle.signal.aborted && this.state?.activeProfileId === activeId) {
+              this.toast('关闭身份核验失败：' + (error?.message || error), true);
+            }
+            return false;
+          }
+        })();
+        this._identityPromptPromise = task;
+        try { return await task; }
+        finally { if (this._identityPromptPromise === task) this._identityPromptPromise = null; }
+      },
+
+      maybePromptIdentityMismatch(stateLike) {
+        const info = stateLike?.identityMismatch;
+        if (!info || info.forced || stateLike.settings?.disableIdentityWarning || this.state?.settings?.disableIdentityWarning) {
+          this._lastStateIdentityKey = '';
+          return;
+        }
+        if (info.profileId !== this.state?.activeProfileId) return;
+        const key = this._identityKeyOf(info);
+        if (this._lastStateIdentityKey === key) return;
+        this._lastStateIdentityKey = key;
+        this.confirmIdentityMismatch(info, { fromState: true }).catch(() => {});
+      },
+
+      async runWithIdentityRetry(execute, opts = {}) {
+        try {
+          return await execute();
+        } catch (error) {
+          if (!this.isIdentityMismatchError(error)) throw error;
+          const info = error.body?.identity || {};
+          const activeId = this.state?.activeProfileId;
+          if (!info.profileId || info.profileId !== activeId || (opts.profileId && opts.profileId !== activeId)) throw error;
+          const pair = [info.profileId, info.expected, info.actual].join('|');
+          if (opts.fromAction !== false && this._identityCancelled && this._identityCancelled.pair === pair && Date.now() - this._identityCancelled.at < 2000) {
+            this._identityCancelled = null;
+          } else {
+            this._identityCancelled = null;
+            const go = await this.confirmIdentityMismatch(info, opts);
+            if (go && !lifecycle.signal.aborted && (this.state?.activeProfileId === activeId) && (typeof opts.live !== 'function' || opts.live())) {
+              return execute();
+            }
+          }
+          const cancelled = new Error('已取消：登录学号与档案学号不一致');
+          cancelled.code = 'IDENTITY_MISMATCH_CANCELLED';
+          cancelled.cancelledByIdentity = true;
+          throw cancelled;
+        }
       },
 
       async patchSettings(extra) {
@@ -1390,7 +1489,8 @@
         const taskScrolls = Object.fromEntries(['grab', 'snip'].map(m => [m, this._taskUi(m, 'taskTableScroll').scrollTop]));
         const histScrolls = Object.fromEntries(['grab', 'snip'].map(m => [m, this._taskUi(m, 'historyTableScroll').scrollTop]));
         this.state = next;
-        if (profileIdentityChanged) this.resetThreeWay();
+        if (profileIdentityChanged) { this._identityCancelled = null; this.resetThreeWay(); }
+        this.maybePromptIdentityMismatch(next);
         checkLoginWaiters();
         this.confirmReplacement(next.pendingReplacementConfirm);
         if (Array.isArray(next.presets)) this.presetsCache = next.presets;
@@ -2540,7 +2640,7 @@
         input.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); save.click(); } });
         this.openModal('编辑档案信息', [
           el('p', { text: `当前档案：${profile.displayName}。可自定义昵称、学校与本机学号；实际选课仍使用学校网页当前登录的学号。` }),
-          el('div', { className: 'banner-note warn', text: '若学号与学校网页登录学号不一致，选课前和提交后会弹出提示，但仅提示、不拦截发送。' }),
+          el('div', { className: 'banner-note warn', text: '若学号与学校网页登录学号不一致，启动、已选同步和读取课表时会弹出确认，可选择取消或关闭核验后继续。' }),
           el('div', { className: 'form-grid' }, [
             el('div', { className: 'form-field' }, [el('label', { text: '显示名称（昵称）', attrs: { for: nameInput.id } }), nameInput]),
             el('div', { className: 'form-field' }, [el('label', { text: '学校', attrs: { for: schoolInput.id } }), schoolInput]),
@@ -2556,7 +2656,7 @@
         const accountInput = el('input', { id: 'npAccount', placeholder: '必填：1–20 位数字学号（保留前导零）', attrs: { required: '', inputmode: 'numeric', maxlength: '20', pattern: '[0-9]{1,20}', 'aria-label': '学号' } });
         const schoolInput = el('input', { id: 'npSchool', value: 'JNU' });
         const body = [
-          el('div', { className: 'banner-note warn', text: '请填写本人学号，用于核对学校登录学号。学号不符时仅提示，仍会提交。' }),
+          el('div', { className: 'banner-note warn', text: '请填写本人学号，用于核对学校登录学号。学号不符时会弹出确认，可选择取消或关闭核验后继续。' }),
           el('div', { className: 'banner-note', text: '每个档案单独保存本机任务和历史记录。' }),
           el('div', { className: 'form-grid' }, [
             el('div', { className: 'form-field' }, [el('label', { text: '显示名称（昵称）' }), nameInput]),
@@ -3249,7 +3349,7 @@
           ['hideDefaultWorkspace', '隐藏默认工作区档案', '从本机档案下拉菜单中隐藏默认工作区，保留已有数据'],
           ['keepAlive', '每分钟检查登录状态', '待命或等待任务时只读检查教务或选课登录状态'],
           ['ignoreBatchOpenTime', '跳过批次和开抢时间等待', '开启后任务可立即尝试提交，仍遵守批次截止时间和重试间隔'],
-          ['disableIdentityWarning', '关闭档案学号与当前登录学号核验', '关闭普通选课前后的学号核验提示。学业查询、已选同步和替换退课仍须核对本人身份'],
+          ['disableIdentityWarning', '强制不核验档案学号（危险）', '开启后不核对登录学号，学校会话的已选与课表会写入当前档案'],
         ];
         const list = el('fieldset', { id: 'preferenceSwitches', attrs: { 'aria-label': '设置' } });
         for (const [key, label, hint] of options) {
@@ -3613,7 +3713,8 @@
           try {
             const live = () => liveStatus.isConnected && this.state?.activeProfileId === profileId && batchCode === liveBatch.value;
             if (this.state.runtime.login !== 'ok' && !await this.waitForSchoolLogin(liveStatus, live)) return;
-            const summary = await api('/api/selected-courses/sync', 'POST', { profileId, batchCode });
+            const syncRequest = () => api('/api/selected-courses/sync', 'POST', { profileId, batchCode });
+            const summary = await this.runWithIdentityRetry(syncRequest, { profileId, anchor: syncButton, live });
             if (!liveStatus.isConnected || this.state?.activeProfileId !== profileId || batchCode !== liveBatch.value) return;
             const text = '本批次已选 ' + summary.count + ' 门，已知 ' + summary.credits + ' 学分'
               + (summary.unknown ? '，另有 ' + summary.unknown + ' 门学分未知' : '');
@@ -3622,6 +3723,10 @@
           } catch (error) {
             if (liveStatus.isConnected && this.state?.activeProfileId === profileId && batchCode === liveBatch.value) {
               this.toast(error.message, true);
+              if (error.cancelledByIdentity) {
+                liveStatus.classList.add('red');
+                liveStatus.textContent = error.message;
+              }
             }
           } finally { syncButton.disabled = false; }
         });
@@ -7161,8 +7266,8 @@
           const order = replacements.map(group => group.map(task => task.teachingClassId).join(' → ')).join('；');
           const snapshot = JSON.stringify([d, [...orders]]);
           if (!await confirmFn('确认加入替换蹲课组？', {
-            title: '确认加入替换蹲课组？', anchor: $('presetApplyButton'),
-            detail: '班号从高到低：' + order + '。执行时可退掉本组低顺位班级以换入高顺位班级。先退后选需另行确认。',
+            title: '确认加入替换蹲课组？', anchor: $('presetApplyButton'), danger: true,
+            detail: '执行时可退掉本组低顺位班级以换入高顺位班级。先退后选需另行确认。班号从高到低：' + order + '。',
           })) return;
           if (profileId !== this.state?.activeProfileId || this.activePresetDraft !== d ||
               snapshot !== JSON.stringify([this.collectPresetDraftFromDom(), [...this.selectedPresetOrders()]])) {

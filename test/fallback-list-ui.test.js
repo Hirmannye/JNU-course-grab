@@ -115,6 +115,10 @@ test('备选清单、分割线排序与行中央停留挂备选浏览器实测 +
   if (!exe) { t.skip('未找到本机 Edge/Chrome，跳过浏览器用例'); return; }
 
   const service = await startServer(0);
+  t.after(async () => {
+    await service.shutdown().catch(() => {});
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
   const base = `http://127.0.0.1:${service.port}`;
   service.agent.start = async () => { throw new Error('离线备选测试禁止启动真实学校浏览器'); };
   const profileRes = await fetch(`${base}/api/profiles`, {
@@ -140,6 +144,7 @@ test('备选清单、分割线排序与行中央停留挂备选浏览器实测 +
   for (const c of service.store.state.courses) idByCn[c.courseNumber] = c.id;
 
   const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
+  t.after(async () => { await browser.close().catch(() => {}); });
   const errors = [];
   const nativeDialogs = [];
   try {
@@ -561,8 +566,5 @@ test('备选清单、分割线排序与行中央停留挂备选浏览器实测 +
     assert.deepEqual(errors, [], '零 pageerror / 零 CSP 错误');
     await context.close();
   } finally {
-    await browser.close().catch(() => {});
-    await service.shutdown().catch(() => {});
-    fs.rmSync(runtimeDir, { recursive: true, force: true });
   }
 });

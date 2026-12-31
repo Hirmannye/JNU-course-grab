@@ -841,3 +841,68 @@ test('课程群长短名合并（浏览器全链路 linkAcademicCourses → Grad
   assert.equal(footRows[0][lastIdx], await page.locator('#gradeMatrixTable [data-matrix-grand-total]').textContent());
   assert.deepEqual(errors, [], '零 pageerror / CSP 报错: ' + errors.join(' | '));
 });
+
+test('二维表行数摘要反映实际学期行数（直接初始化与切换均正确），低视口筛选弹层可滚动到确定按钮', { timeout: 60_000 }, async t => {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge/Chrome，跳过浏览器用例'); return; }
+  const { server, base } = await startStaticServer();
+  const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
+  t.after(async () => {
+    await browser.close().catch(() => {});
+    if (server.closeAllConnections) server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+
+  const counts = await page.evaluate(() => {
+    const attempts = [
+      { courseKey: 'A', term: '2024-2025-1', courseName: '甲课', credits: 2, passed: true, group: '基础必修课' },
+      { courseKey: 'B', term: '2024-2025-1', courseName: '甲课', credits: 2, passed: false, group: '基础必修课' },
+      { courseKey: 'C', term: '2025-2026-1', courseName: '乙课', credits: 3, passed: true, group: '基础必修课' },
+      { courseKey: 'D', term: '2025-2026-1', courseName: '丙课', credits: 1, passed: false, group: '基础必修课' },
+      { courseKey: 'E', term: '2025-2026-1', courseName: '丁课', credits: 2, passed: false, group: '基础必修课' },
+    ];
+    const gv = window.GradeViews.render(document.getElementById('host'), { attempts, initialView: 'matrix' });
+    const directSummary = document.querySelector('[data-filter-summary]').textContent;
+    const directRows = document.querySelectorAll('#gradeMatrixTable tbody tr').length;
+    document.querySelector('[data-grade-view-tab="detail"]').click();
+    const detailSummary = document.querySelector('[data-filter-summary]').textContent;
+    const detailRows = document.querySelectorAll('#gradeHistoryTable tbody tr').length;
+    document.querySelector('[data-grade-view-tab="matrix"]').click();
+    const switchedSummary = document.querySelector('[data-filter-summary]').textContent;
+    return { directSummary, directRows, detailSummary, detailRows, switchedSummary };
+  });
+  assert.equal(counts.directRows, 2);
+  assert.equal(counts.directSummary, '共 2 行', '直接以二维表初始化时摘要显示实际学期行数而非 0');
+  assert.ok(counts.detailRows > 2, '夹具历次成绩行数与二维表学期数不同');
+  assert.equal(counts.detailSummary, '共 ' + counts.detailRows + ' 行');
+  assert.equal(counts.switchedSummary, '共 2 行', '切回二维表后摘要不沿用上一视图的行数');
+
+  await page.evaluate(attempts => {
+    window.GradeViews.render(document.getElementById('host'), { attempts });
+  }, Array.from({ length: 30 }, (_, i) => ({
+    courseKey: 'K' + i, term: '2025-2026-1', courseCode: 'C' + i, courseName: '筛选候选课' + String(i).padStart(2, '0'),
+    credits: 2, score: '80', passed: true, group: '基础必修课',
+  })));
+  await page.setViewportSize({ width: 800, height: 320 });
+  await page.locator('.gv-filter-btn').first().click();
+  await page.waitForSelector('.gv-filter-pop .gv-filter-ok');
+  const lowViewport = await page.evaluate(() => {
+    const pop = document.querySelector('.gv-filter-pop');
+    const r0 = pop.getBoundingClientRect();
+    pop.scrollTop = pop.scrollHeight;
+    const btn = pop.querySelector('.gv-filter-ok').getBoundingClientRect();
+    return { top: r0.top, bottom: r0.bottom, height: r0.height, btnTop: btn.top, btnBottom: btn.bottom, vh: window.innerHeight };
+  });
+  assert.ok(lowViewport.top >= 0 && lowViewport.bottom <= 320.5 && lowViewport.height <= 305, '320px 视口下弹层完整限制在视口内: ' + JSON.stringify(lowViewport));
+  assert.ok(lowViewport.btnTop >= 0 && lowViewport.btnBottom <= 320.5, '弹层内滚动后确定按钮位于视口内可点击: ' + JSON.stringify(lowViewport));
+  await page.click('.gv-filter-pop .gv-filter-ok');
+  await page.waitForSelector('.gv-filter-pop', { state: 'detached' });
+
+  await page.setViewportSize({ width: 800, height: 680 });
+  await page.locator('.gv-filter-btn').first().click();
+  await page.waitForSelector('.gv-filter-pop .gv-filter-ok');
+  const normalHeight = await page.evaluate(() => document.querySelector('.gv-filter-pop').getBoundingClientRect().height);
+  assert.ok(normalHeight > 0 && normalHeight < 400, '680px 视口下弹层保持自然高度不受压缩: ' + normalHeight);
+});

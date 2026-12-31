@@ -82,7 +82,8 @@ function englishPairOf(attempts, names) {
     if (!attempt.passed) continue;
     const name = text(attempt.courseName);
     if (!isEnglishPairName(name, names)) continue;
-    if (!found.has(name)) found.set(name, attempt);
+    const key = courseKey(attempt);
+    if (!found.has(key)) found.set(key, attempt);
   }
   return found;
 }
@@ -282,17 +283,28 @@ function reconcileThreeWay(input = {}, options = {}) {
 function fromCreditAudit(audit = {}) {
   const totals = audit.totals || {};
   const requirements = Array.isArray(audit.requirements) ? audit.requirements : [];
-  return {
-    programId: text(audit.programId),
-    planCredits: num(totals.planCredits),
-    plannerEarned: totals.earnedCredits === null || totals.earnedCredits === undefined ? null : num(totals.earnedCredits),
-    requirements: requirements.map(item => ({
+  const mapNode = (item, withSub) => {
+    const node = {
       id: text(item.requirementId) || text(item.id),
       name: text(item.name),
       required: num(item.required !== undefined ? item.required : item.minCredits),
       plannerEarned: item.earned === null || item.earned === undefined ? null : num(item.earned),
       plannerRemaining: item.remaining === null || item.remaining === undefined ? null : num(item.remaining),
-    })),
+    };
+    if (withSub && Array.isArray(item.subRequirements) && item.subRequirements.length) {
+      node.subRequirements = item.subRequirements.map(sub => ({
+        ...mapNode(sub, false),
+        kind: text(sub.kind) || 'knowledge-group',
+        mandatory: sub.mandatory !== false,
+      }));
+    }
+    return node;
+  };
+  return {
+    programId: text(audit.programId),
+    planCredits: num(totals.planCredits),
+    plannerEarned: totals.earnedCredits === null || totals.earnedCredits === undefined ? null : num(totals.earnedCredits),
+    requirements: requirements.map(item => mapNode(item, true)),
     unclassified: Array.isArray(audit.unclassified) ? audit.unclassified.map(text).filter(Boolean) : [],
     warnings: Array.isArray(audit.warnings) ? audit.warnings.map(entry => text(entry && entry.message ? entry.message : entry)).filter(Boolean) : [],
   };
@@ -309,15 +321,21 @@ function reconcileWithAudit(input = {}, options = {}) {
     term: text(item.term), category: text(item.category), group: text(item.group), passed: item.passed === true,
   })).filter(item => item.courseName);
   const { all, passed } = dedupePassed(attempts);
+  const recordKnown = record.ok !== false;
   const english = englishPairOf(attempts, settings.englishExclusive);
   const counted = new Map(passed);
   if (english.size > 1) for (const extra of [...english.values()].slice(1)) counted.delete(courseKey(extra));
   const recordEarned = round2([...counted.values()].reduce((sum, item) => sum + item.credits, 0));
 
   const items = [];
+  if (!recordKnown) {
+    items.push({ code: 'grade_record_missing', level: 'warn', name: '成绩记录',
+      message: '成绩未读到（' + (text(record.error) || '读取失败') + '），未做学分抵扣与缺学分判断', credits: 0 });
+  }
   if (english.size > 1) {
-    const duplicates = round2([...english.values()].slice(1).reduce((sum, item) => sum + item.credits, 0));
-    items.push({ code: 'english_exclusive_pair', level: 'warn', name: [...english.keys()].join(' / '),
+    const entries = [...english.values()];
+    const duplicates = round2(entries.slice(1).reduce((sum, item) => sum + item.credits, 0));
+    items.push({ code: 'english_exclusive_pair', level: 'warn', name: entries.map(item => item.courseName).join(' / '),
       message: '大学英语高级与中级为二选一关系，已按一门计入，重复学分 ' + duplicates + ' 未计入', credits: duplicates });
   }
   const schoolCategories = new Map((Array.isArray(progress.categories) ? progress.categories : []).map(item => [text(item.name), item]));
@@ -334,6 +352,29 @@ function reconcileWithAudit(input = {}, options = {}) {
       difference: schoolEarned === null || requirement.plannerEarned === null ? null : round2(schoolEarned - requirement.plannerEarned),
       currentCredits: school && school.currentCredits !== null && school.currentCredits !== undefined ? num(school.currentCredits) : null,
     };
+    if (Array.isArray(requirement.subRequirements) && requirement.subRequirements.length) {
+      node.subRequirements = requirement.subRequirements.map(sub => {
+        const remaining = sub.plannerRemaining !== null ? sub.plannerRemaining
+          : (sub.plannerEarned !== null ? round2(Math.max(0, sub.required - sub.plannerEarned)) : null);
+        return {
+          requirementId: sub.id,
+          name: sub.name,
+          kind: sub.kind,
+          mandatory: sub.mandatory !== false,
+          required: sub.required,
+          plannerEarned: sub.plannerEarned,
+          plannerRemaining: remaining,
+          remaining,
+          sufficient: remaining === null ? null : remaining <= 0,
+        };
+      });
+      for (const child of node.subRequirements) {
+        if (child.mandatory && child.remaining !== null && child.remaining > 0) {
+          items.push({ code: 'missing_required', level: 'warn', name: node.name + ' · ' + child.name,
+            message: '子要求「' + child.name + '」还缺 ' + child.remaining + ' 学分（要求 ' + child.required + '）', credits: child.remaining });
+        }
+      }
+    }
     if (node.difference !== null && Math.abs(node.difference) >= 0.005) {
       items.push({ code: 'school_vs_planner_diff', level: 'info', name: node.name,
         message: '学校学业完成（' + schoolEarned + '）与培养方案核算（' + requirement.plannerEarned + '）不一致', credits: node.difference });
@@ -359,16 +400,17 @@ function reconcileWithAudit(input = {}, options = {}) {
     totals: {
       planCredits: audit.planCredits,
       plannerEarned: audit.plannerEarned,
-      recordEarned,
+      recordEarned: recordKnown ? recordEarned : null,
       schoolRequired: progress.requiredCredits === null || progress.requiredCredits === undefined ? null : num(progress.requiredCredits),
       schoolEarned: schoolEarnedTotal,
       schoolCurrent: progress.currentCredits === null || progress.currentCredits === undefined ? null : num(progress.currentCredits),
-      plannerVsRecord: audit.plannerEarned === null ? null : round2(audit.plannerEarned - recordEarned),
-      schoolVsRecord: schoolEarnedTotal === null ? null : round2(schoolEarnedTotal - recordEarned),
+      plannerVsRecord: recordKnown && audit.plannerEarned !== null ? round2(audit.plannerEarned - recordEarned) : null,
+      schoolVsRecord: recordKnown && schoolEarnedTotal !== null ? round2(schoolEarnedTotal - recordEarned) : null,
     },
     modules,
     termTotals: termInfo.termTotals,
     items,
+    recordKnown,
     level: items.some(item => item.level === 'warn') ? 'warn' : 'ok',
   };
 }
@@ -453,12 +495,18 @@ function reconcileFromSources(sources = {}, options = {}) {
     term: text(item.term), category: text(item.category), group: text(item.group), passed: item.passed === true,
   })).filter(item => item.courseName);
   const { all, passed } = dedupePassed(mapped);
+  const recordKnown = input.record.ok !== false;
   const english = englishPairOf(mapped, settings.englishExclusive);
   const counted = new Map(passed);
   const items = [];
+  if (!recordKnown) {
+    items.push({ code: 'grade_record_missing', level: 'warn', name: '成绩记录',
+      message: '成绩未读到（' + (text(input.record.error) || '读取失败') + '），未做学分抵扣与缺学分判断', credits: 0 });
+  }
   if (english.size > 1) {
-    for (const extra of [...english.values()].slice(1)) counted.delete(courseKey(extra));
-    items.push({ code: 'english_exclusive_pair', level: 'warn', name: [...english.keys()].join(' / '),
+    const entries = [...english.values()];
+    for (const extra of entries.slice(1)) counted.delete(courseKey(extra));
+    items.push({ code: 'english_exclusive_pair', level: 'warn', name: entries.map(item => item.courseName).join(' / '),
       message: '大学英语高级与中级为二选一关系，已按一门计入', credits: 0 });
   }
   items.push(...attemptAnomalies(all, Number(input.gradeYear ?? NaN), settings));
@@ -467,12 +515,13 @@ function reconcileFromSources(sources = {}, options = {}) {
   const recordEarned = round2([...counted.values()].reduce((sum, item) => sum + item.credits, 0));
   return { totals: {
       planCredits: 0,
-      recordEarned,
+      recordEarned: recordKnown ? recordEarned : null,
       schoolRequired: input.progress && input.progress.requiredCredits !== null && input.progress.requiredCredits !== undefined ? num(input.progress.requiredCredits) : null,
       schoolEarned: input.progress && input.progress.earnedCredits !== null && input.progress.earnedCredits !== undefined ? num(input.progress.earnedCredits) : null,
       difference: null,
     },
     modules: [], termTotals: termInfo.termTotals, items,
+    recordKnown,
     level: items.some(item => item.level === 'warn') ? 'warn' : 'ok', source: 'record-only' };
 }
 const api = { termKey, normalizeCategoryName, findCategory, isEnglishPairName, reconcileThreeWay, reconcileWithAudit, reconcilePrograms, reconcileFromSources, fromCreditAudit, attemptAnomalies, termTotalsOf, DEFAULTS, courseKey };

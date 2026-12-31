@@ -48,10 +48,12 @@ async function measureFocusClearance(page, selector) {
 test('目录与筛选滚动容器边缘控件的焦点蓝圈四边完整不被裁剪（1280×860、980×680、批次上方/左侧）', { timeout: 90_000 }, async t => {
   const exe = findEdgeExecutable();
   if (!exe) { t.skip('未找到本机 Edge/Chrome，跳过浏览器检查'); return; }
-  const service = await startServer(0);
-  const base = `http://127.0.0.1:${service.port}`;
-  const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
+  let service = null;
+  let browser = null;
   try {
+    service = await startServer(0);
+    const base = `http://127.0.0.1:${service.port}`;
+    browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
     for (const viewport of [{ width: 1280, height: 860 }, { width: 980, height: 680 }]) {
       const page = await browser.newPage({ viewport });
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
@@ -69,8 +71,8 @@ test('目录与筛选滚动容器边缘控件的焦点蓝圈四边完整不被�
       await page.close();
     }
   } finally {
-    await browser.close();
-    await service.shutdown();
+    if (browser) await browser.close().catch(() => {});
+    if (service) await service.shutdown().catch(() => {});
     fs.rmSync(runtimeDir, { recursive: true, force: true });
   }
 });

@@ -23,8 +23,13 @@ test('浅灰外框白色圆角主工作区、按钮主实次描边收敛与导�
   const exe = findEdgeExecutable();
   if (!exe) { t.skip('未找到本机 Edge/Chrome，跳过浏览器用例'); return; }
   const service = await startServer(0);
+  t.after(async () => {
+    await service.shutdown().catch(() => {});
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
   const base = `http://127.0.0.1:${service.port}`;
   const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
+  t.after(async () => { await browser.close().catch(() => {}); });
   const errors = [];
   try {
     for (const viewport of [{ width: 1280, height: 860 }, { width: 980, height: 680 }, { width: 1920, height: 1080 }]) {
@@ -376,8 +381,5 @@ test('浅灰外框白色圆角主工作区、按钮主实次描边收敛与导�
     const criticalErrors = errors.filter(e => !/Failed to load resource/.test(e));
     assert.deepEqual(criticalErrors, [], `零 pageerror / 零 CSP 错误，实际：${JSON.stringify(errors)}`);
   } finally {
-    await browser.close();
-    await service.shutdown();
-    fs.rmSync(runtimeDir, { recursive: true, force: true });
   }
 });

@@ -52,6 +52,10 @@ test('抢课与蹲课独立页面：导航、双页并排、勾选/批量隔离�
   const exe = findEdge();
   if (!exe) { t.skip('未找到本机 Edge/Chrome，跳过浏览器用例'); return; }
   const service = await startServer(0);
+  t.after(async () => {
+    await service.shutdown().catch(() => {});
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
   const base = `http://127.0.0.1:${service.port}`;
 
   service.agent.start = async ({ mode } = {}) => {
@@ -112,6 +116,7 @@ test('抢课与蹲课独立页面：导航、双页并排、勾选/批量隔离�
   const idOf = code => stateNow.courses.find(c => c.courseNumber === code).id;
 
   const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
+  t.after(async () => { await browser.close().catch(() => {}); });
   const errors = [];
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
@@ -409,8 +414,5 @@ test('抢课与蹲课独立页面：导航、双页并排、勾选/批量隔离�
     assert.deepEqual(errors, [], `零 pageerror / CSP / 控制台错误: ${JSON.stringify(errors)}`);
     await context.close();
   } finally {
-    await browser.close().catch(() => {});
-    await service.shutdown();
-    fs.rmSync(runtimeDir, { recursive: true, force: true });
   }
 });

@@ -1078,6 +1078,7 @@ test('P7 折叠组删除确认：确认连带隐藏备选、取消不删、待�
 
 test('活动与已完成表显示教师/学分/上课时间，新建档案学号必填校验', { timeout: 90_000 }, async t => {
   const service = await startServer(0);
+  t.after(async () => { await service.shutdown().catch(() => {}); });
   const base = `http://127.0.0.1:${service.port}`;
   const created = await api(base, '/api/profiles', 'POST', { displayName: '显示测试档案', accountId: '0099880011', activate: true });
   const profileId = service.agent.store.activeProfileId || created.profileId;
@@ -1097,7 +1098,7 @@ test('活动与已完成表显示教师/学分/上课时间，新建档案学号
   service.agent.store.save();
 
   const browser = await launchBrowser(t);
-  if (!browser) { await service.shutdown(); return; }
+  if (!browser) return;
   let browserOpen = false;
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
@@ -1174,7 +1175,7 @@ test('活动与已完成表显示教师/学分/上课时间，新建档案学号
     await page.click('[aria-controls="profilesPage"]');
     await page.click('#newProfileButton');
     await page.waitForSelector('#npAccount');
-    assert.match(await page.locator('#modalBody').textContent(), /请填写本人学号，用于核对学校登录学号。学号不符时仅提示，仍会提交/);
+    assert.match(await page.locator('#modalBody').textContent(), /请填写本人学号，用于核对学校登录学号。学号不符时会弹出确认，可选择取消或关闭核验后继续/);
     const profilesCountBefore = service.agent.store.listProfiles().length;
     await page.getByRole('button', { name: '创建并激活', exact: true }).click();
     await page.waitForFunction(() => (document.getElementById('toast').textContent || '').includes('请填写本人学号'));
@@ -1195,7 +1196,6 @@ test('活动与已完成表显示教师/学分/上课时间，新建档案学号
     service.agent.store.state.courses = [];
     service.agent.store.state.completed = [];
     service.agent.store.save();
-    await service.shutdown().catch(() => {});
   }
 });
 
@@ -1314,6 +1314,7 @@ test('预约失效 problems 红色徽标与弹窗横幅，重建预约剔除已�
 
 test('目录差异提示、活动任务排序（上下移/单条序号/拖拽）与预设排序保存闭环', { timeout: 90_000 }, async t => {
   const service = await startServer(0);
+  t.after(async () => { await service.shutdown().catch(() => {}); });
   const base = `http://127.0.0.1:${service.port}`;
   await api(base, '/api/profiles', 'POST', { displayName: '目录差异与排序测试', accountId: '0099770022', activate: true });
   const profileId = service.agent.store.activeProfileId;
@@ -1338,7 +1339,7 @@ test('目录差异提示、活动任务排序（上下移/单条序号/拖拽）
   }), 'utf8');
 
   const browser = await launchBrowser(t);
-  if (!browser) { await service.shutdown(); return; }
+  if (!browser) return;
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
     page.setDefaultTimeout(12000);
@@ -1418,7 +1419,6 @@ test('目录差异提示、活动任务排序（上下移/单条序号/拖拽）
     await browser.close().catch(() => {});
     service.agent.store.state.courses = [];
     service.agent.store.save();
-    await service.shutdown().catch(() => {});
   }
 });
 
@@ -1640,6 +1640,75 @@ test('编辑档案信息弹窗、SSE 身份提示非阻塞 toast、默认工作�
     service.agent.store.save();
     await service.shutdown().catch(() => {});
   }
+});
+
+test('切档后到达的成功响应不覆盖当前档案 B（A 激活时服务端已 200 完成，切档后才交付响应）', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  t.after(async () => { await service.shutdown().catch(() => {}); });
+  const base = `http://127.0.0.1:${service.port}`;
+  const postApi = (p, body) => fetch(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }).then(r => r.json());
+  await postApi('/api/profiles/default/activate', {});
+  await postApi('/api/profiles', { displayName: '响应甲A', accountId: '00111111', activate: true });
+  const pidA = service.agent.store.activeProfileId;
+  await postApi('/api/profiles', { displayName: '响应乙B', accountId: '00222222', activate: false });
+  const pidB = service.agent.store.listProfiles().find(p => p.displayName === '响应乙B')?.profileId;
+  assert.ok(pidA && pidB && pidA !== pidB);
+
+  const browser = await launchBrowser(t);
+  if (!browser) return;
+  t.after(async () => { await browser.close().catch(() => {}); });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  page.setDefaultTimeout(15000);
+  await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(id => window.jnuWorkbench?.state?.activeProfileId === id, pidA);
+  await page.click('[aria-controls="profilesPage"]');
+  await page.click('#editAccountButton');
+  await page.waitForSelector('#editAccountId');
+  await page.fill('#editAccountId', '00333333');
+
+  await page.evaluate(() => {
+    const origFetch = window.fetch.bind(window);
+    window.__infoSettled = false;
+    window.fetch = (...args) => origFetch(...args).then(res => {
+      const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+      if (url.includes('/api/profiles/') && url.endsWith('/info')) {
+        const origText = res.text.bind(res);
+        res.text = (...args2) => origText(...args2).then(value => {
+          setTimeout(() => { window.__infoSettled = true; }, 60);
+          return value;
+        });
+      }
+      return res;
+    });
+  });
+
+  let releaseDelivery;
+  let markFetched;
+  const deliveryGate = new Promise(r => { releaseDelivery = r; });
+  const fetched = new Promise(r => { markFetched = r; });
+  await page.route('**/api/profiles/*/info', async route => {
+    const response = await route.fetch();
+    markFetched(response.status());
+    await deliveryGate;
+    await route.fulfill({ response }).catch(() => {});
+  });
+
+  await page.click('#saveAccountEditButton');
+  assert.equal(await fetched, 200, '档案 A 激活时请求已在服务端完成并返回 200 成功响应');
+  const accountOnDisk = pid => JSON.parse(fs.readFileSync(path.join(service.store.profilesDir, pid, 'profile.json'), 'utf8')).accountId;
+  assert.equal(accountOnDisk(pidA), '00333333', '服务端已在 A 激活时写入新学号');
+
+  await postApi(`/api/profiles/${pidB}/activate`);
+  await page.waitForFunction(id => window.jnuWorkbench?.state?.activeProfileId === id && (document.getElementById('profileLabel')?.textContent || '').includes('响应乙B'), pidB);
+  releaseDelivery();
+  await page.waitForFunction(() => window.__infoSettled === true);
+
+  assert.equal(await page.evaluate(() => window.jnuWorkbench.state.activeProfileId), pidB, '成功响应在切档后交付仍不得改回 A');
+  assert.match(await page.textContent('#profileLabel'), /响应乙B/);
+  assert.equal((await page.textContent('#toast')).includes('已保存当前档案学号'), false, '切档后不弹旧保存成功提示');
+  assert.equal(accountOnDisk(pidA), '00333333');
+  assert.equal(accountOnDisk(pidB), '00222222', 'B 学号不受 A 的响应影响');
+  await page.unroute('**/api/profiles/*/info');
 });
 
 test('档案信息自定义编辑、完整备份与分享副本分离、导入改资料与新 UUID 防跨人覆盖', { timeout: 90_000 }, async t => {
@@ -1864,10 +1933,11 @@ test('目录直投预设：按档案记忆与重载恢复、PUT去重与默认�
     await page.evaluate(() => { window.__kcPresetLayoutNode = document.querySelector('#presetsPage .preset-layout'); });
 
     // 再次勾选同一行投入（已在预设中，不新增）；右页预设 DOM 不被重复挂载破坏
-    assert.equal(await page.evaluate(() => window.__kcPresetLayoutNode === document.querySelector('#presetsPage .preset-layout')), true, '右页预设布局节点保持');
     if (!(await labRow.locator('input[data-cat-row]').isChecked())) await labRow.locator('input[data-cat-row]').check();
+    await page.evaluate(() => { document.getElementById('toast').textContent = ''; });
     await page.click('#addCheckedCatalogRowsButton');
-    await page.waitForTimeout(350);
+    await page.locator('#toast', { hasText: /已在预设中，已跳过重复项/ }).waitFor();
+    assert.equal(await page.evaluate(() => window.__kcPresetLayoutNode === document.querySelector('#presetsPage .preset-layout')), true, '重复投放完成后右页预设布局节点保持');
     assert.equal((await api(base, '/api/presets')).items.find(p => p.presetId === directPreset.presetId).targets.length, 2, '重复投入去重不新增目标');
 
     // 3) 下拉首项「新建预设」→ 直接点「加入预设」由后端推断学期并落盘、自动选中新预设 → 下拉新建/已有往返 → 重载恢复

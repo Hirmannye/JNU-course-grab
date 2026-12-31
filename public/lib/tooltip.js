@@ -97,8 +97,10 @@
     function restoreTitle(el) {
       if (el && savedTitles.has(el)) {
         const original = savedTitles.get(el);
-        if (original) el.setAttribute('title', original);
-        else el.removeAttribute('title');
+        if (el.getAttribute('title') === null) {
+          if (original) el.setAttribute('title', original);
+          else el.removeAttribute('title');
+        }
         savedTitles.delete(el);
       }
     }

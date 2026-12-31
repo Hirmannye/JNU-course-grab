@@ -23,6 +23,7 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
   let courses = [];
   let visible = [];
   let lastRows = '';
+  let viewVersion = 0;
   let exporting = false;
   let exportingImage = false;
   let reading = false;
@@ -79,6 +80,7 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
     courses = [];
     updateControls(false);
     lastRows = '';
+    viewVersion++;
     active = false;
   }
 
@@ -230,6 +232,7 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
 
   function draw() {
     if (week.disabled) return;
+    viewVersion++;
     const scope = primaryOnlyToggle.checked ? window.Timetable.primaryOnly(courses) : courses;
     visible = scope.filter(course => course.term === currentTerm);
     if (printTitle) printTitle.textContent = '我的课表 · ' + (currentTerm || '未识别学期');
@@ -288,7 +291,8 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
   }
 
   function enrichRowFromCatalog(row, pool) {
-    let cands = pool.filter(c => (!row.term || !c.term || sameTerm(row.term, c.term)));
+    let cands = pool.filter(c => (!row.term || !c.term || sameTerm(row.term, c.term)) &&
+      (!row.batchCode || !c.batchCode || row.batchCode === c.batchCode));
     if (row.courseNumber) cands = cands.filter(c => c.courseNumber === row.courseNumber);
     else if (row.courseName) cands = cands.filter(c => c.courseName === row.courseName);
     else return;
@@ -306,8 +310,9 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
       row.testTeachingClassId = match.testTeachingClassId;
       row.courseNumber = match.courseNumber;
       row.localClassId = false;
-    } else if (row.teachingClassId) cands = cands.filter(c => c.teachingClassId === row.teachingClassId);
-    if (row.testTeachingClassId) cands = cands.filter(c => c.testTeachingClassId === row.testTeachingClassId);
+    } else if (row.teachingClassId) {
+      cands = cands.filter(c => c.teachingClassId === row.teachingClassId && c.testTeachingClassId === row.testTeachingClassId);
+    } else if (row.testTeachingClassId) cands = cands.filter(c => c.testTeachingClassId === row.testTeachingClassId);
     if (!cands.length) return;
     const uniqueValues = key => [...new Set(cands.map(c => c[key]).filter(v => v !== null && v !== undefined && v !== ''))];
     if (!row.teachingClassId) {
@@ -582,10 +587,10 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
   printButton.addEventListener('click', () => window.print());
   exportButton?.addEventListener('click', async () => {
     if (exporting || exportingImage) return;
-    const request = generation;
+    const request = viewVersion;
     const snapshot = visible;
     const snapshotTerm = currentTerm || '未识别学期';
-    const current = () => request === generation && snapshot === visible;
+    const current = () => request === viewVersion && snapshot === visible;
     exporting = true;
     exportButton.disabled = true;
     if (exportImageButton) exportImageButton.disabled = true;
@@ -604,12 +609,12 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
   });
   exportImageButton?.addEventListener('click', async () => {
     if (exporting || exportingImage) return;
-    const request = generation;
+    const request = viewVersion;
     const snapshot = visible;
     const snapshotTerm = currentTerm || '未识别学期';
     const weekValue = week.value;
     const budgetSnapshot = { ...budget() };
-    const current = () => request === generation && snapshot === visible && week.value === weekValue;
+    const current = () => request === viewVersion && snapshot === visible && week.value === weekValue;
     exportingImage = true;
     exportImageButton.disabled = true;
     if (exportButton) exportButton.disabled = true;
@@ -649,7 +654,10 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
       }
       if (typeof api !== 'function') throw new Error('当前环境不支持读取');
       status.textContent = '正在跳转并读取当前课表…';
-      const res = await api('/api/selection-timetable', 'POST', { profileId });
+      const readRequest = () => api('/api/selection-timetable', 'POST', { profileId });
+      const res = typeof workbench.runWithIdentityRetry === 'function'
+        ? await workbench.runWithIdentityRetry(readRequest, { profileId, anchor: readButton, live })
+        : await readRequest();
       if (!live()) return;
       if (res && Array.isArray(res.timetableSelectedCourses) && res.settings && typeof workbench.renderState === 'function') {
         workbench.renderState(res);

@@ -1393,3 +1393,217 @@ test('课表读取按钮调用当前课表接口、失败保留旧视图；批�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('timetable-panel 补全排课排除批次不一致与空实验班误配、内容未变刷新不取消 HTML 导出', { timeout: 60_000 }, async t => {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge'); return; }
+  const rootDir = path.join(__dirname, '..');
+  const files = {
+    '/course-rules.js': path.join(rootDir, 'public/lib/course-rules.js'),
+    '/lib/timetable.js': path.join(rootDir, 'public/lib/timetable.js'),
+    '/timetable-panel.js': path.join(rootDir, 'public/lib/timetable-panel.js'),
+    '/timetable.css': path.join(rootDir, 'public/timetable.css'),
+  };
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'"><link rel="stylesheet" href="/timetable.css"></head><body>
+  <section class="workspace-page" id="timetablePage"><header class="schedule-head"><h2 id="timetableTitle">我的课表</h2><button class="btn" id="localTimetableButton" type="button">本地本期课表</button><button class="btn" id="readSelectionTimetableButton" type="button">读取本期课表</button><select id="timetablePreset"></select><label class="schedule-primary-only"><input type="checkbox" id="timetablePrimaryOnly" checked>只看首选</label><select id="timetableWeek"></select><span id="timetableStatus" role="status"></span><button id="exportTimetableImageButton" type="button">导出图片</button><button id="exportTimetableButton" type="button">导出离线 HTML</button><button id="printTimetableButton" type="button">打印课表</button><button id="closeTimetableButton" type="button">返回</button></header><div class="schedule-scroll"><h2 id="timetablePrintTitle"></h2><div class="timetable-view" id="timetableView"></div><div id="timetableUnscheduled"></div></div></section>
+  <script src="/course-rules.js"></script><script src="/lib/timetable.js"></script><script src="/timetable-panel.js"></script></body></html>`;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/' || req.url.startsWith('/?')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(html); return; }
+    if (files[req.url]) { res.writeHead(200, { 'Content-Type': req.url.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8' }); res.end(fs.readFileSync(files[req.url])); return; }
+    res.writeHead(404); res.end('not found');
+  });
+  await listenBrowserSafe(server);
+  const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
+  t.after(async () => {
+    await browser.close().catch(() => {});
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  page.setDefaultTimeout(8000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: 'load' });
+  const waitSettled = () => page.waitForFunction(() => !document.getElementById('timetableWeek').disabled && document.getElementById('timetableStatus').textContent !== '正在核对本地目录…');
+
+  await page.evaluate(() => {
+    window.__state = { activeProfileId: 'p1', timetableSelectedCourses: [], selectedCourses: [], settings: {}, presets: [] };
+    window.__catalogs = [];
+    window.__exportDownloads = [];
+    window.__releaseExportGate = null;
+    window.__gateExport = false;
+    window.__exportingActive = false;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      if (window.__exportingActive && String(url).includes('/timetable.css')) {
+        return new Promise(resolve => { window.__releaseExportGate = () => resolve(origFetch(input, init)); });
+      }
+      return origFetch(input, init);
+    };
+    const workbench = {
+      get state() { return window.__state; },
+      localCatalogs: [],
+      loadedCatalogs: new Map(),
+      fetchCatalogSummaries: async () => window.__catalogs,
+      getCatalogSummaries: () => window.__catalogs,
+      renderState: next => { window.__state = next; },
+    };
+    window.__panel = window.createTimetablePanel(workbench, {
+      api: async () => ({ items: window.__catalogs }),
+      downloadFn: async (name, content) => { window.__exportDownloads.push({ name, size: String(content).length }); },
+    });
+    window.__panel.open('selected');
+  });
+
+  // 1) 已选属于 B1 缺排课，仅 B2 目录含同班号排课：不得借用 B2 时间
+  await page.evaluate(async () => {
+    const term = '2026-2027-2';
+    window.__state.timetableSelectedCourses = [{ term, batchCode: 'B1', courseNumber: 'C100', teachingClassId: 'TC1', testTeachingClassId: '', courseName: '批次隔离课', credits: 2 }];
+    window.__catalogs = [{ catalogId: 'cat-b2', term, batchCode: 'B2', rows: [
+      { courseNumber: 'C100', courseName: '批次隔离课', teachingClassId: 'TC1', testTeachingClassId: '', credits: 2, teachingPlace: '1-16周 星期一 第1-2节' },
+    ] }];
+    await window.__panel.refresh();
+  });
+  await waitSettled();
+  assert.equal(await page.locator('#timetableView .tt-block').count(), 0, 'B1 已选不得借用 B2 目录同班号的排课');
+  const unsched1 = await page.locator('#timetableUnscheduled').textContent();
+  assert.match(unsched1, /批次隔离课/);
+  assert.match(unsched1, /上课时间待核对/);
+
+  // 对照：补入 B1 自身目录后排课正常补出
+  await page.evaluate(async () => {
+    const term = '2026-2027-2';
+    window.__catalogs.push({ catalogId: 'cat-b1', term, batchCode: 'B1', rows: [
+      { courseNumber: 'C100', courseName: '批次隔离课', teachingClassId: 'TC1', testTeachingClassId: '', credits: 2, teachingPlace: '1-16周 星期二 第3-4节' },
+    ] });
+    await window.__panel.refresh();
+  });
+  await page.locator('#timetableView .tt-block').first().waitFor();
+
+  // 2) testTeachingClassId 为空时必须精确匹配空值，不得借用 LAB1 排课
+  await page.evaluate(async () => {
+    const term = '2026-2027-2';
+    window.__state.timetableSelectedCourses = [{ term, batchCode: 'B1', courseNumber: 'C200', teachingClassId: 'TC9', testTeachingClassId: '', courseName: '无实验班课', credits: 2 }];
+    window.__catalogs = [{ catalogId: 'cat-lab', term, batchCode: 'B1', rows: [
+      { courseNumber: 'C200', courseName: '无实验班课', teachingClassId: 'TC9', testTeachingClassId: 'LAB1', credits: 2, teachingPlace: '1-16周 星期四 第5-6节' },
+    ] }];
+    await window.__panel.refresh();
+  });
+  await page.waitForFunction(() => document.getElementById('timetableStatus').textContent !== '正在核对本地目录…' && document.querySelectorAll('#timetableView .tt-block').length === 0);
+  await waitSettled();
+  const unsched2 = await page.locator('#timetableUnscheduled').textContent();
+  assert.match(unsched2, /无实验班课/);
+  assert.match(unsched2, /上课时间待核对/, '空实验班号不得借用 LAB1 的排课时间');
+
+  await page.evaluate(async () => {
+    window.__catalogs[0].rows.push({ courseNumber: 'C200', courseName: '无实验班课', teachingClassId: 'TC9', testTeachingClassId: '', credits: 2, teachingPlace: '1-16周 星期五 第7-8节' });
+    await window.__panel.refresh();
+  });
+  await page.locator('#timetableView .tt-block').first().waitFor();
+
+  // 3) HTML 导出等待组件文件时，内容未变的 refresh 不取消导出；筛选变化才取消
+  await page.evaluate(async () => {
+    window.__state.timetableSelectedCourses = [{ term: '2026-2027-2', batchCode: 'B1', courseNumber: 'C300', teachingClassId: 'TC3', testTeachingClassId: '', courseName: '导出稳定课', credits: 2, teachingPlace: '1-16周 星期一 第1-2节' }];
+    window.__catalogs = [];
+    await window.__panel.refresh();
+  });
+  await page.locator('#timetableView .tt-block').first().waitFor();
+  await page.evaluate(() => { window.__exportingActive = true; window.__releaseExportGate = null; });
+  await page.click('#exportTimetableButton');
+  await page.waitForFunction(() => typeof window.__releaseExportGate === 'function' && document.getElementById('exportTimetableButton').disabled);
+  await page.evaluate(async () => { await window.__panel.refresh(); });
+  await page.evaluate(() => window.__releaseExportGate());
+  await page.waitForFunction(() => !document.getElementById('exportTimetableButton').disabled);
+  assert.equal(await page.evaluate(() => window.__exportDownloads.length), 1, '内容未变的 refresh 不应取消正在进行的 HTML 导出');
+
+  await page.evaluate(() => { window.__releaseExportGate = null; });
+  await page.click('#exportTimetableButton');
+  await page.waitForFunction(() => typeof window.__releaseExportGate === 'function' && document.getElementById('exportTimetableButton').disabled);
+  await page.click('#timetablePrimaryOnly');
+  await page.evaluate(() => window.__releaseExportGate());
+  await page.waitForFunction(() => !document.getElementById('exportTimetableButton').disabled);
+  assert.equal(await page.evaluate(() => window.__exportDownloads.length), 1, '筛选条件变化后旧导出仍被取消');
+  assert.deepEqual(errors, [], '全程零未捕获异常');
+});
+
+test('双页并排时打印课表占满整页宽度，另一窗格与分隔条不占版面，第 12 节和底部说明完整', { timeout: 60_000 }, async t => {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge'); return; }
+  const rootDir = path.join(__dirname, '..');
+  const files = {
+    '/style.css': path.join(rootDir, 'public/style.css'),
+    '/timetable.css': path.join(rootDir, 'public/timetable.css'),
+    '/course-rules.js': path.join(rootDir, 'public/lib/course-rules.js'),
+    '/lib/timetable.js': path.join(rootDir, 'public/lib/timetable.js'),
+  };
+  const head = `<header class="schedule-head"><h2 id="timetableTitle">我的课表</h2></header><div class="schedule-scroll"><h2 id="timetablePrintTitle">我的课表 · 2026-2027-2</h2><div class="timetable-view" id="timetableView"></div><div id="timetableUnscheduled" class="timetable-unscheduled"></div></div>`;
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/timetable.css"></head><body>
+  <div class="app-shell"><aside class="sidebar">侧栏</aside><div class="work-area"><div class="workbench"><div id="workspacePanes" class="is-split">
+    <div class="workspace-pane" id="pane1"><div class="pane-head">目录标题</div><section class="workspace-page" id="otherPage">另一页内容</section></div>
+    <div class="workspace-splitter" role="separator"></div>
+    <div class="workspace-pane" id="pane2"><div class="pane-head">课表标题</div><section class="workspace-page" id="timetablePage" hidden>${head}</section></div>
+  </div></div></div></div>
+  <script src="/course-rules.js"></script><script src="/lib/timetable.js"></script></body></html>`;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/' || req.url.startsWith('/?')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(html); return; }
+    if (files[req.url]) { res.writeHead(200, { 'Content-Type': req.url.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8' }); res.end(fs.readFileSync(files[req.url])); return; }
+    res.writeHead(404); res.end('not found');
+  });
+  await listenBrowserSafe(server);
+  const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
+  t.after(async () => {
+    await browser.close().catch(() => {});
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: 'load' });
+  await page.evaluate(() => {
+    const rows = [
+      { courseNumber: 'P01', courseName: '早间虚构课', teachingClassId: 'P-T1', testTeachingClassId: '', term: '2026-2027-2', credits: 2, teachingPlace: '1-16周 星期一 第1-2节 101' },
+      { courseNumber: 'P02', courseName: '午后虚构课', teachingClassId: 'P-T2', testTeachingClassId: '', term: '2026-2027-2', credits: 2, teachingPlace: '1-16周 星期三 第11-12节 112' },
+    ];
+    const courses = window.CourseRules.buildTimetableCourses(rows, []);
+    window.Timetable.render(document.getElementById('timetableView'), courses, 0, {});
+  });
+  await page.emulateMedia({ media: 'print' });
+
+  const measure = placement => page.evaluate(which => {
+    const panes = document.getElementById('workspacePanes');
+    const p1 = document.getElementById('pane1');
+    const p2 = document.getElementById('pane2');
+    const split = panes.querySelector('.workspace-splitter');
+    if (which === 'left') { panes.insertBefore(p2, p1); panes.insertBefore(split, p1); }
+    else if (which === 'right') { panes.insertBefore(p1, p2); panes.insertBefore(split, p2); }
+    else { panes.classList.remove('is-split'); }
+    if (which !== 'single') panes.classList.add('is-split');
+    const pageEl = document.getElementById('timetablePage');
+    pageEl.hidden = false;
+    const r = pageEl.getBoundingClientRect();
+    const view = document.getElementById('timetableView').getBoundingClientRect();
+    const slots = [...document.querySelectorAll('#timetableView .tt-period-slot')];
+    const lastSlot = slots[slots.length - 1]?.getBoundingClientRect();
+    const bottomBox = document.querySelector('#timetableView .tt-unknown')?.getBoundingClientRect();
+    return {
+      width: r.width,
+      viewWidth: view.width,
+      otherDisplay: getComputedStyle(document.getElementById('otherPage').closest('.workspace-pane')).display,
+      splitterDisplay: getComputedStyle(split).display,
+      lastPeriodText: slots[slots.length - 1]?.textContent || '',
+      lastSlotHeight: lastSlot?.height || 0,
+      bottomBelowGrid: bottomBox ? bottomBox.bottom >= view.top + 400 && bottomBox.height > 0 : false,
+    };
+  }, placement);
+
+  const single = await measure('single');
+  assert.ok(single.width >= 1200 && single.viewWidth >= single.width - 40, '单页打印基线宽度正常: ' + JSON.stringify(single));
+  for (const placement of ['left', 'right']) {
+    const m = await measure(placement);
+    assert.ok(m.width >= single.width - 2, `课表在${placement}窗格时打印宽度占满整页（接近单页宽度）: ` + JSON.stringify({ m, single }));
+    assert.equal(m.otherDisplay, 'none', '未显示课表的窗格打印时隐藏');
+    assert.equal(m.splitterDisplay, 'none', '分隔条打印时隐藏');
+    assert.ok(m.lastSlotHeight > 0 && m.lastPeriodText.includes('12'), '第 12 节在打印中完整呈现: ' + JSON.stringify(m));
+    assert.equal(m.bottomBelowGrid, true, '底部说明区在打印中完整渲染未被裁切: ' + JSON.stringify(m));
+  }
+});

@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { reconcileWithAudit, reconcilePrograms, fromCreditAudit } = require('../public/lib/three-way-reconcile');
+const { reconcileWithAudit, reconcilePrograms, reconcileFromSources, fromCreditAudit } = require('../public/lib/three-way-reconcile');
 
 const audit = {
   programId: 'AUDIT-1',
@@ -84,4 +84,47 @@ test('多方案时按缺学分与差额排出最匹配方案', () => {
   assert.equal(best.programId, 'AUDIT-1', '缺学分更少的方案应排第一');
   assert.equal(ranked[0].programId, 'AUDIT-1');
   assert.equal(fromCreditAudit(audit).planCredits, 20);
+});
+
+test('审计与仅成绩分支成绩读取失败时保留 recordKnown=false 与缺失告警，不按 0 学分比较', () => {
+  const failedRecord = { ok: false, attempts: [], error: '离线' };
+  const result = reconcileWithAudit({ audit, record: failedRecord, progress, gradeYear: 2026 });
+  assert.equal(result.recordKnown, false);
+  assert.equal(result.totals.recordEarned, null, '成绩不可用不得核算为 0');
+  assert.equal(result.totals.plannerVsRecord, null);
+  assert.equal(result.totals.schoolVsRecord, null);
+  assert.ok(result.items.some(item => item.code === 'grade_record_missing'));
+  assert.equal(result.modules[0].schoolEarned, 5, '仍可比较审计与学校汇总');
+
+  const viaSources = reconcileFromSources({ audit, record: failedRecord, progress, gradeYear: 2026 });
+  assert.equal(viaSources.recordKnown, false);
+  assert.equal(viaSources.totals.recordEarned, null);
+  assert.equal(viaSources.totals.plannerVsRecord, null);
+  assert.equal(viaSources.totals.schoolVsRecord, null);
+  assert.ok(viaSources.items.some(item => item.code === 'grade_record_missing'));
+});
+
+test('审计子要求保留并报告必需子项缺口，即使父项总学分已满足', () => {
+  const auditWithSub = {
+    programId: 'AUDIT-SUB',
+    totals: { planCredits: 10, earnedCredits: 10, remainingCredits: 0 },
+    requirements: [{
+      requirementId: 'p1', name: '通识必修', required: 10, earned: 10, remaining: 0,
+      subRequirements: [
+        { requirementId: 's1', name: '思政知识群', kind: 'knowledge-group', mandatory: true, required: 4, earned: 2, remaining: 2 },
+        { requirementId: 's2', name: '拓展选修群', kind: 'knowledge-group', mandatory: false, required: 4, earned: 1, remaining: 3 },
+      ],
+    }],
+  };
+  const result = reconcileWithAudit({ audit: auditWithSub, record: { attempts: [] }, progress: {}, gradeYear: 2026 });
+  const parent = result.modules[0];
+  assert.equal(parent.plannerRemaining, 0, '父项总学分已满足');
+  assert.equal(parent.subRequirements.length, 2, '子要求保留在模块输出');
+  assert.equal(parent.subRequirements[0].mandatory, true);
+  assert.equal(parent.subRequirements[0].remaining, 2);
+  assert.equal(parent.subRequirements[0].plannerRemaining, 2);
+  const subGap = result.items.filter(item => item.code === 'missing_required' && item.name.includes('思政知识群'));
+  assert.equal(subGap.length, 1, '必需子要求缺口必须告警');
+  assert.equal(subGap[0].credits, 2);
+  assert.equal(result.items.some(item => item.code === 'missing_required' && item.name.includes('拓展选修群')), false, '非必需子项不按必修缺口告警');
 });

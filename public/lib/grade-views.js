@@ -949,9 +949,10 @@
     return textOut;
   }
 
-  function renderMatrix(doc, model) {
+  function renderMatrix(doc, model, ctx) {
     const frag = doc.createDocumentFragment();
     const mat = model.matrix;
+    ctx.reportStats(mat.rows.length, mat.rows.length);
     const ms = model.matrixSummary || { rows: [], totalRequired: null, totalSelected: null };
     const msRow = (col, idx) => {
       if (Array.isArray(ms.rows)) {
@@ -1297,11 +1298,12 @@
       rootEl.setAttribute('data-grade-view', state.view);
       renderTabs();
       panel.setAttribute('aria-labelledby', 'gradeViewTab-' + state.view);
+      panelStats = { all: 0, shown: 0 };
       let content;
       switch (state.view) {
         case 'passed': content = renderPassed(doc, model, ctx); break;
         case 'best': content = renderBest(doc, model, ctx); break;
-        case 'matrix': content = renderMatrix(doc, model); break;
+        case 'matrix': content = renderMatrix(doc, model, ctx); break;
         case 'program': content = renderProgram(doc, model, ctx); break;
         default: content = renderDetail(doc, model, ctx); break;
       }

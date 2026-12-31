@@ -21,6 +21,10 @@ test('无替换蹲课冲突弹窗与预选替换设置、去重与延迟提示�
   const exe = findEdge();
   if (!exe) { t.skip('未找到本机 Edge/Chrome，跳过浏览器用例'); return; }
   const service = await startServer(0);
+  t.after(async () => {
+    await service.shutdown().catch(() => {});
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
   const base = `http://127.0.0.1:${service.port}`;
   service.agent.readCatalogContext = async () => ({ context: { currentBatchCode: '', batches: [] } });
 
@@ -45,6 +49,7 @@ test('无替换蹲课冲突弹窗与预选替换设置、去重与延迟提示�
   }
 
   const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
+  t.after(async () => { await browser.close().catch(() => {}); });
   const errors = [];
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
@@ -183,8 +188,5 @@ test('无替换蹲课冲突弹窗与预选替换设置、去重与延迟提示�
     assert.deepEqual(errors, [], `零 pageerror / CSP 错误: ${JSON.stringify(errors)}`);
     await context.close();
   } finally {
-    await browser.close().catch(() => {});
-    await service.shutdown();
-    fs.rmSync(runtimeDir, { recursive: true, force: true });
   }
 });
