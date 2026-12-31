@@ -1383,7 +1383,7 @@ async function readGradeHistory(page, studentCode) {
   let exportError = '';
   if (await hasExportButton(page)) {
     stageAt = Date.now();
-    const exported = await readExportedTable(page, { confirmedAll: table.termScope === 'all' || table.exportAllConfirmed === true }).catch(error => ({ ok: false, error: String((error && error.message) || error) }));
+    const exported = await readExportedTable(page, { confirmedAll: table?.termScope === 'all' || table?.exportAllConfirmed === true }).catch(error => ({ ok: false, error: String((error && error.message) || error) }));
     mark('export', stageAt);
     if (exported.ok && exported.attempts && exported.attempts.length) {
       timings.totalMs = Date.now() - startedAt;

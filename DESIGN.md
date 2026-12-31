@@ -390,13 +390,13 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
    └─ 周视图 #timetableView（只在重叠时段并排，独立课块占满当日列宽，冲突标红，点击或键盘查看详情）
 ```
 
-- 两个课表按钮成功后均调用 `showSelectedOnlyView`，清空预设、取消「只看首选」并显示本期全部周次。读取失败时显示错误，保留原有视图与筛选。当本次读取比将被替换的本地快照少已有课程名时，后端先返回 409（`needsConfirmShrink`）且不写快照，界面弹 Popconfirm：「确认覆盖」带 `confirmShrink: true` 重发并覆盖，「保留原课表」取消本次覆盖。预设下拉框有值时只显示该预设，切换预设时恢复全部周次并保留「只看首选」设置。清空选择后恢复本期课表。
+- 两个课表按钮成功后均调用 `showSelectedOnlyView`，清空预设、取消「只看首选」并显示本期全部周次。读取失败时显示错误，保留原有视图与筛选。当本次读取比将被替换的本地快照少已有课程名时，后端先返回 409（`needsConfirmShrink` 和一次性 `shrinkToken`，2 分钟有效、用后作废）且不写快照，界面弹 Popconfirm：「确认覆盖」携带该 `shrinkToken` 重发；后端重读后仅当原快照未变且本次缺失课程不超出用户已确认集合时才覆盖，否则再次返回 409 与新令牌由界面重新确认；「保留原课表」取消本次覆盖。预设下拉框有值时只显示该预设，切换预设时恢复全部周次并保留「只看首选」设置。清空选择后恢复本期课表。
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:8e3a2f55d91c4a934598c4de3365936fbc5991c815f6c8bfe626e947ef026b7a -->
 
 - 本地按钮使用 `/api/state` 中的本期已选快照与本机目录。读取按钮点击已登录选课页右侧的课表图标，等待本次点击打开的课表页或内嵌框架。直接访问 `curriculum.do` 可能返回空白。图标按课表标识或「已选课程」上方四个图标中的第二个识别，忽略悬停颜色。受控浏览器将课表页置前，选课主页继续用于后续操作。保存成功后保留当前课表，回收此前由程序打开的旧课表标签或新建的内嵌课表。读取失败时清理本次新增的课表弹页或内嵌课表，保留学校原有框架。
-- 读取器以周一至周日的可见表头定位星期列，优先按落在列内的 `td`/`article` 课块容器分组（同一容器内连续多组完整课程按顺序解析），其他布局按单时段容器上溯，再按文字显示位置组合课名、周次、节次、地点和教师；独立课块缺课名直接报错，不借用相邻课块的文字。支持表头与课块分离、跨节课和分行时段。打开后须 `document.readyState` 为 `complete`、本课表框架的 document/xhr/fetch 在途请求为 0 且网络静默满 600ms、连续解析一致满 1.2 秒才返回 `rows`；5 秒期限仍未确认返回错误而不返回部分 `rows`，并在 `finally` 移除全部请求监听。若新结果缺少将被替换的旧快照课程名且未传 `confirmShrink`，保留原快照并请用户确认。
+- 读取器以周一至周日的可见表头定位星期列，优先按落在列内的 `td`/`article` 课块容器分组（同一容器内连续多组完整课程按顺序解析），其他布局按单时段容器上溯，再按文字显示位置组合课名、周次、节次、地点和教师；独立课块缺课名直接报错，不借用相邻课块的文字。支持表头与课块分离、跨节课和分行时段。点击课表图标前即在浏览器上下文监听 document/xhr/fetch 请求（`finally` 统一移除），确定课表框架后筛选其请求；须 `document.readyState` 为 `complete`、本课表框架在途请求为 0 且网络静默满 600ms、连续解析一致满 1.2 秒才返回 `rows`；5 秒期限仍未确认返回错误而不返回部分 `rows`。若新结果缺少将被替换的旧快照课程名且未传 `confirmShrink`，保留原快照并请用户确认。
 - `src/catalog-reader.js` 解析课表网格或结构化课程，按当前档案和学号更新 `timetableSelectedCourses`。身份变化、页面无法识别或无法确认空课表时保留原快照。结构化响应提供总数时才核对实际行数。截断或明确的分页残片保留原快照。无总数且无分页元数据的课程数组仍可读取，但无法据此确认完整性。
 
 <!-- /coderabbit-ai-generated:v1 -->
@@ -591,7 +591,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | --- | --- |
 | `POST /api/selected-courses/sync` | 查询本批次已选课（`{profileId, batchCode}`）。返回 `complete`、分来源结果 `sources`、提示 `partialNote` 和门数、学分摘要，显示于 `#liveCatalogNotice`。指定 `teachingClassType` 时只查对应来源。 |
 | `POST /api/term-credits` | 读取选课页学期学分/上限（`{profileId}`） |
-| `POST /api/selection-timetable` | `{profileId, confirmShrink?}` → 读取选课系统本期课表。成功返回 `{ok:true, count, ...fullStatePayload()}`；新结果比被替换旧快照少课程名且未传 `confirmShrink:true` 时返回 409 `{ok:false, needsConfirmShrink:true, missingCourses, missingCount, error}` 并保留原快照；其余失败保留原课表并返回错误信息。课表快照仅用于显示，选退结果由实时核验确定。 |
+| `POST /api/selection-timetable` | `{profileId, shrinkToken?}` → 读取选课系统本期课表。成功返回 `{ok:true, count, ...fullStatePayload()}`；新结果比被替换旧快照少课程名或未通过令牌校验时返回 409 `{ok:false, needsConfirmShrink:true, shrinkToken, missingCourses, missingCount, error}` 并保留原快照；仅当 `shrinkToken` 有效且原快照未变、缺失集合不超已确认范围时才覆盖。其余失败保留原课表并返回错误信息。课表快照仅用于显示，选退结果由实时核验确定。 |
 | `POST /api/academic-login` | 统一认证兼容入口（`{profileId}`） |
 | `POST /api/grade-history` | `{profileId, accountId?, preferSaved?}`，本地读取或从学校查询成绩 |
 | `POST /api/grade-history/import` | `{profileId, accountId, xlsxBase64, confirm}`，预览或确认导入 |

@@ -400,6 +400,19 @@ async function openSelectionTimetable(frame, view) {
   const previous = page.context().pages().filter(item => item !== page && academicPages.has(item) && isSelectionTimetable(item));
   view.sourcePage = page;
   view.beforeFrames = new Set(page.frames());
+  const context = page.context();
+  const inFlightReqs = new Map();
+  const doneReqs = new Map();
+  const onRequest = request => {
+    if (!['xhr', 'fetch', 'document'].includes(request.resourceType())) return;
+    inFlightReqs.set(request, Date.now());
+    doneReqs.delete(request);
+  };
+  const onRequestDone = request => {
+    if (!inFlightReqs.has(request)) return;
+    inFlightReqs.delete(request);
+    doneReqs.set(request, Date.now());
+  };
   let target;
   const onPopup = child => {
     if (target || view.popup) return;
@@ -408,9 +421,11 @@ async function openSelectionTimetable(frame, view) {
     academicPages.add(child);
   };
   const onNavigation = child => { if (!target && !view.popup && isSelectionTimetable(child)) target = child; };
-  let cleanupRequests = () => {};
   page.on('popup', onPopup);
   for (const item of [page, ...previous]) item.on('framenavigated', onNavigation);
+  context.on('request', onRequest);
+  context.on('requestfinished', onRequestDone);
+  context.on('requestfailed', onRequestDone);
   try {
     await button.asElement().click({ timeout: 5000 });
     const deadline = Date.now() + 10000;
@@ -422,40 +437,18 @@ async function openSelectionTimetable(frame, view) {
     view.page = target.page();
     view.targetFrame = target;
     view.previous = previous;
-    // 跟踪课表框架自身的文档/接口请求，确认数据请求结束且网络静默后再结合解析稳定判定。
-    const ownerPage = target.page();
-    const watched = new Set();
-    let inFlight = 0;
-    let lastNetAt = 0;
-    const trackable = request => {
-      if (!['xhr', 'fetch', 'document'].includes(request.resourceType())) return false;
-      try { return request.frame() === target; } catch (_) { return false; }
-    };
-    const onRequest = request => {
-      if (watched.has(request) || !trackable(request)) return;
-      watched.add(request);
-      inFlight += 1;
-      lastNetAt = Date.now();
-    };
-    const onRequestDone = request => {
-      if (!watched.delete(request)) return;
-      inFlight = Math.max(0, inFlight - 1);
-      lastNetAt = Date.now();
-    };
-    cleanupRequests = () => {
-      ownerPage.off('request', onRequest);
-      ownerPage.off('requestfinished', onRequestDone);
-      ownerPage.off('requestfailed', onRequestDone);
-      watched.clear();
-    };
-    ownerPage.on('request', onRequest);
-    ownerPage.on('requestfinished', onRequestDone);
-    ownerPage.on('requestfailed', onRequestDone);
     await view.page.bringToFront();
     await target.waitForLoadState('domcontentloaded', { timeout: 10000 });
     if (await target.evaluate(() => performance.getEntriesByType('navigation')[0]?.responseStatus >= 400)) {
       return { error: '学校课表页面加载失败，请确认选课系统登录状态后重试' };
     }
+    const isTargetRequest = request => {
+      try {
+        const f = request.frame();
+        if (f) return f === target;
+        return Boolean(request.isNavigationRequest() && request.url().split('?')[0] === target.url().split('?')[0]);
+      } catch (_) { return false; }
+    };
     // 空表也带“未安排时间课程”标题；学校可能分批填表，请求结束且连续解析一致稳定后才采信。
     const deadlineForRows = Date.now() + 5000;
     let last = null;
@@ -465,7 +458,19 @@ async function openSelectionTimetable(frame, view) {
       const data = await target.evaluate(CatalogReader.readSelectionTimetableInPage);
       const readyState = await target.evaluate(() => document.readyState).catch(() => '');
       if (data?.json) return data;
-      const netReady = inFlight === 0 && (lastNetAt === 0 || Date.now() - lastNetAt >= 600);
+      const now = Date.now();
+      let inFlight = 0;
+      let lastNetAt = 0;
+      for (const [request, startedAt] of inFlightReqs) {
+        if (!isTargetRequest(request)) continue;
+        if (startedAt > lastNetAt) lastNetAt = startedAt;
+        inFlight += 1;
+      }
+      for (const [request, doneAt] of doneReqs) {
+        if (now - doneAt > 15000) { doneReqs.delete(request); continue; }
+        if (isTargetRequest(request) && doneAt > lastNetAt) lastNetAt = doneAt;
+      }
+      const netReady = inFlight === 0 && (lastNetAt === 0 || now - lastNetAt >= 600);
       if (data?.rows?.length) {
         const key = JSON.stringify(data.rows);
         if (key !== lastKey) { lastKey = key; stableSince = Date.now(); }
@@ -480,7 +485,11 @@ async function openSelectionTimetable(frame, view) {
     }
     return { error: '课表页面已跳转，请重新登录' };
   } finally {
-    cleanupRequests();
+    context.off('request', onRequest);
+    context.off('requestfinished', onRequestDone);
+    context.off('requestfailed', onRequestDone);
+    inFlightReqs.clear();
+    doneReqs.clear();
     page.off('popup', onPopup);
     for (const item of [page, ...previous]) item.off('framenavigated', onNavigation);
     await button.dispose().catch(() => {});
@@ -2061,12 +2070,30 @@ class CourseAgent {
         ? this.timetableRows(state).filter(row => !row.term || CourseRules.sameTerm(row.term, completeTerm))
         : this.timetableRows(state).filter(row => batches.has(row.batchCode || ''));
       const newNames = new Set(rows.map(row => row.courseName).filter(Boolean));
-      const missingCourses = [...new Set(replacedOld.map(row => row.courseName).filter(name => name && !newNames.has(name)))];
-      if (missingCourses.length && options.confirmShrink !== true) {
+      const missingCourses = [...new Set(replacedOld.map(row => row.courseName).filter(name => name && !newNames.has(name)))].sort();
+      const snapshotKey = JSON.stringify(this.timetableRows(state).map(row => [row.courseName || '', row.term || '', row.courseNumber || '', row.teachingClassId || '', row.teachingPlace || '']));
+      const confirms = this.timetableShrinkConfirms || (this.timetableShrinkConfirms = new Map());
+      const now = Date.now();
+      for (const [key, entry] of confirms) if (now - entry.at > 120000) confirms.delete(key);
+      const token = typeof options.shrinkToken === 'string' ? options.shrinkToken : '';
+      let confirmedOk = false;
+      if (token) {
+        const entry = confirms.get(token);
+        confirms.delete(token);
+        const confirmedSet = new Set(entry?.missingCourses || []);
+        confirmedOk = Boolean(entry && entry.profileId === profileId && entry.accountId === accountId &&
+          now - entry.at <= 120000 && entry.snapshotKey === snapshotKey &&
+          missingCourses.every(name => confirmedSet.has(name)));
+      }
+      if (missingCourses.length && !confirmedOk) {
+        while (confirms.size >= 32) confirms.delete(confirms.keys().next().value);
+        const nextToken = randomUUID();
+        confirms.set(nextToken, { profileId, accountId, snapshotKey, missingCourses, at: Date.now() });
         return {
           ok: false,
           needsConfirmShrink: true,
           code: 'TIMETABLE_SHRINK_UNCONFIRMED',
+          shrinkToken: nextToken,
           missingCourses: missingCourses.slice(0, 20),
           missingCount: missingCourses.length,
           error: '本次读取比本地课表少 ' + missingCourses.length + ' 门课程（' + missingCourses.slice(0, 3).join('、') + '），可能是页面未加载完整或已退课，请确认后再覆盖',
