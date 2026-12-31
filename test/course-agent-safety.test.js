@@ -2574,3 +2574,129 @@ test('身份闸：开关关闭且学号不一致时不写课表，强制开启�
   assert.equal((store.state.timetableSelectedCourses || []).length, 1, '强制开启后写入课表');
   assert.equal(store.state.timetableAccountId, '2024101762');
 });
+
+test('原课学分为字符串 3 时：读取与载入转数字，覆盖先退后选、同号换班及先选后退学分合计', () => {
+  const { normalizeState } = require('../src/store');
+  const creditSettings = { dryRun: false, autoConfirm: true, creditTerm: '2026-2027-2', termCreditLimit: 25, termCredits: 20 };
+  const loadOriginal = (overrides = {}) => normalizeState({
+    settings: creditSettings,
+    courses: [{
+      id: 'load-holder', mode: 'snip', courseNumber: 'C-HOLD', teachingClassId: 'TC-HOLD',
+      term: '2026-2027-2', batchCode: 'B1', status: 'queued',
+      replacement: { group: 'g-load', rank: 1, original: {
+        courseNumber: 'C-OLD', courseName: '虚构原课', teachingClassId: 'TC-OLD', testTeachingClassId: '',
+        term: '2026-2027-2', batchCode: 'B1', isMajor: '1', credit: '3', teachingPlace: '1-16周 星期五 第1-2节',
+        ...overrides,
+      } },
+    }],
+  }).courses[0].replacement.original;
+
+  const conflictOriginal = loadOriginal();
+  assert.equal(conflictOriginal.credit, 3);
+  assert.equal(typeof conflictOriginal.credit, 'number');
+  const conflictCourse = makeGrabTask('CR-CONFLICT', {
+    mode: 'snip', courseNumber: 'C-NEW', courseName: '虚构新课', teachingClassId: 'TC-NEW', testTeachingClassId: '',
+    term: '2026-2027-2', batchCode: 'B1', isMajor: '1', credit: 3, teachingPlace: '1-16周 星期五 第1-2节',
+    replacement: { group: 'g1', rank: 1, original: conflictOriginal, accountId: 'TEST-ACCOUNT' },
+  });
+  const { agent: conflictAgent } = setupAgent([conflictCourse], { ...creditSettings });
+  conflictAgent.knownSelectedRows = [conflictOriginal];
+  const conflictBranch = conflictAgent.replacementBranch(conflictCourse, { original: conflictOriginal, target: null });
+  assert.deepEqual({ branch: conflictBranch.branch, reason: conflictBranch.reason },
+    { branch: 'withdraw-then-select', reason: 'ab_conflict' });
+
+  const parallelOriginal = loadOriginal({ courseNumber: 'C-PAR', courseName: '虚构平行课', teachingClassId: 'TC-P1', teachingPlace: '1-16周 星期四 第1-2节' });
+  const parallelCourse = makeGrabTask('CR-PARALLEL', {
+    mode: 'snip', courseNumber: 'C-PAR', courseName: '虚构平行课', teachingClassId: 'TC-P2', testTeachingClassId: '',
+    term: '2026-2027-2', batchCode: 'B1', isMajor: '1', credit: 3, teachingPlace: '1-16周 星期四 第1-2节',
+    replacement: { group: 'g2', rank: 1, original: parallelOriginal, accountId: 'TEST-ACCOUNT' },
+  });
+  const { agent: parallelAgent } = setupAgent([parallelCourse], { ...creditSettings });
+  parallelAgent.knownSelectedRows = [parallelOriginal];
+  const parallelBranch = parallelAgent.replacementBranch(parallelCourse, { original: parallelOriginal, target: null });
+  assert.equal(parallelBranch.branch, 'withdraw-then-select', parallelBranch.message);
+
+  const selectFirstOriginal = loadOriginal();
+  const h1Course = makeGrabTask('CR-H1', {
+    mode: 'snip', courseNumber: 'C-H1', courseName: '虚构先选课', teachingClassId: 'TC-H1', testTeachingClassId: '',
+    term: '2026-2027-2', batchCode: 'B1', isMajor: '1', credit: 3, teachingPlace: '1-16周 星期四 第3-4节',
+    replacement: { group: 'g3', rank: 1, original: selectFirstOriginal, accountId: 'TEST-ACCOUNT' },
+  });
+  const { agent: h1Agent, store: h1Store } = setupAgent([h1Course], { ...creditSettings });
+  h1Agent.knownSelectedRows = [selectFirstOriginal];
+  h1Agent.beep = () => {};
+  h1Agent.notify = () => {};
+  assert.equal(h1Agent.replacementBranch(h1Course, { original: selectFirstOriginal, target: null }).branch, 'select-then-withdraw');
+  h1Agent.adjustTermCreditsForOriginal(selectFirstOriginal);
+  assert.equal(h1Store.state.settings.termCredits, 17, '退掉 3 学分原课后已选学分从 20 减到 17');
+  assert.equal(h1Agent.completeCourse(h1Course, { ...h1Course, credit: 3 }, false, { ...h1Course, credit: 3 }, true), true);
+  assert.equal(h1Store.state.settings.termCredits, 20, '再选上 3 学分新课后回到 20，而不是未减原课的 23');
+
+  for (const bad of ['', 'abc', null]) {
+    assert.equal(loadOriginal({ credit: bad }).credit, null);
+  }
+});
+
+test('蹲课快速查询在身份开关开启时不读学号并回退搜索，关闭时与学分读取仍严格核验身份', async () => {
+  const task = makeGrabTask('SNIP-ID', {
+    mode: 'snip', courseNumber: 'CS101', courseName: '虚构蹲课', teachingClassId: 'TC-S1', testTeachingClassId: '',
+    hasTest: false, batchCode: 'B1', term: '2026-2027-2', campus: '2', teachingClassType: 'TJKC', isMajor: '0',
+    status: 'queued', teachingPlace: '1-16周 星期一 第3-4节', credit: 2,
+  });
+  const { agent, store } = setupAgent([task], { dryRun: true, disableIdentityWarning: false });
+  store.profile = { accountId: '2024101762', profileId: 'p1' };
+  store.state.profile = { accountId: '2024101762' };
+  store.activeProfileId = 'p1';
+  agent.context = { pages: () => [] };
+  agent.selectionReady = true;
+  agent.selectionGeneration = 1;
+  agent.running = true;
+  agent.runningModes.add('snip');
+  let codeReads = 0;
+  let catalogEvals = 0;
+  agent.getSessionStudentCode = async () => { codeReads += 1; return '2024999999'; };
+  const fakeFrame = { evaluate: async () => { catalogEvals += 1; return { ok: true, rows: [] }; } };
+  agent.catalogFrame = async () => ({ frame: fakeFrame });
+
+  task.status = 'checking';
+  await assert.rejects(
+    agent.checkSnipFull(task, new Map(), agent.modeToken('snip')),
+    /请先使用当前档案对应的账号登录选课系统/,
+  );
+  assert.equal(catalogEvals, 0, '开关关闭时异号不发快速目录请求');
+  assert.ok(codeReads > 0, '开关关闭时快速查询确实核对了学号');
+
+  store.state.settings.disableIdentityWarning = true;
+  codeReads = 0;
+  catalogEvals = 0;
+  const enforced = await agent.readForCurrentProfile(async () => ({ ok: true }));
+  assert.equal(enforced.ok, false, '默认 enforce 的学分等共用读取在开关开启后仍严格拒绝异号');
+  assert.match(enforced.error, /当前档案对应的账号/);
+  assert.ok(codeReads > 0);
+  codeReads = 0;
+
+  task.status = 'checking';
+  const fast = await agent.checkSnipFull(task, new Map(), agent.modeToken('snip'));
+  assert.equal(fast, null);
+  assert.equal(codeReads, 0, '开关开启时快速查询不读登录学号');
+  assert.equal(catalogEvals, 0, '开关开启时不发 enforce 快速查询');
+
+  task.status = 'queued';
+  let searchCalls = 0;
+  agent.isSelectionApp = async () => true;
+  agent.refreshSnipCourseData = async () => { throw new Error('不应重刷选课数据'); };
+  agent.searchCourse = async () => {
+    searchCalls += 1;
+    return {
+      matches: [{
+        teachingClassId: task.teachingClassId, courseNumber: task.courseNumber, courseName: task.courseName,
+        choiceVisible: true, capacityText: '1/50', isFull: false, disabled: false, isConflict: false, alreadySelected: false,
+      }],
+      totalRows: 1, pagesScanned: 1, durationMs: 1,
+    };
+  };
+  await agent.checkSnipCourse(task, new Map());
+  assert.equal(searchCalls, 1, '开关开启时进入既有 searchCourse 回退');
+  assert.equal(task.status, 'dry-run-ok', task.lastResult?.message);
+  assert.equal(codeReads, 0, '整个蹲课检查过程未读登录学号');
+});

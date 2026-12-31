@@ -1614,6 +1614,13 @@ class CourseAgent {
     try {
       const result = await this.page.evaluate(async ({ pathPrefix, batchCode, endpoint }) => {
         const s = v => v === null || v === undefined ? '' : String(v);
+        const creditValue = v => {
+          if (v === null || v === undefined || typeof v === 'boolean') return null;
+          if (typeof v !== 'number' && typeof v !== 'string') return null;
+          if (typeof v === 'string' && !v.trim()) return null;
+          const n = typeof v === 'string' ? Number(v.trim()) : v;
+          return Number.isFinite(n) && n >= 0 && Number.isSafeInteger(Math.round(n * 100)) && Number(n.toFixed(2)) === n ? n : null;
+        };
         // 结果端点：专业课 courseResult.do；通识选修 publicCourseResult.do。
         let info = null;
         try { info = JSON.parse(sessionStorage.getItem('studentInfo') || 'null'); } catch (_) { info = null; }
@@ -1693,7 +1700,7 @@ class CourseAgent {
                 courseNumber: s(r.courseNumber),
                 courseName: s(r.courseName),
                 teacher: s(r.teacher !== undefined ? r.teacher : (r.teacherName !== undefined ? r.teacherName : '')),
-                credit: r.credit === undefined || r.credit === null ? null : r.credit,
+                credit: creditValue(r.credit),
                 batchCode: s(r.batchCode || r.electiveBatchCode || batchCode),
                 // 结果页原行保留主辅修、校区、课型和志愿值；目录 null 不得映射成提交空值。
                 isMajor: s(r.isMajor),
@@ -4341,6 +4348,8 @@ class CourseAgent {
   }
 
   async checkSnipFull(course, pages, token) {
+    // 强制不核验档案学号时不走 enforce 快速查询，直接交回既有 searchCourse 回退。
+    if (this.store.state.settings?.disableIdentityWarning === true) return null;
     const { term, batchCode, campus, teachingClassType, isMajor } = course;
     if (!this.selectionReady || !this.context || !this.activeProfileInfo()?.accountId ||
         !term || !batchCode || !campus || !course.courseNumber || !course.teachingClassId ||

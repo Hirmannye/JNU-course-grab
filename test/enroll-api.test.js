@@ -687,6 +687,23 @@ test('queryCourseResults 保留教学地点与学期，供课表解析使用', a
   assert.equal(agent.findExactResultRow(grabCourse({ teachingClassId: 'TC-A', testTeachingClassId: '' }), res.rows).teachingClassId, 'TC-A');
 });
 
+test('queryCourseResults 规范化学分：数字字符串转数字，空值与无效值保留为 null 而非 0', async () => {
+  installPage(async () => jsonResponse({ code: '1', totalCount: '6', pageSize: '50', dataList: [
+    { teachingClassID: 'CR-A', courseNumber: 'CN01', credit: '3' },
+    { teachingClassID: 'CR-B', courseNumber: 'CN02', credit: ' 2.5 ' },
+    { teachingClassID: 'CR-C', courseNumber: 'CN03', credit: '' },
+    { teachingClassID: 'CR-D', courseNumber: 'CN04', credit: 'abc' },
+    { teachingClassID: 'CR-E', courseNumber: 'CN05', credit: null },
+    { teachingClassID: 'CR-F', courseNumber: 'CN06' },
+  ] }));
+  const { agent } = makeAgent({ evaluate: (fn, arg) => fn(arg) });
+  const res = await agent.queryCourseResults({ batchCode: 'B1' });
+  assert.equal(res.ok, true);
+  const credits = Object.fromEntries(res.rows.map(row => [row.teachingClassId, row.credit]));
+  assert.deepEqual(credits, { 'CR-A': 3, 'CR-B': 2.5, 'CR-C': null, 'CR-D': null, 'CR-E': null, 'CR-F': null });
+  assert.equal(typeof credits['CR-A'], 'number');
+});
+
 test('queryCourseResults uses publicCourseResult for XGXK and courseResult for major courses', async () => {
   const paths = [];
   installPage(async url => {

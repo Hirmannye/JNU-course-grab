@@ -502,7 +502,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 ### 6.3 任务运行与提交判定（`src/course-agent.js`、`src/enroll-api.js`）
 
 - **调度**：`/api/start`（可带 `mode`）或 `/api/start-mode` 启动；按 order 与模式优先级调度；首选与备选组绑定，首选明确满员后才允许备选顺位；默认演练 `dryRun` 时只读核对、**0 次提交**。
-- **蹲课余量**。每轮 `processDueCourses` 经 `checkSnipFull` 核对当前档案和批次，复用目录接口读取第 0 页，最多 50 条。推荐班共查，其他课型按课程号查。同页仅在本轮同一会话、学期、批次、校区、主辅修与课型内复用 1.5 秒。读取总数完整、课程号和班号唯一匹配、`isFull=1` 且 `numberOfSelected=classCapacity>0` 时，按满员调度。已选、冲突、实验班、缺页或可选信号转页面核对。登录或请求失败中止该次判断，停止或切档丢弃迟到结果。
+- **蹲课余量**。每轮 `processDueCourses` 经 `checkSnipFull` 核对当前档案和批次，复用目录接口读取第 0 页，最多 50 条。推荐班共查，其他课型按课程号查。同页仅在本轮同一会话、学期、批次、校区、主辅修与课型内复用 1.5 秒。读取总数完整、课程号和班号唯一匹配、`isFull=1` 且 `numberOfSelected=classCapacity>0` 时，按满员调度。已选、冲突、实验班、缺页或可选信号转页面核对。登录或请求失败中止该次判断，停止或切档丢弃迟到结果。开启 `disableIdentityWarning` 时不走该校验学号的快速查询，直接转普通课程搜索回退，学分读取仍严格核对学号。
 - **抢课直投**：`attemptStandardFastEnrollment` / `attemptStandardEnrollment` → 页面上下文 `EnrollApi.submitVolunteerInPage` 向学校 `.../elective/volunteer.do` 提交（带页面 `sessionStorage` 的 `studentInfo/token/currentCampus`、批次、教学班、实验班等参数）；`readStudentStatusInPage` 查 `studentstatus.do`。页面层只回传 `stage/code/message/receiptMessage` 与 `queueState`，**不在页面层判成功**。
 
 ## 7. 接口与路径核对表

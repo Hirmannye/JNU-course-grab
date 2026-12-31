@@ -231,7 +231,7 @@ npm run build:win        :: 生成 NSIS Setup + Portable EXE 到 dist/
 ## 设置与默认值
 
 - 默认演练 `dryRun: true`、`autoConfirm: true`、`autoPickExperiment: false`；蹲课间隔 `snipMinSeconds: 20` / `snipMaxSeconds: 30`（允许 15–180）；`grabActionGapMs: 300`（毫秒，取 [jnu-course-grabber 的最小提交间隔](https://github.com/x1nghao/jnu-course-grabber/blob/82f61d8e6f668954c28ec0617727dad114aec288/jnu-course-grabber.user.js#L47-L48)，可设为 0，旧档案沿用已保存值）；`maxAttempts: 8`（任务或设置可配 1–100）；`baseBackoffMs: 1000`；`batchDeadlineAt: null`。
-- `PATCH /api/settings` 仅接受本科入口 `portal=standard`，可改 `snipMinSeconds`、`snipMaxSeconds`、`grabActionGapMs`、`autoConfirm`、`autoPickExperiment`、`dryRun`、`maxAttempts`、`baseBackoffMs`、`batchDeadlineAt`、`keepAlive`、`ignoreBatchOpenTime`、`disableIdentityWarning`、`hideDefaultWorkspace`。其中 `disableIdentityWarning` 默认关闭：关闭时登录学号与档案学号不一致会在启动、已选同步、读取本期课表处弹确认框（取消并返回 / 关闭检验继续），选后者才把开关打开并重试；开关开启后不核验选课侧的登录学号。该开关只覆盖选课相关路径；学业完成与历次成绩查询始终核对教务登录学号与档案学号，不一致会拒绝读取，不受此开关影响。
+- `PATCH /api/settings` 仅接受本科入口 `portal=standard`，可改 `snipMinSeconds`、`snipMaxSeconds`、`grabActionGapMs`、`autoConfirm`、`autoPickExperiment`、`dryRun`、`maxAttempts`、`baseBackoffMs`、`batchDeadlineAt`、`keepAlive`、`ignoreBatchOpenTime`、`disableIdentityWarning`、`hideDefaultWorkspace`。其中 `disableIdentityWarning` 默认关闭：关闭时登录学号与档案学号不一致会在启动、已选同步、读取本期课表处弹确认框（取消并返回 / 关闭检验继续），选后者才把开关打开并重试；开关开启后不核验选课侧的登录学号（蹲课快速余量查询跳过身份比对，自动改用普通课程搜索）。该开关只覆盖选课相关路径；学业完成与历次成绩查询始终核对教务登录学号与档案学号，不一致会拒绝读取，不受此开关影响。
 - 任务字段：`courseNumber`、`teachingClassId`（字符串 1–64 位，保留前导零）、`testTeachingClassId`、`mode`（`snip` 或 `grab`）、`startAt`、`term`、`batchCode`、`courseName`、`teacher`、`place`、`teachingClassType/queryType/submitType/typeCode`、`confirmed`、`dryRun`、`maxAttempts`、`order`、`presetId` 等。
 
 ## 任务状态与核验

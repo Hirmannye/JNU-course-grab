@@ -254,3 +254,27 @@ test('退选中进程退出后重载：整组转人工核对退选结果，不�
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('加载替换组时规范化学分为数字，空值与无效值保留为 null 而非 0', () => {
+  const { normalizeState, normalizeCreditValue } = require('../src/store');
+  assert.equal(normalizeCreditValue('3'), 3);
+  assert.equal(normalizeCreditValue(' 2.5 '), 2.5);
+  assert.equal(normalizeCreditValue(0), 0);
+  assert.equal(normalizeCreditValue('0'), 0);
+  for (const bad of ['', '   ', 'abc', null, undefined, true, false, -1, 'NaN', Infinity]) {
+    assert.equal(normalizeCreditValue(bad), null, `${String(bad)} 应为 null`);
+  }
+  const original = { courseNumber: 'C-OLD', courseName: '虚构原课', teachingClassId: 'T-1', term: '2026-2027-2', batchCode: 'B1' };
+  const state = normalizeState({
+    courses: [
+      { id: 'r1', mode: 'snip', status: 'checking', replacement: { group: 'g1', rank: 1, original: { ...original, credit: '3' } } },
+      { id: 'r2', mode: 'snip', status: 'full', replacement: { group: 'g2', rank: 1, original: { ...original, credit: '' } } },
+      { id: 'r3', mode: 'snip', status: 'full', replacement: { group: 'g3', rank: 1, original: { ...original, credit: 'abc' } } },
+    ],
+  });
+  assert.equal(state.courses[0].replacement.original.credit, 3);
+  assert.equal(typeof state.courses[0].replacement.original.credit, 'number');
+  assert.equal(state.courses[1].replacement.original.credit, null);
+  assert.equal(state.courses[2].replacement.original.credit, null);
+  assert.equal(state.courses[0].status, 'paused', '原有重启中断保护不受影响');
+});

@@ -48,6 +48,14 @@ function validCredits(value) {
     Number(value.toFixed(2)) === value;
 }
 
+function normalizeCreditValue(value) {
+  if (value === null || value === undefined || typeof value === 'boolean') return null;
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string' && !value.trim()) return null;
+  const numeric = typeof value === 'string' ? Number(value.trim()) : value;
+  return validCredits(numeric) ? numeric : null;
+}
+
 function validCreditSettings({ creditTerm, termCreditLimit, termCredits }) {
   if (creditTerm === '' && termCreditLimit === null && termCredits === null) return true;
   return typeof creditTerm === 'string' && creditTerm.trim().length > 0 && creditTerm.trim() !== '未识别学期' &&
@@ -142,6 +150,13 @@ function normalizeCoursesForLoad(courses) {
 function normalizeCourseForLoad(raw, interrupted = null) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const course = { ...normalizeRecordMode(raw) };
+  if (course.replacement && typeof course.replacement === 'object' &&
+      course.replacement.original && typeof course.replacement.original === 'object') {
+    course.replacement = {
+      ...course.replacement,
+      original: { ...course.replacement.original, credit: normalizeCreditValue(course.replacement.original.credit) },
+    };
+  }
   const startMs = course.mode === 'grab' && course.startAt ? new Date(course.startAt).getTime() : NaN;
   const withdrawalInFlight = course.replacement?.withdrawalInFlight;
   if (withdrawalInFlight || interrupted?.has?.(course.replacement?.group)) {
@@ -793,6 +808,7 @@ module.exports = {
   LEGACY_MODES,
   validCreditSettings,
   validCredits,
+  normalizeCreditValue,
   parseGrabActionGap,
   normalizeTermCreditLimits,
   upsertTermCreditLimit,
