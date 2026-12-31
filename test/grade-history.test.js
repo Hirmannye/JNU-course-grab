@@ -83,6 +83,7 @@ function buildHtml(opts = {}) {
     lieTotalPages: opts.lieTotalPages || null,
     lateMs: opts.lateMs || 200,
     allDelay: opts.allDelay,
+    customTermClass: !!opts.customTermClass,
     maskMs: opts.maskMs || 100,
     noAllTab: !!opts.noAllTab,
     keepPageOnQuery: !!opts.keepPageOnQuery,
@@ -174,7 +175,7 @@ function buildHtml(opts = {}) {
     }
     document.querySelectorAll('#termTabs li').forEach(li => li.addEventListener('click', () => {
       document.querySelectorAll('#termTabs li').forEach(x => x.classList.remove('active'));
-      li.classList.add('active');
+      li.classList.add(CFG.customTermClass ? 'school-tab-highlight' : 'active');
       state.term = li.dataset.v; if (!CFG.keepPageOnQuery) state.page = 1; runQuery();
     }));
     const trSel = document.getElementById('termRange');
@@ -458,17 +459,18 @@ test('页面有「导出」按钮时也先读表格并切到全部，不先等�
   } finally { await context.close(); }
 });
 
-test('切换全部学期必须等新列表：迟到、内容相同及无刷新', { timeout: 45000 }, async t => {
+test('切换全部学期必须等新列表：迟到、内容相同、自定义样式及无刷新', { timeout: 50000 }, async t => {
   const exe = findEdgeExecutable();
   if (!exe) return t.skip('未找到本机 Edge/Chrome');
   const browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
   t.after(() => browser.close());
-  for (const kind of ['late', 'same', 'never']) {
+  for (const kind of ['late', 'same', 'custom-style', 'never']) {
     const all = makeRows(16);
     const rows = kind === 'same' ? all.map(row => ({ ...row, recent: true })) : all;
     const { context, page } = await pageFor(browser, {
       rows, initSize: 100, initPage: 1, maskMs: 100,
       allDelay: kind === 'never' ? -1 : 1900, withExport: kind === 'never',
+      customTermClass: kind === 'custom-style',
     });
     try {
       assert.ok(await page.evaluate(() => window.__queries[0].shownRows > 0));
@@ -480,7 +482,7 @@ test('切换全部学期必须等新列表：迟到、内容相同及无刷新',
         assert.equal(result.timings.exportMs, undefined);
       } else {
         assert.equal(result.ok, true, result.error);
-        assert.equal(result.termScope, 'all');
+        assert.equal(result.termScope, kind === 'custom-style' ? 'current' : 'all');
         assert.equal(result.attempts.length, rows.length);
         assert.ok(await page.evaluate(() => window.__queries.some(query => query.term === 'all')));
       }

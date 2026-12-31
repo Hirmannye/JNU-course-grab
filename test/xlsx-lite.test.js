@@ -153,3 +153,24 @@ test('空共享字符串的两种写法都保留后续索引', () => {
     assert.deepEqual(readXlsx(buffer).sheets[0].rows[0], ['虚构数学', '', '虚构代数', '虚构英语']);
   }
 });
+
+test('工作表和共享字符串中的 XML 注释不会被解析为节点', () => {
+  const workbook = makeZip([
+    { name: 'xl/sharedStrings.xml', data: '<sst><si><t>2025-2026-1</t></si><!-- <si/> -->' +
+      '<si/><si><t>虚构代数</t><!-- <t>不属于课程名</t> --></si></sst>' },
+    { name: 'xl/worksheets/sheet1.xml', data: '<row><c><v>学年学期</v></c><c><v>课程名</v></c>' +
+      '<c><v>学分</v></c><c><v>成绩</v></c><c><v>备注</v></c></row>' +
+      '<!-- <row><c><v>忽略整行</v></c></row> -->' +
+      '<row><c t="s"><v>0</v></c><!-- <c><v>忽略单元格</v></c> -->' +
+      '<c t="s"><v>2</v></c><c><v>2</v></c><c><v>90</v></c><c t="s"><v>1</v></c></row>' },
+  ]);
+  assert.deepEqual(readXlsx(workbook).sheets[0].rows.slice(1), [['2025-2026-1', '虚构代数', '2', '90', '']]);
+  const result = parseExportedBuffer(workbook);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(result.attempts.map(({ term, courseName }) => [term, courseName]), [['2025-2026-1', '虚构代数']]);
+});
+
+test('工作簿 XML 注释未闭合时拒绝解析', () => {
+  const workbook = makeZip([{ name: 'xl/sharedStrings.xml', data: '<sst><!-- 未闭合注释</sst>' }]);
+  assert.throws(() => readXlsx(workbook), /XML 注释未闭合/);
+});

@@ -80,9 +80,16 @@ function columnIndex(ref) {
   return index - 1;
 }
 
+function stripXmlComments(xml) {
+  return String(xml || '').replace(/<!--[\s\S]*?(?:-->|$)/g, comment => {
+    if (!comment.endsWith('-->')) throw new Error('工作簿 XML 注释未闭合');
+    return '';
+  });
+}
+
 function parseSheet(xml, shared, budget = { remaining: MAX_CELLS }) {
   const rows = [];
-  for (const rowMatch of String(xml || '').matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
+  for (const rowMatch of stripXmlComments(xml).matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
     const cells = [];
     for (const cellMatch of rowMatch[1].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
       const attrs = cellMatch[1] || '';
@@ -123,7 +130,7 @@ function readXlsx(buffer) {
   const entries = readZipEntries(buffer);
   const sharedXml = readZipFile(buffer, entries, 'xl/sharedStrings.xml');
   const shared = sharedXml
-    ? [...sharedXml.toString('utf8').matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g)].map(match => textOf(match[1]))
+    ? [...stripXmlComments(sharedXml.toString('utf8')).matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g)].map(match => textOf(match[1]))
     : [];
   const names = sheetNames(buffer, entries);
   const sheets = [];

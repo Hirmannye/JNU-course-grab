@@ -480,7 +480,7 @@ function snapshotGradePage() {
     const active = /(^|\s)(active|current|selected|is-active|on)(\s|$)/i.test(cls) || el.getAttribute('aria-selected') === 'true' || (el.parentElement && el.tagName !== 'LI' && /(^|\s)active(\s|$)/i.test(pCls));
     const parentText = clean(el.parentElement ? el.parentElement.innerText : '');
     const disabled = el.getAttribute('disabled') !== null || el.getAttribute('aria-disabled') === 'true' || /disabled/.test(cls);
-    termTabs.push({ selector: cssPath(el), text: txt, active, siblingRecent: /最近两学期|近两学期/.test(parentText), disabled });
+    termTabs.push({ selector: cssPath(el), group: cssPath(el.parentElement), text: txt, active, siblingRecent: /最近两学期|近两学期/.test(parentText), disabled });
   }
 
   const searchEls = Array.from(document.querySelectorAll('button, a, input[type="button"], input[type="submit"]')).filter(el => {
@@ -727,10 +727,14 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
         snap = await waitForRefresh();
         if (!snap) return refreshFailure;
         if (changing) {
-          const selected = chooseTermControl(snap);
-          const allSelected = selected?.kind === 'select' ? String(selected.current) === String(selected.value)
-            : selected?.kind === 'already-all' || (selected?.kind === 'tab' && selected.active);
-          if (!allSelected) return refreshFailure;
+          if (termCtl.kind === 'select') {
+            const selected = snap.selects.find(control => control.selector === termCtl.selector);
+            if (!selected || String(selected.value) !== String(termCtl.value)) return refreshFailure;
+          } else if (snap.termTabs.some(tab => tab.group === termCtl.group && tab.active &&
+              /^(最近两学期|近两学期)$/.test(tab.text))) {
+            return refreshFailure;
+          }
+          // 自定义标签无法识别激活样式时，由最终范围核验按当前列表返回。
         }
         snap = await waitForIdentity(page, snap, 3000);
         recordPageIdentity(snap);
