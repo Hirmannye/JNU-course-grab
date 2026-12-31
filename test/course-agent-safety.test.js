@@ -2241,6 +2241,36 @@ test('BUG-02 批次截止时间：宽限不越过截止时间，超时后过期�
   assert.equal(course.status, 'deadline');
 });
 
+test('冷启动登录后首次提交前拦下异号，重启重新核验，已核验运行中只提示并保护课表', async () => {
+  const task = makeGrabTask('cold');
+  const { agent, store, events } = setupAgent([task], { dryRun: false });
+  agent.runLoop = async () => {};
+  agent.page = null;
+  assert.equal((await agent.identityGate('start')).ok, true);
+  await agent.start({ mode: 'grab' });
+  agent.page = { evaluate: async () => 'OTHER' };
+  assert.equal((await agent.preflightCourseExecution(task)).ok, false);
+  assert.equal(task.status, 'paused');
+  assert.equal(task.attempts, 0);
+  const state = events.findLast(event => event.type === 'state').payload;
+  assert.match(state.courses[0].lastResult.message, /学号不一致/);
+  assert.equal(state.identityMismatch, null);
+
+  task.status = 'queued';
+  agent.page.evaluate = async () => store.profile.accountId;
+  assert.equal((await agent.preflightCourseExecution(task)).ok, true);
+  agent.page.evaluate = async () => 'OTHER';
+  assert.equal((await agent.preflightCourseExecution(task)).ok, true);
+  agent.rememberSelection(task, { batchCode: 'B' });
+  assert.equal(store.state.timetableAccountId, undefined);
+  assert.equal(agent.publicState().timetableSelectedCourses.length, 0);
+  await agent.stop();
+  await agent.start({ taskIds: [task.id] });
+  agent.page = { evaluate: async () => 'OTHER' };
+  assert.equal((await agent.preflightCourseExecution(task)).ok, false);
+  await agent.stop();
+});
+
 test('选课前学号不一致只发去重脱敏 SSE 日志、运行中只提示不拦截', async () => {
   const task = makeGrabTask('ID-MISMATCH', { courseNumber: 'IM1', teachingClassId: 'TC-IM1', batchCode: 'B1', term: 'T1', credit: 2 });
   const { agent, store, events } = setupAgent([task], { dryRun: false });
