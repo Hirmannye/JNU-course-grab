@@ -2017,7 +2017,7 @@ class CourseAgent {
       const sourcePage = view.sourcePage;
       const newIframes = sourcePage
         ? sourcePage.frames().filter(item => item !== sourcePage.mainFrame() && !view.beforeFrames.has(item) &&
-          (!view.saved || isSelectionTimetable(item)))
+          (isSelectionTimetable(item) || item === view.targetFrame))
         : [];
       const keepIframe = view.saved ? view.targetFrame : null;
       if (view.saved) {
@@ -2025,7 +2025,7 @@ class CourseAgent {
         this.lastTimetableIframe = newIframes.includes(keepIframe) ? keepIframe : null;
       }
       for (const item of newIframes) {
-        if (item !== keepIframe) await removeTimetableIframe(item, !view.saved);
+        if (item !== keepIframe) await removeTimetableIframe(item, item === view.targetFrame);
       }
       const obsolete = view.saved ? (view.previous || []) : [view.popup];
       for (const item of obsolete) {

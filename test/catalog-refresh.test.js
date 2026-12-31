@@ -306,9 +306,15 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
         const child = document.createElement('iframe');
         child.src = 'curriculum.do?iframeLogin=1';
         document.body.append(child);
+        const other = document.createElement('iframe');
+        other.id = 'school-notice';
+        other.srcdoc = '<p>学校通知</p>';
+        document.body.append(other);
       };
     });
     assert.equal((await read()).status, 409, 'iframe 跳转登录页后读取失败');
+    assert.equal(await agent.page.locator('#school-notice').count(), 1, '保留同期加载的无关框架');
+    await agent.page.locator('#school-notice').evaluate(node => node.remove());
     assert.equal(await agent.page.locator('iframe').count(), iframesBeforeRedirect, 'iframe 跳转登录页失败后仍回收本次新增框架');
 
     // 恢复后续步骤使用的内嵌课表按钮

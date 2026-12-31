@@ -131,34 +131,29 @@ function normalizeRecordMode(record) {
 
 const WITHDRAWAL_RESTART_HOLD_MESSAGE = '重启时退选结果未确认：请只读核对原课是否已退，禁止重复退选';
 
-function applyInterruptedWithdrawalHolds(courses) {
-  const groups = new Set((Array.isArray(courses) ? courses : [])
-    .filter(item => item.replacement?.group && item.lastResult?.message === WITHDRAWAL_RESTART_HOLD_MESSAGE)
+function normalizeCoursesForLoad(courses) {
+  if (!Array.isArray(courses)) return [];
+  const interrupted = new Set(courses
+    .filter(item => item?.replacement?.group && item.replacement.withdrawalInFlight)
     .map(item => item.replacement.group));
-  for (const item of (Array.isArray(courses) ? courses : [])) {
-    if (!item.replacement?.group || !groups.has(item.replacement.group)) continue;
-    item.replacement.review = true;
-    item.submissionInFlight = false;
-    item.status = 'manual';
-    item.lastResult = { ...(item.lastResult || {}), checkedAt: new Date().toISOString(), message: WITHDRAWAL_RESTART_HOLD_MESSAGE };
-  }
-  return courses;
+  return courses.map(item => normalizeCourseForLoad(item, interrupted)).filter(Boolean);
 }
 
-function normalizeCourseForLoad(raw) {
+function normalizeCourseForLoad(raw, interrupted = null) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const course = { ...normalizeRecordMode(raw) };
   const startMs = course.mode === 'grab' && course.startAt ? new Date(course.startAt).getTime() : NaN;
-  const withdrawalInFlight = Boolean(course.replacement && typeof course.replacement === 'object' && course.replacement.withdrawalInFlight);
-  if (withdrawalInFlight) {
-    // 退选途中进程退出：只可能发出了原课退选，尚未提交目标班；转人工核对退选而非目标班待核验。
-    course.submissionInFlight = false;
-    course.replacement = { ...course.replacement };
+  const withdrawalInFlight = course.replacement?.withdrawalInFlight;
+  if (withdrawalInFlight || interrupted?.has?.(course.replacement?.group)) {
+    // 整组暂停。仅退选发起行的在途标记属于原课，其他行已有的选课核验仍须保留。
+    if (withdrawalInFlight) {
+      course.submissionInFlight = false;
+      delete course.pendingVerification;
+      delete course.pausedFromStatus;
+    }
+    course.replacement = { ...course.replacement, review: true };
     delete course.replacement.withdrawalInFlight;
-    course.replacement.review = true;
     course.status = 'manual';
-    delete course.pendingVerification;
-    delete course.pausedFromStatus;
     course.nextCheckAt = 0;
     course.lastResult = { ...(course.lastResult || {}), checkedAt: new Date().toISOString(), message: WITHDRAWAL_RESTART_HOLD_MESSAGE };
   } else if (course.status === 'checking' || course.status === 'verifying' || course.submissionInFlight === true) {
@@ -210,7 +205,7 @@ function normalizeState(saved) {
       };
     }
   }
-  state.courses = applyInterruptedWithdrawalHolds((Array.isArray(source.courses) ? source.courses : []).map(normalizeCourseForLoad).filter(Boolean));
+  state.courses = normalizeCoursesForLoad(source.courses);
   state.completed = Array.isArray(source.completed) ? source.completed.slice(0, 100).map(normalizeRecordMode) : [];
   return state;
 }
@@ -356,9 +351,9 @@ class Store {
         if (!item || typeof item.id !== 'string' || !item.id.trim() || (item.mode != null && storedTaskMode(item.mode) !== mode)) {
           throw new Error(`第 ${index + 1} 个任务缺少有效 ID 或模式与文件不符`);
         }
-        return normalizeCourseForLoad({ ...item, mode });
+        return { ...item, mode };
       });
-      return { exists: true, tasks };
+      return { exists: true, tasks: normalizeCoursesForLoad(tasks) };
     } catch (error) {
       const failure = new Error(`${mode} 任务文件损坏，请检查 ${filePath} 后重试`, { cause: error });
       failure.code = 'CORRUPT_MODE_TASKS';
@@ -387,7 +382,6 @@ class Store {
         ...(snip.exists ? snip.tasks : legacySnip),
         ...(grab.exists ? grab.tasks : legacyGrab),
       ];
-      applyInterruptedWithdrawalHolds(state.courses);
     }
     return state;
   }

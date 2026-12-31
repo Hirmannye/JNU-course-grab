@@ -227,6 +227,9 @@ test('退选中进程退出后重载：整组转人工核对退选结果，不�
   assert.equal(n2.replacement.review, true);
   assert.equal(nOther.status, 'full', '其他替换组不受影响');
   assert.equal(nOther.replacement.review, undefined);
+  assert.equal(rawCourses[1].replacement.review, undefined, '恢复时不改写原始输入');
+  const stale = normalizeState({ courses: [{ ...rawCourses[2], lastResult: n1.lastResult }] });
+  assert.equal(stale.courses[0].status, 'full', '旧提示不能触发新替换组停用');
 
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-store-withdraw-'));
   try {
