@@ -1380,15 +1380,18 @@ class CourseAgent {
 
   async getSessionStudentCode(frame = this.page) {
     if (!frame || typeof frame.evaluate !== 'function') return '';
-    return frame.evaluate(() => {
+    const value = await frame.evaluate(() => {
       try {
         const info = JSON.parse(sessionStorage.getItem('studentInfo') || 'null');
         return info && info.code != null ? String(info.code) : '';
       } catch (_) { return ''; }
     }).catch(() => '');
+    return typeof value === 'string' ? value : '';
   }
 
   async sessionIdentityMatchesProfile(stage, frame) {
+    // 这些阶段会真正改动数据，不一致时必须先让用户确认；其余阶段只提示。
+    const GATE_STAGES = new Set(['start', 'sync', 'sync-after-query', 'timetable']);
     // 先判开关：开启即完全不核验（不读登录学号、不弹窗、直接放行）。
     if (this.store.state.settings?.disableIdentityWarning === true) {
       this.identityWarning = null;
@@ -1409,13 +1412,27 @@ class CourseAgent {
     if (!last || last.profileId !== profileId || last.expected !== expected || last.code !== code) {
       this.identityWarning = { profileId, expected, code, stages: new Set() };
     }
+    // 只有两边都拿得到学号才构成「不一致」；档案未填或读不到登录学号时只提示、不拦截。
+    if (!expected || !code) {
+      this.identityMismatch = null;
+      if (!stage || this.identityWarning.stages.has(stage)) return true;
+      this.identityWarning.stages.add(stage);
+      this.log('warn', (!expected ? (profileId ? '当前档案未填写学号' : '当前为默认工作区，未绑定个人档案学号') : '无法从选课页面确认登录学号') + '，仅提示不拦截', { identityWarning: true });
+      return true;
+    }
+    // 闸门阶段（启动/同步/读课表）才拦下并要求确认；运行中的检查只提示、不拦截。
+    const advisory = Boolean(stage) && !GATE_STAGES.has(stage);
+    if (advisory) {
+      this.identityMismatch = null;
+      if (this.identityWarning.stages.has(stage)) return true;
+      this.identityWarning.stages.add(stage);
+      this.log('warn', '当前登录学号与所选档案学号不一致，仅提示，不拦截', { identityWarning: true });
+      return true;
+    }
     this.identityMismatch = { profileId, expected, actual: code, forced: false, stage: stage || '', at: nowIso() };
     if (!stage || this.identityWarning.stages.has(stage)) return false;
     this.identityWarning.stages.add(stage);
-    let reason = '当前登录学号与所选档案学号不一致';
-    if (!expected) reason = profileId ? '当前档案未填写学号' : '当前为默认工作区，未绑定个人档案学号';
-    else if (!code) reason = '无法从选课页面确认登录学号';
-    this.log('warn', reason + '，需确认是否关闭学号核验后继续', { identityWarning: true, needConfirm: true });
+    this.log('warn', '当前登录学号与所选档案学号不一致，需确认是否关闭学号核验后继续', { identityWarning: true, needConfirm: true });
     return false;
   }
 
