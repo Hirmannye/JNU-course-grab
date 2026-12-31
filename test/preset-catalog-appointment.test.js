@@ -2502,6 +2502,50 @@ test('预设保存与另存后保留未勾选子集：按目标身份迁移到�
   assert.deepEqual(ui.activePresetDraft.targets.map(t => ui.presetUncheckedSet(ui.activePresetDraft).has(t)), [true, true, false]);
 });
 
+test('预设保存在途手动改班号：未勾选归属按发出请求时的身份键不串行', async () => {
+  const { normalizePreset } = require('../src/plan-library');
+  const makeTarget = (tc) => ({
+    courseNumber: 'C-SAME', courseName: '同号课程', teachingClassId: tc, testTeachingClassId: '',
+    batchCode: 'B1', term: '2026-2027-2', teachingClassType: 'TJKC', credits: 2, mode: 'snip',
+  });
+  let releaseRequest = null;
+  const ui = createWorkbench({
+    document: { getElementById: () => null },
+    window: {},
+    Rules,
+    fetchImpl: async (path, options) => {
+      const body = JSON.parse(options.body);
+      const preset = normalizePreset(body.preset);
+      preset.presetId = preset.presetId || 'p-flight';
+      await new Promise(resolve => { releaseRequest = resolve; });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ preset }) };
+    },
+  });
+  ui.state = { activeProfileId: 'p1', presets: [] };
+  ui.getPresetsList = () => ui.state.presets;
+  ui.applyBackendResult = async () => true;
+  ui.selectCatalogPreset = () => {};
+  ui.renderPresetSelect = () => {};
+  ui.renderPresetEditor = () => {};
+  ui.showPresetMsg = () => {};
+  ui.toast = () => {};
+
+  const draft = { name: '在途改班号', term: '2026-2027-2', batchCode: 'B1', targets: [makeTarget('TA'), makeTarget('TB')] };
+  ui.activePresetDraft = draft;
+  ui.handlePresetTargetCheck(0, false);
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([2]), '保存前 TA 未勾选、TB 勾选');
+
+  const saving = ui.savePresetDraft(false);
+  assert.equal(typeof releaseRequest, 'function', '保存请求已发出并在途挂起');
+  draft.targets[0].teachingClassId = 'TB';
+  releaseRequest();
+  await saving;
+
+  assert.deepEqual(ui.activePresetDraft.targets.map(t => t.teachingClassId), ['TA', 'TB'], '服务端返回请求时的 TA、TB');
+  assert.deepEqual(ui.activePresetDraft.targets.map(t => ui.presetUncheckedSet(ui.activePresetDraft).has(t)), [true, false],
+    'TA 仍未勾选，TB 仍勾选（未勾选键在请求前已固定）');
+});
+
 test('预设勾选部分课程：全选半选、备选联动、只选首选、调序保持、不污染保存与部分加入', { timeout: 90_000 }, async t => {
   const service = await startServer(0);
   const base = `http://127.0.0.1:${service.port}`;

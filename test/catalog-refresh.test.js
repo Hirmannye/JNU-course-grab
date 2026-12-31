@@ -185,6 +185,7 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     let status = 200;
     let beforeReply;
     let directVisits = 0;
+    let loginRedirect = false;
     await school.route('**/*', async route => {
       const target = route.request().url();
       if (target === entry) return route.fulfill({ contentType: 'text/html; charset=utf-8', body: menu });
@@ -192,8 +193,15 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
         directVisits++;
         return route.fulfill({ contentType: 'text/html', body: '' });
       }
+      if (target.startsWith('https://jwxk.jnu.edu.cn/cas/login')) {
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<h1>统一身份认证登录</h1><form>账号密码</form>' });
+      }
+      if (target === url + '?iframeLogin=1') {
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<script>setTimeout(() => location.replace("/cas/login"), 250)</script>' });
+      }
       if (target !== url + '?from=menu') return route.abort();
       await beforeReply?.();
+      if (loginRedirect) return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<script>setTimeout(() => location.replace("/cas/login"), 250)</script>' });
       await route.fulfill({ status, contentType: 'text/html; charset=utf-8', body });
     });
     agent.context = school;
@@ -279,6 +287,38 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     try { assert.match((await read()).body.error, /保存失败/); } finally { store.save = save; }
     assert.equal(store.state.timetableSelectedCourses, saved);
     assert.equal(await agent.page.locator('iframe').count(), 0, '保存失败回收本次新增的课表 iframe');
+
+    // 课表打开后跳转到统一认证登录页：失败清理仍须回收本次新弹页或新 iframe，不残留登录页窗口
+    const pagesBeforeRedirect = school.pages().length;
+    await agent.page.locator('aside button').nth(1).evaluate(button => {
+      button.onclick = () => window.open('curriculum.do?from=menu');
+    });
+    loginRedirect = true;
+    const popupLoginRes = await read();
+    loginRedirect = false;
+    assert.equal(popupLoginRes.status, 409);
+    assert.equal(school.pages().length, pagesBeforeRedirect, '弹页跳转登录页导致读取失败后，仍关闭本次新弹窗');
+    assert.ok(school.pages().every(p => !p.url().startsWith('https://jwxk.jnu.edu.cn/cas/login')), '不残留停在登录页的课表弹页');
+
+    const iframesBeforeRedirect = await agent.page.locator('iframe').count();
+    await agent.page.locator('aside button').nth(1).evaluate(button => {
+      button.onclick = () => {
+        const child = document.createElement('iframe');
+        child.src = 'curriculum.do?iframeLogin=1';
+        document.body.append(child);
+      };
+    });
+    assert.equal((await read()).status, 409, 'iframe 跳转登录页后读取失败');
+    assert.equal(await agent.page.locator('iframe').count(), iframesBeforeRedirect, 'iframe 跳转登录页失败后仍回收本次新增框架');
+
+    // 恢复后续步骤使用的内嵌课表按钮
+    await agent.page.locator('aside button').nth(1).evaluate(button => {
+      button.onclick = () => {
+        const child = document.createElement('iframe');
+        child.src = 'curriculum.do?from=menu';
+        document.body.append(child);
+      };
+    });
     await agent.page.evaluate(() => {
       const existing = document.createElement('iframe');
       existing.id = 'school-owned';

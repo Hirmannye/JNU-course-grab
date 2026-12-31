@@ -200,3 +200,54 @@ test('rolls back already-written mode files when atomic split save fails midway'
   assert.equal(fs.readFileSync(filePath, 'utf8'), stateBefore);
   fs.rmSync(directory, { recursive: true, force: true });
 });
+
+test('退选中进程退出后重载：整组转人工核对退选结果，不给未提交目标班生成 pendingVerification', () => {
+  const { normalizeState } = require('../src/store');
+  const original = { batchCode: 'B1', term: '2026-2027-2', courseNumber: 'OLD1', teachingClassId: 'T-OLD', credit: 2 };
+  const rawCourses = [
+    { id: 'wd-1', mode: 'snip', courseNumber: 'NEW1', teachingClassId: 'T-NEW1', status: 'checking', submissionInFlight: true,
+      replacement: { group: 'g-wd', rank: 1, original, withdrawalInFlight: { startedAt: '2027-01-01T00:00:00.000Z' } } },
+    { id: 'wd-2', mode: 'snip', courseNumber: 'NEW2', teachingClassId: 'T-NEW2', status: 'full',
+      replacement: { group: 'g-wd', rank: 2, original } },
+    { id: 'other-1', mode: 'snip', courseNumber: 'NEW3', teachingClassId: 'T-NEW3', status: 'full',
+      replacement: { group: 'g-other', rank: 1, original } },
+  ];
+
+  const normalized = normalizeState({ courses: rawCourses });
+  const [n1, n2, nOther] = normalized.courses;
+  assert.equal(n1.status, 'manual');
+  assert.equal(n1.submissionInFlight, false);
+  assert.equal(n1.replacement.review, true);
+  assert.equal(n1.replacement.withdrawalInFlight, undefined);
+  assert.equal(n1.pendingVerification, undefined, '目标班从未提交，不生成 pendingVerification');
+  assert.equal(n1.needsVerification, undefined);
+  assert.match(n1.lastResult.message, /退选结果未确认/);
+  assert.match(n1.lastResult.message, /禁止重复退选/);
+  assert.equal(n2.status, 'manual', '同一替换组整组转人工核对');
+  assert.equal(n2.replacement.review, true);
+  assert.equal(nOther.status, 'full', '其他替换组不受影响');
+  assert.equal(nOther.replacement.review, undefined);
+
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-store-withdraw-'));
+  try {
+    const filePath = path.join(directory, 'state.json');
+    const store = new Store(filePath);
+    store.state.courses = rawCourses.map(c => ({ ...c, replacement: c.replacement ? { ...c.replacement } : undefined }));
+    store.save();
+    const reloaded = new Store(filePath);
+    const r1 = reloaded.state.courses.find(c => c.id === 'wd-1');
+    const r2 = reloaded.state.courses.find(c => c.id === 'wd-2');
+    const rOther = reloaded.state.courses.find(c => c.id === 'other-1');
+    assert.equal(r1.status, 'manual');
+    assert.equal(r1.submissionInFlight, false);
+    assert.equal(r1.replacement.review, true);
+    assert.equal(r1.replacement.withdrawalInFlight, undefined);
+    assert.equal(r1.pendingVerification, undefined);
+    assert.equal(r2.replacement.review, true);
+    assert.equal(r2.status, 'manual');
+    assert.equal(rOther.status, 'full');
+    assert.equal(rOther.replacement.review, undefined);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

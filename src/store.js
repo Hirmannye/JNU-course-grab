@@ -129,11 +129,39 @@ function normalizeRecordMode(record) {
   return mode && mode !== record.mode ? { ...record, mode } : record;
 }
 
+const WITHDRAWAL_RESTART_HOLD_MESSAGE = '重启时退选结果未确认：请只读核对原课是否已退，禁止重复退选';
+
+function applyInterruptedWithdrawalHolds(courses) {
+  const groups = new Set((Array.isArray(courses) ? courses : [])
+    .filter(item => item.replacement?.group && item.lastResult?.message === WITHDRAWAL_RESTART_HOLD_MESSAGE)
+    .map(item => item.replacement.group));
+  for (const item of (Array.isArray(courses) ? courses : [])) {
+    if (!item.replacement?.group || !groups.has(item.replacement.group)) continue;
+    item.replacement.review = true;
+    item.submissionInFlight = false;
+    item.status = 'manual';
+    item.lastResult = { ...(item.lastResult || {}), checkedAt: new Date().toISOString(), message: WITHDRAWAL_RESTART_HOLD_MESSAGE };
+  }
+  return courses;
+}
+
 function normalizeCourseForLoad(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const course = { ...normalizeRecordMode(raw) };
   const startMs = course.mode === 'grab' && course.startAt ? new Date(course.startAt).getTime() : NaN;
-  if (course.status === 'checking' || course.status === 'verifying' || course.submissionInFlight === true) {
+  const withdrawalInFlight = Boolean(course.replacement && typeof course.replacement === 'object' && course.replacement.withdrawalInFlight);
+  if (withdrawalInFlight) {
+    // 退选途中进程退出：只可能发出了原课退选，尚未提交目标班；转人工核对退选而非目标班待核验。
+    course.submissionInFlight = false;
+    course.replacement = { ...course.replacement };
+    delete course.replacement.withdrawalInFlight;
+    course.replacement.review = true;
+    course.status = 'manual';
+    delete course.pendingVerification;
+    delete course.pausedFromStatus;
+    course.nextCheckAt = 0;
+    course.lastResult = { ...(course.lastResult || {}), checkedAt: new Date().toISOString(), message: WITHDRAWAL_RESTART_HOLD_MESSAGE };
+  } else if (course.status === 'checking' || course.status === 'verifying' || course.submissionInFlight === true) {
     // A crash/restart during a check may have happened after a submission was sent.
     // Park it conservatively; it must be verified before any resubmission.
     if (!course.pausedFromStatus) course.pausedFromStatus = 'checking';
@@ -182,7 +210,7 @@ function normalizeState(saved) {
       };
     }
   }
-  state.courses = (Array.isArray(source.courses) ? source.courses : []).map(normalizeCourseForLoad).filter(Boolean);
+  state.courses = applyInterruptedWithdrawalHolds((Array.isArray(source.courses) ? source.courses : []).map(normalizeCourseForLoad).filter(Boolean));
   state.completed = Array.isArray(source.completed) ? source.completed.slice(0, 100).map(normalizeRecordMode) : [];
   return state;
 }
@@ -359,6 +387,7 @@ class Store {
         ...(snip.exists ? snip.tasks : legacySnip),
         ...(grab.exists ? grab.tasks : legacyGrab),
       ];
+      applyInterruptedWithdrawalHolds(state.courses);
     }
     return state;
   }

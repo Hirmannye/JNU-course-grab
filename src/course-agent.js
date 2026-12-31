@@ -441,8 +441,8 @@ async function openSelectionTimetable(frame, view) {
   }
 }
 
-async function removeTimetableIframe(targetFrame) {
-  if (!targetFrame || targetFrame.isDetached() || !isSelectionTimetable(targetFrame)) return;
+async function removeTimetableIframe(targetFrame, allowRedirected = false) {
+  if (!targetFrame || targetFrame.isDetached() || (!allowRedirected && !isSelectionTimetable(targetFrame))) return;
   try {
     const owner = targetFrame.page();
     if (!owner || targetFrame === owner.mainFrame()) return;
@@ -2016,7 +2016,8 @@ class CourseAgent {
     } finally {
       const sourcePage = view.sourcePage;
       const newIframes = sourcePage
-        ? sourcePage.frames().filter(item => !view.beforeFrames.has(item) && isSelectionTimetable(item))
+        ? sourcePage.frames().filter(item => item !== sourcePage.mainFrame() && !view.beforeFrames.has(item) &&
+          (!view.saved || isSelectionTimetable(item)))
         : [];
       const keepIframe = view.saved ? view.targetFrame : null;
       if (view.saved) {
@@ -2024,12 +2025,12 @@ class CourseAgent {
         this.lastTimetableIframe = newIframes.includes(keepIframe) ? keepIframe : null;
       }
       for (const item of newIframes) {
-        if (item !== keepIframe) await removeTimetableIframe(item);
+        if (item !== keepIframe) await removeTimetableIframe(item, !view.saved);
       }
       const obsolete = view.saved ? (view.previous || []) : [view.popup];
       for (const item of obsolete) {
         if (!item || item.isClosed() || (view.saved && item === view.page)) continue;
-        if (isSelectionTimetable(item) || item.url() === 'about:blank') await item.close().catch(() => {});
+        if (!view.saved || isSelectionTimetable(item) || item.url() === 'about:blank') await item.close().catch(() => {});
       }
       this.readingTimetable = false;
     }

@@ -7036,6 +7036,10 @@
         if (!profileId) { this.toast('请先激活个人档案再保存预设', true); return; }
         const prevTargets = Array.isArray(d.targets) ? d.targets : [];
         const prevUnchecked = this.presetUncheckedSet(d);
+        // 请求发出前固定未勾选身份键：在途编辑行内班号不能改变本次请求的勾选归属。
+        const targetKey = t => [t.courseNumber, t.teachingClassId, t.testTeachingClassId]
+          .map(value => String(value ?? '').trim()).join('|');
+        const uncheckedKeys = new Set(prevTargets.filter(t => prevUnchecked.has(t)).map(targetKey));
         const payload = this.buildPresetPayload(d);
         if (saveAsCopy || !d.presetId || !this.getPresetsList().some(p => p.presetId === d.presetId)) {
           delete payload.presetId;
@@ -7055,10 +7059,6 @@
             this.presetDrafts.delete(res.preset.presetId);
             if (this.activePresetDraft === d) {
               const nextDraft = structuredClone(res.preset);
-              // 与 normalizePreset 的去重键一致，保存后学期只在预设顶层。
-              const targetKey = t => [t.courseNumber, t.teachingClassId, t.testTeachingClassId]
-                .map(value => String(value ?? '').trim()).join('|');
-              const uncheckedKeys = new Set(prevTargets.filter(t => prevUnchecked.has(t)).map(targetKey));
               const nextUnchecked = this.presetUncheckedSet(nextDraft);
               for (const target of nextDraft.targets || []) {
                 if (uncheckedKeys.has(targetKey(target))) nextUnchecked.add(target);
