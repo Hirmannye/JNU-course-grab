@@ -1,12 +1,99 @@
 'use strict';
 
-const academicEntry = 'https://jw.jnu.edu.cn/jwapp/sys/xywccx/*default/index.do';
+const { readGradeHistory } = require('./grade-history');
 const academicPages = new WeakSet();
+const academicHome = 'https://jw.jnu.edu.cn/';
+const academicEntry = 'https://jw.jnu.edu.cn/jwapp/sys/xywccx/*default/index.do';
+const gradesEntry = 'https://jw.jnu.edu.cn/jwapp/sys/cjcx/*default/index.do';
+const academicTargets = {
+  grades: gradesEntry + '#/cjcx',
+  academic: academicEntry + '#/xywccx',
+};
 
-function isAcademicPage(page) {
-  if (page.isClosed() || !URL.canParse(page.url())) return false;
-  const url = new URL(page.url());
-  return url.origin + url.pathname === academicEntry;
+function isAcademicLogin(url) {
+  if (!URL.canParse(url)) return false;
+  const { hostname, pathname } = new URL(url);
+  return hostname === 'auth4.jnu.edu.cn' || hostname === 'icas.jnu.edu.cn' || /casLogin/i.test(pathname);
+}
+
+function needLogin() {
+  return Object.assign(new Error('需要完成统一认证后继续读取'), { code: 'NEED_LOGIN' });
+}
+
+async function waitForAcademicApp(page, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (isAcademicLogin(page.url())) throw needLogin();
+    const ready = await page.evaluate(() => {
+      const nodes = document.querySelectorAll('.bh-tab, [class*="bh-tab"], .emap-tab, #emap-container, [id^="emap"], table');
+      return nodes.length > 0;
+    }).catch(() => false);
+    if (ready) return true;
+    await page.waitForTimeout(400);
+  }
+  return false;
+}
+
+async function openAcademicPage(context, entry, hash, reloadExisting = false) {
+  const existing = context.pages().reverse().find(page => {
+    if (page.isClosed() || !URL.canParse(page.url())) return false;
+    const url = new URL(page.url());
+    return url.origin + url.pathname === entry;
+  });
+  if (existing) {
+    academicPages.add(existing);
+    if (reloadExisting) {
+      await existing.reload({ waitUntil: 'commit', timeout: 20000 });
+      await waitForAcademicApp(existing);
+    }
+    return existing;
+  }
+  const page = await context.newPage();
+  academicPages.add(page);
+  try {
+    await page.goto(entry + hash, { waitUntil: 'commit', timeout: 20000 });
+  } catch (error) {
+    const reason = String((error && error.message) || '').split('?')[0].slice(0, 120);
+    const failure = new Error('教务页面打开失败：' + (reason || '导航超时'));
+    failure.cause = error;
+    throw failure;
+  }
+  await waitForAcademicApp(page);
+  return page;
+}
+
+// 成绩页可能没有学号。用同一浏览器中新打开的学业页核对当前身份，避免沿用旧标签的数据。
+async function verifyAcademicAccount(context, studentCode) {
+  const page = await context.newPage();
+  academicPages.add(page);
+  try {
+    await page.goto(academicTargets.academic, { waitUntil: 'domcontentloaded', timeout: 20000 });
+    if (isAcademicLogin(page.url())) throw needLogin();
+    const id = await page.waitForFunction(entry => {
+      if (location.origin + location.pathname !== entry) return false;
+      return String(window.CURRENT_PYFACX_USERID || window.pageMeta?.params?.USERID || window.pageMeta?.params?.XH || '').trim();
+    }, academicEntry, { timeout: 8000 });
+    return await id.jsonValue() === studentCode;
+  } finally {
+    if (!isAcademicLogin(page.url())) await page.close().catch(() => {});
+  }
+}
+
+async function readGrades(context, studentCode) {
+  try {
+    const mismatch = { ok: false, error: '无法确认教务登录账号与档案一致，请核对登录账号' };
+    if (!await verifyAcademicAccount(context, studentCode)) return mismatch;
+    const page = await openAcademicPage(context, gradesEntry, '#/cjcx', true);
+    const result = await readGradeHistory(page, studentCode);
+    if (result.ok && !await verifyAcademicAccount(context, studentCode)) return mismatch;
+    return result;
+  } catch (error) {
+    if (error && error.code === 'NEED_LOGIN') {
+      return { ok: false, code: 'NEED_LOGIN', retryable: true, error: '需要完成统一认证后继续读取成绩' };
+    }
+    const reason = String((error && error.message) || '').split('?')[0].slice(0, 120);
+    return { ok: false, error: '成绩查询页未就绪' + (reason ? '：' + reason : '，请在教务系统登录后重试') };
+  }
 }
 
 // 入口卡片与详情共用地址。旧版可直接读取，多个培养方案由本人选择。
@@ -126,6 +213,11 @@ async function queryProgress({ studentCode, entry, includeDetails }) {
       categories: [],
     };
     if (typeof summary.CZSJ === 'string' && /^[0-9 :T./-]{8,30}$/.test(summary.CZSJ)) progress.calculatedAt = summary.CZSJ;
+    if (!progress.calculatedAt) {
+      const bodyText = (document.body && (document.body.innerText || document.body.textContent)) || '';
+      const tm = /本数据上次计算时间\s*[:：]\s*(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(bodyText);
+      if (tm) progress.calculatedAt = tm[1] + '-' + String(tm[2]).padStart(2, '0') + '-' + String(tm[3]).padStart(2, '0') + ' ' + String(tm[4]).padStart(2, '0') + ':' + tm[5] + ':' + (tm[6] || '00');
+    }
     const categories = nodes.filter(node => String(node.FKZH) === '-1' && node.KZM);
     async function readCategory(node) {
       const scope = { KZH: node.KZH, KZLXDM: node.KZLXDM ?? '' };
@@ -160,9 +252,10 @@ async function queryProgress({ studentCode, entry, includeDetails }) {
             const result = fieldText(row.SFTG_DISPLAY) || fieldText(row.SFTG);
             const status = result === '通过' || result === '是' ? '已通过' : result;
             const candidate = { courseNumber, courseName: courseName || null, credits: credit(row.XF), status: status || null };
-            const previous = byCourse.get(courseNumber);
+            const key = JSON.stringify([courseNumber, courseName.normalize('NFKC').toLowerCase().replace(/\s+/g, '')]);
+            const previous = byCourse.get(key);
             if (!previous) {
-              byCourse.set(courseNumber, candidate);
+              byCourse.set(key, candidate);
               continue;
             }
             previous.courseName ??= candidate.courseName;
@@ -200,14 +293,7 @@ async function queryProgress({ studentCode, entry, includeDetails }) {
 
 async function readAcademicProgress(context, studentCode, includeDetails = false) {
   try {
-    let page = context.pages().reverse().find(isAcademicPage);
-    if (!page) {
-      page = await context.newPage();
-      academicPages.add(page);
-      await page.goto(academicEntry + '#/xywccx', { waitUntil: 'domcontentloaded', timeout: 15000 });
-    } else {
-      academicPages.add(page);
-    }
+    let page = await openAcademicPage(context, academicEntry, '#/xywccx');
     const params = { entry: academicEntry, studentCode, includeDetails: includeDetails === true };
     const waitForEntry = waitUntil => page.waitForFunction(academicPageState,
       { ...params, openDetails: true, waitUntil }, { timeout: 18000 });
@@ -233,9 +319,54 @@ async function readAcademicProgress(context, studentCode, includeDetails = false
       return { ok: false, error: '请手动选择培养方案并点「查看详情」，然后重新查询' };
     }
     return await page.evaluate(queryProgress, params);
-  } catch {
+  } catch (error) {
+    if (error && error.code === 'NEED_LOGIN') {
+      return { ok: false, code: 'NEED_LOGIN', retryable: true, error: '需要完成统一认证后继续读取学业完成情况' };
+    }
     return { ok: false, error: '学业完成查询页未就绪，请在受控浏览器登录并点「查看详情」后重试' };
   }
 }
 
-module.exports = { readAcademicProgress, academicPages };
+
+// 学业进度存档保护：只有「本人档案 + 学号一致 + 计算时间更新」的结果才允许覆盖上一次成功存档。
+// 读取失败、切档或写入异常都不污染旧存档；原实现随 past-term-courses.js 一起物理删除，这里保留同等行为。
+function progressText(value) {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '';
+}
+
+function progressIsObj(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function progressStudentId(obj) {
+  if (!progressIsObj(obj)) return '';
+  return progressText(obj.accountId || obj.studentCode || obj.XH);
+}
+
+function shouldReplaceSavedProgress({ saved = null, incoming = null, profileId = '', accountId = '' } = {}) {
+  if (!progressIsObj(incoming)) return false;
+  const expectedProfile = progressText(profileId);
+  const expectedAccount = progressText(accountId);
+  if (expectedProfile && progressText(incoming.profileId) && progressText(incoming.profileId) !== expectedProfile) return false;
+  const inAccount = progressStudentId(incoming.progress) || progressText(incoming.accountId);
+  if (expectedAccount && inAccount && inAccount !== expectedAccount) return false;
+  if (saved && progressIsObj(saved)) {
+    if (expectedProfile && progressText(saved.profileId) && progressText(saved.profileId) !== expectedProfile) return false;
+    const savedAccount = progressText(saved.accountId) || progressStudentId(saved.progress);
+    if (expectedAccount && savedAccount && savedAccount !== expectedAccount) return false;
+  }
+  if (!saved || !progressIsObj(saved.progress)) return true;
+  const inTime = progressIsObj(incoming.progress) ? progressText(incoming.progress.calculatedAt) : '';
+  const savedTime = progressText(saved.progress.calculatedAt);
+  if (!savedTime) return true;
+  const timestamp = value => Date.parse(value.replace(/[./]/g, '-').replace('T', ' '));
+  const next = timestamp(inTime);
+  const previous = timestamp(savedTime);
+  if (!Number.isFinite(next)) return false;      // 新时间不可解析：保留旧存档
+  if (!Number.isFinite(previous)) return true;   // 旧时间不可解析：有效的新时间可以替换
+  return next > previous;
+}
+
+module.exports = { readAcademicProgress, readGrades, academicPages, academicHome, academicTargets, isAcademicLogin, verifyAcademicAccount, shouldReplaceSavedProgress };

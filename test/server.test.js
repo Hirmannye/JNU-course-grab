@@ -14,7 +14,7 @@ test('allows duplicate course tasks and returns both to the frontend', async t =
   const service = await startServer(0);
   address.mock.restore();
   const endpoint = `http://127.0.0.1:${service.port}/api/courses`;
-  const payload = { courseNumber: '08060169', teachingClassId: '2627100562', mode: 'watch' };
+  const payload = { courseNumber: '08060169', teachingClassId: '2627100562', mode: 'snip' };
 
   try {
     assert.notEqual(service.port, 6667);
@@ -32,13 +32,13 @@ test('allows duplicate course tasks and returns both to the frontend', async t =
     });
     assert.equal(invalidMode.status, 400);
 
-    const invalidRush = await fetch(endpoint, {
+    const invalidGrab = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Connection: 'close' },
-      body: JSON.stringify({ courseNumber: '08060169', mode: 'rush', startAt: new Date(Date.now() + 60_000).toISOString() }),
+      body: JSON.stringify({ courseNumber: '08060169', mode: 'grab', startAt: new Date(Date.now() + 60_000).toISOString() }),
     });
-    assert.equal(invalidRush.status, 400);
-    assert.match((await invalidRush.json()).error, /教学班号/);
+    assert.equal(invalidGrab.status, 400);
+    assert.match((await invalidGrab.json()).error, /教学班号/);
     for (let index = 0; index < 2; index++) {
       const response = await fetch(endpoint, {
         method: 'POST',
@@ -55,29 +55,41 @@ test('allows duplicate course tasks and returns both to the frontend', async t =
     assert.equal(state.courses.length, 2);
     assert.notEqual(state.courses[0].id, state.courses[1].id);
     assert.equal(Object.hasOwn(state.settings, 'rushRoundSeconds'), false);
-    assert.equal(state.settings.rushActionGapMs, 300);
+    assert.equal(state.settings.grabActionGapMs, 300);
 
-    for (const [patch, expected] of [[{}, 300], [{ rushActionGapMs: 450 }, 450], [{}, 450], [{ rushActionGapMs: 0 }, 0]]) {
+    for (const [patch, expected] of [[{}, 300], [{ grabActionGapMs: 450 }, 450], [{}, 450], [{ grabActionGapMs: 0 }, 0]]) {
       const response = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Connection: 'close' },
-        body: JSON.stringify({ watchMinSeconds: 20, watchMaxSeconds: 30, ...patch }),
+        body: JSON.stringify({ snipMinSeconds: 20, snipMaxSeconds: 30, ...patch }),
       });
       assert.equal(response.status, 200);
-      assert.equal((await response.json()).settings.rushActionGapMs, expected);
+      assert.equal((await response.json()).settings.grabActionGapMs, expected);
     }
+
+    const legacy = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Connection: 'close' },
+      body: JSON.stringify({ watchMinSeconds: 23, watchMaxSeconds: 35, rushActionGapMs: 480 }),
+    });
+    assert.equal(legacy.status, 200);
+    const { settings } = await legacy.json();
+    assert.equal(settings.snipMinSeconds, 23);
+    assert.equal(settings.snipMaxSeconds, 35);
+    assert.equal(settings.grabActionGapMs, 480);
+    assert.doesNotMatch(JSON.stringify(settings), /watch|rush/);
 
     const invalidSettings = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Connection: 'close' },
-      body: JSON.stringify({ watchMinSeconds: 30, watchMaxSeconds: 20, rushActionGapMs: 0 }),
+      body: JSON.stringify({ snipMinSeconds: 30, snipMaxSeconds: 20, grabActionGapMs: 0 }),
     });
     assert.equal(invalidSettings.status, 400);
 
     const invalidPortal = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Connection: 'close' },
-      body: JSON.stringify({ portal: 'unknown', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 }),
+      body: JSON.stringify({ portal: 'unknown', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0 }),
     });
     assert.equal(invalidPortal.status, 400);
 
@@ -85,7 +97,7 @@ test('allows duplicate course tasks and returns both to the frontend', async t =
       const settings = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Connection: 'close' },
-        body: JSON.stringify({ portal, watchMinSeconds: 20, watchMaxSeconds: 30 }),
+        body: JSON.stringify({ portal, snipMinSeconds: 20, snipMaxSeconds: 30 }),
       });
       assert.equal(settings.status, 400);
       assert.match((await settings.json()).error, /本科生/);

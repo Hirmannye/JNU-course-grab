@@ -65,13 +65,37 @@ function makeCatalog(idSuffix, batchCode, complete = true) {
   };
 }
 
+function addCheckedCatalogMeta(ui, row, cat, options = {}) {
+  const source = options.source || { id: 'SRC', _local: false };
+  const cand = Rules.normalizeCandidateRow({
+    ...row,
+    teachingClassType: row.teachingClassType || cat.teachingClassType,
+    campus: row.campus !== undefined ? row.campus : (cat.campus || ''),
+    isMajor: row.isMajor !== undefined ? row.isMajor : cat.isMajor,
+    beginTime: row.beginTime || cat.beginTime || '',
+    endTime: row.endTime || cat.endTime || '',
+    serverTime: row.serverTime || cat.serverTime || '',
+  });
+  if (!cand.batchCode) cand.batchCode = row.batchCode || cat.batchCode || '';
+  if (options.testId) cand.testTeachingClassId = options.testId;
+  const key = options.key || [cat.term || '', cand.batchCode, cand.id, source.id, options.testId || cand.testTeachingClassId || ''].join('|');
+  ui._catKnownRows.set(key, {
+    cand, cat, source, testId: options.testId || '',
+    catalogComplete: !(cat.complete === false || cat.truncated || (Array.isArray(cat.incompleteReasons) && cat.incompleteReasons.length)),
+  });
+  ui.catalogCheckedKeys.add(key);
+  return key;
+}
+
 test('旧目录目标缺少课型时，生成任务不会自动指定推荐课 TJKC', () => {
   const ui = createWorkbench({ document: {}, window: {}, Rules });
   const row = makeCatalog('A', 'B-A').rows[0];
   delete row.teachingClassType;
-  ui.catalogBasket.push(row);
-  const [task] = ui.buildBasketTasks('watch', '', '');
-  assert.ok(!task.teachingClassType && !task.queryType && !task.submitType);
+  addCheckedCatalogMeta(ui, row, { term: '2026-2027-2', batchCode: 'B-A', complete: true });
+  const picked = ui.checkedCatalogTargets();
+  assert.equal(picked.targets.length, 1);
+  const [target] = picked.targets;
+  assert.ok(!target.teachingClassType && !target.queryType && !target.submitType);
 });
 
 function stubEngineLifecycle(service) {
@@ -141,15 +165,21 @@ test('课程目录：导入防覆盖、跨目录勾选、不完整提示、实�
       const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
       const page = await context.newPage();
       page.setDefaultTimeout(12000);
-      page.on('dialog', d => d.accept());
+      const dialogs = [];
+      page.on('dialog', d => { dialogs.push(d.message()); d.accept(); });
       const jsErrors = [];
       page.on('pageerror', e => jsErrors.push(e.message));
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state);
 
-      for (const sel of ['#openCatalogsButton', '#openPresetsButton', '#openAppointmentButton', '#openWatchAppointmentButton', '#appointmentBadge', '#startButton', '#stopButton']) {
+      for (const sel of ['#openCatalogsButton', '#openPresetsNavButton', '#openAppointmentButton', '#appointmentBadge', '#startButton', '#stopButton']) {
         const box = await page.locator(sel).boundingBox();
         assert.ok(box && box.y >= 0 && box.y + box.height <= 860, `${sel} 应在首屏可见`);
+      }
+      await page.click('#workspaceNav [aria-controls="snipTasksPage"]');
+      {
+        const box = await page.locator('#openSnipAppointmentButton').boundingBox();
+        assert.ok(box && box.y >= 0 && box.y + box.height <= 860, '#openSnipAppointmentButton 应在蹲课页首屏可见');
       }
       const scrollH = await page.evaluate(() => document.documentElement.scrollHeight);
       assert.ok(scrollH <= 861, `首屏整页不应滚动，实际 scrollHeight=${scrollH}`);
@@ -184,6 +214,8 @@ test('课程目录：导入防覆盖、跨目录勾选、不完整提示、实�
       await page.locator(`[data-catalog-source="${impA2.catalogId}"]`).uncheck();
       await page.locator(`input[data-cat-row*="|${impA1.catalogId}|"]`).first().check();
       await source.getByRole('button', { name: '删除', exact: true }).click();
+      await page.waitForSelector('#kcPopconfirm:not([hidden])');
+      await page.click('#kcPopconfirm .kc-pc-confirm');
       await source.waitFor({ state: 'detached' });
       assert.ok(await page.isDisabled('#addCheckedCatalogRowsButton'), '删除快照后清除该快照的勾选');
       const remaining = (await api(base, '/api/catalogs')).json.items.map(item => item.catalogId);
@@ -203,35 +235,55 @@ test('课程目录：导入防覆盖、跨目录勾选、不完整提示、实�
       // 从两个不同批次快照中各勾选一行（跨目录勾选），含明确 0 人的那行
       await page.locator('input[data-cat-row*="|B-A|"]').first().check();
       await page.locator('input[data-cat-row*="|B-B|"]').first().check();
-      await page.click('#addCheckedCatalogRowsButton');
-      assert.match(await page.textContent('#catalogBasketBox'), /2 个/);
+      assert.equal(await page.locator('#catalogBasketBox').count(), 0, '目标篮设计已移除');
+      assert.equal(await page.locator('#catalogPresetSelect + #addCheckedCatalogRowsButton').count(), 1);
+      assert.equal(await page.locator('#catalogPresetSelect').count(), 1);
+      assert.equal((await page.locator('#addCheckedCatalogRowsButton').innerText()).trim(), '加入预设');
+      assert.equal(await page.locator('#catalogPresetSelect option').first().innerText(), '新建预设');
+      assert.equal(await page.inputValue('#catalogPresetSelect'), '', '下拉默认选中「新建预设」');
 
-      // 目标篮加入任务表（带 order）
-      await page.fill('#basketTermInput', '2027-2028-1');
-      await page.click('#basketApplyTasksButton');
-      assert.match(await page.textContent('#toast'), /学期不一致/);
-      assert.equal(service.agent.store.state.courses.length, 0);
-      await page.fill('#basketTermInput', catA.term);
-      await page.click('#basketApplyTasksButton');
-      await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 2);
-      const st = await page.evaluate(() => window.jnuWorkbench.state.courses.map(c => ({ order: c.order, batchCode: c.batchCode })));
-      assert.deepEqual(st.map(x => x.order), [1, 2]);
-      assert.equal(st[0].batchCode, 'B-A');
-      assert.equal(st[1].batchCode, 'B-B');
-      const selected = service.agent.store.state.courses[1];
+      // 下拉「新建预设」→ 加入预设直接投递新预设，学期由后端从目标推断，不弹中转对话框
+      const createResPromise = page.waitForResponse(r => r.url().endsWith('/api/presets') && r.request().method() === 'POST');
+      await page.click('#addCheckedCatalogRowsButton');
+      assert.equal((await createResPromise).ok(), true, '新建预设直接 POST 落盘');
+      await page.locator('#toast', { hasText: /已新建预设/ }).waitFor();
+      assert.equal(await page.locator('#catalogNewPresetButton').count(), 0);
+      const createdId = await page.evaluate(() => window.jnuWorkbench.catalogPresetId);
+      const createdPreset = (await api(base, '/api/presets')).json.items.find(p => p.presetId === createdId);
+      assert.ok(createdPreset, '新建预设已写入后端');
+      assert.equal(createdPreset.term, catA.term, '后端从勾选目标自动推断学期');
+      assert.equal(createdPreset.startAt, null, '目录新建预设不预填开抢时间');
+      assert.deepEqual(createdPreset.targets.map(t => [t.teachingClassId, t.mode]), [['TC-A-1', 'grab'], ['TC-B-1', 'grab']], '默认定时抢课');
+      assert.deepEqual(createdPreset.targets.map(t => t.batchCode), ['B-A', 'B-B']);
+      await page.waitForSelector('#presetEditorBox #presetNameInput');
+      assert.equal(await page.inputValue('#presetTermInput'), catA.term, '编辑器回显后端返回的推断学期');
+      assert.equal(await page.locator('#presetTermInput').isEditable(), false, '保存返回后学期只读回显');
+      await page.fill('#presetNameInput', '跨目录组合');
+      await page.fill('#presetStartInput', '2030-01-01T10:00');
+      await page.click('#presetSaveButton');
+      await page.locator('#toast', { hasText: '预设已保存' }).waitFor();
+      const saved = await page.evaluate(() => window.jnuWorkbench.activePresetDraft);
+      assert.equal(saved.name, '跨目录组合');
+      assert.deepEqual(saved.targets.map(t => t.teachingClassId), ['TC-A-1', 'TC-B-1']);
+      const selected = saved.targets[1];
       assert.equal(selected.submitType, 'FANKC');
       assert.equal(selected.queryType, 'FANKC');
       assert.equal(selected.typeCode, '02');
-      assert.equal(selected.credit, 3.5);
-
+      assert.equal(selected.credits, 3.5);
+      assert.equal(saved.term, catA.term);
+      await page.reload();
+      await page.click('#openCatalogsButton');
+      await page.waitForFunction(id => [...document.querySelectorAll('#catalogPresetSelect option')].some(o => o.value === id), saved.presetId);
+      const picked = page.waitForResponse(r => r.url() === base + '/api/presets/selection/current' && r.request().method() === 'PUT');
+      await page.selectOption('#catalogPresetSelect', saved.presetId);
+      assert.equal((await picked).ok(), true, '选择目标预设按档案记忆');
       await page.getByRole('button', { name: /载入虚构目录示例/ }).click();
+
       const labRow = page.locator('#catalogRowsBody tr').filter({ has: page.locator('[data-cat-row*="|SIM-A-201|"]') });
       await labRow.getByRole('checkbox').check();
       await page.click('#addCheckedCatalogRowsButton');
-      assert.equal(await page.evaluate(() => window.jnuWorkbench.catalogBasket.length), 0);
-      const warning = page.locator('#catalogBasketBox .banner-note.warn');
-      assert.ok(await warning.isVisible());
-      assert.match(await warning.textContent(), /已跳过未确认项.*SIM-A-201.*未选定具体实验班/);
+      await page.locator('#toast', { hasText: '未选定具体实验班' }).waitFor();
+      assert.equal((await api(base, '/api/presets')).json.items.find(p => p.presetId === saved.presetId).targets.length, 2, '缺实验班跳过，不写入预设');
 
       function assertLab(target) {
         assert.equal(target.teachingClassId, 'SIM-A-201');
@@ -241,28 +293,32 @@ test('课程目录：导入防覆盖、跨目录勾选、不完整提示、实�
       }
       await labRow.locator('.test-select').selectOption('SIM-EX-A2');
       await page.check('[data-cat-row*="|SIM-B-401|"]');
-      await labRow.getByRole('checkbox').check();
       await page.click('#addCheckedCatalogRowsButton');
-      assertLab(await page.evaluate(() => window.jnuWorkbench.catalogBasket[1]));
-      assert.equal(await page.locator('#basketIncompleteConfirm').count(), 1, '不完整目录来源应有二次确认入口');
-      await page.check('#basketIncompleteConfirm');
-      await page.click('#basketToPresetButton');
-      await page.click('#presetSaveButton');
-      await page.waitForFunction(() => window.jnuWorkbench.activePresetDraft?.presetId);
-      const saved = await page.evaluate(() => window.jnuWorkbench.activePresetDraft);
-      assertLab(saved.targets[1]);
-      const demo = saved.targets.find(t => t.teachingClassId === 'SIM-B-401');
+      await page.waitForSelector('#kcPopconfirm:not([hidden])');
+      assert.match(await page.textContent('#kcPopconfirm'), /不完整目录/, '不完整目录来源应弹气泡确认');
+      const invested = page.waitForResponse(r => r.url() === base + '/api/presets/' + saved.presetId && r.request().method() === 'PUT');
+      await page.click('#kcPopconfirm .kc-pc-confirm');
+      assert.equal((await invested).ok(), true, '直接投入所选预设并写盘');
+      const afterInvest = (await api(base, '/api/presets')).json.items.find(p => p.presetId === saved.presetId);
+      assert.deepEqual(afterInvest.targets.map(t => t.teachingClassId), ['TC-A-1', 'TC-B-1', 'SIM-A-201', 'SIM-B-401']);
+      assertLab(afterInvest.targets.find(t => t.teachingClassId === 'SIM-A-201'));
+      const demo = afterInvest.targets.find(t => t.teachingClassId === 'SIM-B-401');
       assert.equal(demo.dryRun, true);
       assert.equal(demo.submitType, 'XGXK');
+      assert.equal(demo.catalogComplete, false);
+      assert.equal(demo.catalogConfirmed, true, '原生 confirm 后才标记 catalogConfirmed');
+      assert.ok(afterInvest.targets.slice(2).every(t => t.mode === 'grab'), '新投入课程默认定时抢课');
+      assert.equal(afterInvest.term, catA.term);
+      assert.equal(new Date(afterInvest.startAt).getTime(), new Date('2030-01-01T02:00:00.000Z').getTime(), '已有预设沿用自身开抢时间');
+      await page.waitForSelector('#pane2 #presetsPage #presetEditorBox');
+      await page.waitForSelector('#presetApplyButton');
       await page.click('#presetApplyButton');
       await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 4);
-      assertLab(service.agent.store.state.courses[3]);
-      const applied = service.agent.store.state.courses[2];
+      const tasks = service.agent.store.state.courses;
+      assertLab(tasks.find(c => c.teachingClassId === 'SIM-A-201'));
+      const applied = tasks.find(c => c.teachingClassId === 'SIM-B-401');
       assert.equal(applied.dryRun, true);
-      assert.equal(applied.teachingClassId, 'SIM-B-401');
       assert.equal(applied.presetId, saved.presetId);
-
-      await page.click('#modalCloseButton');
       await page.click('#openCatalogsButton');
       const allSources = page.getByRole('checkbox', { name: '全选快照' });
       await allSources.uncheck();
@@ -288,17 +344,22 @@ test('课程目录：导入防覆盖、跨目录勾选、不完整提示、实�
       const original = await origin.locator('option').filter({ hasText: 'SIM-A-101' }).getAttribute('value');
       await origin.selectOption(original);
       await page.click('#addCheckedCatalogRowsButton');
-      const chosen = await page.evaluate(() => window.jnuWorkbench.catalogBasket.filter(t => t.courseName === '示例课程'));
+      await page.locator('#toast', { hasText: /已加入预设/ }).waitFor();
+      const chosen = (await api(base, '/api/presets')).json.items.find(p => p.presetId === saved.presetId).targets.filter(t => t.courseName === '示例课程');
+      assert.deepEqual(chosen.map(t => [t.courseNumber, t.teachingClassId, t.batchCode]), [['SIM1001', 'SIM-A-101', 'BATCH-A-SIM']]);
       assert.deepEqual(chosen.map(t => [t.courseNumber, t.teachingClassId, t.batchCode]), [['SIM1001', 'SIM-A-101', 'BATCH-A-SIM']]);
       await page.uncheck('[data-catalog-source="other"]');
       await page.locator('[data-cat-row]').first().check();
-      const removeAll = page.getByRole('button', { name: '全部删除', exact: true });
+      const removeAll = page.getByRole('button', { name: '删除全部快照', exact: true });
       page.removeAllListeners('dialog');
-      page.once('dialog', d => d.dismiss());
       await removeAll.click();
+      await page.waitForSelector('#kcPopconfirm:not([hidden])');
+      await page.click('#kcPopconfirm .kc-pc-cancel');
+      await page.waitForSelector('#kcPopconfirm[hidden]', { state: 'attached' });
       assert.equal(await page.locator('[data-catalog-source]').count(), 6);
-      page.once('dialog', d => d.accept());
       await removeAll.click();
+      await page.waitForSelector('#kcPopconfirm:not([hidden])');
+      await page.click('#kcPopconfirm .kc-pc-confirm');
       await page.waitForSelector('[data-catalog-source]', { state: 'detached' });
       assert.equal(await page.locator('[data-cat-row]').count(), 0);
       assert.ok(await page.isDisabled('#addCheckedCatalogRowsButton'));
@@ -329,7 +390,7 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
     // 预置一个带待核验记录的任务，验证导入预设不覆盖 pending 与演练设置
     service.agent.store.state.courses = [];
     service.agent.store.state.courses.push({
-      id: 'pending-keep-1', courseNumber: 'PK001', teachingClassId: 'TC-PK', mode: 'watch',
+      id: 'pending-keep-1', courseNumber: 'PK001', teachingClassId: 'TC-PK', mode: 'snip',
       status: 'pending-verification', nextCheckAt: Date.now() + 60000, createdAt: new Date().toISOString(),
       pendingVerification: { reason: '导入预设前已有待核验', updatedAt: new Date().toISOString(), teachingClassId: 'TC-PK' },
     });
@@ -345,7 +406,7 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
       await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => window.jnuWorkbench && window.jnuWorkbench.state);
 
-      await page.click('#openPresetsButton');
+      await page.click('#openPresetsNavButton');
       await page.click('#presetNewButton');
       await page.fill('#presetNameInput', '预选顺序预设甲');
       await page.fill('#presetTermInput', '2026-2027-2');
@@ -366,17 +427,17 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
       await page.click('#presetTestColumnToggle');
       await row0.locator('.test-input').fill('LAB-F1');
 
-      // 下移第 1 行 -> 顺序变为 TC-ORDER-2 在前，order 徽章仍为 1,2
+      // 下移第 1 行 -> 顺序变为 TC-ORDER-2 在前，组序徽章随组刷新为 1-0、2-0
       await page.locator('[data-preset-down="0"]').click();
-      const badges = await page.locator('#presetTargetsBody .order-badge').allTextContents();
-      assert.deepEqual(badges, ['1', '2']);
+      const badges = await page.locator('#presetTargetsBody .plan-priority-badge').allTextContents();
+      assert.deepEqual(badges, ['1-0', '2-0']);
       assert.equal(await page.locator('.preset-target-row').nth(0).locator('.tc-id-input').inputValue(), 'TC-ORDER-2');
 
       await page.click('#presetSaveButton');
       await page.locator('#toast', { hasText: '预设已新建并保存' }).waitFor();
       assert.equal((await api(base, '/api/presets')).json.items.length, 1);
       assert.ok(await page.evaluate(() => window.jnuWorkbench.activePresetDraft?.presetId));
-      assert.equal(await page.locator('#presetTargetsBody input:not([readonly])').count(), 0, '手动新增行保存后锁定');
+      assert.equal(await page.locator('#presetTargetsBody input:not([type="checkbox"]):not([readonly])').count(), 0, '手动新增行保存后锁定');
       assert.equal(await row1.locator('.test-input').inputValue(), 'LAB-F1');
 
       // 另存为 -> 2 个预设
@@ -398,12 +459,15 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
         schemaVersion: 1, kind: 'selection-preset',
         name: '导入的预设丙', term: '2026-2027-2', batchCode: 'B-IMP', startAt: null,
         targets: [
-          { order: 1, mode: 'watch', courseNumber: 'C77001', courseName: '导入课一', credits: 2, teachingClassId: 'TC-IMP-1', testTeachingClassId: '', teachingClassType: 'TJKC' },
+          { order: 1, mode: 'snip', courseNumber: 'C77001', courseName: '导入课一', credits: 2, teachingClassId: 'TC-IMP-1', testTeachingClassId: '', teachingClassType: 'TJKC' },
         ],
       };
-      await page.setInputFiles('.preset-sidebar input[type="file"]', {
-        name: 'preset-in.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(importPayload)),
-      });
+      await page.fill('#presetNameInput', '尚未保存的名称');
+      const importFile = { name: 'preset-in.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(importPayload)) };
+      await page.setInputFiles('.preset-toolbar input[type="file"]', importFile);
+      await page.getByRole('button', { name: '返回预设' }).click();
+      assert.equal(await page.inputValue('#presetNameInput'), '尚未保存的名称');
+      await page.setInputFiles('.preset-toolbar input[type="file"]', importFile);
       await page.waitForSelector('#presetImportConfirmCheckbox');
       assert.equal(await page.locator('#presetImportConfirmButton').isDisabled(), true);
       await page.check('#presetImportConfirmCheckbox');
@@ -417,10 +481,11 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
       const keepTask = afterImportState.courses.find(c => c.id === 'pending-keep-1');
       assert.ok(keepTask && keepTask.pendingVerification, '导入预设不得覆盖已有待核验记录');
 
-      // 选中刚导入的预设并应用（导入预设 mode=watch 无需时间；切回带 rush 的预设应用测 order）
+      assert.equal(await page.inputValue('#presetNameInput'), '尚未保存的名称');
+      // 切回带 grab 的预设应用测 order
       const listRes = (await api(base, '/api/presets')).json;
-      const rushPreset = listRes.items.find(x => x.name === '预选顺序预设甲');
-      await page.locator(`[data-preset-item="${rushPreset.presetId}"]`).click();
+      const grabPreset = listRes.items.find(x => x.name === '预选顺序预设甲');
+      await page.selectOption('#presetListBox', grabPreset.presetId);
       await page.waitForTimeout(100);
       await page.click('#presetApplyButton');
       await page.waitForFunction(() => window.jnuWorkbench.state.courses.some(c => c.order === 1), null, { timeout: 8000 })
@@ -435,7 +500,7 @@ test('选课预设：新建/上下移排序 order 连续/保存/另存/删除/�
         { order: 2, tc: 'TC-ORDER-1' },
       ], '任务按预设调整后的顺序带 order 落盘');
       const task = service.agent.store.state.courses.find(c => c.order === 1);
-      assert.equal(task.presetId, rushPreset.presetId);
+      assert.equal(task.presetId, grabPreset.presetId);
       assert.equal(task.submitType, 'FANKC');
 
       const ignored = await page.evaluate(async () => {
@@ -466,9 +531,9 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     const profileId = p.json.profile?.profileId || service.agent.store.activeProfileId;
     await api(base, '/api/courses/batch-add', 'POST', {
       profileId, tasks: [
-        { courseNumber: 'APPT01', teachingClassId: 'TC-APPT-1', mode: 'watch', courseName: '预约课' },
-        { courseNumber: 'APPT02', teachingClassId: 'TC-APPT-2', mode: 'watch', courseName: '预约课乙' },
-        { courseNumber: 'APPT03', teachingClassId: 'TC-APPT-3', mode: 'garb', courseName: '预约课丙', startAt: new Date(Date.now() + 3600_000).toISOString() },
+        { courseNumber: 'APPT01', teachingClassId: 'TC-APPT-1', mode: 'snip', courseName: '预约课' },
+        { courseNumber: 'APPT02', teachingClassId: 'TC-APPT-2', mode: 'snip', courseName: '预约课乙' },
+        { courseNumber: 'APPT03', teachingClassId: 'TC-APPT-3', mode: 'grab', courseName: '预约课丙', startAt: new Date(Date.now() + 3600_000).toISOString() },
       ],
     });
     service.agent.store.state.courses = service.agent.store.state.courses.map(c => ({ ...c, nextCheckAt: Date.now() + 3600_000 }));
@@ -500,13 +565,13 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     assert.match(await page.textContent('#apptDryRunNotice'), /默认演练.*0 次选课提交/);
     assert.equal(await page.locator('#apptAutoConfirmNotice').count(), 0, '自动确认默认开启时不显示关闭提示');
     const preconditions = await page.textContent('#apptPreconditionsNotice');
-    for (const keyword of ['工作台保持运行', '引擎空闲', '登入', '各自任务开抢时间执行']) assert.ok(preconditions.includes(keyword), keyword);
+    for (const keyword of ['工作台保持运行', '引擎空闲', '「登录」', '各自任务开抢时间执行']) assert.ok(preconditions.includes(keyword), keyword);
 
-    await api(base, '/api/settings', 'PATCH', { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, autoConfirm: false, dryRun: true });
-    await page.evaluate(() => window.jnuWorkbench.openAppointmentModal({ mode: 'garb' }));
+    await api(base, '/api/settings', 'PATCH', { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, autoConfirm: false, dryRun: true });
+    await page.evaluate(() => window.jnuWorkbench.openAppointmentModal({ mode: 'grab' }));
     await page.waitForSelector('#apptAutoConfirmNotice');
     assert.match(await page.textContent('#apptAutoConfirmNotice'), /自动确认.*时间间隔设置/);
-    await api(base, '/api/settings', 'PATCH', { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, autoConfirm: true, dryRun: true });
+    await api(base, '/api/settings', 'PATCH', { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, autoConfirm: true, dryRun: true });
 
     // 预设入口保持预设真实范围，不受主页 0 勾选影响。
     await page.evaluate(() => {
@@ -519,16 +584,12 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     assert.match(await page.textContent('#apptScopeText'), /按预设范围绑定 1 个匹配任务，不受主页勾选影响/);
     await page.evaluate(() => window.jnuWorkbench.closeModal());
 
-    // 空交集不能悄悄扩大成全部，混合勾选按模式取交集。
-    const [selectedTaskId, rushId] = ['APPT01', 'APPT03'].map(code => service.agent.store.state.courses.find(c => c.courseNumber === code).id);
-    await page.locator(`[data-select-id="${selectedTaskId}"]`).check();
-    await page.click('#openAppointmentButton');
+    // 抢课页与蹲课页各自勾选独立；不同模式列表勾选互不串扰预约范围。
+    const [selectedTaskId, grabId] = ['APPT01', 'APPT03'].map(code => service.agent.store.state.courses.find(c => c.courseNumber === code).id);
+    await page.click('#workspaceNav [aria-controls="snipTasksPage"]');
+    await page.locator(`#snipCourseRows [data-select-id="${selectedTaskId}"]`).check();
+    await page.click('#openSnipAppointmentButton');
     await page.waitForSelector('#apptScopeText');
-    assert.match(await page.textContent('#apptScopeText'), /已勾选.*没有抢课任务/);
-    assert.ok(await page.isDisabled('#apptSaveButton'));
-    await page.evaluate(() => window.jnuWorkbench.closeModal());
-    await page.locator(`[data-select-id="${rushId}"]`).check();
-    await page.click('#openWatchAppointmentButton');
     assert.match(await page.textContent('#apptScopeText'), /勾选.*1 个蹲课任务/);
     await page.fill('#apptTimeInput', isoToBeijingInput(futureIso));
     await page.click('#apptSaveButton');
@@ -540,16 +601,19 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     assert.deepEqual(appt.taskIds, [selectedTaskId], 'appointment binds only the selected task subset');
     assert.ok(service.agent.store.state.courses.some(course => !appt.taskIds.includes(course.id)), 'an unselected task remains outside the appointment scope');
     assert.equal(appt.scheduledAt, appt.startAt);
-    assert.equal(appt.mode, 'watch');
+    assert.equal(appt.mode, 'snip');
     assert.match(await page.textContent('#appointmentBadge'), /预约蹲课.*·/);
     await page.waitForSelector('#apptCancelButton:enabled');
     await page.click('#modalCloseButton');
+
+    await page.click('#workspaceNav [aria-controls="grabTasksPage"]');
+    await page.locator(`#grabCourseRows [data-select-id="${grabId}"]`).check();
     await page.click('#openAppointmentButton');
     assert.match(await page.textContent('#apptScopeText'), /1 个抢课任务.*替换当前预约/);
     await page.click('#apptSaveButton');
-    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.mode === 'rush');
-    assert.deepEqual(service.agent.store.state.appointment.taskIds, [rushId]);
-    assert.deepEqual(sentBodies.map(b => b.mode), ['watch', 'rush'], '两个模式入口显式发送后端契约 mode=watch/rush');
+    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.mode === 'grab');
+    assert.deepEqual(service.agent.store.state.appointment.taskIds, [grabId]);
+    assert.deepEqual(sentBodies.map(b => b.mode), ['snip', 'grab'], '两个模式入口显式发送后端契约 mode=snip/grab');
     await page.waitForFunction(() => document.getElementById('apptScopeText')?.textContent.includes('保留原预约范围'));
     await page.click('#modalCloseButton');
     await page.click('#appointmentBadge');
@@ -558,9 +622,9 @@ test('应用内单次预约：设定/取消、重启恢复与过期 pending-conf
     await page.fill('#apptTimeInput', changedTime);
     await page.click('#apptSaveButton');
     await page.waitForFunction(time => Date.parse(window.jnuWorkbench.state.appointment?.startAt) === time, Date.parse(beijingInputToIso(changedTime)));
-    assert.equal(service.agent.store.state.appointment.mode, 'rush', '顶部改约保留原模式');
-    assert.deepEqual(sentBodies.map(b => b.mode), ['watch', 'rush', 'rush']);
-    assert.deepEqual(sentBodies[2].taskIds, [rushId], '徽标管理替换保持原绑定任务范围');
+    assert.equal(service.agent.store.state.appointment.mode, 'grab', '顶部改约保留原模式');
+    assert.deepEqual(sentBodies.map(b => b.mode), ['snip', 'grab', 'grab']);
+    assert.deepEqual(sentBodies[2].taskIds, [grabId], '徽标管理替换保持原绑定任务范围');
 
     // 通过 UI 取消
     await page.click('#apptCancelButton');
@@ -623,9 +687,10 @@ test('Edge 保存等待检查设置，按批次同步已选课程与学分', asy
   const { readCatalogContext, sessionIdentityMatchesProfile, courseResultProvider } = agent;
   try {
     await api(base, '/api/profiles', 'POST', { displayName: '同步测试人', accountId: '009901' });
+    agent.runtime.login = 'ok';
     agent.running = agent.runtime.running = true;
     agent.readCatalogContext = async () => ({ ok: true, context: {
-      currentBatchCode: 'B1', campus: '2', batches: [{ code: 'B1', campus: '2' }, { code: 'B2', campus: '3' }],
+      currentBatchCode: 'B1', campus: '2', batches: [{ code: 'B1', campus: '2', campusName: '番禺校区' }, { code: 'B2', campus: '3' }],
     } });
     agent.sessionIdentityMatchesProfile = async () => true;
     agent.courseResultProvider = async ({ batchCode }) => ({ ok: true, complete: true, rows: [
@@ -634,20 +699,45 @@ test('Edge 保存等待检查设置，按批次同步已选课程与学分', asy
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
     await page.goto(base);
-    await page.click('#settingsButton');
-    const checkbox = page.getByLabel('等待任务时每分钟只读检查登录状态');
-    assert.equal(await checkbox.isChecked(), false);
-    await checkbox.check();
-    await page.getByRole('button', { name: '保存设置' }).click();
-    await checkbox.waitFor({ state: 'hidden' });
+    await page.click('#openSettingsButton');
+    const toggle = page.getByRole('switch', { name: '每分钟检查登录状态' });
+    assert.equal(await page.locator('#preferenceSwitches').getByRole('switch').count(), 4);
+    assert.equal(await page.isVisible('#modalBackdrop'), false);
+    assert.equal(await toggle.isChecked(), false);
+    assert.deepEqual(await toggle.evaluate(input => [input.offsetWidth, input.offsetHeight,
+      getComputedStyle(input, '::before').height]), [48, 28, '24px']);
+    await toggle.press('Space');
+    await page.waitForSelector('#keepAlive:enabled:checked');
     assert.equal((await api(base, '/api/state')).json.settings.keepAlive, true);
+    await page.waitForFunction(() => {
+      const knob = getComputedStyle(document.getElementById('keepAlive'), '::before');
+      return new DOMMatrix(knob.transform).m41 === 20;
+    });
+    await page.click('#splitViewButton');
+    await page.click('#openSettingsButton');
+    assert.equal(await page.locator('#workspacePanes.is-split #settingsPage:visible').count(), 1);
+    await page.route('**/api/settings', route => route.fulfill({ status: 409, json: { error: '设置保存失败' } }), { times: 1 });
+    await toggle.press('Space');
+    await page.getByText('设置保存失败', { exact: true }).waitFor();
+    assert.equal(await toggle.isChecked(), true, '保存失败恢复原值');
+    await page.click('#closeSplitButton');
     await page.click('#openCatalogsButton');
+    await page.locator('#liveCatalogCampusInfo', { hasText: '番禺校区' }).waitFor();
+    assert.equal(await page.innerText('#liveCatalogCampusInfo'), '番禺校区');
+    assert.equal(await page.getAttribute('#liveCatalogCampusInfo', 'title'), '校区代码 2');
     await page.selectOption('#liveCatalogBatchSelect', 'B2');
     assert.match(await page.innerText('#liveCatalogCampusInfo'), /3/);
     await page.click('#syncSelectedButton');
-    await page.locator('#liveCatalogStatus').filter({ hasText: '本批次已选 1 门，已知 2.5 学分' }).waitFor();
+    await page.locator('#liveCatalogNotice').filter({ hasText: '本批次已选 1 门，已知 2.5 学分' }).waitFor();
+    agent.courseResultProvider = async ({ teachingClassType }) => ({
+      ok: true, complete: teachingClassType === 'XGXK', rows: [],
+    });
+    await page.click('#syncSelectedButton');
+    await page.locator('#liveCatalogNotice[role="alert"]').filter({ hasText: '专业课读取不完整' }).waitFor();
+    assert.doesNotMatch(await page.innerText('#liveCatalogNotice'), /本批次已选 0 门/);
+    assert.match(await page.innerText('#liveCatalogStatus'), /已加载 2 个批次/, '同步已选后批次状态仍持续显示');
     await page.selectOption('#liveCatalogBatchSelect', 'B1');
-    assert.equal(await page.innerText('#liveCatalogStatus'), '');
+    assert.match(await page.innerText('#liveCatalogStatus'), /已加载 2 个批次/, '切换批次后状态仍为已加载批次');
   } finally {
     await browser.close();
     agent.running = agent.runtime.running = false;
@@ -664,9 +754,10 @@ test('学分设置、按顺序分组及整组预约可在工作台完成，退�
   const base = serviceUrl(service);
   try {
     const profile = await api(base, '/api/profiles', 'POST', { displayName: '备选验收', accountId: '009937' });
+    service.agent.runtime.login = 'ok';
     const profileId = profile.json.activeProfileId;
     const tasks = ['A', 'B', 'C', 'D'].map(id => ({
-      courseNumber: id, teachingClassId: 'TC-' + id, mode: 'garb', term: 'T1', credit: 2,
+      courseNumber: id, teachingClassId: 'TC-' + id, mode: 'grab', term: 'T1', credit: 2,
       startAt: new Date(Date.now() + 3600000).toISOString(), place: '1-16周 星期一 第1-2节',
     }));
     const added = await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks });
@@ -674,6 +765,7 @@ test('学分设置、按顺序分组及整组预约可在工作台完成，退�
     const page = await browser.newPage({ viewport: { width: 980, height: 680 } });
     page.setDefaultTimeout(5000);
     await page.goto(base);
+    await page.click('#workspaceNav [aria-controls="catalogPage"]');
     await page.click('#openCreditsButton');
     await page.waitForFunction(() => document.querySelector('#termCreditLimit')?.value === '15.25' && !document.getElementById('termCreditReadStatus').textContent.includes('正在读取'));
     await page.click('#saveCreditsButton');
@@ -686,10 +778,14 @@ test('学分设置、按顺序分组及整组预约可在工作台完成，退�
     await page.click('#saveCreditsButton');
     await page.waitForSelector('#saveCreditsButton', { state: 'detached' });
     await page.waitForSelector('#termCreditChip', { state: 'hidden' });
-    const configure = page.locator('[data-action="fallback"]').first();
+    await page.click('#workspaceNav [aria-controls="grabTasksPage"]');
+    const configure = page.locator('#grabCourseRows [data-action="fallback"]').first();
     await configure.click();
-    await page.selectOption('#fallback1', d);
-    await page.selectOption('#fallback2', c);
+    await page.selectOption('#fallbackCandidateSelect', d);
+    await page.click('#fallbackAddButton');
+    await page.selectOption('#fallbackCandidateSelect', c);
+    await page.click('#fallbackAddButton');
+    assert.equal(await page.locator('#fallbackEditList .fallback-edit-row').count(), 2, '动态备选清单显示已添加的 2 个备选');
     await page.press('#saveFallbacks', 'Enter');
     await page.waitForSelector('.fallback-row');
     assert.deepEqual(await page.evaluate(() => [
@@ -697,7 +793,7 @@ test('学分设置、按顺序分组及整组预约可在工作台完成，退�
       { status: 'manual', fallbackConflict: true },
       { status: 'manual' },
     ].map(task => window.jnuWorkbench.nextCheckText(task))), ['已满员', '冲突跳过', '待核对']);
-    const checks = page.locator('[data-select-id]');
+    const checks = page.locator('#grabCourseRows [data-select-id]');
     assert.deepEqual(await checks.evaluateAll(nodes => nodes.map(n => n.dataset.selectId)), [a, d, c, b]);
     for (const width of [980, 1280, 1920]) {
       await page.setViewportSize({ width, height: width === 980 ? 680 : 860 });
@@ -711,9 +807,9 @@ test('学分设置、按顺序分组及整组预约可在工作台完成，退�
     assert.deepEqual(new Set(service.store.state.appointment.taskIds), new Set([a, d, c]));
     await page.click('#modalCloseButton');
     await configure.click();
-    assert.equal(await page.inputValue('#fallback1'), d);
-    await page.selectOption('#fallback1', '');
-    await page.selectOption('#fallback2', '');
+    assert.deepEqual(await page.locator('#fallbackEditList .fallback-edit-row').evaluateAll(rows => rows.map(r => r.getAttribute('data-fallback-edit-id'))), [d, c], '重开弹窗保留已保存的备选顺序');
+    await page.locator('#fallbackEditList .fallback-edit-remove').first().click();
+    await page.locator('#fallbackEditList .fallback-edit-remove').first().click();
     await page.click('#saveFallbacks');
     await page.waitForSelector('.fallback-row', { state: 'detached' });
     assert.equal(service.store.state.courses.find(task => task.id === d).status, 'paused');
@@ -721,7 +817,7 @@ test('学分设置、按顺序分组及整组预约可在工作台完成，退�
       const app = window.jnuWorkbench;
       app._catKnownRows.set('stale', {});
       app._catKnownRows.set('experiment', { testId: 'EX' });
-      app.closeModal();
+      app.clearCatalogPage();
       const keys = Array.from(app._catKnownRows.keys());
       app.destroy();
       return [keys, app._catKnownRows.size, app.eventSource.readyState === EventSource.CLOSED];
@@ -732,7 +828,7 @@ test('学分设置、按顺序分组及整组预约可在工作台完成，退�
   }
 });
 
-test('蹲课替换预览按勾选顺序逐级提升，仅在本地模拟', async t => {
+test('替换型蹲课按勾选顺序绑定，支持整组解除及学校退选确认', async t => {
   const browser = await launchEdge(t);
   if (!browser) return;
   const service = await startServer(0);
@@ -740,26 +836,106 @@ test('蹲课替换预览按勾选顺序逐级提升，仅在本地模拟', async
   try {
     const profile = await api(base, '/api/profiles', 'POST', { displayName: '替换预览', accountId: '009935' });
     const profileId = profile.json.activeProfileId;
-    const tasks = ['D', 'C', 'B'].map(id => ({ term: 'T1', courseNumber: id, teachingClassId: 'TC-' + id, mode: 'snip' }));
+    const tasks = ['D', 'B', 'X', 'C'].map((id, i) => ({ term: 'T1', batchCode: 'S1', courseNumber: id, teachingClassId: 'TC-' + id, mode: 'snip', order: i + 1 }));
     await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks });
-    service.agent.knownSelectedRows = [{ term: 'T1', courseNumber: 'A', teachingClassId: 'TC-A' }];
+    service.agent.knownSelectedRows = [{ term: 'T1', batchCode: 'S1', courseNumber: 'A', teachingClassId: 'TC-A', isMajor: '1' }];
     const page = await browser.newPage({ viewport: { width: 980, height: 680 } });
     page.setDefaultTimeout(5000);
     await page.goto(base);
-    const checks = page.locator('[data-select-id]');
-    for (const index of [2, 1, 0]) await checks.nth(index).check();
-    await page.click('#watchPreviewButton');
-    const buttons = page.locator('#watchPriority button');
-    assert.deepEqual(await buttons.allTextContents(), ['模拟选中 B / TC-B', '模拟选中 C / TC-C', '模拟选中 D / TC-D']);
-    await page.selectOption('#watchOriginal', '0');
-    assert.match(await page.innerText('#modalBody'), /当前课程：A/);
-    for (const id of ['D', 'C', 'B']) {
-      await buttons.last().press('Enter');
-      assert.ok((await page.innerText('#modalBody')).includes('当前课程：' + id));
-    }
-    assert.equal(await buttons.count(), 0);
-    assert.equal(service.agent.store.state.courses.length, 3);
-    assert.equal(service.agent.store.state.completed.length, 0);
+    await page.click('#workspaceNav [aria-controls="snipTasksPage"]');
+    await page.waitForSelector('#snipCourseRows input[data-select-id]');
+    const checks = page.locator('#snipCourseRows [data-select-id]');
+    for (const index of [1, 3, 0]) await checks.nth(index).check();
+    await page.click('#snipPreviewButton');
+    assert.deepEqual(await page.locator('#snipPriority li').allTextContents(), ['B / TC-B', 'C / TC-C', 'D / TC-D']);
+    await page.selectOption('#snipOriginal', '0');
+    page.on('dialog', dialog => dialog.accept());
+    const save = async () => {
+      await page.click('#saveReplacement');
+      await page.waitForSelector('#kcPopconfirm:not([hidden])');
+      const response = page.waitForResponse(res => res.url().endsWith('/api/courses/replacement'));
+      await page.click('#kcPopconfirm .kc-pc-confirm');
+      assert.equal((await response).status(), 200);
+      await page.locator('#saveReplacement').waitFor({ state: 'hidden' });
+    };
+    await save();
+    const agent = service.agent;
+    const courses = agent.store.state.courses;
+    assert.deepEqual(courses.map(c => c.replacement?.rank), [3, 1, undefined, 2]);
+    const rows = () => page.locator('#snipCourseRows tr').evaluateAll(list => list.map(row =>
+      row.querySelector('.task-course-number').textContent + ':' + row.querySelector('.group-priority-badge').textContent));
+    assert.deepEqual(await rows(), ['B:1-0', 'C:1-1', 'D:1-2', 'X:2-0']);
+    await page.click('#snipCollapseAllFallbacksButton');
+    assert.deepEqual(await rows(), ['B:1-0', 'X:2-0']);
+    await page.fill('#snipTaskSearchInput', 'TC-C');
+    assert.deepEqual(await rows(), ['C:1-1']);
+    await page.fill('#snipTaskSearchInput', '');
+    await page.click('#snipExpandAllFallbacksButton');
+    const [d, b, x, c] = courses;
+    const childOrder = page.locator(`[data-order-input="${c.id}"]`);
+    await childOrder.fill('30');
+    await childOrder.press('Enter');
+    await page.waitForSelector(`#snipCourseRows tr:first-child[data-row-id="${x.id}"]`);
+    assert.equal(b.order, 30);
+    assert.equal(c.replacement.rank, 2);
+    // 首选上下移动带动整组；备选上下只调整组内顺位（与预设表一致，不再带动整组）。
+    await page.click(`[data-order-up="${b.id}"]`);
+    await page.waitForSelector(`#snipCourseRows tr:first-child[data-row-id="${b.id}"]`);
+    assert.deepEqual(await rows(), ['B:1-0', 'C:1-1', 'D:1-2', 'X:2-0']);
+    await page.click(`[data-order-down="${c.id}"]`);
+    await page.waitForFunction(id => window.jnuWorkbench.state.courses.find(item => item.id === id)?.replacement?.rank === 3, c.id);
+    assert.deepEqual(await rows(), ['B:1-0', 'D:1-1', 'C:1-2', 'X:2-0'], '备选下移只换组内顺位，组位置不变');
+    await page.click(`[data-order-up="${c.id}"]`);
+    await page.waitForFunction(id => window.jnuWorkbench.state.courses.find(item => item.id === id)?.replacement?.rank === 2, c.id);
+    assert.deepEqual(await rows(), ['B:1-0', 'C:1-1', 'D:1-2', 'X:2-0']);
+    await page.click(`[data-order-down="${b.id}"]`);
+    await page.waitForSelector(`#snipCourseRows tr:first-child[data-row-id="${x.id}"]`);
+    assert.deepEqual(await rows(), ['X:1-0', 'B:2-0', 'C:2-1', 'D:2-2']);
+    await page.evaluate(([from, to]) => window.jnuWorkbench.dropReorderTasks(from, to, 'snip'), [d.id, x.id]);
+    assert.deepEqual(await rows(), ['X:1-0', 'B:2-0', 'C:2-1', 'D:2-2'], '拖动替换备选到组外不移动整组');
+    await page.evaluate(([from, to]) => window.jnuWorkbench.dropReorderTasks(from, to, 'snip'), [d.id, c.id]);
+    assert.deepEqual(await rows(), ['X:1-0', 'B:2-0', 'D:2-1', 'C:2-2']);
+    await page.evaluate(([from, to]) => window.jnuWorkbench.dropReorderTasks(from, to, 'snip', 'after'), [d.id, c.id]);
+    await page.evaluate(([from, to]) => window.jnuWorkbench.dropReorderTasks(from, to, 'snip'), [b.id, x.id]);
+    await page.reload();
+    await page.click('#workspaceNav [aria-controls="snipTasksPage"]');
+    await checks.first().waitFor();
+    assert.deepEqual(await rows(), ['B:1-0', 'C:1-1', 'D:1-2', 'X:2-0']);
+    assert.deepEqual([b, c, d, x].map(task => task.order), [1, 2, 3, 4]);
+    await checks.nth(1).check();
+    assert.equal(courses[0].replacement.original.teachingClassId, 'TC-A');
+    assert.equal((await api(base, '/api/courses/' + courses[0].id, 'DELETE', undefined, false)).status, 409);
+    await page.click('#snipPreviewButton');
+    assert.equal(await page.textContent('#saveReplacement'), '解除整组替换');
+    await save();
+    assert.ok(courses.every(c => !c.replacement));
+    assert.deepEqual(await rows(), ['B:1-0', 'C:2-0', 'D:3-0', 'X:4-0']);
+    assert.equal(agent.store.state.completed.length, 0);
+    const { CourseAgent } = require('../src/course-agent');
+    const local = new CourseAgent({ store: agent.store });
+    let dropped = false;
+    const withdrawCalls = [];
+    local.page = {
+      isClosed: () => false,
+      evaluate: async (fn, args) => {
+        if (fn.toString().includes('deleteVolunteer.do')) {
+          withdrawCalls.push(args);
+          dropped = true;
+          return { stage: 'withdraw', ok: true, code: '1', message: '退选成功' };
+        }
+        return {};
+      },
+    };
+    local.replacementReady = async () => true;
+    local.replacementSelections = async () => ({ target: {}, original: dropped ? null : agent.knownSelectedRows[0] });
+    const task = { batchCode: 'S1', isMajor: '1', replacement: { original: agent.knownSelectedRows[0] } };
+    assert.equal(await local.withdrawOriginal(task), true);
+    assert.equal(dropped, true);
+    assert.equal(withdrawCalls[0].teachingClassId, 'TC-A');
+    assert.equal(withdrawCalls[0].isMajor, '1');
+    dropped = false;
+    local.replacementSelections = async () => ({ target: {}, original: agent.knownSelectedRows[0] });
+    assert.equal(await local.withdrawOriginal(task), false, '回执成功但原课仍在已选结果中时不能当成功');
   } finally {
     service.agent.knownSelectedRows = [];
     await browser.close();
@@ -776,18 +952,19 @@ test('勾选活动任务可新建或并入预设，核对保存后才落盘', as
     const profile = await api(base, '/api/profiles', 'POST', { displayName: '勾选任务测试', accountId: '009932' });
     const profileId = profile.json.activeProfileId;
     const catalog = makeCatalog('A', 'B-A');
-    const tasks = catalog.rows.map(row => ({ ...row, term: catalog.term, mode: 'watch', dryRun: true, confirmed: true }));
+    const tasks = catalog.rows.map(row => ({ ...row, term: catalog.term, mode: 'snip', dryRun: true, confirmed: true }));
     tasks[1].testTeachingClassId = 'LAB2';
     await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks });
     const presets = async () => (await api(base, '/api/presets')).json.items;
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
     await page.goto(base);
-    const checks = page.locator('[data-select-id]');
+    await page.click('#workspaceNav [aria-controls="snipTasksPage"]');
+    const checks = page.locator('#snipCourseRows [data-select-id]');
     await checks.nth(1).waitFor();
-    assert.equal(await page.isDisabled('#selectedToPresetButton'), true);
+    assert.equal(await page.isDisabled('#snipSelectedToPresetButton'), true);
     await checks.first().check();
-    await page.click('#selectedToPresetButton');
+    await page.click('#snipSelectedToPresetButton');
     await page.waitForSelector('.preset-target-row');
     assert.equal(await page.locator('.preset-target-row').count(), 1);
     assert.equal((await presets()).length, 0);
@@ -796,11 +973,11 @@ test('勾选活动任务可新建或并入预设，核对保存后才落盘', as
     const [saved] = await presets();
     assert.equal(saved.term, catalog.term);
     assert.equal(saved.targets.length, 1);
-    await page.click('#modalCloseButton');
-    await page.check('#selectAllCheckbox');
-    await page.click('#selectedToPresetButton');
-    await page.selectOption('#basketMergePresetSelect', saved.presetId);
-    await page.click('#basketMergeConfirmButton');
+    await page.click('#workspaceNav [aria-controls="snipTasksPage"]');
+    await page.check('#snipSelectAllCheckbox');
+    await page.click('#snipSelectedToPresetButton');
+    await page.selectOption('#mergePresetSelect', saved.presetId);
+    await page.click('#mergePresetConfirmButton');
     assert.equal(await page.locator('.preset-target-row').count(), 2);
     assert.equal((await presets())[0].targets.length, 1);
     await page.click('#presetSaveButton');
@@ -823,15 +1000,15 @@ test('错误备选关系在预设导入和批量建任务前被拒绝，不写�
     const profileId = profile.json.activeProfileId;
     const catalog = makeCatalog('A', 'B-A');
     const preset = { kind: 'selection-preset', schemaVersion: 2, term: catalog.term, batchCode: catalog.batchCode, name: '虚构分组' };
-    const primary = { ...catalog.rows[0], mode: 'rush', term: catalog.term, startAt: '2030-01-01T10:00:00+08:00' };
+    const primary = { ...catalog.rows[0], mode: 'grab', term: catalog.term, startAt: '2030-01-01T10:00:00+08:00' };
     const backup = { ...primary, teachingClassId: 'A1', fallbackForOrder: 1 };
     const other = { ...primary, teachingClassId: 'B' };
     const last = { ...backup, teachingClassId: 'B1', fallbackForOrder: 3 };
     for (const tasks of [
       [backup], [primary, { ...backup, fallbackForOrder: '1' }], [primary, backup, { ...last, fallbackForOrder: 2 }],
-      [primary, backup, other, { ...last, mode: 'watch' }], [primary, backup, other, { ...last, term: 'T2' }],
+      [primary, backup, other, { ...last, mode: 'snip' }], [primary, backup, other, { ...last, term: 'T2' }],
       [primary, backup, other, { ...last, teachingClassId: 'B' }],
-      [primary, ...['A1', 'A2', 'A3', 'A4'].map(teachingClassId => ({ ...backup, teachingClassId }))],
+      [primary, ...Array.from({ length: 100 }, (_, i) => ({ ...backup, teachingClassId: 'A' + (i + 1) }))],
     ]) {
       const payload = { ...preset, targets: tasks };
       assert.equal((await api(base, '/api/presets/import', 'POST', { profileId, payload, confirm: true }, false)).status, 400);
@@ -848,17 +1025,76 @@ test('错误备选关系在预设导入和批量建任务前被拒绝，不写�
   }
 });
 
-test('目标篮备选按勾选顺序入组，调整、导入预设和直接应用都还原整组', async t => {
+test('预设整组双向切换、保存重开、确认替换蹲课并核对预约顺位', async t => {
   const browser = await launchEdge(t);
   if (!browser) return;
   const service = await startServer(0);
   const base = serviceUrl(service);
   try {
-    const profile = await api(base, '/api/profiles', 'POST', { displayName: '篮内分组', accountId: '009945' });
+    await api(base, '/api/profiles', 'POST', { displayName: '替换组示例', accountId: '009946' });
+    const catalog = makeCatalog('A', 'B-A');
+    const targets = ['T1', 'T2', 'T3'].map((teachingClassId, i) => ({
+      ...catalog.rows[0], teachingClassId, credits: 2, mode: 'grab', fallbackForOrder: i ? 1 : undefined,
+    }));
+    const page = await browser.newPage();
+    page.setDefaultTimeout(6000);
+    await page.goto(base);
+    await page.click('#openPresetsNavButton');
+    await page.waitForSelector('#presetsPage:not([hidden])');
+    await page.evaluate(({ targets, term }) => {
+      const app = window.jnuWorkbench;
+      app.presetDrafts.delete('');
+      app.editPreset({ ...app.newPresetDraftObject(targets), term, batchCode: 'B-A' });
+    }, { targets, term: catalog.term });
+    const modes = page.locator('[data-preset-mode]');
+    assert.ok(await modes.nth(1).isEnabled());
+    await modes.nth(1).click();
+    assert.deepEqual(await modes.allTextContents(), Array(3).fill('替换蹲课'));
+    await modes.first().click();
+    assert.deepEqual(await modes.allTextContents(), Array(3).fill('定时抢课'));
+    await modes.last().click();
+    await page.click('#presetSaveButton');
+    await page.waitForFunction(() => window.jnuWorkbench.activePresetDraft?.presetId);
+    const id = await page.evaluate(() => window.jnuWorkbench.activePresetDraft.presetId);
+    await page.reload();
+    await page.click('#openPresetsNavButton');
+    await page.selectOption('#presetListBox', id);
+    await modes.last().waitFor();
+    assert.deepEqual(await modes.allTextContents(), Array(3).fill('替换蹲课'));
+    await page.click('#presetApplyButton');
+    await page.click('#kcPopconfirm .kc-pc-cancel');
+    assert.equal(service.agent.store.state.courses.length, 0);
+    await page.click('#presetApplyButton');
+    await page.click('#kcPopconfirm .kc-pc-confirm');
+    await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 3);
+    const courses = service.agent.store.state.courses;
+    assert.deepEqual(courses.map(c => c.replacement.rank), [1, 2, 3]);
+    assert.equal(new Set(courses.map(c => c.replacement.group)).size, 1);
+    const ids = await page.evaluate(() => {
+      const app = window.jnuWorkbench;
+      const preset = app.activePresetDraft;
+      return [preset.targets, preset.targets.slice(0, 2), preset.targets.map(t => ({ ...t, mode: 'grab' }))]
+        .map(targets => app.appointmentTaskIds({ presetDraft: { ...preset, targets } }));
+    });
+    assert.deepEqual(ids, [courses.map(c => c.id), [], []]);
+  } finally {
+    await browser.close();
+    await service.shutdown();
+  }
+});
+
+test('预设编辑器备选分组、导入预设和直接应用还原整组，已有备选预设可追加首选', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  const service = await startServer(0);
+  const base = serviceUrl(service);
+  try {
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '备选分组', accountId: '009945' });
     const profileId = profile.json.activeProfileId;
     const catalog = makeCatalog('A', 'B-A');
     const [a, b] = catalog.rows;
     catalog.rows.push({ ...a, teachingClassId: 'A1', teachingPlace: b.teachingPlace }, { ...a, teachingClassId: 'A2' });
+    catalog.rows.push({ ...a, courseNumber: 'C3', teachingClassId: 'C3' });
     catalog.total = catalog.rows.length;
     await api(base, '/api/catalogs/import', 'POST', { profileId, payload: catalog, confirm: true });
     const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
@@ -869,36 +1105,37 @@ test('目标篮备选按勾选顺序入组，调整、导入预设和直接应�
     const check = id => page.check('input[data-cat-row*="|' + id + '|"]');
     await check(a.teachingClassId);
     await check(b.teachingClassId);
-    await page.click('#addCheckedCatalogRowsButton');
     await check('A2');
     await check('A1');
-    await page.click('[data-add-fallback="0"]');
-    const rows = page.locator('.basket-item');
-    assert.equal(await page.inputValue('#basketModeSelect'), 'garb');
-    assert.match(await rows.nth(1).innerText(), /班号 A2/);
-    await rows.nth(1).getByText('下移', { exact: true }).click();
-    assert.match(await rows.nth(1).innerText(), /班号 A1/);
-    await rows.nth(2).locator('select').selectOption('');
-    assert.equal(await page.locator('.basket-item.plan-fallback').count(), 1);
-    await rows.nth(2).locator('select').selectOption('0');
-    assert.equal(await page.locator('.basket-item.plan-fallback').count(), 2);
-    await page.selectOption('#basketModeSelect', 'snip');
-    assert.equal(await page.inputValue('#basketModeSelect'), 'garb');
-    await page.fill('#basketStartInput', '2030-01-01T10:00');
-    await page.click('#basketToPresetButton');
-    await page.click('[data-preset-down="0"]');
-    assert.ok(await page.isDisabled('[data-preset-mode="2"]'));
+    await page.evaluate(async () => {
+      const ui = window.jnuWorkbench;
+      const { targets } = ui.checkedCatalogTargets();
+      const draft = ui.newPresetDraftObject(targets);
+      draft.batchCode = targets.find(t => t.batchCode)?.batchCode || '';
+      await ui.openPresetsPage(draft, true);
+    });
+    await page.waitForSelector('#presetEditorBox #presetNameInput');
+    assert.deepEqual(await page.evaluate(() => window.jnuWorkbench.activePresetDraft.targets.map(x => [x.teachingClassId, x.mode])),
+      [['TC-A-1', 'grab'], ['TC-A-2', 'grab'], ['A2', 'grab'], ['A1', 'grab']], '新投入目标默认定时抢课并按勾选顺序排列');
+    const rows = page.locator('.preset-target-row');
+    await rows.nth(2).locator('.plan-role select').selectOption({ label: '备选 → 目录示例乙 · TC-A-2' });
+    await rows.nth(3).locator('.plan-role select').selectOption({ label: '备选 → 目录示例乙 · TC-A-2' });
+    assert.equal(await page.locator('.preset-target-row.plan-fallback').count(), 2);
+    assert.ok(await page.isEnabled('[data-preset-mode="2"]'));
+    assert.equal(await page.inputValue('#presetTermInput'), catalog.term, '未保存草稿学期已按勾选目录自动带出');
+    await page.fill('#presetStartInput', '2030-01-01T10:00');
+    await page.fill('#presetNameInput', '备选组合');
     await page.click('#presetSaveButton');
     await page.waitForFunction(() => window.jnuWorkbench.activePresetDraft?.presetId);
     const id = await page.evaluate(() => window.jnuWorkbench.activePresetDraft.presetId);
     const exported = (await api(base, '/api/presets/' + id + '/export')).json.preset;
     assert.equal(exported.schemaVersion, 2);
-    assert.deepEqual(exported.targets.map(t => t.teachingClassId), [b.teachingClassId, a.teachingClassId, 'A1', 'A2']);
+    assert.deepEqual(exported.targets.map(t => t.teachingClassId), ['TC-A-1', 'TC-A-2', 'A2', 'A1']);
     assert.deepEqual(exported.targets.map(t => t.fallbackForOrder), [undefined, undefined, 2, 2]);
     const imported = await api(base, '/api/presets/import', 'POST', { profileId, payload: exported, confirm: true });
     await page.reload();
-    await page.click('#openPresetsButton');
-    await page.click('[data-preset-item="' + imported.json.presetId + '"]');
+    await page.click('#openPresetsNavButton');
+    await page.selectOption('#presetListBox', imported.json.presetId);
     assert.equal(await page.locator('.preset-target-row.plan-fallback').count(), 2);
     await page.click('#presetTimetableButton');
     await page.waitForSelector('#timetableView .tt-block');
@@ -912,91 +1149,110 @@ test('目标篮备选按勾选顺序入组，调整、导入预设和直接应�
     await page.click('#closeTimetableButton');
     await page.click('#presetApplyButton');
     await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 4);
-    const [, primary, first, second] = service.agent.store.state.courses;
+    const courses = service.agent.store.state.courses;
+    const primary = courses.find(c => c.teachingClassId === 'TC-A-2');
+    const first = courses.find(c => c.teachingClassId === 'A2');
+    const second = courses.find(c => c.teachingClassId === 'A1');
     assert.deepEqual(primary.fallbackIds, [first.id, second.id]);
     assert.deepEqual([first.fallbackFor, first.fallbackRank, second.fallbackRank], [primary.id, 1, 2]);
     const appointmentIds = targets => page.evaluate(presetDraft =>
       window.jnuWorkbench.appointmentTaskIds({ presetDraft }), { ...exported, targets });
-    assert.deepEqual(await appointmentIds(exported.targets), service.agent.store.state.courses.map(c => c.id));
+    assert.deepEqual(await appointmentIds(exported.targets), courses.map(c => c.id));
     assert.deepEqual(await appointmentIds(exported.targets.slice(0, -1)), []);
     assert.deepEqual(await appointmentIds([{ ...exported.targets[2], fallbackForOrder: undefined }]), []);
     await page.reload();
     await page.check('[data-select-id="' + first.id + '"]');
-    await page.click('#selectedToPresetButton');
-    await page.click('#basketMergeConfirmButton');
+    await page.click('#grabSelectedToPresetButton');
+    await page.waitForSelector('#kcPopconfirm:not([hidden])');
+    await page.click('#kcPopconfirm .kc-pc-confirm');
+    await page.waitForSelector('#mergePresetConfirmButton');
+    await page.click('#mergePresetConfirmButton');
     assert.equal(await page.locator('.preset-target-row.plan-fallback').count(), 2);
-    await page.reload();
     await page.click('#openCatalogsButton');
-    await check(a.teachingClassId);
+    await page.waitForFunction(pid => [...document.querySelectorAll('#catalogPresetSelect option')].some(o => o.value === pid), id);
+    await page.selectOption('#catalogPresetSelect', id);
+    await check('C3');
     await page.click('#addCheckedCatalogRowsButton');
-    await check('A1');
-    await page.click('[data-add-fallback="0"]');
-    await page.click('#basketApplyTasksButton');
-    await page.waitForFunction(() => window.jnuWorkbench.state.courses.length === 6);
-    const [direct, backup] = service.agent.store.state.courses.slice(-2);
-    assert.deepEqual(direct.fallbackIds, [backup.id]);
-    assert.equal(backup.fallbackFor, direct.id);
+    await page.locator('#toast', { hasText: /已加入预设/ }).waitFor();
+    const appended = (await api(base, '/api/presets')).json.items.find(p => p.presetId === id);
+    assert.deepEqual(appended.targets.map(t => t.teachingClassId), ['TC-A-1', 'TC-A-2', 'A2', 'A1', 'C3']);
+    assert.equal(appended.targets[4].fallbackForOrder, undefined, '已有 v2 预设追加新首选');
+    assert.equal(appended.targets[4].mode, 'grab');
   } finally {
     await browser.close();
     await service.shutdown();
   }
 });
 
-test('从目标篮并入已有预设保留草稿、模式和确认状态，改名后可重开', async t => {
+
+test('勾选直接投入已有预设：不完整目录原生确认、沿用学期时间、去重与改名重开', async t => {
   const browser = await launchEdge(t);
   if (!browser) return;
   const service = await startServer(0);
   const base = serviceUrl(service);
   try {
-    const profile = await api(base, '/api/profiles', 'POST', { displayName: '合并测试人', accountId: '009931' });
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '直投测试人', accountId: '009931' });
     const profileId = profile.json.activeProfileId;
     const cat = makeCatalog('A', 'B-A', false);
     await api(base, '/api/catalogs/import', 'POST', { profileId, payload: cat, confirm: true });
     const target = { ...makeCatalog('B', 'B-B').rows[0], mode: 'snip' };
+    const presetStart = '2030-01-02T01:00:00.000Z';
     const saved = await api(base, '/api/presets', 'POST', { profileId, preset: {
-      kind: 'selection-preset', schemaVersion: 1, name: '原预设', term: cat.term, batchCode: 'B-B', targets: [target],
+      kind: 'selection-preset', schemaVersion: 1, name: '原预设', term: cat.term, batchCode: 'B-B', startAt: presetStart, targets: [target],
     } });
     const presetId = saved.json.preset.presetId;
     const readPreset = async () => (await api(base, '/api/presets')).json.items.find(p => p.presetId === presetId);
     const page = await browser.newPage();
-    page.setDefaultTimeout(5000);
+    page.setDefaultTimeout(6000);
     await page.goto(base);
     await page.click('#openCatalogsButton');
-    await page.check('input[data-cat-row*="|B-A|"]');
+    await page.check('input[data-cat-row*="|TC-A-1|"]');
+    assert.equal(await page.inputValue('#catalogPresetSelect'), '', '初始下拉为「新建预设」（值为空）');
+    assert.equal(await page.locator('#catalogPresetSelect option').first().innerText(), '新建预设');
+    assert.equal((await page.locator('#addCheckedCatalogRowsButton').innerText()).trim(), '加入预设');
+    await page.selectOption('#catalogPresetSelect', presetId);
     await page.click('#addCheckedCatalogRowsButton');
-    await page.selectOption('#basketModeSelect', 'garb');
-    await page.click('#basketMergePresetButton');
-    assert.match(await page.innerText('#toast'), /不完整目录/);
-    await page.check('#basketIncompleteConfirm');
-    await page.click('#basketMergePresetButton');
-    await page.selectOption('#basketMergePresetSelect', presetId);
-    const refreshed = page.waitForResponse(r => r.url() === base + '/api/presets');
-    await page.click('#basketMergeConfirmButton');
-    await (await refreshed).finished();
+    await page.waitForSelector('#kcPopconfirm:not([hidden])');
+    assert.match(await page.textContent('#kcPopconfirm'), /不完整目录/);
+    await page.click('#kcPopconfirm .kc-pc-cancel');
+    await page.waitForSelector('#kcPopconfirm[hidden]', { state: 'attached' });
+    assert.equal((await readPreset()).targets.length, 1, '取消不完整目录确认不写盘');
+    await page.click('#addCheckedCatalogRowsButton');
+    await page.waitForSelector('#kcPopconfirm:not([hidden])');
+    assert.match(await page.textContent('#kcPopconfirm'), /不完整目录/);
+    const invested = page.waitForResponse(r => r.url() === base + '/api/presets/' + presetId && r.request().method() === 'PUT');
+    await page.click('#kcPopconfirm .kc-pc-confirm');
+    assert.equal((await invested).ok(), true);
+    await page.locator('#toast', { hasText: /已加入预设/ }).waitFor();
+    const investedPreset = await readPreset();
+    assert.deepEqual(investedPreset.targets.map(t => [t.teachingClassId, t.mode]), [['TC-B-1', 'snip'], ['TC-A-1', 'grab']]);
+    assert.equal(investedPreset.targets[1].catalogComplete, false);
+    assert.equal(investedPreset.targets[1].catalogConfirmed, true);
+    assert.equal(investedPreset.term, cat.term);
+    assert.equal(new Date(investedPreset.startAt).getTime(), new Date(presetStart).getTime(), '沿用已有预设开抢时间');
+    await page.check('input[data-cat-row*="|TC-A-1|"]');
+    await page.click('#addCheckedCatalogRowsButton');
+    await page.locator('#toast', { hasText: /已在预设中|重复/ }).waitFor();
+    assert.equal((await readPreset()).targets.length, 2, '重复教学班不重复写入');
+    await page.waitForSelector('#pane2 #presetsPage #presetEditorBox');
+    await page.waitForSelector('#presetEditorBox #presetNameInput');
     assert.equal(await page.locator('.preset-target-row').count(), 2);
     await page.click('#presetTimetableButton');
     await page.waitForSelector('#timetableView .tt-block');
     assert.equal(await page.locator('#timetableView .tt-block').count(), 2);
     await page.click('#closeTimetableButton');
-    assert.equal((await readPreset()).targets.length, 1);
+    assert.equal((await readPreset()).targets.length, 2);
+    await page.fill('#presetNameInput', '改名后');
     await page.click('#presetSaveButton');
     await page.locator('#toast', { hasText: '预设已保存' }).waitFor();
-    const result = await readPreset();
-    assert.deepEqual(result.targets.map(t => [t.teachingClassId, t.mode]), [['TC-B-1', 'watch'], ['TC-A-1', 'rush']]);
-    assert.equal(result.targets[1].catalogConfirmed, true);
-    assert.equal(await page.locator('.preset-sidebar').getByRole('button', { name: '改名' }).count(), 0);
-    assert.equal(await page.locator('#presetTargetsBody input:not([readonly])').count(), 0, '并入的课程资料只读');
-    await page.fill('#presetNameInput', '合并后');
-    await page.click('#presetSaveButton');
-    await page.locator('.preset-sidebar .preset-name', { hasText: '合并后' }).waitFor();
     await page.reload();
-    await page.click('#openPresetsButton');
-    await page.click('[data-preset-item="' + presetId + '"]');
-    assert.equal(await page.inputValue('#presetNameInput'), '合并后');
+    await page.click('#openPresetsNavButton');
+    await page.selectOption('#presetListBox', presetId);
+    assert.equal(await page.inputValue('#presetNameInput'), '改名后');
     assert.equal(await page.locator('.preset-target-row').count(), 2);
     await page.click('[data-preset-remove="1"]');
     assert.equal(await page.locator('.preset-target-row').count(), 1);
-    assert.equal((await readPreset()).targets.length, 2);
+    assert.equal((await readPreset()).targets.length, 2, '未保存前原预设不变');
     await page.click('#presetSaveButton');
     await page.locator('#toast', { hasText: '预设已保存' }).waitFor();
     assert.deepEqual((await readPreset()).targets.map(t => t.teachingClassId), ['TC-B-1']);
@@ -1006,6 +1262,117 @@ test('从目标篮并入已有预设保留草稿、模式和确认状态，改�
   }
 });
 
+
+test('目录勾选加入预设：新建直建推断学期、下拉往返选择、按档案记忆、跨学期阻止与同预设去重', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  const service = await startServer(0);
+  const base = serviceUrl(service);
+  try {
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '直投回归测试', accountId: '009947' });
+    const profileId = profile.json.activeProfileId;
+    const cat = makeCatalog('A', 'B-A');
+    await api(base, '/api/catalogs/import', 'POST', { profileId, payload: cat, confirm: true });
+    const olderTerm = '2026-2027-1';
+    const olderStart = '2030-01-02T01:00:00.000Z';
+    const olderSaved = await api(base, '/api/presets', 'POST', { profileId, preset: {
+      kind: 'selection-preset', schemaVersion: 1, name: '旧学期预设', term: olderTerm, batchCode: 'B-B', startAt: olderStart,
+      targets: [{ ...makeCatalog('B', 'B-B').rows[0], term: olderTerm, mode: 'snip' }],
+    } });
+    const olderId = olderSaved.json.preset.presetId;
+    const sameStart = '2030-01-03T02:00:00.000Z';
+    const sameTarget = { ...makeCatalog('C', 'B-C').rows[0], term: cat.term, mode: 'snip' };
+    const sameSaved = await api(base, '/api/presets', 'POST', { profileId, preset: {
+      kind: 'selection-preset', schemaVersion: 1, name: '同学期预设', term: cat.term, batchCode: 'B-C', startAt: sameStart, targets: [sameTarget],
+    } });
+    const sameId = sameSaved.json.preset.presetId;
+    const page = await browser.newPage();
+    page.setDefaultTimeout(6000);
+    await page.goto(base);
+    await page.click('#openCatalogsButton');
+    await page.waitForFunction(([a, b]) => {
+      const vals = [...document.querySelectorAll('#catalogPresetSelect option')].map(o => o.value);
+      return vals.includes(a) && vals.includes(b);
+    }, [olderId, sameId]);
+    assert.equal(await page.locator('#catalogBasketBox, .basket-item, #basketModeSelect, #basketStartInput, #basketTermInput').count(), 0, '目标篮界面与旧控件已移除');
+    assert.equal(await page.inputValue('#catalogPresetSelect'), '', '未选择时值为空，对应「新建预设」');
+    assert.equal(await page.locator('#catalogPresetSelect option').first().innerText(), '新建预设');
+    assert.equal((await page.locator('#addCheckedCatalogRowsButton').innerText()).trim(), '加入预设');
+    assert.equal(await page.locator('#catalogPresetSelect + #addCheckedCatalogRowsButton').count(), 1);
+    await page.check('input[data-cat-row*="|TC-A-1|"]');
+    const beforeCreate = (await api(base, '/api/presets')).json.items.length;
+    const postCreate = page.waitForResponse(r => r.url().endsWith('/api/presets') && r.request().method() === 'POST');
+    await page.click('#addCheckedCatalogRowsButton');
+    assert.equal((await postCreate).ok(), true, '选「新建预设」直接投递新建，不弹中转对话框');
+    await page.locator('#toast', { hasText: /已新建预设/ }).waitFor();
+    assert.equal((await api(base, '/api/presets')).json.items.length, beforeCreate + 1);
+    const createdId = await page.evaluate(() => window.jnuWorkbench.catalogPresetId);
+    const created = (await api(base, '/api/presets')).json.items.find(p => p.presetId === createdId);
+    assert.ok(created);
+    assert.equal(created.term, cat.term);
+    assert.equal(created.startAt, null, '新预设不猜开抢时间');
+    assert.equal(created.targets[0].mode, 'grab');
+    assert.equal(await page.inputValue('#catalogPresetSelect'), created.presetId);
+    assert.equal(await page.inputValue('#presetTermInput'), cat.term, '保存后回显后端推断学期');
+    await page.selectOption('#catalogPresetSelect', olderId);
+    assert.equal(await page.inputValue('#catalogPresetSelect'), olderId, '下拉可切到已有预设');
+    await page.selectOption('#catalogPresetSelect', '');
+    assert.equal(await page.inputValue('#catalogPresetSelect'), '', '下拉可切回「新建预设」');
+    const selCreated = page.waitForResponse(r => r.url().endsWith('/api/presets/selection/current') && r.request().method() === 'PUT' && r.request().postDataJSON()?.presetId === created.presetId);
+    await page.selectOption('#catalogPresetSelect', created.presetId);
+    await selCreated;
+    await page.reload();
+    await page.click('#openCatalogsButton');
+    await page.waitForFunction(([a, b]) => {
+      const vals = [...document.querySelectorAll('#catalogPresetSelect option')].map(o => o.value);
+      return vals.includes(a) && vals.includes(b);
+    }, [olderId, sameId]);
+    await page.check('input[data-cat-row*="|TC-A-1|"]');
+    const selOlder = page.waitForResponse(r => r.url() === base + '/api/presets/selection/current' && r.request().method() === 'PUT');
+    await page.selectOption('#catalogPresetSelect', olderId);
+    await selOlder;
+    await page.click('#addCheckedCatalogRowsButton');
+    await page.locator('#toast', { hasText: /学期不一致/ }).waitFor();
+    assert.equal((await api(base, '/api/presets')).json.items.find(p => p.presetId === olderId).targets.length, 1, '跨学期不写盘');
+    const selSame = page.waitForResponse(r => r.url() === base + '/api/presets/selection/current' && r.request().method() === 'PUT');
+    await page.selectOption('#catalogPresetSelect', sameId);
+    await selSame;
+    await page.click('#splitViewButton');
+    await page.click('#pane2 .pane-head');
+    await page.click('#openPresetsNavButton');
+    await page.waitForSelector('#presetsPage #presetNameInput');
+    await page.fill('#presetNameInput', '同学期未保存改名');
+    await page.uncheck('#presetSelectAll');
+    const invested = page.waitForResponse(r => r.url() === base + '/api/presets/' + sameId && r.request().method() === 'PUT');
+    await page.click('#addCheckedCatalogRowsButton');
+    assert.equal((await invested).ok(), true);
+    await page.locator('#toast', { hasText: /已加入预设/ }).waitFor();
+    const merged = (await api(base, '/api/presets')).json.items.find(p => p.presetId === sameId);
+    assert.equal(merged.name, '同学期预设');
+    assert.equal(await page.inputValue('#pane2 #presetsPage #presetNameInput'), '同学期未保存改名');
+    assert.equal(await page.locator('#pane2 .preset-target-row').count(), 2);
+    assert.equal(await page.locator('#presetTargetsBody input[data-preset-select]').first().isChecked(), false);
+    assert.deepEqual(merged.targets.map(t => [t.teachingClassId, t.mode]), [[sameTarget.teachingClassId, 'snip'], ['TC-A-1', 'grab']]);
+    assert.equal(merged.term, cat.term);
+    assert.equal(new Date(merged.startAt).getTime(), new Date(sameStart).getTime(), '已有预设沿用自身开抢时间');
+    await page.check('input[data-cat-row*="|TC-A-1|"]');
+    await page.click('#addCheckedCatalogRowsButton');
+    await page.locator('#toast', { hasText: /已在预设中|重复/ }).waitFor();
+    assert.equal((await api(base, '/api/presets')).json.items.find(p => p.presetId === sameId).targets.length, 2, '重复教学班去重');
+    await page.reload();
+    await page.click('#openCatalogsButton');
+    await page.waitForFunction(id => document.querySelector('#catalogPresetSelect')?.value === id, sameId);
+    await page.click('#openPresetsNavButton');
+    await page.waitForSelector('#presetEditorBox #presetNameInput');
+    assert.equal(await page.inputValue('#presetNameInput'), '同学期预设');
+    assert.equal(await page.locator('.preset-target-row').count(), 2);
+  } finally {
+    await browser.close();
+    await service.shutdown();
+  }
+});
+
+
 test('课表在工作台和离线文件中按周查看、打印，预览保留草稿并隔离档案', async t => {
   const browser = await launchEdge(t);
   if (!browser) return;
@@ -1013,6 +1380,7 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
   const base = serviceUrl(service);
   try {
     const profile = await api(base, '/api/profiles', 'POST', { displayName: '课表隔离测试人', accountId: '009939' });
+    service.agent.runtime.login = 'ok';
     const profileId = profile.json.activeProfileId;
     const cat = makeCatalog('A', 'B-A');
     let schoolCredits = { ok: true, creditTerm: '2026-2027学年 第二学期', termCredits: null, termCreditLimit: 22, limits: [22, 0] };
@@ -1036,28 +1404,32 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base);
+    await page.click('#workspaceNav [aria-controls="catalogPage"]');
     await page.click('#openCreditsButton');
     await page.waitForFunction(() => document.querySelector('#termCreditLimit')?.value === '22');
-    assert.equal(await page.inputValue('#creditTerm'), schoolCredits.creditTerm);
+    assert.equal(await page.inputValue('#creditTerm'), '2026-2027-2');
     assert.equal(await page.inputValue('#termCredits'), '');
     assert.match(await page.innerText('#termCreditReadStatus'), /22、0/);
     await page.fill('#termCredits', '21.25');
     await page.click('#saveCreditsButton');
     await page.waitForSelector('#saveCreditsButton', { state: 'detached' });
     await page.waitForSelector('#termCreditChip');
-    await page.click('#openTimetableButton');
+    await page.click('#openTimetableNavButton');
     await page.waitForSelector('#timetableView .tt-block');
     const budget = page.locator('[data-stat="budget"]');
     assert.match(await budget.innerText(), /21\.25 \/ 22.*剩余 0\.75/);
     assert.match(await page.innerText('.tt-block'), /虚构楼201/);
+    assert.equal(await page.locator('#timetableTerm, #readSchoolTimetable, #timetablePage input[value="past"], #timetablePage input[value="preset"], #timetablePage input[value="tasks"], #timetablePage input[value="selected"], #timetablePage .schedule-filters').count(), 0, '课表页无学校读取、学期下拉、过往学期和各来源勾选控件');
     await page.selectOption('#timetablePreset', presetId);
     await page.locator('.tt-b-name', { hasText: '上学期预设' }).waitFor();
-    assert.equal(await page.inputValue('#timetableTerm'), olderTerm);
-    await page.click('#readTimetableCredits');
-    await page.waitForFunction(() => document.querySelector('#timetableStatus').textContent.includes('请核对课表学期'));
+    assert.ok((await page.textContent('#timetablePrintTitle')).includes(olderTerm), '选中上学期预设后显示预设所在学期');
+    assert.equal(await page.locator('#timetablePage #readTimetableCredits').count(), 0, '课表页不再单独读取学分，统一沿用目录核对保存的学分');
     assert.match(await budget.innerText(), /未设置/);
-    assert.deepEqual((await page.locator('.tt-b-name').allTextContents()).sort(), ['上学期任务', '上学期预设']);
-    await page.selectOption('#timetableTerm', cat.term);
+    assert.deepEqual((await page.locator('.tt-b-name').allTextContents()).sort(), ['上学期预设'], '下拉选定预设后直接替换为该预设课表');
+    await page.click('#localTimetableButton');
+    await page.locator('.tt-block', { hasText: '虚构楼201' }).waitFor();
+    assert.equal(await page.inputValue('#timetablePreset'), '');
+    assert.equal(await page.isChecked('#timetablePrimaryOnly'), false, '只看首选被按钮取消勾选');
     for (const [width, height] of [[1280, 860], [1366, 768], [980, 600], [980, 680]]) {
       await page.setViewportSize({ width, height });
       const fits = await page.evaluate(() => {
@@ -1097,36 +1469,47 @@ test('课表在工作台和离线文件中按周查看、打印，预览保留�
       assert.equal(await tab.evaluate(() => window.printRequested), true);
       await tab.emulateMedia({ media: 'print' });
       assert.equal(await tab.locator('.tt-grid-card').isVisible(), true);
-      assert.equal(await tab.locator('#appShell').isVisible(), false);
+      assert.equal(await tab.locator('#workspaceNav').isVisible(), false);
       assert.ok((await tab.pdf({ preferCSSPageSize: true })).length > 2000);
       await tab.emulateMedia({ media: 'screen' });
     }
-    await page.keyboard.press('Escape');
+    await page.click('#closeTimetableButton');
     await page.click('#openCatalogsButton');
     await page.check('input[data-cat-row*="|B-A|"] >> nth=1');
-    await page.click('#addCheckedCatalogRowsButton');
-    await page.click('#basketTimetableButton');
+    await page.evaluate(async () => {
+      const ui = window.jnuWorkbench;
+      const { targets } = ui.checkedCatalogTargets();
+      const draft = ui.newPresetDraftObject(targets);
+      draft.batchCode = targets.find(t => t.batchCode)?.batchCode || '';
+      await ui.openPresetsPage(draft, true);
+    });
+    await page.waitForSelector('#presetEditorBox #presetNameInput');
+    await page.fill('#presetNameInput', '未保存的组合');
+    await page.uncheck('#presetSelectAll');
+    await page.getByRole('button', { name: '按此预设预约' }).click();
+    await page.getByRole('button', { name: '返回预设' }).click();
+    assert.equal(await page.inputValue('#presetNameInput'), '未保存的组合');
+    assert.equal(await page.isChecked('#presetSelectAll'), false);
+    await page.click('#presetTimetableButton');
     assert.equal(await page.textContent('.tt-b-name'), '目录示例乙');
     assert.match(await budget.innerText(), /23\.25 \/ 22.*超出 1\.25/);
-    await page.check('#timetableDialog input[value="selected"]');
-    await page.waitForFunction(() => document.querySelectorAll('.tt-block').length === 2);
-    assert.match(await budget.innerText(), /23\.25 \/ 22.*超出 1\.25/);
+    assert.equal(await page.locator('#timetableView .tt-block').count(), 1, '预设预览只显示草稿课程');
     await page.click('#closeTimetableButton');
-    await page.click('#basketToPresetButton');
-    await page.fill('#presetNameInput', '未保存的组合');
     await page.click('#presetTimetableButton');
     assert.match(await budget.innerText(), /23\.25 \/ 22.*超出 1\.25/);
     schoolCredits = { ok: true, creditTerm: '2026-2027学年 第2学期', termCredits: 20, termCreditLimit: 22, limits: [22] };
-    await page.click('#readTimetableCredits');
+    await api(base, '/api/settings', 'PATCH', { profileId, dryRun: true, snipMinSeconds: 20, snipMaxSeconds: 30, creditTerm: cat.term, termCredits: 20, termCreditLimit: 22 });
+    await page.evaluate(() => window.jnuWorkbench.timetable?.refresh?.());
     await page.locator('[data-stat="budget"]', { hasText: '已达上限' }).waitFor();
-    assert.equal(service.agent.store.state.settings.termCredits, 21.25);
+    assert.equal(service.agent.store.state.settings.termCredits, 20, '课表预算读取已保存的学分设置');
     assert.equal(await page.textContent('.tt-b-name'), '目录示例乙');
     await page.click('#closeTimetableButton');
     assert.equal(await page.inputValue('#presetNameInput'), '未保存的组合');
     await page.click('#presetTimetableButton');
     await api(base, '/api/profiles/activate', 'POST', { profileId: null });
-    await page.waitForSelector('#timetableDialog', { state: 'hidden' });
-    assert.equal(await page.textContent('#timetableView'), '');
+    await page.waitForFunction(() => window.jnuWorkbench.state.activeProfileId === null);
+    assert.equal(await page.locator('#timetableView .tt-block').count(), 0);
+    assert.equal(await page.locator('#presetNameInput').count(), 0);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
@@ -1139,10 +1522,8 @@ function serviceUrl(service) {
   return `http://127.0.0.1:${service.port}`;
 }
 
-test('不完整目录默认阻止进入任务表/预设；显式确认后带 catalogConfirmed 进入且可应用', async () => {
+test('不完整目录目标保留 catalogComplete；仅确认后标记 catalogConfirmed 并允许应用', async () => {
   const ui = createWorkbench({ document: {}, window: {}, Rules });
-  const messages = [];
-  ui.toast = (message, isError) => messages.push({ message, isError });
   const item = {
     courseNumber: 'C500', courseName: '不完整来源虚构课', credits: 2, teachingClassId: 'TC500',
     testTeachingClassId: '', teacherName: '虚构教师', teachingPlace: '1-16周 星期一 第1节-第2节',
@@ -1151,17 +1532,14 @@ test('不完整目录默认阻止进入任务表/预设；显式确认后带 cat
     serverTime: '2026-12-24T19:00:00Z', canSelect: true, isConflict: false, timeOk: true,
     catalogComplete: false, testClasses: [], hasTest: false,
   };
-  ui.catalogBasket = [{ ...item }];
-  assert.equal(ui.buildBasketTasks('watch', '', 'T-2026'), null, '不完整目录默认不得进入任务表');
-  assert.ok(messages.some(m => /不完整目录/.test(m.message)), '应提示不完整目录需确认');
+  addCheckedCatalogMeta(ui, item, { term: 'T-2026', batchCode: 'B-SIM', complete: false, rows: [item] });
+  const picked = ui.checkedCatalogTargets();
+  assert.equal(picked.targets.length, 1);
+  const target = picked.targets[0];
+  assert.equal(target.catalogComplete, false);
+  assert.notEqual(target.catalogConfirmed, true, '调用方确认前不得标记 catalogConfirmed');
 
-  ui._basketIncompleteConfirm = true;
-  const tasks = ui.buildBasketTasks('watch', '', 'T-2026');
-  assert.ok(tasks && tasks.length === 1);
-  assert.equal(tasks[0].catalogComplete, false);
-  assert.equal(tasks[0].catalogConfirmed, true);
-
-  const draft = ui.newPresetDraftObject([{ ...item, order: 1, mode: 'watch', catalogConfirmed: true }]);
+  const draft = ui.newPresetDraftObject([{ ...target, order: 1, mode: 'snip', catalogConfirmed: true }]);
   draft.name = '不完整已确认预设';
   draft.term = 'T-2026';
   draft.batchCode = 'B-SIM';
@@ -1171,7 +1549,7 @@ test('不完整目录默认阻止进入任务表/预设；显式确认后带 cat
 
   const unconfirmedDraft = {
     schemaVersion: 1, kind: 'selection-preset', name: '不完整未确认预设', term: 'T-2026', batchCode: 'B-SIM', startAt: null,
-    targets: [{ ...item, order: 1, mode: 'watch', catalogConfirmed: false }],
+    targets: [{ ...item, order: 1, mode: 'snip', catalogConfirmed: false }],
   };
   ui.collectPresetDraftFromDom = () => unconfirmedDraft;
   const presetMessages = [];
@@ -1183,7 +1561,7 @@ test('不完整目录默认阻止进入任务表/预设；显式确认后带 cat
   assert.match(presetMessages[0].text, /不完整目录/);
 });
 
-test('常用选班字段前端闭环：生成任务/预设保留字段与预检标记，缺失值安全，开始时间留空继承 beginTime', () => {
+test('常用选班字段前端闭环：勾选目标/预设保留字段与预检标记，缺失值安全，开始时间留空继承 beginTime', () => {
   const ui = createWorkbench({ document: {}, window: {}, Rules });
   ui.toast = () => {};
   const place = '1-16周 星期一 第1节-第2节';
@@ -1193,25 +1571,24 @@ test('常用选班字段前端闭环：生成任务/预设保留字段与预检�
     teacherName: '虚构教师', testClasses: [], hasTest: false, canSelect: true, isConflict: false,
     timeOk: true, catalogComplete: true,
   };
-  ui.catalogBasket = [
-    { ...base, campus: '2', isMajor: '0', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00Z' },
-    { ...base, courseNumber: 'C101', teachingClassId: 'TC101', teachingPlace: '1-16周 星期二 第3节-第4节', campus: '', isMajor: '', beginTime: '', endTime: '', serverTime: '' },
-  ];
-  const tasks = ui.buildBasketTasks('watch', '', 'T-2026');
-  assert.ok(tasks && tasks.length === 2);
-  assert.equal(tasks[0].campus, '2');
-  assert.equal(tasks[0].isMajor, '0');
-  assert.equal(tasks[0].beginTime, '2026-12-29 10:00:00');
-  assert.equal(tasks[0].endTime, '2026-12-29T12:00:00+08:00');
-  assert.equal(tasks[0].serverTime, '2026-12-24T19:00:00Z');
-  assert.equal(tasks[1].campus, '');
-  assert.equal(tasks[1].isMajor, '0');
-  assert.equal(tasks[1].beginTime, '');
-  assert.equal(tasks[1].endTime, '');
-  assert.equal(tasks[1].serverTime, '');
+  const cat = { term: 'T-2026', batchCode: 'B-SIM', complete: true };
+  addCheckedCatalogMeta(ui, { ...base, campus: '2', isMajor: '0', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00Z' }, cat);
+  addCheckedCatalogMeta(ui, { ...base, courseNumber: 'C101', teachingClassId: 'TC101', teachingPlace: '1-16周 星期二 第3节-第4节', campus: '', isMajor: '', beginTime: '', endTime: '', serverTime: '' }, cat);
+  const targets = ui.checkedCatalogTargets().targets;
+  assert.ok(targets && targets.length === 2);
+  assert.equal(targets[0].campus, '2');
+  assert.equal(targets[0].isMajor, '0');
+  assert.equal(targets[0].beginTime, '2026-12-29 10:00:00');
+  assert.equal(targets[0].endTime, '2026-12-29T12:00:00+08:00');
+  assert.equal(targets[0].serverTime, '2026-12-24T19:00:00Z');
+  assert.ok(!targets[1].campus);
+  assert.equal(targets[1].isMajor, '0');
+  assert.ok(!targets[1].beginTime);
+  assert.ok(!targets[1].endTime);
+  assert.ok(!targets[1].serverTime);
 
   const draft = ui.newPresetDraftObject([
-    { order: 1, mode: 'rush', ...base, campus: '2', isMajor: '0', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00Z', isConflict: true, canSelect: false, catalogComplete: false },
+    { order: 1, mode: 'grab', ...base, campus: '2', isMajor: '0', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00', serverTime: '2026-12-24T19:00:00Z', isConflict: true, canSelect: false, catalogComplete: false },
   ]);
   draft.name = '虚构字段预设';
   draft.term = 'T-2026';
@@ -1241,9 +1618,9 @@ test('应用跨批次预设只继承所属批次的时间和校区，缺少开�
     requests.push(JSON.parse(options.body).tasks);
     return Response.json({ ok: true });
   } });
-  const a = { courseNumber: 'C1', teachingClassId: 'F1', mode: 'garb', batchCode: 'A', campus: '1',
+  const a = { courseNumber: 'C1', teachingClassId: 'F1', mode: 'grab', batchCode: 'A', campus: '1',
     beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29 11:00:00' };
-  const b = { courseNumber: 'C2', teachingClassId: 'F2', mode: 'garb', batchCode: 'B' };
+  const b = { courseNumber: 'C2', teachingClassId: 'F2', mode: 'grab', batchCode: 'B' };
   const draft = { term: '2026-2027-2', batchCode: 'A', targets: [a, b] };
   let message;
   ui.collectPresetDraftFromDom = () => draft;
@@ -1291,11 +1668,10 @@ test('完整同步后同批次的旧目录与完成历史退出已选预检，�
   assert.deepEqual(ui.getSelectedCoursesFor().map(c => c.teachingClassId), ['F4', 'F2']);
 });
 
-test('已选课程不可加入目标篮并在应用预设时参与冲突预检', async () => {
+test('已选课程不可投入预设并在应用预设时参与冲突预检', async () => {
   const ui = createWorkbench({ document: {}, window: {}, Rules });
   const messages = [];
   ui.toast = (message, isError) => messages.push({ message, isError });
-  ui.renderCatalogBasket = () => {};
   const selectedRow = Rules.normalizeCandidateRow({
     courseNumber: 'C200', courseName: '已选虚构课程', teachingClassId: 'TC200', teachingClassType: 'TJKC',
     campus: '2', isMajor: '1', selected: true, credit: 2, teachingPlace: '1-16周 星期一 第1节-第2节',
@@ -1303,14 +1679,14 @@ test('已选课程不可加入目标篮并在应用预设时参与冲突预检',
   const key = 'T-2026|B-SIM|TC200|SRC|';
   ui._catKnownRows.set(key, { cand: selectedRow, cat: { batchCode: 'B-SIM', term: 'T-2026', complete: true }, source: { _local: true }, testId: '' });
   ui.catalogCheckedKeys.add(key);
-  ui.addCheckedCatalogRowsToBasket();
-  assert.equal(ui.catalogBasket.length, 0, '已选行不可加入目标篮');
-  assert.ok((ui._basketNotes || []).some(n => n.includes('已选课程不可加入')));
+  const picked = ui.checkedCatalogTargets();
+  assert.equal(picked.targets.length, 0, '已选行不可投入预设');
+  assert.ok(picked.skipped.some(n => /已选/.test(typeof n === 'string' ? n : JSON.stringify(n))), '应跳过已选课程并提示');
 
   const draft = {
     schemaVersion: 1, kind: 'selection-preset', name: '虚构冲突预检预设', term: 'T-2026', batchCode: 'B-SIM', startAt: null,
     targets: [{
-      order: 1, mode: 'watch', courseNumber: 'C300', courseName: '虚构冲突课程', credits: 2,
+      order: 1, mode: 'snip', courseNumber: 'C300', courseName: '虚构冲突课程', credits: 2,
       teachingClassId: 'TC300', testTeachingClassId: '', teachingClassType: 'TJKC', queryType: 'TJKC', submitType: 'TJKC',
       batchCode: 'B-SIM', term: 'T-2026', teachingPlace: '1-16周 星期一 第1节-第2节',
       campus: '2', isMajor: '1', isConflict: true, canSelect: false,
@@ -1350,7 +1726,7 @@ test('预设字段经后端规范化保存后可往返（含 ISO/北京时间、
     const profileId = created.json.activeProfileId || created.json.profile?.profileId;
     assert.ok(profileId);
     const target = {
-      order: 1, mode: 'garb', courseNumber: 'C401', courseName: '虚构往返课', credits: 2,
+      order: 1, mode: 'grab', courseNumber: 'C401', courseName: '虚构往返课', credits: 2,
       teachingClassId: 'TC401', testTeachingClassId: '', teachingClassType: 'TJKC', queryType: 'TJKC', submitType: 'TJKC',
       batchCode: 'B-ROUND', term: 'T-ROUND', teachingPlace: '1-16周 星期五 第5节-第6节',
       campus: '2', isMajor: '1', beginTime: '2026-12-29 10:00:00', endTime: '2026-12-29T12:00:00+08:00',
@@ -1363,7 +1739,7 @@ test('预设字段经后端规范化保存后可往返（含 ISO/北京时间、
     };
     const saved = await api(base, '/api/presets/import', 'POST', { profileId, payload, confirm: true });
     const row = saved.json.preset.targets[0];
-    assert.equal(row.mode, 'rush');
+    assert.equal(row.mode, 'grab');
     assert.equal(saved.json.preset.startAt, null);
     assert.equal(saved.json.preset.campus, '2');
     assert.equal(saved.json.preset.isMajor, '1');
@@ -1393,7 +1769,7 @@ test('预设字段经后端规范化保存后可往返（含 ISO/北京时间、
     assert.equal(oldSaved.json.preset.targets[0].catalogConfirmed, undefined);
 
     const added = await api(base, '/api/courses/batch-add', 'POST', { profileId, tasks: [{
-      courseNumber: 'C500', teachingClassId: 'TC500', mode: 'watch',
+      courseNumber: 'C500', teachingClassId: 'TC500', mode: 'snip',
       courseName: '不完整来源虚构课', catalogComplete: false, catalogConfirmed: true,
     }] });
     const storedTask = added.json.courses.find(c => c.courseNumber === 'C500' && c.teachingClassId === 'TC500');
@@ -1475,8 +1851,8 @@ test('预设表用户四要素与实验班列按需显隐、980宽可用及保�
   await api(base, '/api/courses/batch-add', 'POST', {
     profileId,
     tasks: [
-      { courseNumber: '02010015', courseName: '国际商务虚构', teacher: '虚构教师甲', teachingClassId: '2627206775', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeP, order: 1 },
-      { courseNumber: '02010015', courseName: '国际商务备选甲', teacher: '张<三>&"师', teachingClassId: '2627206776', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeF, fallbackForOrder: 1, order: 2 },
+      { courseNumber: '02010015', courseName: '国际商务虚构', teacher: '虚构教师甲', teachingClassId: '2627206775', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeP, order: 1 },
+      { courseNumber: '02010015', courseName: '国际商务备选甲', teacher: '张<三>&"师', teachingClassId: '2627206776', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeF, fallbackForOrder: 1, order: 2 },
       { courseNumber: '11020140', courseName: '组织理论虚构', teachingClassId: '2627206788', mode: 'snip', term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: timeB, order: 3 },
     ],
   });
@@ -1495,28 +1871,51 @@ test('预设表用户四要素与实验班列按需显隐、980宽可用及保�
 
   await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 3);
-  await page.click('#openPresetsButton');
+  await page.click('#openPresetsNavButton');
   await page.click('#presetNewButton');
   await page.getByRole('button', { name: '从当前任务导入目标', exact: true }).click();
   assert.equal(await page.inputValue('#presetTermInput'), '2026-2027-2');
   assert.equal(await page.inputValue('#presetBatchInput'), 'B-UI');
+  assert.equal(await page.locator('#presetsPage select#presetListBox').count(), 1);
+  assert.equal(await page.isVisible('#presetBatchInput'), false);
+  assert.equal(await page.isVisible('#presetTargetsBody .batch-code-input'), false);
+  assert.ok(await page.evaluate(() => document.querySelector('#presetListBox').getBoundingClientRect().bottom <=
+    document.querySelector('#presetEditorBox').getBoundingClientRect().top));
 
   assert.deepEqual(await page.locator('.preset-name-mini').evaluateAll(els => els.map(e => e.value)), ['国际商务虚构', '国际商务备选甲', '组织理论虚构']);
   assert.deepEqual(await page.locator('.preset-time-text').allTextContents(), [timeP, timeF, timeB], '首选与备选各自显示教学时间原文');
   assert.deepEqual(await page.locator('.preset-teacher-text').allTextContents(), ['虚构教师甲', '张<三>&"师', '教师待核对'], '教师纯文本展示、备选显示自身教师、缺失标待核对');
   assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), false, '无实验班值时实验班列默认隐藏');
 
-  const headX = await page.locator('th', { hasText: '课程名称 / 时间 / 教师 / 学分' }).boundingBox();
-  const idHeadX = await page.locator('th.preset-id-header').boundingBox();
-  assert.ok(headX && idHeadX && headX.x < idHeadX.x, '课程名/时间/教师/学分在左，课程号班号在右');
-  const noOverflow = await page.evaluate(() => {
-    const mb = document.getElementById('modalBody');
-    return mb.scrollWidth <= mb.clientWidth + 2 && document.documentElement.scrollWidth <= window.innerWidth;
+  const visibleHeaders = await page.locator('#presetEditorBox .preset-table thead th').evaluateAll(list =>
+    list.filter(th => !th.classList.contains('hidden')).map(th => th.querySelector('input') ? '勾选' : th.textContent.trim()));
+  assert.deepEqual(visibleHeaders, ['勾选', '组序', '操作', '课程名称', '上课时间与地点', '教师', '学分', '模式', '课程号', '班号', '课型'],
+    '列顺序为勾选/组序/操作/课程名称/上课时间与地点/教师/学分/模式/课程号/班号/课型（实验班列隐藏时收起）');
+  const layoutInfo = await page.evaluate(() => {
+    const mb = document.getElementById('presetsPage');
+    const scrollBox = document.querySelector('#presetsPage .preset-table-scroll').getBoundingClientRect();
+    const firstRow = document.querySelector('#presetTargetsBody tr.preset-target-row');
+    const cells = [...firstRow.children].map(td => td.className);
+    const actRect = firstRow.querySelector('td.preset-actions-cell').getBoundingClientRect();
+    const heights = [...document.querySelectorAll('#presetTargetsBody tr.preset-target-row')].map(tr => tr.getBoundingClientRect().height);
+    return {
+      noOverflow: mb.scrollWidth <= mb.clientWidth + 2 && document.documentElement.scrollWidth <= window.innerWidth,
+      rowHeights: heights,
+      actionsInView: actRect.left >= scrollBox.left - 1 && actRect.right <= scrollBox.right + 1,
+      nameTimeTeacherSeparate: firstRow.querySelectorAll('td.preset-name-cell .preset-name-mini').length === 1 &&
+        firstRow.querySelectorAll('td.preset-time-cell .preset-time').length === 1 &&
+        firstRow.querySelectorAll('td.preset-teacher-cell .preset-teacher').length === 1 &&
+        firstRow.querySelectorAll('.preset-name-cell .preset-time, .preset-name-cell .preset-teacher').length === 0,
+      cells: cells.length,
+    };
   });
-  assert.equal(noOverflow, true, '980 宽下弹窗与页面均无横向溢出');
+  assert.equal(layoutInfo.noOverflow, true, '980 宽下预设与页面均无横向溢出（只在表内横滚）');
+  assert.equal(layoutInfo.actionsInView, true, '980 宽下左侧操作列无需横滚即可完整看到');
+  assert.equal(layoutInfo.nameTimeTeacherSeparate, true, '课程、时间、教师各自独立 td');
+  assert.ok(Math.max(...layoutInfo.rowHeights) <= 44, '980 常规行高约 40px，实测 ' + JSON.stringify(layoutInfo.rowHeights));
   assert.equal(await page.locator('[data-preset-down="0"]').isVisible(), true, '980 宽下操作按钮可见');
 
-  assert.equal(await page.locator('#presetTargetsBody input:not([readonly])').count(), 0, '从任务导入后课程信息只读');
+  assert.equal(await page.locator('#presetTargetsBody input:not([type="checkbox"]):not([readonly])').count(), 0, '从任务导入后课程信息只读');
   assert.equal(await page.locator('#presetTestColumnToggle').isVisible(), false);
   assert.equal(await page.locator('#presetTermInput').isEditable(), false);
   assert.equal(await page.locator('#presetBatchInput').isEditable(), false);
@@ -1554,11 +1953,12 @@ test('预设表用户四要素与实验班列按需显隐、980宽可用及保�
 
   await page.click('#presetNewButton');
   assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), false, '新草稿不继承上一份草稿的手动展开状态');
-  await page.locator(`[data-preset-item="${presetId}"]`).click();
+  await page.selectOption('#presetListBox', presetId);
+  assert.equal(await page.textContent('#presetListBox option:checked'), '四要素与实验班往返虚构 · 2026-2027-2');
   await page.waitForFunction(id => window.jnuWorkbench.activePresetDraft?.presetId === id, presetId);
   assert.equal(await page.locator('#presetTestColumnHeader').isVisible(), true, '有实验班值的预设重开自动显示列');
   assert.equal(await page.locator('.preset-target-row .test-input').nth(2).inputValue(), 'LAB-F1');
-  assert.equal(await page.locator('#presetTargetsBody input:not([readonly])').count(), 0, '重开后课程信息只读');
+  assert.equal(await page.locator('#presetTargetsBody input:not([type="checkbox"]):not([readonly])').count(), 0, '重开后课程信息只读');
   assert.equal(await page.locator('#presetStartInput').isEditable(), true);
   assert.deepEqual(await page.locator('.preset-teacher-text').allTextContents(), ['虚构教师甲', '张<三>&"师', '教师待核对']);
   assert.deepEqual(await page.locator('.credit-input').evaluateAll(els => els.map(e => e.value)), ['2', '2', '3']);
@@ -1584,9 +1984,9 @@ test('预设应用到任务：同课备选组入表、跨课冲突与隐藏异�
   await api(base, '/api/courses/batch-add', 'POST', {
     profileId,
     tasks: [
-      { courseNumber: '02010015', courseName: '国际商务首选虚构', teachingClassId: '2627206901', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期一 第1节-第2节（虚构）', order: 1 },
-      { courseNumber: '02010015', courseName: '国际商务备选甲虚构', teachingClassId: '2627206902', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期一 第3节-第4节（虚构）', fallbackForOrder: 1, order: 2 },
-      { courseNumber: '02010015', courseName: '国际商务备选乙虚构', teachingClassId: '2627206903', mode: 'garb', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期二 第5节-第6节（虚构）', fallbackForOrder: 1, order: 3 },
+      { courseNumber: '02010015', courseName: '国际商务首选虚构', teachingClassId: '2627206901', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期一 第1节-第2节（虚构）', order: 1 },
+      { courseNumber: '02010015', courseName: '国际商务备选甲虚构', teachingClassId: '2627206902', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期一 第3节-第4节（虚构）', fallbackForOrder: 1, order: 2 },
+      { courseNumber: '02010015', courseName: '国际商务备选乙虚构', teachingClassId: '2627206903', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-GRP', teachingClassType: 'FANKC', place: '1-16周 星期二 第5节-第6节（虚构）', fallbackForOrder: 1, order: 3 },
     ],
   });
 
@@ -1616,7 +2016,7 @@ test('预设应用到任务：同课备选组入表、跨课冲突与隐藏异�
 
   await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 3);
-  await page.click('#openPresetsButton');
+  await page.click('#openPresetsNavButton');
   await page.click('#presetNewButton');
   await page.fill('#presetTermInput', '2026-2027-2');
   await page.fill('#presetBatchInput', 'B-GRP');
@@ -1650,6 +2050,8 @@ test('预设应用到任务：同课备选组入表、跨课冲突与隐藏异�
 
   // 跨课时间冲突：不部分入表，首屏错误横幅与 toast 同时给出原因
   await page.click('#presetNewButton');
+  await page.waitForSelector('#kcPopconfirm:not([hidden])');
+  await page.click('#kcPopconfirm .kc-pc-confirm');
   await page.fill('#presetTermInput', '2026-2027-2');
   await page.fill('#presetBatchInput', 'B-CF');
   await page.evaluate(() => {
@@ -1683,8 +2085,7 @@ test('预设应用到任务：同课备选组入表、跨课冲突与隐藏异�
 
 test('a24 工作台已选/预设/预约链路中文与代码同一学期不误判（纯离线虚构）', () => {
   const ui = createWorkbench({ document: {}, window: {}, Rules });
-  ui.selectedIds = new Set();
-  ui.state = {
+    ui.state = {
     ...ui.state,
     activeProfileId: 'p-term-sim',
     selectedCourses: [{
@@ -1728,7 +2129,7 @@ test('a24 工作台已选/预设/预约链路中文与代码同一学期不误�
   assert.deepEqual(apptIds, ['task-cn-term'], '预约匹配对中文任务学期与代码预设学期命中同一任务');
 });
 
-test('首页学分读取独立弹窗：自动读取、手填清空、参数设置不覆盖与异步保护（#711，980及宽屏）', { timeout: 90_000 }, async t => {
+test('课程目录当期学分读取独立弹窗：自动读取、手填清空、参数设置不覆盖与异步保护（#711，980及宽屏）', { timeout: 90_000 }, async t => {
   const service = await startServer(0);
   const base = `http://127.0.0.1:${service.port}`;
   const restore = stubEngineLifecycle(service);
@@ -1746,6 +2147,7 @@ test('首页学分读取独立弹窗：自动读取、手填清空、参数设�
   });
 
   const p = await api(base, '/api/profiles', 'POST', { displayName: '虚构首页学分时', accountId: '007744' });
+  service.agent.runtime.login = 'ok';
   const profileId = p.json.profile?.profileId || p.json.activeProfileId;
   assert.ok(profileId);
 
@@ -1763,10 +2165,11 @@ test('首页学分读取独立弹窗：自动读取、手填清空、参数设�
   await page.goto(base, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
 
-  // 1. 主页首屏明显入口存在；参数设置内不再有学分组
-  assert.equal(await page.locator('#openCreditsButton').count(), 1, '主页顶部应有明显的“读取学分”按钮');
-  assert.equal(await page.locator('#openCreditsButton').isVisible(), true);
-  await page.click('#settingsButton');
+  // 课程目录读取当期学分，选课台设置时间间隔。
+  assert.equal(await page.locator('#catalogPage #openCreditsButton').count(), 1);
+  assert.equal(await page.locator('#creditsPage #openCreditsButton').count(), 0);
+  assert.equal(await page.locator('#grabTasksPage #grabSettingsButton').isVisible(), true);
+  await page.click('#grabSettingsButton');
   assert.equal(await page.locator('#modalBody #creditTerm').count(), 0, '参数设置内不再出现学期/学分输入');
   assert.equal(await page.locator('#modalBody #termCredits').count(), 0);
   assert.equal(await page.locator('#modalBody #termCreditLimit').count(), 0);
@@ -1774,10 +2177,11 @@ test('首页学分读取独立弹窗：自动读取、手填清空、参数设�
   await page.click('#modalCloseButton');
   await modalClosed();
 
-  // 2. 点击主页按钮直接触发读取并打开弹窗，核对后保存
+  // 2. 点击读取当期学分直接触发读取并打开弹窗，核对后保存
+  await page.click('#workspaceNav [aria-controls="catalogPage"]');
   await page.click('#openCreditsButton');
   await page.waitForFunction(() => document.getElementById('termCreditLimit')?.value === '22');
-  assert.ok(readCalls >= 1, '点击主页按钮已直接触发读取');
+  assert.ok(readCalls >= 1, '点击核对学分已直接触发读取');
   assert.match(await page.textContent('#modalTitle'), /学分/);
   assert.match(await page.textContent('#termCreditReadStatus'), /22、0/);
   assert.deepEqual(await page.evaluate(() => ['creditTerm', 'termCredits', 'termCreditLimit'].map(id => document.getElementById(id).value)), ['2026-2027-2', '18.5', '22']);
@@ -1792,18 +2196,34 @@ test('首页学分读取独立弹窗：自动读取、手填清空、参数设�
   assert.match(await page.innerText('#termCreditChip'), /17\.25/);
 
   // 3. 普通参数设置独立保存不覆盖学分
-  await page.click('#settingsButton');
-  const keepAlive = page.getByLabel('等待任务时每分钟只读检查登录状态');
+  await page.click('#workspaceNav [aria-controls="grabTasksPage"]');
+  await page.click('#openSettingsButton');
+  const keepAlive = page.getByLabel('每分钟检查登录状态');
   await keepAlive.check();
-  await page.getByRole('button', { name: '保存设置', exact: true }).click();
-  await modalClosed();
+  await page.check('#disableIdentityWarning');
+  await page.check('#hideDefaultWorkspace');
+  assert.equal(await page.getByLabel(/跳过批次和开抢时间等待/).isChecked(), false, '忽略批次开放时间默认不勾选');
+  await page.getByLabel(/跳过批次和开抢时间等待/).check();
+  await page.waitForSelector('#ignoreBatchOpenTime:enabled:checked');
   s = await backendSettings();
   assert.equal(s.keepAlive, true);
+  assert.equal(s.disableIdentityWarning, true);
+  assert.equal(await page.locator('#profileSelect option[value="default"]:not([hidden])').count(), 0);
+  assert.equal(s.ignoreBatchOpenTime, true, '勾选保存后设置写入后端');
+  await page.click('#workspaceNav [aria-controls="grabTasksPage"]');
+  await page.click('#openSettingsButton');
+  assert.equal(await page.getByLabel(/跳过批次和开抢时间等待/).isChecked(), true, '重回设置页回填已保存开关');
+  assert.equal(await page.isChecked('#hideDefaultWorkspace'), true);
+  await page.uncheck('#hideDefaultWorkspace');
+  await page.getByLabel(/跳过批次和开抢时间等待/).uncheck();
+  await page.waitForSelector('#ignoreBatchOpenTime:enabled:not(:checked)');
+  assert.equal((await backendSettings()).ignoreBatchOpenTime, false, '取消勾选保存恢复开启检验');
   assert.equal(s.termCredits, 17.25, '普通参数保存后已选学分未被覆盖');
   assert.equal(s.termCreditLimit, 22);
   assert.equal(s.creditTerm, '2026-2027-2');
 
   // 4. 学分弹窗内手动清空三栏关闭上限限制
+  await page.click('#workspaceNav [aria-controls="catalogPage"]');
   await page.click('#openCreditsButton');
   await page.waitForFunction(() => document.getElementById('termCreditLimit')?.value === '22' && !document.getElementById('termCreditReadStatus')?.textContent.includes('正在读取'));
   for (const id of ['creditTerm', 'termCredits', 'termCreditLimit']) await page.fill('#' + id, '');
@@ -1880,6 +2300,7 @@ test('首页学分读取独立弹窗：自动读取、手填清空、参数设�
 
   // 9. 宽屏 1920×1080 与 1440×900 下弹窗与入口均正常可用、无横向溢出
   await api(base, '/api/profiles/activate', 'POST', { profileId });
+  service.agent.updateRuntime({ login: 'ok' });
   await page.waitForFunction(id => window.jnuWorkbench?.state?.activeProfileId === id, profileId);
   for (const [width, height] of [[1920, 1080], [1440, 900], [980, 860]]) {
     await page.setViewportSize({ width, height });
@@ -1913,8 +2334,8 @@ test('预约入口任务栏顺序、980/1280首屏、混合范围与过期重确
       profileId,
       tasks: [
         { courseNumber: 'W001', courseName: '蹲课甲', teachingClassId: 'TC-W1', mode: 'snip', term: '2026-2027-2', batchCode: 'B1' },
-        { courseNumber: 'R001', courseName: '抢课甲', teachingClassId: 'TC-R1', mode: 'garb', startAt: futureIso, term: '2026-2027-2', batchCode: 'B1' },
-        { courseNumber: 'R002', courseName: '抢课乙', teachingClassId: 'TC-R2', mode: 'garb', startAt: futureIso, term: '2026-2027-2', batchCode: 'B1' },
+        { courseNumber: 'R001', courseName: '抢课甲', teachingClassId: 'TC-R1', mode: 'grab', startAt: futureIso, term: '2026-2027-2', batchCode: 'B1' },
+        { courseNumber: 'R002', courseName: '抢课乙', teachingClassId: 'TC-R2', mode: 'grab', startAt: futureIso, term: '2026-2027-2', batchCode: 'B1' },
       ],
     });
     if (!browser) return;
@@ -1930,28 +2351,32 @@ test('预约入口任务栏顺序、980/1280首屏、混合范围与过期重确
 
     await page.goto(base, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 3);
-    const order = await page.evaluate(() => Array.from(document.querySelectorAll('.mode-run-bar button')).map(b => b.id));
-    assert.equal(order.indexOf('openAppointmentButton'), order.indexOf('startRushButton') - 1, '预约抢课紧邻开始抢课前');
-    assert.equal(order.indexOf('openWatchAppointmentButton'), order.indexOf('startWatchButton') - 1, '预约蹲课紧邻开始蹲课前');
+    const grabOrder = await page.evaluate(() => Array.from(document.querySelectorAll('#grabTasksPage .mode-run-bar button')).map(b => b.id));
+    assert.equal(grabOrder.indexOf('openAppointmentButton'), grabOrder.indexOf('startGrabButton') - 1, '预约抢课紧邻开始抢课前');
     assert.equal(await page.locator('.list-group #openAppointmentButton').count(), 0, '原顶部通用预约按钮已移出列表工具栏');
+    await page.click('#workspaceNav [aria-controls="snipTasksPage"]');
+    const snipOrder = await page.evaluate(() => Array.from(document.querySelectorAll('#snipTasksPage .mode-run-bar button')).map(b => b.id));
+    assert.equal(snipOrder.indexOf('openSnipAppointmentButton'), snipOrder.indexOf('startSnipButton') - 1, '预约蹲课紧邻开始蹲课前');
+    await page.click('#workspaceNav [aria-controls="grabTasksPage"]');
 
     for (const [width, height] of [[980, 860], [1280, 860]]) {
       await page.setViewportSize({ width, height });
-      const vis = await page.evaluate(() => {
-        const ids = ['openAppointmentButton', 'startRushButton', 'openWatchAppointmentButton', 'startWatchButton'];
-        return ids.every(id => {
+      for (const [pageId, ids] of [['grabTasksPage', ['openAppointmentButton', 'startGrabButton']], ['snipTasksPage', ['openSnipAppointmentButton', 'startSnipButton']]]) {
+        await page.click(`#workspaceNav [aria-controls="${pageId}"]`);
+        const vis = await page.evaluate(ids => ids.every(id => {
           const r = document.getElementById(id).getBoundingClientRect();
           return r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= window.innerHeight && r.left >= 0 && r.right <= window.innerWidth;
-        }) && document.documentElement.scrollWidth <= window.innerWidth;
-      });
-      assert.equal(vis, true, width + ' 宽首屏预约与启动主要按钮全部可见且无横向溢出');
+        }) && document.documentElement.scrollWidth <= window.innerWidth, ids);
+        assert.equal(vis, true, `${pageId} ${width} 宽首屏预约与启动主要按钮全部可见且无横向溢出`);
+      }
     }
+    await page.click('#workspaceNav [aria-controls="grabTasksPage"]');
 
     const mixedPreset = {
       term: '2026-2027-2', batchCode: 'B1', name: '混合预设草稿',
       targets: [
-        { courseNumber: 'W001', courseName: '蹲课甲', teachingClassId: 'TC-W1', mode: 'watch', term: '2026-2027-2', batchCode: 'B1', credits: 2, teachingClassType: 'TJKC' },
-        { courseNumber: 'R001', courseName: '抢课甲', teachingClassId: 'TC-R1', mode: 'garb', term: '2026-2027-2', batchCode: 'B1', credits: 2, teachingClassType: 'FANKC' },
+        { courseNumber: 'W001', courseName: '蹲课甲', teachingClassId: 'TC-W1', mode: 'snip', term: '2026-2027-2', batchCode: 'B1', credits: 2, teachingClassType: 'TJKC' },
+        { courseNumber: 'R001', courseName: '抢课甲', teachingClassId: 'TC-R1', mode: 'grab', term: '2026-2027-2', batchCode: 'B1', credits: 2, teachingClassType: 'FANKC' },
       ],
     };
     await page.evaluate(draft => window.jnuWorkbench.openAppointmentModal({ presetDraft: draft }), mixedPreset);
@@ -1970,8 +2395,8 @@ test('预约入口任务栏顺序、980/1280首屏、混合范围与过期重确
     assert.match(await page.textContent('#apptScopeText'), /全部 2 个抢课任务/);
     await page.fill('#apptTimeInput', isoToBeijingInput(futureIso));
     await page.click('#apptSaveButton');
-    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.mode === 'rush');
-    assert.deepEqual(bodies[bodies.length - 1].body.mode, 'rush');
+    await page.waitForFunction(() => window.jnuWorkbench.state.appointment?.mode === 'grab');
+    assert.deepEqual(bodies[bodies.length - 1].body.mode, 'grab');
     assert.equal(service.agent.store.state.appointment.taskIds.length, 2);
     await page.click('#modalCloseButton');
 
@@ -1981,7 +2406,8 @@ test('预约入口任务栏顺序、980/1280首屏、混合范围与过期重确
     service.agent.store.save();
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.jnuWorkbench?.state?.appointment?.status === 'expired-pending-confirm');
-    await page.click('#openWatchAppointmentButton');
+    await page.click('#workspaceNav [aria-controls="snipTasksPage"]');
+    await page.click('#openSnipAppointmentButton');
     await page.waitForSelector('#apptTimeInput');
     assert.match(await page.textContent('#modalBody'), /不自动补跑|本人确认/);
     assert.match(await page.textContent('#apptScopeText'), /保留原预约范围/);
@@ -1991,12 +2417,1033 @@ test('预约入口任务栏顺序、980/1280首屏、混合范围与过期重确
     const last = bodies[bodies.length - 1];
     assert.equal(last.path, '/api/appointment/reconfirm');
     assert.equal('mode' in last.body, false, '过期重确认不发送 mode');
-    assert.equal(service.agent.store.state.appointment.mode, 'rush', '过期重确认保持原预约模式');
+    assert.equal(service.agent.store.state.appointment.mode, 'grab', '过期重确认保持原预约模式');
     assert.equal(service.agent.store.state.appointment.taskIds.length, 2, '过期重确认保持原范围不扩大');
     assert.deepEqual(errors, []);
   } finally {
     if (browser) await browser.close().catch(() => {});
     restore();
+    await service.shutdown();
+  }
+});
+
+test('预设子集勾选在无 activePresetDraft 时回退 undefined，有草稿按集合计算且不污染目标字段', () => {
+  const ui = createWorkbench({ document: {}, window: {}, Rules });
+  assert.equal(ui.selectedPresetOrders(), undefined);
+  ui.activePresetDraft = {
+    name: '虚构草稿',
+    targets: [
+      { courseNumber: 'C1', teachingClassId: 'T1', order: 1 },
+      { courseNumber: 'C2', teachingClassId: 'T2', order: 2 },
+      { courseNumber: 'C3', teachingClassId: 'T3', order: 3 },
+    ],
+  };
+  ui.presetUncheckedSet(ui.activePresetDraft).add(ui.activePresetDraft.targets[1]);
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1, 3]));
+  assert.deepEqual(Object.keys(ui.activePresetDraft.targets[0]), ['courseNumber', 'teachingClassId', 'order']);
+});
+
+test('预设保存与另存后保留未勾选子集：按目标身份迁移到新草稿目标对象', async () => {
+  const { normalizePreset } = require('../src/plan-library');
+  const requests = [];
+  const makeTarget = (id) => ({
+    courseNumber: 'C-' + id, courseName: '课程' + id, teachingClassId: 'T-' + id, testTeachingClassId: '',
+    batchCode: 'B1', term: '2026-2027-2', teachingClassType: 'TJKC', credits: 2, mode: 'snip',
+  });
+  let serverTargets = null;
+  const ui = createWorkbench({
+    document: { getElementById: () => null },
+    window: {},
+    Rules,
+    fetchImpl: async (path, options) => {
+      const body = JSON.parse(options.body);
+      requests.push({ path, method: options.method, body });
+      const preset = normalizePreset(body.preset);
+      preset.presetId ||= require('node:crypto').randomUUID();
+      if (serverTargets) preset.targets = serverTargets.map(t => ({ ...t }));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ preset }) };
+    },
+  });
+  ui.state = { activeProfileId: 'p1', presets: [] };
+  ui.getPresetsList = () => ui.state.presets;
+  ui.applyBackendResult = async () => true;
+  ui.selectCatalogPreset = () => {};
+  ui.renderPresetSelect = () => {};
+  ui.renderPresetEditor = () => {};
+  ui.showPresetMsg = () => {};
+  ui.toast = () => {};
+
+  // 1) 新建保存：取消第 2 个目标，保存后 selectedPresetOrders 仍为 {1,3}
+  const draft = { name: '虚构保存勾选', term: '2026-2027-2', batchCode: 'B1', targets: [makeTarget('1'), makeTarget('2'), makeTarget('3')] };
+  delete draft.targets[1].batchCode;
+  ui.activePresetDraft = draft;
+  ui.handlePresetTargetCheck(1, false);
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1, 3]));
+  await ui.savePresetDraft(false);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, 'POST');
+  assert.notEqual(ui.activePresetDraft, draft, '保存后替换为新草稿对象');
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1, 3]), '新建保存后未勾选状态不丢');
+  assert.equal(ui.presetUncheckedSet(ui.activePresetDraft).size, 1);
+  assert.equal(ui.presetUncheckedSet(ui.activePresetDraft).has(ui.activePresetDraft.targets[1]), true);
+
+  // 2) 已有预设 PUT 保存：取消第 2、3 个，保存后仍只勾选第 1 个（order {1}）
+  ui.state.presets = [{ ...structuredClone(ui.activePresetDraft), presetId: ui.activePresetDraft.presetId }];
+  ui.handlePresetTargetCheck(2, false);
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1]));
+  await ui.savePresetDraft(false);
+  assert.equal(requests.at(-1).method, 'PUT');
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1]), 'PUT 保存后仍只勾选第 1 个目标');
+
+  // 3) 另存副本且服务端逆序返回：未勾选的 T-2、T-3 仍不勾选，勾选的 T-1 仍勾选（order {3}）
+  serverTargets = [...ui.activePresetDraft.targets].reverse();
+  await ui.savePresetDraft(true);
+  assert.deepEqual([...ui.selectedPresetOrders()], [3], '另存副本逆序返回时按目标身份映射勾选态');
+  assert.deepEqual(ui.activePresetDraft.targets.map(t => ui.presetUncheckedSet(ui.activePresetDraft).has(t)), [true, true, false]);
+});
+
+test('预设保存在途手动改班号：未勾选归属按发出请求时的身份键不串行', async () => {
+  const { normalizePreset } = require('../src/plan-library');
+  const makeTarget = (tc) => ({
+    courseNumber: 'C-SAME', courseName: '同号课程', teachingClassId: tc, testTeachingClassId: '',
+    batchCode: 'B1', term: '2026-2027-2', teachingClassType: 'TJKC', credits: 2, mode: 'snip',
+  });
+  let releaseRequest = null;
+  const ui = createWorkbench({
+    document: { getElementById: () => null },
+    window: {},
+    Rules,
+    fetchImpl: async (path, options) => {
+      const body = JSON.parse(options.body);
+      const preset = normalizePreset(body.preset);
+      preset.presetId = preset.presetId || 'p-flight';
+      await new Promise(resolve => { releaseRequest = resolve; });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ preset }) };
+    },
+  });
+  ui.state = { activeProfileId: 'p1', presets: [] };
+  ui.getPresetsList = () => ui.state.presets;
+  ui.applyBackendResult = async () => true;
+  ui.selectCatalogPreset = () => {};
+  ui.renderPresetSelect = () => {};
+  ui.renderPresetEditor = () => {};
+  ui.showPresetMsg = () => {};
+  ui.toast = () => {};
+
+  const draft = { name: '在途改班号', term: '2026-2027-2', batchCode: 'B1', targets: [makeTarget('TA'), makeTarget('TB')] };
+  ui.activePresetDraft = draft;
+  ui.handlePresetTargetCheck(0, false);
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([2]), '保存前 TA 未勾选、TB 勾选');
+
+  const saving = ui.savePresetDraft(false);
+  assert.equal(typeof releaseRequest, 'function', '保存请求已发出并在途挂起');
+  draft.targets[0].teachingClassId = 'TB';
+  releaseRequest();
+  await saving;
+
+  assert.deepEqual(ui.activePresetDraft.targets.map(t => t.teachingClassId), ['TA', 'TB'], '服务端返回请求时的 TA、TB');
+  assert.deepEqual(ui.activePresetDraft.targets.map(t => ui.presetUncheckedSet(ui.activePresetDraft).has(t)), [true, false],
+    'TA 仍未勾选，TB 仍勾选（未勾选键在请求前已固定）');
+});
+
+test('预设保存在途勾选变更：按响应时最新勾选集合迁移，同时保留在途改班号保护', async () => {
+  const { normalizePreset } = require('../src/plan-library');
+  const makeTarget = (tc) => ({
+    courseNumber: 'C-SAME', courseName: '同号课程', teachingClassId: tc, testTeachingClassId: '',
+    batchCode: 'B1', term: '2026-2027-2', teachingClassType: 'TJKC', credits: 2, mode: 'snip',
+  });
+  const runScenario = async ({ initialUncheckSecond, duringFlight }) => {
+    let releaseRequest = null;
+    const ui = createWorkbench({
+      document: { getElementById: () => null },
+      window: {},
+      Rules,
+      fetchImpl: async (path, options) => {
+        const body = JSON.parse(options.body);
+        const preset = normalizePreset(body.preset);
+        preset.presetId = preset.presetId || 'p-flight-check';
+        await new Promise(resolve => { releaseRequest = resolve; });
+        return { ok: true, status: 200, text: async () => JSON.stringify({ preset }) };
+      },
+    });
+    ui.state = { activeProfileId: 'p1', presets: [] };
+    ui.getPresetsList = () => ui.state.presets;
+    ui.applyBackendResult = async () => true;
+    ui.selectCatalogPreset = () => {};
+    ui.renderPresetSelect = () => {};
+    ui.renderPresetEditor = () => {};
+    ui.showPresetMsg = () => {};
+    ui.toast = () => {};
+
+    const draft = { name: '在途勾选变更', term: '2026-2027-2', batchCode: 'B1', targets: [makeTarget('TA'), makeTarget('TB')] };
+    ui.activePresetDraft = draft;
+    if (initialUncheckSecond) ui.handlePresetTargetCheck(1, false);
+    const saving = ui.savePresetDraft(false);
+    assert.equal(typeof releaseRequest, 'function', '保存请求已发出并在途挂起');
+    duringFlight(ui, draft);
+    releaseRequest();
+    await saving;
+    return {
+      orders: ui.selectedPresetOrders(),
+      unchecked: ui.activePresetDraft.targets.map(t => ui.presetUncheckedSet(ui.activePresetDraft).has(t)),
+      classIds: ui.activePresetDraft.targets.map(t => t.teachingClassId),
+    };
+  };
+
+  assert.deepEqual(
+    await runScenario({ initialUncheckSecond: false, duringFlight: ui => ui.handlePresetTargetCheck(1, false) }),
+    { orders: new Set([1]), unchecked: [false, true], classIds: ['TA', 'TB'] },
+    '保存等待期间取消第二项勾选，响应不得恢复成 {1,2}',
+  );
+  assert.deepEqual(
+    await runScenario({ initialUncheckSecond: true, duringFlight: ui => ui.handlePresetTargetCheck(1, true) }),
+    { orders: new Set([1, 2]), unchecked: [false, false], classIds: ['TA', 'TB'] },
+    '保存等待期间重新勾上第二项，响应不得恢复成 {1}',
+  );
+  assert.deepEqual(
+    await runScenario({
+      initialUncheckSecond: false,
+      duringFlight: (ui, draft) => {
+        ui.handlePresetTargetCheck(1, false);
+        draft.targets[0].teachingClassId = 'TB';
+      },
+    }),
+    { orders: new Set([1]), unchecked: [false, true], classIds: ['TA', 'TB'] },
+    '在途取消 TB 且改 TA 班号时，仍按请求时身份键把未勾选归属映射到响应的 TB',
+  );
+});
+
+test('预设保存在途移除未勾选目标：按请求前固定的 keyByTarget 恢复，响应中的该目标仍未选', async () => {
+  const { normalizePreset } = require('../src/plan-library');
+  const makeTarget = (tc) => ({
+    courseNumber: 'C-SAME', courseName: '同号课程', teachingClassId: tc, testTeachingClassId: '',
+    batchCode: 'B1', term: '2026-2027-2', teachingClassType: 'TJKC', credits: 2, mode: 'snip',
+  });
+  let releaseRequest = null;
+  const ui = createWorkbench({
+    document: { getElementById: () => null },
+    window: {},
+    Rules,
+    fetchImpl: async (path, options) => {
+      const body = JSON.parse(options.body);
+      const preset = normalizePreset(body.preset);
+      preset.presetId = preset.presetId || 'p-flight-remove';
+      await new Promise(resolve => { releaseRequest = resolve; });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ preset }) };
+    },
+  });
+  ui.state = { activeProfileId: 'p1', presets: [] };
+  ui.getPresetsList = () => ui.state.presets;
+  ui.applyBackendResult = async () => true;
+  ui.selectCatalogPreset = () => {};
+  ui.renderPresetSelect = () => {};
+  ui.renderPresetEditor = () => {};
+  ui.showPresetMsg = () => {};
+  ui.toast = () => {};
+
+  const draft = { name: '在途移除目标', term: '2026-2027-2', batchCode: 'B1', targets: [makeTarget('TA'), makeTarget('TB')] };
+  ui.activePresetDraft = draft;
+  ui.handlePresetTargetCheck(1, false);
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1]), '保存前仅勾选 TA');
+
+  const saving = ui.savePresetDraft(false);
+  assert.equal(typeof releaseRequest, 'function', '保存请求已发出并在途挂起');
+  draft.targets.splice(1, 1);
+  assert.equal(draft.targets.length, 1, '原地移除 TB，数组引用不变');
+  releaseRequest();
+  await saving;
+
+  assert.deepEqual(ui.activePresetDraft.targets.map(t => t.teachingClassId), ['TA', 'TB'], '响应含服务端请求时的 TA、TB');
+  assert.deepEqual(ui.activePresetDraft.targets.map(t => ui.presetUncheckedSet(ui.activePresetDraft).has(t)), [false, true],
+    '已从数组移除但仍在响应中的 TB 保持未选');
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1]), '随后点加入活动任务只提交 TA（order 1）');
+});
+
+test('任务排序与改顺序号响应在切档或响应档案不符时不调用 renderState，同档案正常应用', async () => {
+  const requests = [];
+  let deferredResolve = null;
+  const nextFor = profileId => ({ activeProfileId: profileId, courses: [{ id: 't1', order: 2 }, { id: 't2', order: 1 }], settings: {} });
+  const ui = createWorkbench({
+    document: { getElementById: () => null },
+    window: {},
+    Rules,
+    fetchImpl: (path) => new Promise(resolve => {
+      deferredResolve = () => resolve({ ok: true, status: 200, text: async () => JSON.stringify(lastResponse) });
+      requests.push(path);
+    }),
+  });
+  let lastResponse = nextFor('pA');
+  const rendered = [];
+  const toasts = [];
+  ui.state = { activeProfileId: 'pA', courses: [{ id: 't1', order: 1 }, { id: 't2', order: 2 }] };
+  ui.renderState = next => { rendered.push(next); };
+  ui.toast = msg => { toasts.push(msg); };
+
+  // 1) 排序在途切档到 pB：不应用 pA 响应
+  const r1 = ui.reorderTasksToIds(['t2', 't1']);
+  ui.state = { ...ui.state, activeProfileId: 'pB' };
+  lastResponse = nextFor('pA');
+  deferredResolve();
+  await r1;
+  assert.equal(rendered.length, 0, '切档后旧排序响应不 renderState');
+  assert.equal(ui.state.activeProfileId, 'pB', '当前档案不被拉回 pA');
+
+  // 2) 改顺序号在途响应档案与请求档案不符：不应用
+  ui.state = { ...ui.state, activeProfileId: 'pA' };
+  const r2 = ui.saveSingleTaskOrder('t1', 2);
+  lastResponse = nextFor('pB');
+  deferredResolve();
+  await r2;
+  assert.equal(rendered.length, 0, '响应档案非请求档案时不 renderState');
+
+  // 3) 同档案正常返回：两个入口均应用
+  lastResponse = nextFor('pA');
+  const r3 = ui.reorderTasksToIds(['t2', 't1']);
+  deferredResolve();
+  await r3;
+  lastResponse = nextFor('pA');
+  const r4 = ui.saveSingleTaskOrder('t1', 2);
+  deferredResolve();
+  await r4;
+  assert.equal(rendered.length, 2, '同档案且代次未变的响应正常 renderState');
+  assert.deepEqual(requests, ['/api/courses/reorder', '/api/courses/t1', '/api/courses/reorder', '/api/courses/t1']);
+});
+
+test('预设归属下拉禁止自带备选的首选直接变为他人备选，且不丢失原备选', { timeout: 60_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const restore = stubEngineLifecycle(service);
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close().catch(() => {});
+    restore();
+    await service.shutdown().catch(() => {});
+  });
+  const prof = await api(base, '/api/profiles', 'POST', { displayName: '虚构归属下拉档案', accountId: '00996655', activate: true });
+  assert.ok(prof.json.activeProfileId || service.agent.store.activeProfileId);
+  browser = await launchEdge(t);
+  if (!browser) return;
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  page.setDefaultTimeout(12000);
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
+  await page.click('#openPresetsNavButton');
+  await page.click('#presetNewButton');
+  await page.waitForSelector('#presetSelectAll');
+
+  await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    const mk = (id, name) => ({
+      courseNumber: 'C-' + id, courseName: name, teachingClassId: 'TC-' + id, mode: 'grab', credits: 2,
+      batchCode: 'B-G', term: '2026-2027-2', teachingClassType: 'TJKC', place: '1-16周 星期一 第1节-第2节 虚构楼101',
+    });
+    const p = mk('P', '首选P'), f = mk('F', '备选F'), q = mk('Q', '独立首选Q');
+    f.fallbackForOrder = 1;
+    ui.activePresetDraft.term = '2026-2027-2';
+    ui.activePresetDraft.batchCode = 'B-G';
+    ui.activePresetDraft.targets = [p, f, q];
+    ui.renderPresetEditor();
+  });
+
+  const selects = () => page.locator('#presetTargetsBody select[aria-label$="首选或备选归属"]');
+  assert.equal(await selects().count(), 3);
+
+  // 在首选 P（自带备选 F）下拉里选择“备选 → Q”：应被拦截并提示，原备选 F 不丢
+  const pSelect = selects().nth(0);
+  await pSelect.selectOption('1');
+  const afterBlock = await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    return {
+      ids: ui.activePresetDraft.targets.map(t => t.teachingClassId),
+      fb: ui.activePresetDraft.targets.map(t => t.fallbackForOrder ?? null),
+    };
+  });
+  assert.deepEqual(afterBlock, { ids: ['TC-P', 'TC-F', 'TC-Q'], fb: [null, 1, null] }, '自带备选首选迁移被拦截，P→F 完整保留');
+
+  // 正向对照：无备选的独立首选 Q 仍可经归属下拉变为 P 的备选
+  await selects().nth(2).selectOption('0');
+  const afterMove = await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    return {
+      ids: ui.activePresetDraft.targets.map(t => t.teachingClassId),
+      fb: ui.activePresetDraft.targets.map(t => t.fallbackForOrder ?? null),
+    };
+  });
+  assert.deepEqual(afterMove, { ids: ['TC-P', 'TC-F', 'TC-Q'], fb: [null, 1, 1] }, '无备选独立首选 Q 可正常挂到 P 下且三个目标都不丢');
+});
+
+test('预设＋备选弹窗勾选位于目标组之前的独立目标时，加进目标组而不改错组', { timeout: 60_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const restore = stubEngineLifecycle(service);
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close().catch(() => {});
+    restore();
+    await service.shutdown().catch(() => {});
+  });
+  const prof = await api(base, '/api/profiles', 'POST', { displayName: '虚构加备选分组档案', accountId: '00995544', activate: true });
+  assert.ok(prof.json.activeProfileId || service.agent.store.activeProfileId);
+  browser = await launchEdge(t);
+  if (!browser) return;
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  page.setDefaultTimeout(12000);
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
+  await page.click('#openPresetsNavButton');
+  await page.click('#presetNewButton');
+  await page.waitForSelector('#presetSelectAll');
+
+  await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    const mk = id => ({
+      courseNumber: 'C-' + id, courseName: '课' + id, teachingClassId: 'TC-' + id, mode: 'grab', credits: 2,
+      batchCode: 'B-PK', term: '2026-2027-2', teachingClassType: 'TJKC', place: '1-16周 星期二 第3节-第4节 虚构楼102',
+    });
+    ui.activePresetDraft.term = '2026-2027-2';
+    ui.activePresetDraft.batchCode = 'B-PK';
+    ui.activePresetDraft.targets = [mk('A'), mk('B'), mk('C')];
+    ui.renderPresetEditor();
+  });
+
+  // 预设 [A, B]，给 B 添加 A（A 在目标组之前）：CR 复现的旧错误结果是 B 不变、A 被并进 C
+  await page.click('[data-preset-add-fallback="1"]');
+  await page.waitForSelector('#confirmAddPresetFallbacks');
+  const firstLabel = await page.locator('.preset-fb-picker-item').first().textContent();
+  assert.ok(firstLabel.includes('预设内独立目标') && firstLabel.includes('TC-A'), `首个候选应为 A：${firstLabel}`);
+  await page.locator('[data-fb-cand="0"]').check();
+  await page.click('#confirmAddPresetFallbacks');
+
+  const after = await page.evaluate(() => {
+    const targets = window.jnuWorkbench.activePresetDraft.targets;
+    return {
+      ids: targets.map(t => t.teachingClassId),
+      fb: targets.map(t => t.fallbackForOrder ?? null),
+      order: targets.map(t => t.order),
+    };
+  });
+  assert.deepEqual(after, { ids: ['TC-B', 'TC-A', 'TC-C'], fb: [null, 1, null], order: [1, 2, 3] },
+    'A 必须加进 B 组作为 B 的备选，C 保持独立首选');
+
+  // 再验证 [A, B, C] 给 B 加 A 的原评审三元复现
+  await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    const mk = id => ({
+      courseNumber: 'C-' + id, courseName: '课' + id, teachingClassId: 'TC-' + id, mode: 'grab', credits: 2,
+      batchCode: 'B-PK', term: '2026-2027-2', teachingClassType: 'TJKC', place: '1-16周 星期二 第3节-第4节 虚构楼102',
+    });
+    ui.activePresetDraft.targets = [mk('A'), mk('B'), mk('C')];
+    ui.renderPresetTargetsTable();
+  });
+  await page.click('[data-preset-add-fallback="1"]');
+  await page.waitForSelector('#confirmAddPresetFallbacks');
+  await page.locator('[data-fb-cand="0"]').check();
+  await page.click('#confirmAddPresetFallbacks');
+  const triple = await page.evaluate(() => window.jnuWorkbench.activePresetDraft.targets.map(t => t.teachingClassId));
+  assert.deepEqual(triple, ['TC-B', 'TC-A', 'TC-C'], '[A,B,C] 给 B 添加 A 得到 [[B,A],[C]] 而非 [[B],[C,A]]');
+});
+
+test('预设勾选部分课程：全选半选、备选联动、只选首选、调序保持、不污染保存与部分加入', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const restore = stubEngineLifecycle(service);
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close().catch(() => {});
+    restore();
+    await service.shutdown().catch(() => {});
+  });
+  const prof = await api(base, '/api/profiles', 'POST', { displayName: '虚构子集勾选档案', accountId: '00998877', activate: true });
+  assert.ok(prof.json.activeProfileId || service.agent.store.activeProfileId);
+  browser = await launchEdge(t);
+  if (!browser) return;
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  page.setDefaultTimeout(12000);
+  page.on('dialog', d => d.accept());
+  const pageErrors = [];
+  page.on('pageerror', e => pageErrors.push(e.message));
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
+  await page.click('#openPresetsNavButton');
+  await page.click('#presetNewButton');
+  await page.waitForSelector('#presetSelectAll');
+
+  const futureIso = new Date(Date.now() + 3600_000).toISOString();
+  await page.evaluate((futureIso) => {
+    const ui = window.jnuWorkbench;
+    const mk = (id, name, order, extra = {}) => ({
+      courseNumber: 'C-' + id, courseName: name, teachingClassId: 'TC-' + id, mode: 'grab', credits: 2, order,
+      batchCode: 'B-SEL', term: '2026-2027-2', teachingClassType: 'TJKC', place: '1-16周 星期一 第1节-第2节 虚构楼101', ...extra,
+    });
+    ui.activePresetDraft.term = '2026-2027-2';
+    ui.activePresetDraft.batchCode = 'B-SEL';
+    ui.activePresetDraft.startAt = futureIso;
+    ui.activePresetDraft._startLocal = undefined;
+    ui.activePresetDraft.targets = [
+      mk('P1', '虚构首选P1', 1),
+      mk('F1A', '虚构备选一', 2, { fallbackForOrder: 1 }),
+      mk('F1B', '虚构备选二', 3, { fallbackForOrder: 1 }),
+      mk('P2', '虚构独立首选P2', 4),
+    ];
+    ui.renderPresetEditor();
+  }, futureIso);
+
+  const state = () => page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    const all = document.querySelector('#presetSelectAll');
+    return {
+      boxes: Array.from(document.querySelectorAll('#presetTargetsBody input[data-preset-select]')).map(b => b.checked),
+      selectAllChecked: all.checked, selectAllIndeterminate: all.indeterminate,
+      applyDisabled: document.querySelector('#presetApplyButton').disabled,
+      applyText: document.querySelector('#presetApplyButton').textContent,
+      orders: Array.from(ui.selectedPresetOrders() || []).sort((a, b) => a - b),
+      tcOrder: ui.activePresetDraft.targets.map(t => t.teachingClassId),
+    };
+  });
+  const cbAt = i => page.locator('#presetTargetsBody input[data-preset-select]').nth(i);
+
+  // 1) 默认全选，按钮文案含加入活动任务与数量，一键行为保留
+  let s = await state();
+  assert.deepEqual(s.boxes, [true, true, true, true]);
+  assert.equal(s.selectAllChecked && !s.selectAllIndeterminate, true);
+  assert.equal(s.applyDisabled, false);
+  assert.match(s.applyText, /加入活动任务/);
+  assert.match(s.applyText, /4/);
+  assert.deepEqual(s.orders, [1, 2, 3, 4]);
+
+  // 2) 允许只选首选：取消两个备选，首选仍勾选；表头半选、勾选数与 selectedPresetOrders 同步
+  await cbAt(1).uncheck();
+  await cbAt(2).uncheck();
+  s = await state();
+  assert.deepEqual(s.boxes, [true, false, false, true]);
+  assert.equal(s.selectAllChecked, false);
+  assert.equal(s.selectAllIndeterminate, true);
+  assert.equal(s.applyDisabled, false);
+  assert.match(s.applyText, /2/);
+  assert.deepEqual(s.orders, [1, 4]);
+
+  // 3) 取消首选连带取消其备选；勾备选自动带上首选
+  await page.check('#presetSelectAll');
+  s = await state();
+  assert.deepEqual(s.orders, [1, 2, 3, 4]);
+  await cbAt(0).uncheck();
+  s = await state();
+  assert.deepEqual(s.boxes, [false, false, false, true], '取消首选应连带取消它的全部备选');
+  await cbAt(2).check();
+  s = await state();
+  assert.deepEqual(s.boxes, [true, false, true, true], '勾选备选应自动勾选所属首选但不强制勾其它备选');
+  assert.deepEqual(s.orders, [1, 3, 4]);
+
+  // 4) 调序重绘保持对象选择：独立首选 P2 上移整组后，勾选目标位置同步映射为 1、2、4
+  await page.click('[data-preset-up="3"]');
+  s = await state();
+  assert.deepEqual(s.tcOrder, ['TC-P2', 'TC-P1', 'TC-F1A', 'TC-F1B']);
+  assert.deepEqual(s.boxes, [true, true, false, true]);
+  assert.deepEqual(s.orders, [1, 2, 4]);
+
+  // 5) 半选状态点击表头全选框变为全选；再取消全选则空选禁用、应用给出提示且不入表
+  await page.click('#presetSelectAll');
+  s = await state();
+  assert.deepEqual(s.orders, [1, 2, 3, 4]);
+  assert.equal(s.selectAllChecked && !s.selectAllIndeterminate, true);
+  await page.uncheck('#presetSelectAll');
+  s = await state();
+  assert.deepEqual(s.boxes, [false, false, false, false]);
+  assert.equal(s.applyDisabled, true);
+  assert.deepEqual(s.orders, []);
+  await page.evaluate(() => window.jnuWorkbench.applyPresetToTasks());
+  assert.match(await page.textContent('#presetMsgBox'), /请先勾选要加入活动任务的课程/);
+  assert.equal(await page.evaluate(() => window.jnuWorkbench.state.courses.length), 0);
+
+  // 6) 子集入表：按当前顺序选第 2、3 位（P1 与它的一个备选 F1A），仅这两项进入活动任务，原草稿与导出仍是 4 个目标
+  await cbAt(1).check();
+  await cbAt(2).check();
+  s = await state();
+  assert.deepEqual(s.orders, [2, 3]);
+  const beforeDraftTargets = await page.evaluate(() => JSON.stringify(window.jnuWorkbench.activePresetDraft.targets));
+  const batchResp = page.waitForResponse(r => r.url() === base + '/api/courses/batch-add' && r.request().method() === 'POST', { timeout: 5000 });
+  await page.click('#presetApplyButton');
+  const resp = await batchResp.catch(async err => { throw new Error('未发起 batch-add，页面提示：' + (await page.textContent('#presetMsgBox')) + ' | ' + err.message); });
+  assert.equal(resp.status(), 200);
+  await page.waitForFunction(() => window.jnuWorkbench.state.courses?.length === 2);
+  const courses = await page.evaluate(() => window.jnuWorkbench.state.courses.map(c => ({ teachingClassId: c.teachingClassId, fallbackIds: c.fallbackIds || [] })));
+  assert.deepEqual(courses.map(c => c.teachingClassId), ['TC-P1', 'TC-F1A']);
+  assert.deepEqual(courses[0].fallbackIds.length, 1);
+  assert.equal(await page.evaluate(() => JSON.stringify(window.jnuWorkbench.activePresetDraft.targets)), beforeDraftTargets, '应用子集不得修改原草稿目标或写入勾选字段');
+
+  await page.click('#presetSaveButton');
+  await page.waitForFunction(() => window.jnuWorkbench.activePresetDraft?.presetId);
+  const presetId = await page.evaluate(() => window.jnuWorkbench.activePresetDraft.presetId);
+  const exported = await api(base, `/api/presets/${presetId}/export`);
+  assert.equal(exported.json.preset.targets.length, 4, '保存导出仍包含完整 4 个预设目标');
+  for (const t of exported.json.preset.targets) {
+    assert.equal('checked' in t || 'selected' in t || 'presetSelected' in t, false, '导出目标不得包含勾选状态字段');
+  }
+  assert.deepEqual(pageErrors, []);
+});
+
+test('预设表紧凑改版：组序合并、操作左移横排、拆列行高、重排转组、勾选子集与保存重开', { timeout: 90_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const restore = stubEngineLifecycle(service);
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close().catch(() => {});
+    restore();
+    await service.shutdown().catch(() => {});
+  });
+
+  const p = await api(base, '/api/profiles', 'POST', { displayName: '紧凑预设虚构人', accountId: '007752' });
+  const profileId = p.json.profile?.profileId || p.json.activeProfileId;
+  const futureIso = new Date(Date.now() + 3600_000).toISOString();
+  const place = '1-16周 星期一 第1节-第2节 番禺教学楼A栋101室（很长虚构地点名称）';
+  await api(base, '/api/courses/batch-add', 'POST', {
+    profileId,
+    tasks: [
+      { courseNumber: '02010015', courseName: '国际商务首选超长虚构名称用于验证单行省略效果', teacher: '虚构教师甲', teachingClassId: 'TC-COMP-1', testTeachingClassId: 'LAB-EX-1', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place, order: 1 },
+      { courseNumber: '02010015', courseName: '国际商务备选甲', teacher: '虚构教师乙', teachingClassId: 'TC-COMP-2', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: '3-17周 星期二 第3节-第4节 番禺B202', fallbackForOrder: 1, order: 2 },
+      { courseNumber: '02010015', courseName: '国际商务备选乙', teacher: '虚构教师丙', teachingClassId: 'TC-COMP-3', mode: 'grab', startAt: futureIso, credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: '3-17周 星期三 第5节-第6节 番禺B203', fallbackForOrder: 1, order: 3 },
+      { courseNumber: '02020020', courseName: '税收筹划虚构', teacher: '虚构教师丁', teachingClassId: 'TC-COMP-4', mode: 'grab', startAt: futureIso, credit: 3, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'TJKC', place: '1-16周 星期四 第7节-第8节 番禺C303', order: 4 },
+      { courseNumber: '03030030', courseName: '蹲课独立目标虚构', teacher: '虚构教师戊', teachingClassId: 'TC-COMP-5', mode: 'snip', credit: 2, term: '2026-2027-2', batchCode: 'B-UI', teachingClassType: 'FANKC', place: '5-13周 星期五 第9节-第10节 番禺E305', order: 5 },
+    ],
+  });
+
+  browser = await launchEdge(t);
+  if (!browser) return;
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  page.setDefaultTimeout(30000);
+  page.setDefaultNavigationTimeout(30000);
+  const pageErrors = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+  page.on('dialog', d => d.accept());
+
+  await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length === 5);
+  await page.click('#openPresetsNavButton');
+  await page.click('#presetNewButton');
+  await page.getByRole('button', { name: '从当前任务导入目标', exact: true }).click();
+
+  const badges = () => page.locator('#presetTargetsBody .plan-priority-badge').allTextContents();
+  assert.deepEqual(await badges(), ['1-0', '1-1', '1-2', '2-0', '3-0'], '首选+两备选+第二组+蹲课独立项组序正确');
+  assert.equal(await page.locator('#presetTargetsBody .order-badge, #presetTargetsBody .plan-role-summary').count(), 0, '取消重复行号与首选说明行');
+
+  const headers = await page.locator('#presetEditorBox .preset-table thead th').evaluateAll(list =>
+    list.filter(th => !th.classList.contains('hidden')).map(th => th.querySelector('input') ? '勾选' : th.textContent.trim()));
+  assert.deepEqual(headers, ['勾选', '组序', '操作', '课程名称', '上课时间与地点', '教师', '学分', '模式', '课程号', '班号', '课型', '实验班']);
+
+  const structure = await page.evaluate(() => {
+    const rows = [...document.querySelectorAll('#presetTargetsBody tr.preset-target-row')];
+    return {
+      cellCounts: rows.map(r => r.children.length),
+      seqHasBadgeAndHandle: rows.every(r => r.children[1].matches('.preset-seq-cell') && r.children[1].querySelectorAll('.plan-priority-badge, .drag-handle').length === 2),
+      roleInThirdCell: rows.every(r => r.children[2].matches('.preset-actions-cell') && r.children[2].querySelectorAll(':scope > .plan-role').length === 1 && r.querySelectorAll('.preset-name-cell .plan-role').length === 0),
+      independentTds: rows.every(r => r.children[3].querySelector('.preset-name-mini') && r.children[4].querySelector('.preset-time') && r.children[5].querySelector('.preset-teacher') && r.children[6].querySelector('.credit-input')),
+      rolesControls: rows.map(r => {
+        const role = r.querySelector('.plan-role');
+        const items = [...role.children];
+        const rects = items.map(el => el.getBoundingClientRect());
+        return {
+          text: role.textContent.replace(/\s+/g, ''),
+          maxSpanY: Math.max(...rects.map(x => x.bottom)) - Math.min(...rects.map(x => x.top)),
+          upLabel: role.querySelector('[data-preset-up]').getAttribute('aria-label'),
+          downLabel: role.querySelector('[data-preset-down]').getAttribute('aria-label'),
+          rmLabel: role.querySelector('[data-preset-remove]').getAttribute('aria-label'),
+          rowH: r.getBoundingClientRect().height,
+          seqTitle: r.querySelector('.plan-priority-badge').getAttribute('title'),
+          childCount: items.length,
+          upX: role.querySelector('[data-preset-up]').getBoundingClientRect().left,
+          downX: role.querySelector('[data-preset-down]').getBoundingClientRect().left,
+          rmX: role.querySelector('[data-preset-remove]').getBoundingClientRect().left,
+          rmRightToNameLeft: r.querySelector('.preset-name-mini').getBoundingClientRect().left - role.querySelector('[data-preset-remove]').getBoundingClientRect().right,
+          nameFontSize: getComputedStyle(r.querySelector('.preset-name-mini')).fontSize,
+          nameFontWeight: getComputedStyle(r.querySelector('.preset-name-mini')).fontWeight,
+        };
+      }),
+      primarySelectLabel: rows[0].querySelector('.plan-role select').selectedOptions[0].textContent,
+      fallbackSelectLabel: rows[1].querySelector('.plan-role select').selectedOptions[0].textContent,
+      fallbackHasIndependentOpt: [...rows[1].querySelectorAll('.plan-role select option')].some(o => o.value === '' && o.textContent === '改为独立首选'),
+    };
+  });
+  assert.deepEqual(structure.cellCounts, [13, 13, 13, 13, 13]);
+  assert.equal(structure.seqHasBadgeAndHandle, true, '组序格内徽章与拖柄并排');
+  assert.equal(structure.roleInThirdCell, true, '.plan-role 在左侧第 3 格操作格，不在课程格内');
+  assert.equal(structure.independentTds, true);
+  for (const [i, r] of structure.rolesControls.entries()) {
+    assert.ok(r.maxSpanY <= 27, `第 ${i} 行操作控件全部横排在同一行（纵向跨度 ${r.maxSpanY}）`);
+    assert.equal(r.childCount, 5, `第 ${i} 行固定五槽位（归属/加备选或占位/上移/下移/移出）`);
+    assert.equal(r.upLabel, '上移');
+    assert.equal(r.downLabel, '下移');
+    assert.equal(r.rmLabel, '移出预设');
+    assert.ok(r.seqTitle.includes('组'), '组内说明在提示中');
+    assert.ok(Math.abs(r.upX - structure.rolesControls[0].upX) < 0.5, `第 ${i} 行上移按钮与首选行 x 对齐`);
+    assert.ok(Math.abs(r.downX - structure.rolesControls[0].downX) < 0.5, `第 ${i} 行下移按钮与首选行 x 对齐`);
+    assert.ok(Math.abs(r.rmX - structure.rolesControls[0].rmX) < 0.5, `第 ${i} 行移出按钮与首选行 x 对齐`);
+    assert.ok(r.rmRightToNameLeft >= 24, `第 ${i} 行操作区与课程名之间留有清晰空白间隙（${r.rmRightToNameLeft}px）`);
+    assert.equal(r.nameFontSize, '14px', '课程名字号放大到 14px');
+    assert.ok(Number(r.nameFontWeight) >= 700, '课程名加粗突出显示');
+  }
+  t.diagnostic('操作区槽位 x 坐标实测：' + JSON.stringify(structure.rolesControls.map(r => [r.upX, r.downX, r.rmX])));
+
+  // #1824 上课时间与地点完整显示、不用省略号截断，单元格完整容纳
+  const timeDisplay = await page.evaluate(() => {
+    return [...document.querySelectorAll('#presetTargetsBody tr.preset-target-row')].map(tr => {
+      const box = tr.querySelector('.preset-time');
+      const text = tr.querySelector('.preset-time-text');
+      const cs = getComputedStyle(text);
+      const cell = tr.querySelector('.preset-time-cell');
+      return {
+        fullText: text.textContent,
+        cellText: cell.innerText.replace(/\s+/g, ' ').trim(),
+        textOverflow: cs.textOverflow,
+        whiteSpace: cs.whiteSpace,
+        overflow: cs.overflow,
+        fitsVertically: box.getBoundingClientRect().height <= cell.getBoundingClientRect().height + 1,
+      };
+    });
+  });
+  for (const td of timeDisplay) {
+    assert.equal(td.textOverflow, 'clip', '时间不再省略号截断');
+    assert.equal(td.whiteSpace, 'normal', '超长教学时间允许换行完整显示');
+    assert.equal(td.overflow, 'visible');
+    assert.equal(td.fitsVertically, true, '时间格完整容纳全部文字不被裁切');
+    assert.ok(td.cellText.includes(td.fullText), '时间全文在单元格内完整呈现');
+  }
+
+  // #1824 点击行任意位置切换勾选：点课程名、时间文本、组序徽章、勾选框本身均只切换一次
+  const row3 = page.locator('#presetTargetsBody tr.preset-target-row').nth(3);
+  const cb3 = row3.locator('input[data-preset-select]');
+  assert.equal(await cb3.isChecked(), true);
+  await row3.locator('.preset-name-mini').click();
+  assert.equal(await cb3.isChecked(), false, '点击课程名所在位置切换勾选');
+  assert.match(await page.locator('#presetApplyButton').textContent(), /（4）/);
+  await row3.locator('.preset-time-text').click();
+  assert.equal(await cb3.isChecked(), true, '点击上课时间位置再次切换勾选');
+  await row3.locator('.preset-seq-badge').click();
+  assert.equal(await cb3.isChecked(), false, '点击组序徽章位置切换勾选');
+  await cb3.click();
+  assert.equal(await cb3.isChecked(), true, '直接点勾选框只由原生切换一次（不重复触发）');
+  assert.equal(await cb3.isChecked(), true);
+  assert.equal(structure.primarySelectLabel, '改为备选…');
+  assert.equal(structure.fallbackSelectLabel, '变更归属');
+  assert.equal(structure.fallbackHasIndependentOpt, true, '备选可恢复独立首选');
+
+  // 键盘聚焦时间格显示完整原文 Tooltip，悬停提示不丢原文
+  await page.locator('#presetTargetsBody .preset-time').first().focus();
+  await page.waitForTimeout(250);
+  const tipInfo = await page.evaluate(() => {
+    const bubble = document.querySelector('.kc-bubble');
+    return bubble ? { visible: bubble.getAttribute('aria-hidden') === 'false', text: bubble.querySelector('.kc-bubble-text')?.textContent || '' } : null;
+  });
+  assert.ok(tipInfo && tipInfo.text.includes(place), '键盘聚焦时间格可查看完整教学时间原文: ' + JSON.stringify(tipInfo));
+
+  // 上移第二组整组 -> 组号随组刷新
+  await page.click('[data-preset-up="3"]');
+  assert.deepEqual(await badges(), ['1-0', '2-0', '2-1', '2-2', '3-0']);
+  assert.equal(await page.locator('.preset-target-row').first().locator('.tc-id-input').inputValue(), 'TC-COMP-4');
+  await page.click('[data-preset-up="1"]');
+  assert.deepEqual(await badges(), ['1-0', '1-1', '1-2', '2-0', '3-0']);
+
+  // 拖拽转组：备选 F2（第 3 行）拖到首选 P2 下半区分割线 -> 立即成为 P2 第一备选
+  const dragSnap = await page.evaluate(() => {
+    const rows = document.querySelectorAll('#presetTargetsBody tr.preset-target-row');
+    const from = rows[2], to = rows[3];
+    const r = to.getBoundingClientRect();
+    const dt = new DataTransfer();
+    from.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    to.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, clientY: r.bottom - 1, clientX: r.left + 30 }));
+    const hasLine = to.classList.contains('drop-line-after');
+    to.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, clientY: r.bottom - 1, clientX: r.left + 30 }));
+    from.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    return hasLine;
+  });
+  assert.equal(dragSnap, true);
+  assert.deepEqual(await badges(), ['1-0', '1-1', '2-0', '2-1', '3-0'], '拖拽转组后组序即时刷新');
+
+  // 下拉恢复独立首选：将 P2 组里的 F2（现为第 2 组第 1 备选，第 4 行）恢复为独立首选
+  await page.locator('.preset-target-row').nth(3).locator('.plan-role select').selectOption('');
+  assert.deepEqual(await badges(), ['1-0', '1-1', '2-0', '3-0', '4-0'], '备选恢复独立首选后独占组号 3-0');
+  assert.equal(await page.locator('.preset-target-row').nth(3).locator('[data-preset-mode]').isDisabled(), false, '恢复独立首选后模式按钮恢复可用');
+
+  // 勾选子集：取消部分备选勾选，selectedPresetOrders 与应用按钮同步
+  await page.locator('#presetTargetsBody input[data-preset-select]').nth(1).uncheck();
+  const subset = await page.evaluate(() => ({
+    orders: Array.from(window.jnuWorkbench.selectedPresetOrders() || []).sort((a, b) => a - b),
+    applyText: document.getElementById('presetApplyButton').textContent,
+  }));
+  assert.equal(subset.orders.includes(2), false, '取消勾选的第 2 个目标不在选中 order 中');
+  assert.ok(subset.applyText.includes('（' + subset.orders.length + '）'), '应用按钮数量与勾选子集一致: ' + subset.applyText);
+  await page.check('#presetSelectAll');
+
+  // 保存并从服务端重开：order、fallbackForOrder 与组序显示完整往返
+  await page.fill('#presetNameInput', '紧凑预设保存虚构');
+  await page.click('#presetSaveButton');
+  await page.waitForFunction(() => Boolean(window.jnuWorkbench.activePresetDraft?.presetId));
+  const presetId = await page.evaluate(() => window.jnuWorkbench.activePresetDraft.presetId);
+  await page.click('#workspaceNav [aria-controls="grabTasksPage"]');
+  await page.click('#openPresetsNavButton');
+  await page.selectOption('#presetListBox', presetId);
+  await page.waitForFunction(id => window.jnuWorkbench.activePresetDraft?.presetId === id, presetId);
+
+  const exported = (await api(base, `/api/presets/${presetId}/export`)).json.preset;
+  const Rules = require('../public/lib/course-rules');
+  const groups = Rules.targetGroups(exported.targets);
+  const expectedBadges = [];
+  groups.forEach((g, gi) => g.forEach((_, rank) => expectedBadges.push((gi + 1) + '-' + rank)));
+  assert.equal(exported.targets.length, 5, '保存重开保留完整 5 个目标');
+  assert.deepEqual(exported.targets.map(t => t.order), [1, 2, 3, 4, 5]);
+  assert.deepEqual(await badges(), expectedBadges, '重开后显示组序与服务端保存分组一致');
+  assert.deepEqual(await page.locator('#presetTargetsBody .plan-priority-badge').allTextContents(), expectedBadges);
+
+  // 多视口与双页：无页面级横向溢出、行高保持约 40px、表内横滚且左侧操作列在首屏可见
+  const layoutSnapshots = [];
+  for (const [width, height] of [[980, 680], [1280, 860], [1920, 1080]]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForTimeout(60);
+    layoutSnapshots.push(await page.evaluate(label => {
+      const pageEl = document.getElementById('presetsPage');
+      const scrollEl = document.querySelector('#presetsPage .preset-table-scroll');
+      const sr = scrollEl.getBoundingClientRect();
+      const firstRow = document.querySelector('#presetTargetsBody tr.preset-target-row');
+      const actRight = firstRow.querySelector('td.preset-actions-cell').getBoundingClientRect().right;
+      const hs = [...document.querySelectorAll('#presetTargetsBody tr.preset-target-row')].map(tr => tr.getBoundingClientRect().height);
+      return {
+        label, maxRowH: Math.max(...hs), minRowH: Math.min(...hs),
+        pageOverflow: pageEl.scrollWidth - pageEl.clientWidth,
+        docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        tableInternalScroll: scrollEl.scrollWidth > scrollEl.clientWidth + 2,
+        actionsVisibleInViewport: actRight <= sr.right + 1,
+      };
+    }, width + 'x' + height));
+  }
+  for (const s of layoutSnapshots) {
+    assert.ok(s.pageOverflow <= 2 && s.docOverflow <= 1, '页面级无横向溢出: ' + JSON.stringify(s));
+    assert.ok(s.maxRowH <= 44, '行高保持紧凑（≤44px）: ' + JSON.stringify(s));
+    assert.equal(s.actionsVisibleInViewport, true, '左侧操作列在可视区内: ' + JSON.stringify(s));
+  }
+  assert.ok(layoutSnapshots.some(s => s.tableInternalScroll), '980/窄容器下在表内横向滚动');
+  t.diagnostic('各视口预设行高与布局实测：' + JSON.stringify(layoutSnapshots));
+
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.evaluate(() => {
+    window.jnuWorkbench.workspace.openPair('grabTasksPage', 'presetsPage');
+    window.jnuWorkbench.renderPresetTargetsTable();
+  });
+  await page.waitForTimeout(80);
+  const splitInfo = await page.evaluate(() => {
+    const pageEl = document.getElementById('presetsPage');
+    const scrollEl = pageEl.querySelector('.preset-table-scroll');
+    const sr = scrollEl.getBoundingClientRect();
+    const firstRow = pageEl.querySelector('#presetTargetsBody tr.preset-target-row');
+    const actRight = firstRow.querySelector('td.preset-actions-cell').getBoundingClientRect().right;
+    const rowH = firstRow.getBoundingClientRect().height;
+    return {
+      pageOverflow: pageEl.scrollWidth - pageEl.clientWidth,
+      docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+      internalScroll: scrollEl.scrollWidth > scrollEl.clientWidth + 2,
+      actionsVisible: actRight <= sr.right + 1,
+      rowH,
+    };
+  });
+  assert.ok(splitInfo.pageOverflow <= 2 && splitInfo.docOverflow <= 1, '双页下预设页无页面级横向溢出: ' + JSON.stringify(splitInfo));
+  assert.equal(splitInfo.internalScroll, true, '双页下表格内部横向滚动');
+  assert.equal(splitInfo.actionsVisible, true, '双页窄栏下左侧操作列无需横滚即可操作');
+  assert.ok(splitInfo.rowH <= 44, '双页下行高同样紧凑: ' + splitInfo.rowH);
+  t.diagnostic('双页预设行高与横滚实测：' + JSON.stringify(splitInfo));
+
+  assert.deepEqual(pageErrors, [], '无页面未捕获异常');
+});
+
+
+test('预设交互优化（#2282/#2287/#2289）：任务自动带学期、缺学期手输提示格式且不锁定、跨期阻止、目录新建与已有下拉往返', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  const service = await startServer(0);
+  const base = serviceUrl(service);
+  let page;
+  try {
+    const profile = await api(base, '/api/profiles', 'POST', { displayName: '预设交互虚构', accountId: '009966' });
+    const profileId = profile.json.activeProfileId;
+    service.agent.store.state.courses.push(
+      { id: 'pt-task-1', mode: 'snip', status: 'idle', order: 1, courseNumber: 'PT001', courseName: '任务课甲虚构', teachingClassId: 'PTC001', term: '2026-2027-2', batchCode: 'B-PT', credit: 2, teachingClassType: 'TJKC', teachingPlace: '1-16周 星期一 第1节-第2节 P101', dryRun: true },
+      { id: 'pt-task-2', mode: 'snip', status: 'idle', order: 2, courseNumber: 'PT002', courseName: '任务课乙虚构', teachingClassId: 'PTC002', term: '2026-2027-2', batchCode: 'B-PT', credit: 2, teachingClassType: 'TJKC', teachingPlace: '1-16周 星期二 第3节-第4节 P102', dryRun: true },
+    );
+    service.agent.store.save();
+    const cat = makeCatalog('A', 'B-A');
+    await api(base, '/api/catalogs/import', 'POST', { profileId, payload: cat, confirm: true });
+
+    page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto(base);
+    await page.waitForFunction(() => window.jnuWorkbench?.state?.courses?.length >= 2);
+
+    await page.click('#openPresetsNavButton');
+    await page.click('#presetNewButton');
+    await page.getByRole('button', { name: '从当前任务导入目标', exact: true }).click();
+    assert.equal(await page.inputValue('#presetTermInput'), '2026-2027-2', '从任务导入自动带出学期');
+    assert.equal(await page.locator('#presetTermInput').isEditable(), false, '任务已唯一带出学期时不需手改');
+    await page.fill('#presetNameInput', '任务学期自动预设');
+    await page.click('#presetSaveButton');
+    await page.waitForFunction(() => window.jnuWorkbench.activePresetDraft?.presetId);
+    const firstSavedId = await page.evaluate(() => window.jnuWorkbench.activePresetDraft.presetId);
+    const firstSaved = (await api(base, '/api/presets')).json.items.find(p => p.presetId === firstSavedId);
+    assert.equal(firstSaved.term, '2026-2027-2', '保存后后端返回推断学期');
+    assert.equal(await page.inputValue('#presetTermInput'), firstSaved.term, '输入框回显后端返回的 preset.term');
+
+    // 任务与预设均无学期时允许手输：给格式提示、输入不锁定、可再次修改
+    await page.click('#presetNewButton');
+    await page.waitForFunction(() => !window.jnuWorkbench.activePresetDraft?.presetId);
+    assert.equal(await page.locator('#presetTermInput').isEditable(), true);
+    assert.equal(await page.getAttribute('#presetTermInput', 'placeholder'), 'xxxx-xxxx-x');
+    assert.match(await page.innerText('#presetTermHint'), /xxxx-xxxx-x/);
+    assert.match(await page.innerText('#presetTermHint'), /学年/);
+    await page.fill('#presetTermInput', '2026-2027-1');
+    assert.equal(await page.locator('#presetTermInput').isEditable(), true, '输入学期后仍可继续修改');
+    await page.fill('#presetTermInput', '2026-2027-3');
+    assert.equal(await page.inputValue('#presetTermInput'), '2026-2027-3');
+    await page.fill('#presetNameInput', '手输学期可改预设');
+    await page.getByRole('button', { name: '手动加一行' }).click();
+    const manualRow = page.locator('.preset-target-row').first();
+    await manualRow.locator('.cn-id-input').fill('MC001');
+    await manualRow.locator('.tc-id-input').fill('MTC001');
+    await manualRow.getByLabel('课型代码').fill('XGXK');
+    await page.fill('#presetBatchInput', 'B-MANUAL');
+    await page.click('#presetSaveButton');
+    await page.waitForFunction(() => window.jnuWorkbench.activePresetDraft?.presetId);
+    const secondSavedId = await page.evaluate(() => window.jnuWorkbench.activePresetDraft.presetId);
+    const secondSaved = (await api(base, '/api/presets')).json.items.find(p => p.presetId === secondSavedId);
+    assert.equal(secondSaved.term, '2026-2027-3', '手输学期经后端确认后保存并回显');
+    assert.equal(await page.inputValue('#presetTermInput'), '2026-2027-3');
+
+    // 跨学期目标阻止保存且不落盘
+    await page.click('#presetNewButton');
+    await page.waitForFunction(() => !window.jnuWorkbench.activePresetDraft?.presetId);
+    const beforeCrossCount = (await api(base, '/api/presets')).json.items.length;
+    await page.evaluate(() => {
+      const ui = window.jnuWorkbench;
+      ui.activePresetDraft.targets = [
+        { courseNumber: 'CX001', courseName: '跨期甲虚构', credits: 2, teachingClassId: 'CXC001', mode: 'snip', batchCode: 'B-PT', teachingClassType: 'TJKC', term: '2026-2027-2' },
+        { courseNumber: 'CX002', courseName: '跨期乙虚构', credits: 2, teachingClassId: 'CXC002', mode: 'snip', batchCode: 'B-PT', teachingClassType: 'TJKC', term: '2026-2027-1' },
+      ];
+      ui.renderPresetTargetsTable();
+    });
+    assert.match(await page.innerText('#presetTermHint'), /目标学期不一致/);
+    await page.click('#presetSaveButton');
+    await page.locator('#presetMsgBox', { hasText: '目标学期不一致' }).waitFor();
+    assert.equal((await api(base, '/api/presets')).json.items.length, beforeCrossCount, '跨期预设不落盘');
+
+    // 目录下拉：已有多个预设时仍默认/可选「新建预设」直接新建，也能下拉选已有预设加入并往返
+    await page.click('#openCatalogsButton');
+    await page.waitForSelector('#catalogRowsBody input[data-cat-row]');
+    await page.check('input[data-cat-row*="|TC-A-1|"]');
+    await page.selectOption('#catalogPresetSelect', '');
+    assert.equal(await page.inputValue('#catalogPresetSelect'), '');
+    const directCreate = page.waitForResponse(r => r.url().endsWith('/api/presets') && r.request().method() === 'POST');
+    await page.click('#addCheckedCatalogRowsButton');
+    assert.equal((await directCreate).ok(), true);
+    await page.locator('#toast', { hasText: /已新建预设/ }).waitFor();
+    const allAfterCreate = (await api(base, '/api/presets')).json.items;
+    assert.equal(allAfterCreate.length, beforeCrossCount + 1, '已有预设存在时选「新建预设」仍直接新建独立预设');
+    const thirdId = await page.evaluate(() => window.jnuWorkbench.catalogPresetId);
+
+    await page.check('input[data-cat-row*="|TC-A-2|"]');
+    await page.selectOption('#catalogPresetSelect', firstSavedId);
+    assert.equal(await page.inputValue('#catalogPresetSelect'), firstSavedId, '下拉切到已有预设');
+    const mergePut = page.waitForResponse(r => r.url().endsWith('/api/presets/' + firstSavedId) && r.request().method() === 'PUT');
+    await page.click('#addCheckedCatalogRowsButton');
+    assert.equal((await mergePut).ok(), true);
+    await page.locator('#toast', { hasText: /已加入预设/ }).waitFor();
+    const mergedExisting = (await api(base, '/api/presets')).json.items.find(p => p.presetId === firstSavedId);
+    assert.equal(mergedExisting.targets.length, 3, '加入已有预设追加新目标');
+    assert.equal(mergedExisting.term, '2026-2027-2', '已有预设学期保持不变');
+
+    await page.selectOption('#catalogPresetSelect', '');
+    assert.equal(await page.inputValue('#catalogPresetSelect'), '');
+    await page.selectOption('#catalogPresetSelect', thirdId);
+    assert.equal(await page.inputValue('#catalogPresetSelect'), thirdId, '已有与新建可往返选择');
+
+    // #2304：学期提示不出现「后端/回显」，自动识别文案简洁，已保存预设隐藏提示
+    await page.click('#openPresetsNavButton');
+    await page.selectOption('#presetListBox', firstSavedId);
+    assert.equal(await page.locator('#presetTermHint').isHidden(), true, '已保存预设隐藏多余学期提示');
+    await page.evaluate(() => { window.jnuWorkbench.presetDrafts.delete(''); });
+    await page.click('#presetNewButton');
+    await page.waitForFunction(() => !window.jnuWorkbench.activePresetDraft?.presetId && window.jnuWorkbench.activePresetDraft?.targets.length === 0);
+    await page.getByRole('button', { name: '从当前任务导入目标', exact: true }).click();
+    assert.equal(await page.innerText('#presetTermHint'), '从任务自动识别', '自动识别提示文案简洁');
+    assert.ok(!(await page.innerText('#presetTermHint')).match(/后端|回显/));
+
+    // #2304：新建 POST 在途期间用户切换目录下拉，响应返回后不得抢回下拉或强切右侧编辑器
+    await page.click('#openCatalogsButton');
+    await page.waitForSelector('#catalogRowsBody input[data-cat-row*="|TC-A-1|"]');
+    await page.check('input[data-cat-row*="|TC-A-1|"]');
+    await page.selectOption('#catalogPresetSelect', '');
+    let releasePost = () => {};
+    const postGate = new Promise(resolve => { releasePost = resolve; });
+    let markPostArrived = () => {};
+    const postArrived = new Promise(resolve => { markPostArrived = resolve; });
+    let delayedPosts = 0;
+    await page.route('**/api/presets', async route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      delayedPosts++;
+      markPostArrived();
+      await postGate;
+      return route.continue();
+    });
+    try {
+      await page.click('#addCheckedCatalogRowsButton');
+      await postArrived;
+      assert.equal(delayedPosts, 1, '新建请求已发出并在途');
+      await page.selectOption('#catalogPresetSelect', firstSavedId);
+      assert.equal(await page.inputValue('#catalogPresetSelect'), firstSavedId);
+      releasePost();
+      await page.locator('#toast', { hasText: /已新建预设/ }).waitFor();
+      await page.waitForTimeout(150);
+      assert.equal(await page.inputValue('#catalogPresetSelect'), firstSavedId, '在途返回后保留下拉当前选择');
+      assert.equal(await page.evaluate(() => window.jnuWorkbench.catalogPresetId), firstSavedId, 'catalogPresetId 不被新预设覆盖');
+    } finally {
+      releasePost();
+      await page.unroute('**/api/presets');
+    }
+
+    // #2304：目标均无学期时不发 POST，复用已确认合并目标打开可补填学期草稿
+    let noTermPosts = 0;
+    const onReq = req => { if (req.url().endsWith('/api/presets') && req.method() === 'POST') noTermPosts++; };
+    page.on('request', onReq);
+    try {
+      await page.evaluate(async () => {
+        const ui = window.jnuWorkbench;
+        ui.presetDrafts.delete('');
+        ui.activePresetDraft = null;
+        ui._catKnownRows.set('synthetic|NO-TERM-1', {
+          cand: { courseNumber: 'NT001', id: 'NTC001', courseName: '无学期目录课虚构', creditNum: 2, teacherName: '教师', teachingPlace: '1-16周 星期四 第1节-第2节 N101', teachingClassType: 'TJKC', batchCode: 'B-NOTERM', term: '' },
+          cat: { term: '', batchCode: 'B-NOTERM', teachingClassType: 'TJKC', complete: true, batchName: '无学期批次' },
+          testId: '',
+          source: null,
+        });
+        ui.catalogCheckedKeys.add('synthetic|NO-TERM-1');
+        ui.renderCatalogPresets();
+      });
+      await page.selectOption('#catalogPresetSelect', '');
+      await page.click('#addCheckedCatalogRowsButton');
+      await page.locator('#presetMsgBox', { hasText: '请填写学期' }).waitFor();
+      await page.waitForTimeout(100);
+      assert.equal(noTermPosts, 0, '目标均无学期时不发送新建 POST');
+      assert.equal(await page.locator('#presetTermInput').isEditable(), true, '草稿学期输入框可手输');
+      assert.equal(await page.inputValue('#presetTermInput'), '');
+      assert.match(await page.innerText('#presetTermHint'), /xxxx-xxxx-x.*学年/);
+      assert.ok(!(await page.innerText('#presetTermHint')).match(/后端|回显/));
+      assert.match(await page.innerText('#presetMsgBox'), /请填写学期.*xxxx-xxxx-x/);
+      assert.deepEqual(await page.evaluate(() => window.jnuWorkbench.activePresetDraft.targets.map(t => t.teachingClassId)), ['NTC001'], '草稿复用已确认的合并目标');
+      assert.equal(await page.evaluate(() => typeof window.jnuWorkbench.openCatalogNewPresetDraft), 'undefined', '已删除多余中转草稿方法');
+    } finally {
+      page.off('request', onReq);
+    }
+    assert.deepEqual(errors, [], '全程无未捕获异常');
+  } finally {
+    if (page) await page.close().catch(() => {});
+    await browser.close().catch(() => {});
     await service.shutdown();
   }
 });

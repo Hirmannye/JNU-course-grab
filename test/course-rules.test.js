@@ -2,6 +2,23 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const R = require('../public/lib/course-rules');
 
+test('预设和任务排序共用组边界，唯一备选上下均不带动整组', () => {
+  const groups = [['A'], ['B', 'b'], ['C', 'c1', 'c2']];
+  assert.equal(R.stepGroups(groups, 'b', -1), null);
+  assert.equal(R.stepGroups(groups, 'b', 1), null);
+  assert.equal(R.stepGroups(groups, 'B', 2), null);
+  assert.deepEqual(R.stepGroups(groups, 'B', -1), [groups[1], groups[0], groups[2]]);
+  assert.deepEqual(R.stepGroups(groups, 'c2', -1), [groups[0], groups[1], ['C', 'c2', 'c1']]);
+  assert.deepEqual(groups[2], ['C', 'c1', 'c2']);
+});
+
+test('模式别名仅在输入端兼容，统一输出 snip 和 grab', () => {
+  for (const [input, expected] of [['snip', 'snip'], ['watch', 'snip'], ['grab', 'grab'], ['rush', 'grab'], ['garb', 'grab'], ['other', null]]) {
+    assert.equal(R.storedTaskMode(input), expected);
+    assert.equal(R.taskModeName(input), expected);
+  }
+});
+
 test('五字段 course-list 与 credit-plan 校验规则一致', () => {
   assert.equal(R.validateCourseList({ schemaVersion: 1, kind: 'course-list', courses: [
     { name: '示例课程', credits: 2, category: 'A', group: '', status: '待修' },
@@ -158,6 +175,8 @@ test('已选、队列处理中和已选人数分别分类，优先识别限流�
   assert.equal(R.classifyFailure('0', '排队中'), 'processing');
   assert.equal(R.classifyFailure('429', '正在处理'), 'rate_limit');
   assert.equal(R.classifyFailure('0', '与已选课程冲突'), 'permanent');
+  assert.equal(R.classifyFailure('2', '该课程与已选课程时间冲突'), 'permanent');
+  assert.equal(R.classifyFailure('2', '该课程已经存在选课结果中'), 'already_selected');
   assert.equal(R.classifyFailure('0', '已选学分达到上限'), 'credit_limit');
   assert.equal(R.classifyFailure('0', '已选人数为10'), 'temporary');
   assert.equal(R.classifyFailure('0', '未选该门课程'), 'temporary');
@@ -470,8 +489,8 @@ test('quickPickCategory：同课号只选一个班、跳过冲突/已满/不可�
 });
 
 test('备选只延后与抢课目标的互斥判断，合并同一首选保留顺位和跨组边界', () => {
-  const a = { courseNumber: 'A', teachingClassId: 'A', mode: 'rush', teachingPlace: '1-8周 周一 第1-2节' };
-  const b = { courseNumber: 'B', teachingClassId: 'B', mode: 'garb', teachingPlace: '1-8周 周三 第1-2节' };
+  const a = { courseNumber: 'A', teachingClassId: 'A', mode: 'grab', teachingPlace: '1-8周 周一 第1-2节' };
+  const b = { courseNumber: 'B', teachingClassId: 'B', mode: 'grab', teachingPlace: '1-8周 周三 第1-2节' };
   const a1 = { ...a, teachingClassId: 'A1', fallbackForOrder: 1, teachingPlace: b.teachingPlace };
   const a2 = { ...a, teachingClassId: 'A2', fallbackForOrder: 1 };
   const preflight = (child, other = b, selectedCourses = []) => R.preflightPlanTargets([a, child, other], { selectedCourses });
@@ -490,7 +509,31 @@ test('备选只延后与抢课目标的互斥判断，合并同一首选保留�
   assert.equal(base.length, 3);
 });
 
-test('mergePresetTargets：目标篮并入已有预设时按班号去重、保留原顺序、新增追加在后', () => {
+test('预设整组替换蹲课只放行组内互斥，拒绝混合模式和不同批次', () => {
+  const a = { courseNumber: 'A', teachingClassId: 'A', mode: 'snip', batchCode: 'B', teachingPlace: '1-8周 周一 第1-2节' };
+  const child = { ...a, teachingClassId: 'A1', fallbackForOrder: 1 };
+  assert.equal(R.preflightPlanTargets([a, child]).ok, true);
+  assert.equal(R.preflightPlanTargets([a, child, { ...a, teachingClassId: 'A2' }]).ok, false);
+  assert.equal(R.preflightPlanTargets([a, child], { selectedCourses: [a] }).ok, false);
+  assert.ok(R.fallbackPlanError([a, { ...child, mode: 'grab' }]));
+  assert.ok(R.fallbackPlanError([a, { ...child, batchCode: 'C' }]));
+  assert.equal(R.mergePresetTargets([a], [a, child]).targets[1].fallbackForOrder, 1);
+  assert.ok(R.mergePresetTargets([{ ...a, mode: 'grab' }], [a, child]).error);
+});
+
+test('预设合并允许 99 个备选，满组去重后再判断上限', () => {
+  const primary = { courseNumber: 'A', teachingClassId: 'A0', mode: 'grab' };
+  const child = rank => ({ ...primary, teachingClassId: 'A' + rank, fallbackForOrder: 1 });
+  const base = [primary, ...Array.from({ length: 98 }, (_, i) => child(i + 1))];
+  const { targets } = R.mergePresetTargets(base, [primary, child(99)]);
+  assert.equal(targets.length, 100);
+  assert.equal(R.fallbackPlanError(targets), '');
+  assert.equal(R.mergePresetTargets(targets, [primary, child(99)]).unchanged, true);
+  assert.match(R.mergePresetTargets(targets, [primary, child(100)]).error, /99/);
+  assert.equal(targets.length, 100);
+});
+
+test('mergePresetTargets：目录投入已有预设时按班号去重、保留原顺序、新增追加在后', () => {
   const existing = [
     { courseNumber: 'C1', teachingClassId: 'T1', testTeachingClassId: '', courseName: '甲' },
     { courseNumber: 'C2', teachingClassId: 'T2', testTeachingClassId: 'EX2', courseName: '乙' },
@@ -513,6 +556,49 @@ test('mergePresetTargets：目标篮并入已有预设时按班号去重、保�
   assert.deepEqual(R.mergePresetTargets([], [], {}).targets, []);
 });
 
+test('selectedPresetTargets：勾选子集保持原顺序、连续重排 order、重映射 fallbackForOrder 且不改原预设', () => {
+  const targets = [
+    { order: 1, courseNumber: 'C1', teachingClassId: 'T1', courseName: '甲', mode: 'grab', meta: { keep: 1 } },
+    { order: 2, courseNumber: 'C1', teachingClassId: 'T1A', courseName: '甲备选一', mode: 'grab', fallbackForOrder: 1 },
+    { order: 3, courseNumber: 'C1', teachingClassId: 'T1B', courseName: '甲备选二', mode: 'grab', fallbackForOrder: 1 },
+    { order: 4, courseNumber: 'C2', teachingClassId: 'T2', courseName: '乙', mode: 'grab' },
+    { order: 5, courseNumber: 'C2', teachingClassId: 'T2A', courseName: '乙备选', mode: 'grab', fallbackForOrder: 4 },
+  ];
+  const snapshot = JSON.parse(JSON.stringify(targets));
+  assert.deepEqual(R.selectedPresetTargets(targets, new Set()), [], '空集合返回 []');
+  const picked = R.selectedPresetTargets(targets, new Set([5, 2, 4, 1]));
+  assert.deepEqual(picked.map((t) => t.teachingClassId), ['T1', 'T1A', 'T2', 'T2A'], '按原预设顺序输出，不受 Set 插入顺序影响');
+  assert.deepEqual(picked.map((t) => t.order), [1, 2, 3, 4], 'order 连续重排');
+  assert.equal(picked[1].fallbackForOrder, 1, '同组首选未移动时备选仍指向 1');
+  assert.equal(picked[3].fallbackForOrder, 3, '第二组首选由 4 重排为 3，备选随之重映射为 3');
+  assert.notEqual(picked[0], targets[0], '返回浅拷贝对象');
+  assert.equal(picked[0].meta, targets[0].meta, '浅拷贝共享嵌套引用');
+  assert.equal('fallbackForOrder' in picked[0], false, '首选不带备选引用');
+  assert.deepEqual(targets, snapshot, '不得修改原预设');
+
+  const onlyPrimary = R.selectedPresetTargets(targets, new Set([4]));
+  assert.deepEqual(onlyPrimary.map((t) => [t.teachingClassId, t.order]), [['T2', 1]], '只选首选时仅返回首选');
+  const group2 = R.selectedPresetTargets(targets, new Set([5, 4]));
+  assert.deepEqual(group2.map((t) => [t.teachingClassId, t.order, t.fallbackForOrder]), [['T2', 1, undefined], ['T2A', 2, 1]], '只选第二组也重新映射');
+  assert.deepEqual(targets, snapshot, '多次调用后原预设仍不变');
+});
+
+test('selectedPresetTargets：孤立备选报简洁中文错误，不暗加首选也不升为首选', () => {
+  const targets = [
+    { order: 1, courseNumber: 'C1', teachingClassId: 'T1', courseName: '甲' },
+    { order: 2, courseNumber: 'C1', teachingClassId: 'T1A', courseName: '甲备选', fallbackForOrder: 1 },
+    { order: 3, courseNumber: 'C2', teachingClassId: 'T2', courseName: '乙' },
+  ];
+  const snapshot = JSON.parse(JSON.stringify(targets));
+  assert.throws(() => R.selectedPresetTargets(targets, new Set([2])), (err) => {
+    assert.match(err.message, /^第 2 项备选缺少对应首选，请同时勾选其首选$/);
+    return true;
+  });
+  assert.throws(() => R.selectedPresetTargets(targets, new Set([2, 3])), /备选缺少对应首选/, '选了其它首选也不能掩盖孤立备选');
+  assert.deepEqual(targets, snapshot, '抛错路径也不得修改原预设');
+  assert.equal(typeof R.selectedPresetTargets, 'function');
+});
+
 // ---------- 0.1.3 抢课补位/蹲课替换/排课关系 ----------
 
 test('isCapacityRejection 只认课程或教学班人数容量满员，其余一律不算', () => {
@@ -528,6 +614,8 @@ test('isCapacityRejection 只认课程或教学班人数容量满员，其余一
     '课程人数已达到上限',
     '该班没有余量',
     '人数已满，无法继续选课',
+    '该课程超过课容量',
+    '超过课容量',
     // 与 test/enroll-api.test.js 的模拟回执一致。
     '处理失败：课程已满',
     '课程已满',
@@ -560,6 +648,9 @@ test('isCapacityRejection 只认课程或教学班人数容量满员，其余一
     '人数已满或网络异常',
     '人数已满或参数错误',
     '并不是课程人数已满',
+    '该课程未超过课容量',
+    '系统队列超过容量',
+    '超过课容量或网络异常',
     '时间冲突或人数已满',
     '课程人数已满，登录失败',
     '不符合条件，课程已满',
@@ -637,7 +728,7 @@ test('scheduleRelation 区分 conflict/clear/unknown，兼容 teachingPlace 与 
   assert.equal(R.scheduleRelation({ meetings: [m1] }, { meetings: [{ day: 0, weeks: [], periods: [] }] }), 'unknown');
 });
 
-test('planWatchRotation 锚点只认明确 anchor 或候选中已选的最优项', () => {
+test('planSnipRotation 锚点只认明确 anchor 或候选中已选的最优项', () => {
   const candidates = [
     { teachingClassId: 'B', courseNumber: 'B1', testTeachingClassId: 'L1', batchCode: 'BATCH-1' },
     { teachingClassId: 'C', courseNumber: 'C1', testTeachingClassId: '', batchCode: 'BATCH-1' },
@@ -646,66 +737,66 @@ test('planWatchRotation 锚点只认明确 anchor 或候选中已选的最优项
   const ids = (result) => result.queue.map((item) => item.id);
 
   // 没有已选、没有 anchor：按候选原顺序全量轮换。
-  const none = R.planWatchRotation({ candidates });
+  const none = R.planSnipRotation({ candidates });
   assert.equal(none.ok, true);
   assert.equal(none.anchor, null);
   assert.equal(none.stop, false);
   assert.deepEqual(ids(none), ['B', 'C', 'D']);
 
   // 已选 D（在候选里）：只剩 B、C。
-  const atD = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'D' }] });
+  const atD = R.planSnipRotation({ candidates, selected: [{ teachingClassId: 'D' }] });
   assert.deepEqual(ids(atD), ['B', 'C']);
   assert.equal(atD.anchor.id, 'D');
   assert.equal(atD.anchor.rank, 2);
   assert.equal(atD.stop, false);
 
   // 同时已选 C、D：锚点取更优的 C，只剩 B。
-  const atCD = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'C' }, { teachingClassId: 'D' }] });
+  const atCD = R.planSnipRotation({ candidates, selected: [{ teachingClassId: 'C' }, { teachingClassId: 'D' }] });
   assert.deepEqual(ids(atCD), ['B']);
   assert.equal(atCD.anchor.id, 'C');
 
   // 已选 [A, D]：A 不在候选表，不能拿 selected[0] 当锚点，否则 D 会被重复蹲。
-  const atAD = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'A' }, { teachingClassId: 'D' }] });
+  const atAD = R.planSnipRotation({ candidates, selected: [{ teachingClassId: 'A' }, { teachingClassId: 'D' }] });
   assert.deepEqual(ids(atAD), ['B', 'C']);
   assert.equal(atAD.anchor.id, 'D');
 
   // 已选只有不参与的 A：不产生锚点，按候选顺序全量轮换。
-  const onlyA = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'A' }] });
+  const onlyA = R.planSnipRotation({ candidates, selected: [{ teachingClassId: 'A' }] });
   assert.equal(onlyA.anchor, null);
   assert.deepEqual(ids(onlyA), ['B', 'C', 'D']);
 
   // 明确 anchor 优先于已选。
-  const explicitB = R.planWatchRotation({ candidates, selected: [{ teachingClassId: 'D' }], anchor: { teachingClassId: 'B' } });
+  const explicitB = R.planSnipRotation({ candidates, selected: [{ teachingClassId: 'D' }], anchor: { teachingClassId: 'B' } });
   assert.deepEqual(ids(explicitB), []);
   assert.equal(explicitB.stop, true);
   assert.match(explicitB.reason, /无需再替换/);
 
   // 明确 anchor 不在候选表且没有任何已选可定位：视为外部当前目标，全部候选可尝试。
-  const explicitA = R.planWatchRotation({ candidates, anchor: { teachingClassId: 'A' } });
+  const explicitA = R.planSnipRotation({ candidates, anchor: { teachingClassId: 'A' } });
   assert.deepEqual(ids(explicitA), ['B', 'C', 'D']);
   assert.equal(explicitA.anchor.rank, -1);
 
   // 明确 anchor=A 与已选 D 同时存在：A 定位不到，应让位给已选更优项 D，只看 B、C。
-  const aWithD = R.planWatchRotation({ candidates, anchor: { teachingClassId: 'A' }, selected: [{ teachingClassId: 'D' }] });
+  const aWithD = R.planSnipRotation({ candidates, anchor: { teachingClassId: 'A' }, selected: [{ teachingClassId: 'D' }] });
   assert.deepEqual(ids(aWithD), ['B', 'C']);
   assert.equal(aWithD.anchor.id, 'D');
 
   // 学期不同是不同目标，不能因为班号相同就当成同一门。
-  const terms = R.planWatchRotation({
+  const terms = R.planSnipRotation({
     candidates: [{ teachingClassId: 'B', term: '2026-2027-1' }, { teachingClassId: 'B', term: '2026-2027-2' }],
     selected: [{ teachingClassId: 'B', term: '2026-2027-2' }],
   });
   assert.deepEqual(terms.queue.map((c) => c.term), ['2026-2027-1']);
   assert.equal(terms.anchor.term, '2026-2027-2');
 
-  const ambiguous = R.planWatchRotation({
+  const ambiguous = R.planSnipRotation({
     candidates: [{ teachingClassId: 'B', testTeachingClassId: 'L1' }, { teachingClassId: 'B', testTeachingClassId: 'L2' }],
     selected: [{ teachingClassId: 'B' }],
   });
   assert.equal(ambiguous.anchor, null);
   assert.equal(ambiguous.queue.length, 2);
   // 指定实验班后才能定位到同班号的候选。
-  const idOnly = R.planWatchRotation({
+  const idOnly = R.planSnipRotation({
     candidates: [{ teachingClassId: 'B', testTeachingClassId: 'L1' }, { teachingClassId: 'B', testTeachingClassId: 'L2' }],
     selected: [{ teachingClassId: 'B', testTeachingClassId: 'L2' }],
   });
@@ -717,7 +808,7 @@ test('planWatchRotation 锚点只认明确 anchor 或候选中已选的最优项
   assert.equal(none.queue[1].testTeachingClassId, '');
 
   // 同班号但实验班/批次不同算不同目标，完全相同的才去重。
-  const withTest = R.planWatchRotation({ candidates: [
+  const withTest = R.planSnipRotation({ candidates: [
     { teachingClassId: 'B', testTeachingClassId: 'L1', batchCode: 'X' },
     { teachingClassId: 'B', testTeachingClassId: 'L2', batchCode: 'X' },
     { teachingClassId: 'B', testTeachingClassId: 'L1', batchCode: 'X' },
@@ -727,7 +818,7 @@ test('planWatchRotation 锚点只认明确 anchor 或候选中已选的最优项
   assert.deepEqual(withTest.queue.map((c) => c.testTeachingClassId + '@' + c.batchCode), ['L1@X', 'L2@X', 'L1@Y']);
 
   // 已选带实验班时按三元组匹配锚点。
-  const testAnchor = R.planWatchRotation({
+  const testAnchor = R.planSnipRotation({
     candidates: [
       { teachingClassId: 'B', testTeachingClassId: 'L1' },
       { teachingClassId: 'B', testTeachingClassId: 'L2' },
@@ -738,9 +829,9 @@ test('planWatchRotation 锚点只认明确 anchor 或候选中已选的最优项
   assert.deepEqual(testAnchor.queue.map((c) => c.id + '/' + c.testTeachingClassId), ['B/L1']);
 
   // 空候选、非法项都不抛错。
-  assert.deepEqual(ids(R.planWatchRotation({ candidates: [] })), []);
-  assert.equal(R.planWatchRotation({ candidates: [] }).stop, true);
-  assert.equal(R.planWatchRotation({}).ok, true);
+  assert.deepEqual(ids(R.planSnipRotation({ candidates: [] })), []);
+  assert.equal(R.planSnipRotation({ candidates: [] }).stop, true);
+  assert.equal(R.planSnipRotation({}).ok, true);
 });
 
 test('classifyFailure 在 ambiguous/auth/credit_limit/rate_limit 之后把满员一律归 full', () => {
@@ -805,8 +896,8 @@ test('buildAcademicPlan 只计首选（含独立任务）不计备选、按课�
       { courseNumber: '0002', courseName: '课乙', credits: 2.5, status: '未通过' },
     ] },
   ];
-  const p1 = { courseNumber: '0001', teachingClassId: 'TC1', credits: 2, mode: 'garb', order: 1 };
-  const f1 = { courseNumber: '0001', teachingClassId: 'TC1B', credits: 2, mode: 'garb', order: 2, fallbackForOrder: 1 };
+  const p1 = { courseNumber: '0001', teachingClassId: 'TC1', credits: 2, mode: 'grab', order: 1 };
+  const f1 = { courseNumber: '0001', teachingClassId: 'TC1B', credits: 2, mode: 'grab', order: 2, fallbackForOrder: 1 };
   const p2 = { courseNumber: '0002', teachingClassId: 'TC2', credits: 2.5, mode: 'snip', order: 3 };
   const dup = { courseNumber: '0001', teachingClassId: 'TC1-DUP', credits: 2, mode: 'snip', order: 4 };
   const outOfPool = { courseNumber: '9999', courseName: '池外课', credits: 3, mode: 'snip', order: 5 };
@@ -1032,9 +1123,10 @@ test('buildAcademicPlan retakes 仅明确不及格/需重修/待重修且排除�
   ];
   const res = R.buildAcademicPlan(nodes, []);
   const [rootR, sub1, sub2] = res.rows;
-  assert.deepEqual(sub1.retakes.map(c => c.courseNumber), ['R1', 'R2'], '仅不及格/需重修/待重修，R3 后续已通过排除，未通过与代码3不误列');
+// #2094：学校「未通过」也属于明确需重修，R4 计入；R5 的 status 是代码不是结论，仍不列。
+assert.deepEqual(sub1.retakes.map(c => c.courseNumber), ['R1', 'R2', 'R4'], '不及格/需重修/待重修/未通过都算；R3 后续已通过排除');
   assert.deepEqual(sub2.retakes.map(c => c.courseNumber), ['R6', 'R1']);
-  assert.deepEqual(rootR.retakes.map(c => c.courseNumber), ['R1', 'R2', 'R6'], '父行取本节点+后代并集按课程号去重、不含后续已通过 R3');
+assert.deepEqual(rootR.retakes.map(c => c.courseNumber).sort(), ['R1', 'R2', 'R4', 'R6'], '父行取本节点+后代并集按课程号去重、不含后续已通过 R3');
 });
 
 test('buildAcademicPlan positiveCredit 忽略布尔学分', () => {
@@ -1111,6 +1203,35 @@ test('buildAcademicPlan passed 与 enrolled 含子级去重且已通过优先已
   for (const k of ['depth', 'pickedCredits', 'remaining', 'picked', 'pool', 'poolCredits', 'retakes']) assert.ok(k in top, '保留已有字段 ' + k);
 });
 
+test('学业三源按课程关联，沿父级补课程群，本期优先，复用课号和班号互不抵扣', () => {
+  const course = (courseNumber, courseName, status) => ({ courseNumber, courseName, status, credits: 2 });
+  const a = course('1', '甲'), b = course('1', '乙'), c = course('2', '丙'), d = course('3', '丁');
+  const progress = { selectionTerm: '2026-2027-3', nodes: [
+    { id: 'p', name: '基础必修课', kind: '必修', requiredCredits: 8, earnedCredits: 2, currentCredits: 0 },
+    { id: 'k', parentId: 'p', name: '知识群一', requiredCredits: 0, courses: [a, b, c, d] },
+    { id: 'f', name: '基础选修课', kind: '选修', requiredCredits: 2, earnedCredits: 2, currentCredits: 0, courses: [course('4', '戊')] },
+    { id: 'e', name: '专业选修课', kind: '选修', requiredCredits: 2, earnedCredits: 0, currentCredits: 0, courses: [course('5', '己')] },
+  ] };
+  const attempts = [
+    { courseCode: '1', courseName: '甲', passed: false, score: 42 },
+    { courseCode: '1', courseName: '甲', passed: true, score: 82 },
+    { courseCode: '2', courseName: '丙', passed: false, score: '50', gpa: '0.00' },
+  ];
+  const data = R.linkAcademicCourses({ progress, attempts, recommended: [a, b].map(t => ({ ...t, teachingClassId: 'A' })) });
+  assert.equal(data.attempts[0].group, '基础必修课');
+  assert.equal(data.attempts[0].knowledgeGroup, '知识群一');
+  assert.equal(data.attempts[0].courseKey, data.attempts[1].courseKey);
+  const plan = R.buildAcademicPlan(data.nodes, [d]);
+  assert.deepEqual(plan.rows[0].passed.map(c => c.courseName), ['甲']);
+// 第六表新口径：必修缺口即使已列首选也保留行，用 picked 标注（AS #2096 / #2105）。
+assert.deepEqual(R.futureCourses(data, plan, []).map(c => [c.courseName, c.planTerm, c.status]), [
+['乙', '2026-2027-3', '待修必修'], ['丙', '', '需重修'], ['丁', '', '待修必修'], ['己', '', '推荐选修'],
+]);
+const pickedDing = R.futureCourses(data, plan, []).find(c => c.courseName === '丁');
+assert.equal(pickedDing.picked, true, '已列首选的必修仍需显示，并带 picked');
+assert.deepEqual(R.futureCourses(data, plan, [b]).map(c => c.courseName), ['丙', '丁', '己']);
+});
+
 test('academicRecordCourses 按 courseCode 去重与曾通过优先、空分跳过、无号逐行保留不按名合并或抵扣', () => {
   const record = {
     schemaVersion: 1, kind: 'student-academic-record', recordId: 'rec-sim-1', studentLabel: '虚构学生甲',
@@ -1130,8 +1251,8 @@ test('academicRecordCourses 按 courseCode 去重与曾通过优先、空分跳�
   };
   const list = R.academicRecordCourses(record);
   assert.deepEqual(list.map(c => [c.courseNumber, c.status]), [
-    ['A001', '已通过'], ['B002', '未通过'], ['', '未通过'], ['', '已通过'], ['', '未通过'],
-  ], '有课号曾通过优先、空分跳过、enrollments 不混入；无课号同名两条逐行不合并');
+['A001', '已通过'], ['B002', '未通过'], ['C003', '未通过'], ['', '未通过'], ['', '已通过'], ['', '未通过'],
+], '有课号曾通过优先；passed:false 时即使无数字分也算未通过；既无 passed 也无明确结论才跳过；无课号同名逐行不合并');
   const a1 = list[0];
   assert.deepEqual(Object.keys(a1).sort(), ['category', 'courseName', 'courseNumber', 'credits', 'group', 'status']);
   assert.equal(a1.courseName, '会计学');
@@ -1139,18 +1260,19 @@ test('academicRecordCourses 按 courseCode 去重与曾通过优先、空分跳�
   assert.equal(a1.category, '专业必修');
   assert.equal(a1.group, '组A');
   assert.equal(list[1].credits, 3);
-  assert.equal(list[2].courseName, '无号重修课');
-  assert.equal(list[3].courseName, '无号重修课');
-  assert.equal(list[4].category, '选修');
+  assert.equal(list.find(c => !c.courseNumber && c.courseName === '无号重修课').status, '未通过');
+  assert.equal(list.find(c => !c.courseNumber && c.courseName === '无号重修课' && c.status === '已通过').courseName, '无号重修课');
+  const unnumbered = list.filter(c => !c.courseNumber && c.status === '未通过' && c.category === '选修');
+assert.equal(unnumbered.length, 1);
 
   // 缺课号条目绝不按课程名抵扣：池里有同名但不同课号的课程也不匹配
   const sim = R.buildAcademicPlan([
     { id: 'N', parentId: '-1', name: '池', requiredCredits: 2, earnedCredits: 0, currentCredits: 0, courses: [
       { courseNumber: 'REAL9', courseName: '无号未过课', credits: 1.5, status: '方案池' },
     ] },
-  ], [list[4]]);
+  ], [unnumbered[0]]);
   assert.equal(sim.rows[0].picked.length, 0, 'courseNumber 为空绝不按 courseName 抵扣');
-  assert.deepEqual(sim.unmatched, [list[4]]);
+  assert.deepEqual(sim.unmatched, [unnumbered[0]]);
 });
 
 test('academicRecordCourses 非法结构抛简明中文错误且不泄露个人标签', () => {
@@ -1169,6 +1291,10 @@ test('academicRecordCourses 非法结构抛简明中文错误且不泄露个人�
 test('a24 学期归一：中文与代码同一学期等价且目录行学期不误拒', () => {
   assert.equal(typeof R.normalizeTerm, 'function', '导出统一学期归一函数');
   assert.equal(R.normalizeTerm('2026-2027学年 第2学期'), '2026-2027-2');
+  assert.equal(R.normalizeTerm('2026暑期'), '2026-2027-3');
+  assert.equal(R.normalizeTerm('2026-2027学年暑假学期'), '2026-2027-3');
+  assert.equal(R.normalizeTerm('2026-2027学年第三学期'), '2026-2027-3');
+  assert.equal(R.normalizeTerm('2026年-2027年第二学期'), '2026-2027-2');
   assert.equal(R.normalizeTerm('2026-2027学年第二学期'), '2026-2027-2');
   assert.equal(R.normalizeTerm('2026-2027学年第1学期'), '2026-2027-1');
   assert.equal(R.normalizeTerm('2026-2027-2'), '2026-2027-2');
@@ -1263,4 +1389,59 @@ test('a24 成绩与学业计划禁止布尔/数组/对象冒充课号或通过�
   assert.deepEqual(n1.picked, []);
   assert.deepEqual(n2.picked.map(t => t.courseNumber), ['P1'], "数组 ['已通过'] 不得冒充 '已通过' 而排除抵扣");
   assert.equal(n2.pickedCredits, 2);
+});
+
+test('课表学分去重：同一学期同一教学班即使 batchCode 不同也只算一门', () => {
+  const rows = [
+    { courseNumber: 'K1', teachingClassId: '01', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B-A', courseName: '会计学', credits: 3, teachingPlace: '1-16周 星期一 第1-2节 A101' },
+    { courseNumber: 'K1', teachingClassId: '01', testTeachingClassId: '', term: '2026-2027-2', batchCode: 'B-B', courseName: '会计学', credits: 3, teachingPlace: '1-16周 星期一 第1-2节 A101' },
+  ];
+  const built = R.buildTimetableCourses(rows, []);
+  assert.equal(built.length, 1, '同班不同批次合并成一门');
+  const total = built.reduce((sum, course) => sum + (Number(course.credits) || 0), 0);
+  assert.equal(total, 3, '学分只算一次，不是 6');
+  const crossTerm = R.buildTimetableCourses([...rows, { ...rows[0], term: '2025-2026-2' }], []);
+  assert.equal(crossTerm.length, 2, '跨学期的同名班仍然分开');
+});
+
+test('课表跨批合并收紧：同学期同班才合并，异号/本地编号/无学期证据都不合并', () => {
+  const base = { courseNumber: 'K1', teachingClassId: '01', testTeachingClassId: '', courseName: '会计学', credits: 3, teachingPlace: '1-16周 星期一 第1-2节 A101' };
+  const merged = R.buildTimetableCourses([
+    { ...base, term: '2026-2027-2', batchCode: 'B-A' },
+    { ...base, term: '2026-2027-2', batchCode: 'B-B' },
+  ], []);
+  assert.equal(merged.length, 1, '同学期同班跨批合并成一门');
+  const differentTerm = R.buildTimetableCourses([
+    { ...base, term: '2026-2027-2', batchCode: 'B-A' },
+    { ...base, term: '2025-2026-2', batchCode: 'B-B' },
+  ], []);
+  assert.equal(differentTerm.length, 2, '跨学期不合并');
+  const differentNumber = R.buildTimetableCourses([
+    { ...base, term: '2026-2027-2', batchCode: 'B-A' },
+    { ...base, courseNumber: 'K2', term: '2026-2027-2', batchCode: 'B-B' },
+  ], []);
+  assert.equal(differentNumber.length, 2, '同班不同课程号不合并，避免串课');
+  const noTermDifferentBatch = R.buildTimetableCourses([
+    { ...base, batchCode: 'B-A' },
+    { ...base, batchCode: 'B-B' },
+  ], []);
+  assert.equal(noTermDifferentBatch.length, 2, '双方都没有学期且批次不同时不合并');
+  const local = R.buildTimetableCourses([
+    { ...base, term: '2026-2027-2', batchCode: 'B-A' },
+    { ...base, term: '2026-2027-2', batchCode: 'B-B', localClassId: true },
+  ], []);
+  assert.equal(local.length, 2, '本地编号的行不参与跨批合并');
+});
+
+test('buildTimetableCourses：同班多来源合并时排课时段取并集去重且不丢学分合并', () => {
+  const base = { courseNumber: 'U901', teachingClassId: 'TC-U901', testTeachingClassId: '', term: '2026-2027-2', courseName: '并集课', teacherName: '教师甲' };
+  const merged = R.buildTimetableCourses([
+    { ...base, credits: 2, teachingPlace: '1-16周 星期一 第1节-第2节 楼甲101' },
+    { ...base, credit: 2, teachingPlace: '1-16周 星期一 第1节-第2节 楼甲101, 1-16周 星期三 第3节-第4节 楼甲302' },
+    { ...base, teachingPlace: '' },
+  ], []);
+  assert.equal(merged.length, 1, '同班记录仍合并为一门课程模型');
+  assert.equal(merged[0].credits, 2, '合并时段时保持原学分合并逻辑');
+  assert.deepEqual(merged[0].meetings.map(m => m.day), [1, 3], '共同周一时段只保留一次，并补上真实记录额外的周三时段');
+  assert.deepEqual(merged[0].meetings.map(m => m.room), ['楼甲101', '楼甲302']);
 });

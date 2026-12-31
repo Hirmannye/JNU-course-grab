@@ -11,10 +11,10 @@ const NOW = Date.UTC(2026, 11, 25, 4, 0, 0); // 2026-12-25 12:00 北京时间
 
 test('order 调度：先判断到达执行时间，再按 order 升序处理符合条件的目标', () => {
   const tasks = [
-    { id: 't3', order: 3, mode: 'rush', startAt: new Date(NOW - 10_000).toISOString(), nextCheckAt: NOW - 100 },
-    { id: 't1-future', order: 1, mode: 'rush', startAt: new Date(NOW + 60_000).toISOString(), nextCheckAt: NOW - 500 },
-    { id: 't2', order: 2, mode: 'watch', nextCheckAt: NOW - 200 },
-    { id: 't0', order: 1, mode: 'watch', startAt: new Date(NOW - 1_000).toISOString(), nextCheckAt: 0 },
+    { id: 't3', order: 3, mode: 'grab', startAt: new Date(NOW - 10_000).toISOString(), nextCheckAt: NOW - 100 },
+    { id: 't1-future', order: 1, mode: 'grab', startAt: new Date(NOW + 60_000).toISOString(), nextCheckAt: NOW - 500 },
+    { id: 't2', order: 2, mode: 'snip', nextCheckAt: NOW - 200 },
+    { id: 't0', order: 1, mode: 'snip', startAt: new Date(NOW - 1_000).toISOString(), nextCheckAt: 0 },
   ];
   const due = sortDueCourses(tasks, NOW).map(c => c.id);
   assert.deepEqual(due, ['t0', 't2', 't3'], 'order=1 的未来任务未到期跳过，其余按 order 1,2,3 排序');
@@ -23,12 +23,12 @@ test('order 调度：先判断到达执行时间，再按 order 升序处理符�
 
 test('order 重排后立即改变处理顺序；终态与暂停目标不被调度', () => {
   const tasks = [
-    { id: 'a', order: 2, mode: 'rush', nextCheckAt: 0 },
-    { id: 'b', order: 1, mode: 'rush', nextCheckAt: 0 },
-    { id: 'p', order: 0.5, mode: 'rush', status: 'paused', nextCheckAt: 0 },
-    { id: 'term', order: 0.1, mode: 'rush', status: 'permanent-failed', nextCheckAt: 0 },
-    { id: 'max', order: 0.2, mode: 'rush', status: 'max-attempts', nextCheckAt: 0 },
-    { id: 'dl', order: 0.3, mode: 'rush', status: 'deadline', nextCheckAt: 0 },
+    { id: 'a', order: 2, mode: 'grab', nextCheckAt: 0 },
+    { id: 'b', order: 1, mode: 'grab', nextCheckAt: 0 },
+    { id: 'p', order: 0.5, mode: 'grab', status: 'paused', nextCheckAt: 0 },
+    { id: 'term', order: 0.1, mode: 'grab', status: 'permanent-failed', nextCheckAt: 0 },
+    { id: 'max', order: 0.2, mode: 'grab', status: 'max-attempts', nextCheckAt: 0 },
+    { id: 'dl', order: 0.3, mode: 'grab', status: 'deadline', nextCheckAt: 0 },
   ];
   assert.deepEqual(sortDueCourses(tasks, NOW).map(c => c.id), ['b', 'a']);
   tasks[1].order = 5; // 拖拽下移 b
@@ -36,26 +36,26 @@ test('order 重排后立即改变处理顺序；终态与暂停目标不被调�
   assert.deepEqual(sortDueCourses(tasks, NOW).map(c => c.id), ['a', 'b']);
 });
 
-test('无 order 的旧任务保持原 rush 优先与稳定插入顺序；带 order 预设任务优先于无序任务', () => {
+test('无 order 的旧任务保持原 grab 优先与稳定插入顺序；带 order 预设任务优先于无序任务', () => {
   const legacy = [
-    { id: 'w1', mode: 'watch', nextCheckAt: 0 },
-    { id: 'r1', mode: 'rush', nextCheckAt: 0 },
-    { id: 'w2', mode: 'watch', nextCheckAt: 0 },
-    { id: 'r2', mode: 'rush', nextCheckAt: 0 },
+    { id: 'w1', mode: 'snip', nextCheckAt: 0 },
+    { id: 'r1', mode: 'grab', nextCheckAt: 0 },
+    { id: 'w2', mode: 'snip', nextCheckAt: 0 },
+    { id: 'r2', mode: 'grab', nextCheckAt: 0 },
   ];
   assert.deepEqual(sortDueCourses(legacy, NOW).map(c => c.id), ['r1', 'r2', 'w1', 'w2']);
 
   const mixed = [
-    { id: 'legacyR', mode: 'rush', nextCheckAt: 0 },
-    { id: 'o2', order: 2, mode: 'watch', nextCheckAt: 0 },
-    { id: 'o1', order: 1, mode: 'watch', nextCheckAt: 0 },
+    { id: 'legacyR', mode: 'grab', nextCheckAt: 0 },
+    { id: 'o2', order: 2, mode: 'snip', nextCheckAt: 0 },
+    { id: 'o1', order: 1, mode: 'snip', nextCheckAt: 0 },
   ];
   assert.deepEqual(sortDueCourses(mixed, NOW).map(c => c.id), ['o1', 'o2', 'legacyR']);
 });
 
 test('待核验目标进入 due 时仍只走结果核验，绝不发起提交，且保持相对顺序', async () => {
-  const t2 = { id: 'p2', order: 2, courseNumber: 'C2', teachingClassId: 'TC-2', mode: 'rush', status: 'pending-verification', nextCheckAt: 0, pendingVerification: { reason: '超时' } };
-  const t1 = { id: 'p1', order: 1, courseNumber: 'C1', teachingClassId: 'TC-1', mode: 'rush', status: 'pending-verification', nextCheckAt: 0, pendingVerification: { reason: '超时' } };
+  const t2 = { id: 'p2', order: 2, courseNumber: 'C2', teachingClassId: 'TC-2', mode: 'grab', status: 'pending-verification', nextCheckAt: 0, pendingVerification: { reason: '超时' } };
+  const t1 = { id: 'p1', order: 1, courseNumber: 'C1', teachingClassId: 'TC-1', mode: 'grab', status: 'pending-verification', nextCheckAt: 0, pendingVerification: { reason: '超时' } };
   const state = { settings: { dryRun: false }, courses: [t2, t1], completed: [] };
   const store = { state, save() {}, snapshot() { return JSON.parse(JSON.stringify(state)); } };
   const agent = new CourseAgent({ store, profileDir: '', emit: () => {} });

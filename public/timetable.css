@@ -9,6 +9,73 @@
   line-height: 1.4;
   background: #f8fafc;
 }
+
+/* 我的课表独立页面：结构沿用课表弹窗，但作为 workspace-page 常驻，避免重复挂载。 */
+#timetablePage {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  padding: 12px;
+}
+#timetablePage .schedule-head {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 8px 12px;
+  background: white;
+  border-bottom: 1px solid var(--line-soft, #e2e8f0);
+}
+#timetablePage .schedule-head h2 { font-size: 18px; margin: 0 6px 0 0; white-space: nowrap; }
+#timetablePage .schedule-head select { padding: 6px; max-width: min(24vw, 200px); }
+#timetablePage .schedule-head #timetableWeek { max-width: 112px; }
+#timetablePage .schedule-head label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; white-space: nowrap; font-size: 13px; }
+#timetablePage .schedule-head label input { accent-color: var(--teal, #0f766e); margin: 0; }
+#timetablePage #exportTimetableButton { margin-left: auto; }
+#timetablePage #exportTimetableImageButton { margin-left: auto; }
+#timetablePage #exportTimetableImageButton ~ #exportTimetableButton { margin-left: 0; }
+#timetablePage #timetableStatus { color: var(--muted, #64748b); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+#timetablePage #timetableStatus.red { color: #b91c1c; }
+#timetablePage .schedule-scroll { padding: 12px; overflow: auto; flex: 1; min-height: 0; }
+.timetable-unscheduled { margin-top: 8px; padding: 8px 10px; border: 1px dashed #cbd5e1; border-radius: 8px; background: #fff7ed; color: #9a3412; font-size: 12px; }
+.timetable-unscheduled:empty { display: none; }
+.timetable-unscheduled-title { font-weight: 700; margin-bottom: 4px; }
+.timetable-unscheduled ul { margin: 0; padding-left: 18px; }
+.timetable-unscheduled li { margin: 2px 0; overflow-wrap: anywhere; }
+@media screen {
+  #timetablePage .schedule-scroll { container-type: size; }
+  #timetablePage #timetableView { --tt-step: clamp(27px, (100cqh - 64px) / 12, 52px); }
+}
+@media screen and (max-height: 650px) {
+  #timetablePage .schedule-head,
+  #timetablePage .schedule-scroll { padding-block: 4px; }
+}
+@media screen and (max-width: 1100px) {
+  #timetablePage .schedule-head { gap: 6px; padding-inline: 8px; }
+  #timetablePage .schedule-head h2 { margin: 0; }
+  #timetablePage .schedule-head .btn { padding-inline: 7px; }
+  #timetablePage .schedule-head select { max-width: 150px; }
+}
+@media print {
+  html:has(#timetablePage:not([hidden])), body:has(#timetablePage:not([hidden])) { height: auto !important; overflow: visible !important; background: white !important; }
+  body:has(#timetablePage:not([hidden])) .work-area,
+  body:has(#timetablePage:not([hidden])) .workbench { display: block !important; width: 100% !important; height: auto !important; overflow: visible !important; padding: 0 !important; margin: 0 !important; }
+  body:has(#timetablePage:not([hidden])) #workspacePanes,
+  body:has(#timetablePage:not([hidden])) #workspacePanes.is-split { display: block !important; width: 100% !important; overflow: visible !important; }
+  body:has(#timetablePage:not([hidden])) .workspace-pane:not(:has(#timetablePage)),
+  body:has(#timetablePage:not([hidden])) .workspace-splitter { display: none !important; }
+  body:has(#timetablePage:not([hidden])) .workspace-pane:has(#timetablePage) { display: block !important; width: 100% !important; overflow: visible !important; border: 0 !important; box-shadow: none !important; }
+  body:has(#timetablePage:not([hidden])) .sidebar,
+  body:has(#timetablePage:not([hidden])) .topbar,
+  body:has(#timetablePage:not([hidden])) .pane-head,
+  body:has(#timetablePage:not([hidden])) .workspace-page:not(#timetablePage),
+  body:has(#timetablePage:not([hidden])) .side-drawer { display: none !important; }
+  body:has(#timetablePage:not([hidden])) #timetablePage { display: block; overflow: visible; padding: 0; }
+  #timetablePage .schedule-head { display: none !important; }
+  #timetablePage .schedule-scroll { display: block; overflow: visible; padding: 0; }
+  #timetablePage #timetablePrintTitle { display: block; margin: 0 0 2mm; font-size: 12pt; }
+}
 .timetable-view *, .timetable-view *::before, .timetable-view *::after { box-sizing: border-box; }
 
 .timetable-view .tt-root { width: 100%; }
@@ -28,16 +95,17 @@
 .timetable-view .tt-grid-card { display: grid; grid-template-columns: 70px repeat(7, minmax(0, 1fr)); column-gap: 4px; width: 100%; }
 .timetable-view .tt-head-cell { grid-row: 1; }
 .timetable-view .tt-body-cell { grid-row: 2; min-width: 0; }
-.timetable-view .tt-corner { background: #eef2f7; color: #334155; font-weight: 700; border: 1px solid #d8e0ec; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 12px; }
+.timetable-view .tt-corner { background: #eef2f7; color: #334155; font-weight: 700; border: 1px solid #d8e0ec; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 12px; margin-bottom: 4px; }
 .timetable-view .tt-day-head { background: #f1f5f9; border: 1px solid #d8e0ec; border-radius: 8px; padding: 6px 4px; text-align: center; color: #0f172a; display: flex; flex-direction: column; align-items: center; gap: 1px; margin-bottom: 4px; }
 .timetable-view .tt-day-head strong { font-size: 13px; }
 .timetable-view .tt-day-sub { color: #64748b; font-size: 11px; }
 
 .timetable-view .tt-ruler { position: relative; }
-.timetable-view .tt-period-slot { height: var(--tt-step, 72px); border-bottom: 1px dashed #e2e8f0; display: flex; align-items: flex-start; justify-content: flex-start; gap: 3px; padding-top: 5px; font-size: 11px; color: #475569; }
-.timetable-view .tt-period-slot.tt-tod-sep-row { border-top: 2px solid #cbd5e1; }
+.timetable-view .tt-period-slot { height: var(--tt-step, 72px); border-bottom: 1px dashed #e2e8f0; display: flex; align-items: center; justify-content: center; gap: 4px; padding: 0 4px; font-size: 11px; color: #475569; text-align: center; }
+.timetable-view .tt-period-slot.tt-tod-sep-row { border-top: 0; }
+.timetable-view .tt-ruler > .tt-period-slot:nth-child(4), .timetable-view .tt-ruler > .tt-period-slot:nth-child(8) { border-bottom-color: #cbd5e1; }
 .timetable-view .tt-tod-tag { font-style: normal; font-size: 10px; font-weight: 700; color: #1d4ed8; white-space: nowrap; flex-shrink: 0; }
-.timetable-view .tt-period-num { font-weight: 600; color: #334155; padding-right: 2px; }
+.timetable-view .tt-period-num { font-weight: 600; color: #334155; padding-right: 0; }
 
 .timetable-view .tt-day-canvas { position: relative; background: #ffffff; border: 1px solid #dbe4f0; border-radius: 8px; }
 .timetable-view .tt-tod-sep { position: absolute; left: 0; right: 0; border-top: 1px dashed #cbd5e1; pointer-events: none; }
@@ -188,9 +256,9 @@
   .timetable-view .tt-day-head { padding: 2px; margin-bottom: 2px; border-radius: 4px; }
   .timetable-view .tt-day-head strong { font-size: 10px; }
   .timetable-view .tt-day-sub { display: none; }
-  .timetable-view .tt-corner { font-size: 10px; border-radius: 4px; }
+  .timetable-view .tt-corner { font-size: 10px; border-radius: 4px; margin-bottom: 2px; }
   .timetable-view .tt-day-canvas { border-radius: 4px; border-color: #94a3b8; }
-  .timetable-view .tt-period-slot { padding-top: 3px; font-size: 9px; border-bottom: 1px solid #e2e8f0; }
+  .timetable-view .tt-period-slot { padding: 0 2px; font-size: 9px; border-bottom: 1px solid #e2e8f0; }
   .timetable-view .tt-tod-tag { font-size: 8px; }
   .timetable-view .tt-block { padding: 2px 4px; font-size: 10px; line-height: 1.2; border-radius: 4px; border-left-width: 3px; box-shadow: none; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .timetable-view .tt-b-name { font-size: 10px; }

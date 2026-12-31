@@ -12,8 +12,14 @@ class FakeCourseAgent {
     this.store = store;
     this.emit = emit;
     this.runtime = { running: false, message: 'idle' };
+    this.academicCloseCount = 0;
+    this.selectionSessions = new WeakMap();
   }
-  publicState() { return { ...this.store.snapshot(), runtime: { ...this.runtime } }; }
+  publicState() { return { ...this.store.snapshot(), runtime: { ...this.runtime }, selectedCourses: [] }; }
+  findExactResultRow(course, rows) {
+    const { isExactResultMatch } = require('../public/lib/course-rules');
+    return rows.find(row => isExactResultMatch(row, course));
+  }
   log(level, message) { this.emit('log', { level, message }); }
   async start(options) {
     this.lastStart = options;
@@ -25,6 +31,9 @@ class FakeCourseAgent {
     this.runtime.running = false;
     this.runtime.message = 'stopped';
     this.emit('state', this.publicState());
+  }
+  async closeAcademicLogin() {
+    this.academicCloseCount += 1;
   }
   async verifyTaskNow(id) {
     this.lastVerify = id;
@@ -100,9 +109,9 @@ before(async () => {
   runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-profiles-api-'));
   process.env.JNU_RUNTIME_DIR = runtimeDir;
   fs.writeFileSync(path.join(runtimeDir, 'state.json'), JSON.stringify({
-    settings: { portal: 'graduate', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 },
-    courses: [{ id: 'legacy-1', courseNumber: 'LEG001', teachingClassId: '', mode: 'watch', status: 'queued' }],
-    completed: [{ id: 'legacy-done', courseNumber: 'LEG001', mode: 'watch', status: 'selected', selectedAt: '2026-01-02T03:04:05.000Z', result: { courseName: '旧版完成课', alreadySelected: false } }],
+    settings: { portal: 'graduate', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0 },
+    courses: [{ id: 'legacy-1', courseNumber: 'LEG001', teachingClassId: '', mode: 'snip', status: 'queued' }],
+    completed: [{ id: 'legacy-done', courseNumber: 'LEG001', mode: 'snip', status: 'selected', selectedAt: '2026-01-02T03:04:05.000Z', result: { courseName: '旧版完成课', alreadySelected: false } }],
   }), 'utf8');
   const { startServer } = require('../src/server');
   service = await startServer(0);
@@ -131,28 +140,28 @@ test('state keeps legacy data, exposes profile fields, dryRun default and enrich
 
   const unconfirmedRealSubmission = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: false },
+    body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, dryRun: false },
   });
   assert.equal(unconfirmedRealSubmission.status, 409);
   const patched = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: false, realSubmissionConfirmed: true },
+    body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, dryRun: false, realSubmissionConfirmed: true },
   });
   assert.equal(patched.status, 200);
   assert.equal(patched.body.settings.dryRun, false);  const patchedAgain = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0 },
+    body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0 },
   });
   assert.equal(patchedAgain.status, 200);
   assert.equal(patchedAgain.body.settings.dryRun, false);
   const backToDryRun = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, dryRun: true },
+    body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, dryRun: true },
   });
   assert.equal(backToDryRun.body.settings.dryRun, true);
   const extended = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, maxAttempts: 5, baseBackoffMs: 250, batchDeadlineAt: '2026-12-31T00:00:00.000Z' },
+    body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, maxAttempts: 5, baseBackoffMs: 250, batchDeadlineAt: '2026-12-31T00:00:00.000Z' },
   });
   assert.equal(extended.status, 200);
   assert.equal(extended.body.settings.maxAttempts, 5);
@@ -160,17 +169,17 @@ test('state keeps legacy data, exposes profile fields, dryRun default and enrich
   assert.equal(extended.body.settings.batchDeadlineAt, '2026-12-31T00:00:00.000Z');
   const clearedDeadline = await request('/api/settings', {
     method: 'PATCH',
-    body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, batchDeadlineAt: null },
+    body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, batchDeadlineAt: null },
   });
   assert.equal(clearedDeadline.body.settings.batchDeadlineAt, null);
   for (const bad of [
     { autoConfirm: 'false' },
     { dryRun: 'yes' }, { maxAttempts: 0 }, { baseBackoffMs: -1 }, { batchDeadlineAt: 'not-a-date' },
-    { rushActionGapMs: -1 }, { rushActionGapMs: '' }, { rushActionGapMs: false },
+    { grabActionGapMs: -1 }, { grabActionGapMs: '' }, { grabActionGapMs: false },
   ]) {
     const rejected = await request('/api/settings', {
       method: 'PATCH',
-      body: { portal: 'standard', watchMinSeconds: 20, watchMaxSeconds: 30, rushActionGapMs: 0, ...bad },
+      body: { portal: 'standard', snipMinSeconds: 20, snipMaxSeconds: 30, grabActionGapMs: 0, ...bad },
     });
     assert.equal(rejected.status, 400, JSON.stringify(bad));
   }
@@ -186,6 +195,27 @@ test('state keeps legacy data, exposes profile fields, dryRun default and enrich
   await reader.cancel();
 });
 
+test('SSE 断开持续积压的客户端，重连可读最新状态', async () => {
+  let stalled;
+  service.server.once('request', (_, response) => { stalled = response; });
+  const stream = await fetch(baseUrl + '/api/events');
+  const reader = stream.body.getReader();
+  await reader.read();
+  stalled.cork();
+  try {
+    const state = { runtime: { message: 'x'.repeat(8192) } };
+    for (let i = 0; i < 256; i++) service.agent.emit('state', state);
+    assert.equal(stalled.destroyed, true);
+  } finally {
+    stalled.uncork();
+    await reader.cancel().catch(() => {});
+  }
+  const fresh = await fetch(baseUrl + '/api/events');
+  const next = fresh.body.getReader();
+  assert.match(Buffer.from((await next.read()).value).toString(), /event: state/);
+  await next.cancel();
+});
+
 test('profiles isolate tasks/completed, switching stops old engine and preserves pending records', async () => {
   const createdAlpha = await request('/api/profiles', {
     method: 'POST',
@@ -198,18 +228,18 @@ test('profiles isolate tasks/completed, switching stops old engine and preserves
   assert.ok(fs.existsSync(path.join(runtimeDir, 'profiles', alphaId, 'profile.json')));
   assert.ok(fs.existsSync(path.join(runtimeDir, 'profiles', alphaId, 'state.json')));
 
-  const addedA = await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA201', teachingClassId: 'TC-A1', mode: 'watch' } });
+  const addedA = await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA201', teachingClassId: 'TC-A1', mode: 'snip' } });
   assert.equal(addedA.status, 200);
   const taskA = addedA.body.courses[0];
   assert.equal(taskA.courseNumber, 'AAA201');
-  const maxOrder = await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA202', teachingClassId: 'TC-A2', mode: 'watch', order: 100000 } });
+  const maxOrder = await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA202', teachingClassId: 'TC-A2', mode: 'snip', order: 100000 } });
   assert.equal(maxOrder.status, 200, 'order accepts the documented upper bound');
   const orderedTask = maxOrder.body.courses.at(-1);
   assert.equal(orderedTask.order, 100000);
   assert.equal((await request('/api/courses/batch-delete', { method: 'POST', body: { ids: [orderedTask.id] } })).status, 200);
-  const oversizedOrder = await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA203', teachingClassId: 'TC-A3', mode: 'watch', order: 100001 } });
+  const oversizedOrder = await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA203', teachingClassId: 'TC-A3', mode: 'snip', order: 100001 } });
   assert.equal(oversizedOrder.status, 400, 'order rejects values above the documented upper bound');
-  service.store.state.completed = [{ id: 'done-a', courseNumber: 'AAA201', mode: 'watch', status: 'selected', selectedAt: '2026-12-24T00:00:00.000Z', result: { courseName: '示例课程甲', alreadySelected: false } }];
+  service.store.state.completed = [{ id: 'done-a', courseNumber: 'AAA201', mode: 'snip', status: 'selected', selectedAt: '2026-12-24T00:00:00.000Z', result: { courseName: '示例课程甲', alreadySelected: false } }];
   service.store.save();
 
   const alphaProfile = service.store.getProfile(alphaId);
@@ -236,7 +266,7 @@ test('profiles isolate tasks/completed, switching stops old engine and preserves
   assert.deepEqual(createdBeta.body.courses, []);
   assert.deepEqual(createdBeta.body.completed, []);
 
-  const addedB = await request('/api/courses', { method: 'POST', body: { courseNumber: 'BBB202', teachingClassId: 'TC-B1', mode: 'watch' } });
+  const addedB = await request('/api/courses', { method: 'POST', body: { courseNumber: 'BBB202', teachingClassId: 'TC-B1', mode: 'snip' } });
   assert.equal(addedB.status, 200);
   assert.equal(addedB.body.courses.length, 1);
   assert.equal(addedB.body.courses[0].courseNumber, 'BBB202');
@@ -327,6 +357,18 @@ test('profile import preview/apply validates identity and secrets, and preserves
   const secret = await request('/api/profiles/import/preview', { method: 'POST', body: { profile: { ...updatedProfile, token: 'fake-token-1234567890' } } });
   assert.equal(secret.status, 400);
   assert.match(secret.body.error, /令牌|口令/);
+
+  const edit = (profileId, accountId) => request('/api/profiles/' + profileId + '/account-id', {
+    method: 'PATCH', body: { accountId, previousAccountId: '00042' },
+  });
+  for (const bad of ['', '123x', 123, '0'.repeat(21)]) assert.equal((await edit(id, bad)).status, 400);
+  assert.equal((await edit(crypto.randomUUID(), '00099')).status, 409);
+  const changed = await edit(id, ' 00099 ');
+  assert.equal(changed.status, 200);
+  assert.equal(changed.body.activeProfileId, id);
+  assert.deepEqual(changed.body.profile, { ...applied.body.profile, accountId: '00099', maskedAccountId: '***99' });
+  assert.equal((await edit(id, '00098')).status, 409, '旧窗口不能覆盖新学号');
+  assert.deepEqual((await request('/api/profiles/' + id + '/export')).body.profile, { ...exported.body.profile, accountId: '00099' });
 });
 
 test('course-list import requires preview, confirmation and fresh fingerprint', async () => {
@@ -374,9 +416,9 @@ test('pause/resume, atomic batch delete and completed history filters work over 
   const created = await request('/api/profiles', { method: 'POST', body: { displayName: '样例丙', accountId: '003' } });
   assert.equal(created.status, 200);
   const startAt = new Date(Date.now() + 3600_000).toISOString();
-  await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA301', teachingClassId: 'TC-A3', mode: 'watch' } });
-  await request('/api/courses', { method: 'POST', body: { courseNumber: 'BBB302', teachingClassId: 'TC-B3', mode: 'watch' } });
-  await request('/api/courses', { method: 'POST', body: { courseNumber: 'CCC303', teachingClassId: 'TC-C3', mode: 'rush', startAt } });
+  await request('/api/courses', { method: 'POST', body: { courseNumber: 'AAA301', teachingClassId: 'TC-A3', mode: 'snip' } });
+  await request('/api/courses', { method: 'POST', body: { courseNumber: 'BBB302', teachingClassId: 'TC-B3', mode: 'snip' } });
+  await request('/api/courses', { method: 'POST', body: { courseNumber: 'CCC303', teachingClassId: 'TC-C3', mode: 'grab', startAt } });
   let state = (await request('/api/state')).body;
   assert.equal(state.courses.length, 3);
   const idA = state.courses.find((c) => c.courseNumber === 'AAA301').id;
@@ -419,18 +461,18 @@ test('pause/resume, atomic batch delete and completed history filters work over 
   assert.equal((await request('/api/state')).body.courses.length, 1);
 
   service.store.state.completed = [
-    { id: 'done-1', courseNumber: 'AAA401', mode: 'watch', status: 'selected', selectedAt: '2026-12-01T10:00:00.000Z', result: { courseName: '示例课程甲', teacher: '样例教师甲', alreadySelected: false } },
-    { id: 'done-2', courseNumber: 'BBB402', mode: 'rush', status: 'selected', selectedAt: '2026-12-02T10:00:00.000Z', result: { courseName: '示例课程乙', teacher: '样例教师乙', alreadySelected: true } },
-    { id: 'done-3', courseNumber: 'CCC403', mode: 'watch', status: 'selected', selectedAt: '2026-12-03T10:00:00.000Z', result: { courseName: '示例课程丙', teacher: '样例教师丙', alreadySelected: false } },
-    { id: 'done-4', courseNumber: 'DDD404', mode: 'watch', status: 'selected', selectedAt: '2026-12-04T10:00:00.000Z', result: { courseName: '示例课程丁', teacher: '样例教师丁', alreadySelected: false } },
+    { id: 'done-1', courseNumber: 'AAA401', mode: 'snip', status: 'selected', selectedAt: '2026-12-01T10:00:00.000Z', result: { courseName: '示例课程甲', teacher: '样例教师甲', alreadySelected: false } },
+    { id: 'done-2', courseNumber: 'BBB402', mode: 'grab', status: 'selected', selectedAt: '2026-12-02T10:00:00.000Z', result: { courseName: '示例课程乙', teacher: '样例教师乙', alreadySelected: true } },
+    { id: 'done-3', courseNumber: 'CCC403', mode: 'snip', status: 'selected', selectedAt: '2026-12-03T10:00:00.000Z', result: { courseName: '示例课程丙', teacher: '样例教师丙', alreadySelected: false } },
+    { id: 'done-4', courseNumber: 'DDD404', mode: 'snip', status: 'selected', selectedAt: '2026-12-04T10:00:00.000Z', result: { courseName: '示例课程丁', teacher: '样例教师丁', alreadySelected: false } },
   ];
   service.store.save();
   const all = await request('/api/completed');
   assert.equal(all.status, 200);
   assert.equal(all.body.total, 4);
   assert.equal(all.body.items.length, 4);
-  const watched = await request('/api/completed?mode=watch');
-  assert.deepEqual(watched.body.items.map((i) => i.id), ['done-1', 'done-3', 'done-4']);
+  const snipHistory = await request('/api/completed?mode=snip');
+  assert.deepEqual(snipHistory.body.items.map((i) => i.id), ['done-1', 'done-3', 'done-4']);
   const selected = await request('/api/completed?status=selected');
   assert.deepEqual(selected.body.items.map((i) => i.id), ['done-1', 'done-3', 'done-4']);
   const already = await request('/api/completed?status=alreadySelected');
@@ -458,7 +500,7 @@ test('accepts confirmed task metadata with leading-zero strings, batch status ac
   const longCourseNumber = '0'.repeat(60) + '1234';
   const extended = await request('/api/courses', { method: 'POST', body: {
     courseNumber: longCourseNumber, teachingClassId: '000123', testTeachingClassId: '0099',
-    mode: 'watch', term: '2026-2027学年 第2学期', batchCode: 'BATCH-01', courseName: '示例课程丁',
+    mode: 'snip', term: '2026-2027学年 第2学期', batchCode: 'BATCH-01', courseName: '示例课程丁',
     teacher: '样例教师丁', place: '番禺教学大楼101室', confirmed: true, timeUnparseable: false,
     dryRun: true, maxAttempts: 3,
   } });
@@ -481,22 +523,22 @@ test('accepts confirmed task metadata with leading-zero strings, batch status ac
   assert.equal(task.status, 'queued');
 
   const badBodies = [
-    { courseNumber: 12345, mode: 'watch' },
-    { courseNumber: 'A'.repeat(65), mode: 'watch' },
-    { courseNumber: 'BAD ID', mode: 'watch' },
-    { courseNumber: 'OK-1', teachingClassId: 12345, mode: 'watch' },
-    { courseNumber: 'OK-1', teachingClassId: 'B'.repeat(65), mode: 'watch' },
-    { courseNumber: 'OK-1', testTeachingClassId: 'BAD ID', mode: 'watch' },
-    { courseNumber: 'OK-1', term: 123, mode: 'watch' },
-    { courseNumber: 'OK-1', confirmed: 'yes', mode: 'watch' },
-    { courseNumber: 'OK-1', hasTest: '0', mode: 'watch' },
-    { courseNumber: 'OK-1', maxAttempts: 0, mode: 'watch' },
+    { courseNumber: 12345, mode: 'snip' },
+    { courseNumber: 'A'.repeat(65), mode: 'snip' },
+    { courseNumber: 'BAD ID', mode: 'snip' },
+    { courseNumber: 'OK-1', teachingClassId: 12345, mode: 'snip' },
+    { courseNumber: 'OK-1', teachingClassId: 'B'.repeat(65), mode: 'snip' },
+    { courseNumber: 'OK-1', testTeachingClassId: 'BAD ID', mode: 'snip' },
+    { courseNumber: 'OK-1', term: 123, mode: 'snip' },
+    { courseNumber: 'OK-1', confirmed: 'yes', mode: 'snip' },
+    { courseNumber: 'OK-1', hasTest: '0', mode: 'snip' },
+    { courseNumber: 'OK-1', maxAttempts: 0, mode: 'snip' },
   ];
   for (const body of badBodies) {
-    const rejected = await request('/api/courses', { method: 'POST', body: { mode: 'watch', ...body } });
+    const rejected = await request('/api/courses', { method: 'POST', body: { mode: 'snip', ...body } });
     assert.equal(rejected.status, 400, JSON.stringify(body));
   }
-  const boundary = await request('/api/courses', { method: 'POST', body: { courseNumber: 'A', teachingClassId: '000', mode: 'watch' } });
+  const boundary = await request('/api/courses', { method: 'POST', body: { courseNumber: 'A', teachingClassId: '000', mode: 'snip' } });
   assert.equal(boundary.status, 200);
   const boundaryTask = boundary.body.courses.find((c) => c.courseNumber === 'A');
   assert.equal(boundaryTask.teachingClassId, '000');
@@ -537,7 +579,7 @@ test('accepts confirmed task metadata with leading-zero strings, batch status ac
 test('preset round trip preserves lab and demo restrictions and excludes book settings', async () => {
   const created = await request('/api/profiles', { method: 'POST', body: { displayName: '预设测试', accountId: '008' } });
   const profileId = created.body.activeProfileId;
-  const target = { courseNumber: '001', courseName: '虚拟课程', teachingClassId: '002', teachingClassType: 'FANKC', mode: 'watch', credits: 2, dryRun: true, hasTest: true, needBook: '1', hasBook: true };
+  const target = { courseNumber: '001', courseName: '虚拟课程', teachingClassId: '002', teachingClassType: 'FANKC', mode: 'snip', credits: 2, dryRun: true, hasTest: true, needBook: '1', hasBook: true };
   const payload = { schemaVersion: 1, kind: 'selection-preset', name: '虚拟预设', term: 'T', batchCode: 'B', targets: [target] };
   const post = () => request('/api/presets/import', { method: 'POST', body: { profileId, payload, confirm: true } });
   assert.equal((await post()).status, 400);
@@ -545,10 +587,22 @@ test('preset round trip preserves lab and demo restrictions and excludes book se
   target.term = 'T2';
   assert.equal((await post()).status, 400, '跨学期目标不能被静默改写为预设学期');
   target.term = payload.term;
+  target.mode = 'watch';
   const saved = await post();
   assert.equal(saved.status, 200);
   const exported = await request('/api/presets/' + saved.body.presetId + '/export');
+  const presetId = saved.body.presetId;
+  const select = id => request('/api/presets/selection/current', { method: 'PUT', body: { profileId, presetId: id } });
+  assert.equal((await select(presetId)).status, 200);
+  assert.equal((await select('missing')).status, 404);
+  assert.equal((await request('/api/state')).body.catalogPresetId, presetId);
+  const update = () => request('/api/presets/' + presetId, { method: 'PUT', body: { profileId, payload, expectedUpdatedAt: exported.body.preset.updatedAt } });
+  assert.equal((await update()).status, 200);
+  assert.equal((await update()).status, 409);
+  assert.equal((await select('')).status, 200);
+  assert.equal((await request('/api/state')).body.catalogPresetId, '');
   const row = exported.body.preset.targets[0];
+  assert.equal(row.mode, 'snip');
   assert.equal(row.hasTest, true);
   assert.equal(row.testTeachingClassId, '003');
   assert.equal(row.dryRun, true);
@@ -559,7 +613,7 @@ test('preset round trip preserves lab and demo restrictions and excludes book se
 test('preset import keeps teacher and class time from legacy aliases and still rejects unknown credits', async () => {
   const created = await request('/api/profiles', { method: 'POST', body: { displayName: '预设别名字段', accountId: '0081' } });
   const profileId = created.body.activeProfileId;
-  const legacy = { order: 1, mode: 'watch', courseNumber: '901', courseName: '旧档课程', teachingClassId: '902', teachingClassType: 'TJKC', credits: 2, teacher: '旧版教师', place: '1-16周 星期三 第3-4节 番禺B202' };
+  const legacy = { order: 1, mode: 'snip', courseNumber: '901', courseName: '旧档课程', teachingClassId: '902', teachingClassType: 'TJKC', credits: 2, teacher: '旧版教师', place: '1-16周 星期三 第3-4节 番禺B202' };
   const payload = name => ({ schemaVersion: 1, kind: 'selection-preset', name, term: 'T', batchCode: 'B', targets: [legacy] });
   const preview = await request('/api/presets/import/preview', { method: 'POST', body: { profileId, payload: payload('旧档别名') } });
   assert.equal(preview.status, 200);
@@ -594,7 +648,7 @@ test('preset import keeps teacher and class time from legacy aliases and still r
 test('reconfirmation preserves the original task subset, checks stale IDs and consumes once', async () => {
   const created = await request('/api/profiles', { method: 'POST', body: { displayName: '预约测试', accountId: '007' } });
   const profileId = created.body.activeProfileId;
-  const tasks = ['A', 'B'].map(id => ({ courseNumber: id, teachingClassId: id, mode: 'watch', hasTest: true }));
+  const tasks = ['A', 'B'].map(id => ({ courseNumber: id, teachingClassId: id, mode: 'snip', hasTest: true }));
   const added = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks } });
   assert.equal(added.body.courses[0].hasTest, true);
   const taskIds = [added.body.courses[1].id];
@@ -838,8 +892,8 @@ test('course field closure round-trips campus/isMajor/times through context and 
     body: {
       profileId,
       tasks: [
-        { courseNumber: 'CF1001', teachingClassId: 'TCF-1', mode: 'watch', courseName: '字段课甲', ...fields },
-        { courseNumber: 'CF1002', teachingClassId: 'TCF-2', mode: 'watch', courseName: '字段课乙', isMajor: 0 },
+        { courseNumber: 'CF1001', teachingClassId: 'TCF-1', mode: 'snip', courseName: '字段课甲', ...fields },
+        { courseNumber: 'CF1002', teachingClassId: 'TCF-2', mode: 'snip', courseName: '字段课乙', isMajor: 0 },
       ],
     },
   });
@@ -850,7 +904,7 @@ test('course field closure round-trips campus/isMajor/times through context and 
     method: 'POST',
     body: {
       profileId,
-      tasks: [{ courseNumber: 'CF1001', teachingClassId: 'TCF-1', mode: 'watch', courseName: '字段课甲', ...fields, canSelect: true, isConflict: false, catalogComplete: true, alreadySelected: false }],
+      tasks: [{ courseNumber: 'CF1001', teachingClassId: 'TCF-1', mode: 'snip', courseName: '字段课甲', ...fields, canSelect: true, isConflict: false, catalogComplete: true, alreadySelected: false }],
     },
   });
   assert.equal(added.status, 200, JSON.stringify(added.body));
@@ -867,7 +921,7 @@ test('course field closure round-trips campus/isMajor/times through context and 
 test('course field closure rejects non-string campus on single add without side effects', async () => {
   const stateBefore = await request('/api/state');
   const count = stateBefore.body.courses.length;
-  const res = await request('/api/courses', { method: 'POST', body: { courseNumber: 'CF1002', teachingClassId: 'TCF-9', mode: 'watch', campus: 2 } });
+  const res = await request('/api/courses', { method: 'POST', body: { courseNumber: 'CF1002', teachingClassId: 'TCF-9', mode: 'snip', campus: 2 } });
   assert.equal(res.status, 400);
   assert.equal(service.agent.store.state.courses.length, count);
 });
@@ -912,8 +966,8 @@ async function setupClockAppointmentHarness(t, label) {
     body: {
       profileId,
       tasks: [
-        { courseNumber: 'BUG08A', teachingClassId: 'TC-BUG08-A', mode: 'watch', courseName: '预约保护甲' },
-        { courseNumber: 'BUG08B', teachingClassId: 'TC-BUG08-B', mode: 'watch', courseName: '预约保护乙' },
+        { courseNumber: 'BUG08A', teachingClassId: 'TC-BUG08-A', mode: 'snip', courseName: '预约保护甲' },
+        { courseNumber: 'BUG08B', teachingClassId: 'TC-BUG08-B', mode: 'snip', courseName: '预约保护乙' },
       ],
     },
   });
@@ -936,11 +990,77 @@ async function setupClockAppointmentHarness(t, label) {
   return { appointmentTestHooks, profileId, subsetIds, allIds: added.body.courses.map(c => c.id), t0, clock, startCalls };
 }
 
+test('抢课组支持 99 个备选，重排后持久化，超限整组拒绝', async t => {
+  const { profileId, t0 } = await setupClockAppointmentHarness(t, '备选上限');
+  const tasks = Array.from({ length: 101 }, (_, index) => ({
+    courseNumber: 'TEST', teachingClassId: 'ALT-' + index, mode: 'grab', term: 'T1',
+    startAt: new Date(t0 + 60000).toISOString(), order: index + 1,
+    ...(index ? { fallbackForOrder: 1 } : {}),
+  }));
+  const add = rows => request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks: rows } });
+  const tooMany = await add(tasks);
+  assert.equal(tooMany.status, 400);
+  assert.match(tooMany.body.error, /99/);
+  assert.ok(!service.store.state.courses.some(row => row.courseNumber === 'TEST'));
+  delete tasks[100].fallbackForOrder;
+  const added = await add(tasks);
+  assert.equal(added.status, 200);
+  const byClass = new Map(added.body.courses.map(row => [row.teachingClassId, row]));
+  const primary = byClass.get('ALT-0');
+  assert.equal(primary.fallbackIds.length, 99);
+  const update = fallbackIds => request('/api/courses/' + primary.id, { method: 'PATCH', body: { profileId, fallbackIds } });
+  const reversed = primary.fallbackIds.slice().reverse();
+  assert.equal((await update(reversed)).status, 200);
+  const rejected = await update([...reversed, byClass.get('ALT-100').id]);
+  assert.equal(rejected.status, 400);
+  assert.match(rejected.body.error, /99/);
+  const reopened = new (require('../src/store').Store)(path.join(runtimeDir, 'state.json'));
+  const saved = new Map(reopened.state.courses.map(row => [row.id, row]));
+  assert.deepEqual(saved.get(primary.id).fallbackIds, reversed);
+  reversed.forEach((id, index) => assert.equal(saved.get(id).fallbackRank, index + 1));
+});
+
+test('整组切换模式核对档案和顺位，拒绝在途与已绑定原课，保存失败回滚并支持重载', async t => {
+  const { profileId } = await setupClockAppointmentHarness(t, '整组转换');
+  const startAt = new Date(Date.now() + 3600000).toISOString();
+  const tasks = ['甲', '乙', '丙'].map((name, i) => ({ courseNumber: 'G' + i, courseName: name,
+    teachingClassId: 'TC-' + i, mode: 'grab', startAt, term: 'T1', batchCode: 'B1' }));
+  const added = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks } });
+  assert.equal(added.status, 200);
+  const [a, b, c] = tasks.map(task => added.body.courses.find(item => item.courseNumber === task.courseNumber).id);
+  const pathA = '/api/courses/' + a;
+  assert.equal((await request(pathA, { method: 'PATCH', body: { profileId, fallbackIds: [c, b] } })).status, 200);
+  const groupIds = [a, c, b];
+  const change = extra => request(pathA + '/mode', { method: 'PATCH', body: { profileId, mode: 'snip', groupIds, ...extra } });
+  const members = groupIds.map(id => service.store.state.courses.find(item => item.id === id));
+  for (const extra of [{ profileId: 'old' }, { groupIds: [a, b, c] }, { groupIds: [a, c] }]) assert.equal((await change(extra)).status, 409);
+  members[2].submissionInFlight = true;
+  assert.equal((await change()).status, 409);
+  delete members[2].submissionInFlight;
+  const save = service.store.save;
+  let failedSave = false;
+  service.store.save = () => { failedSave = true; throw new Error('模拟写入失败'); };
+  try { assert.equal((await change()).status, 500); } finally { service.store.save = save; }
+  assert.ok(failedSave);
+  assert.deepEqual(members[0].fallbackIds, [c, b]);
+  assert.ok(members.every(item => item.mode === 'grab' && !item.replacement));
+  assert.equal((await change()).status, 200);
+  const reload = () => new (require('../src/store').Store)(path.join(runtimeDir, 'state.json')).state.courses;
+  const snip = reload();
+  assert.deepEqual(groupIds.map(id => snip.find(item => item.id === id).replacement.rank), [1, 2, 3]);
+  const reverse = { mode: 'grab', startAt };
+  members[1].replacement.original = { teachingClassId: 'HELD' };
+  assert.equal((await change(reverse)).status, 409);
+  members[1].replacement.original = null;
+  assert.equal((await change(reverse)).status, 200);
+  assert.deepEqual(reload().find(item => item.id === a).fallbackIds, [c, b]);
+});
+
 test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过时预约', async t => {
   const { profileId, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '学分与备选');
   const scheduledAt = new Date(t0 + 60000).toISOString();
   const tasks = ['A', 'B', 'C', 'D', 'E'].map(id => ({
-    courseNumber: id, teachingClassId: 'TC-' + id, mode: 'garb', startAt: scheduledAt,
+    courseNumber: id, teachingClassId: 'TC-' + id, mode: 'grab', startAt: scheduledAt,
     term: id === 'E' ? 'T2' : 'T1', credit: 2,
   }));
   const added = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks } });
@@ -948,7 +1068,7 @@ test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过�
   const [a, b, c, d, e] = tasks.map(task => added.body.courses.find(row => row.teachingClassId === task.teachingClassId).id);
   const group = (id, fallbackIds) => request('/api/courses/' + id, { method: 'PATCH', body: { profileId, fallbackIds } });
   const settings = extra => request('/api/settings', { method: 'PATCH', body: {
-    watchMinSeconds: 20, watchMaxSeconds: 30, profileId, creditTerm: 'T1', termCreditLimit: 20, termCredits: 15.25, ...extra,
+    snipMinSeconds: 20, snipMaxSeconds: 30, profileId, creditTerm: 'T1', termCreditLimit: 20, termCredits: 15.25, ...extra,
   } });
   for (const extra of [{ creditTerm: '' }, { termCreditLimit: 0 }, { termCredits: -1 }, { termCredits: 2.123 }]) {
     assert.equal((await settings(extra)).status, 400);
@@ -960,8 +1080,8 @@ test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过�
   assert.equal((await group(b, [d])).status, 400);
   // 学期写法不同但同属一个学期：备选分组必须能建立（代码学期 vs 中文学期）
   const mixedTasks = [
-    { courseNumber: 'X1', teachingClassId: 'TC-X1', mode: 'garb', startAt: scheduledAt, term: '2026-2027-1', credit: 2 },
-    { courseNumber: 'X2', teachingClassId: 'TC-X2', mode: 'garb', startAt: scheduledAt, term: '2026-2027学年 第1学期', credit: 2 },
+    { courseNumber: 'X1', teachingClassId: 'TC-X1', mode: 'grab', startAt: scheduledAt, term: '2026-2027-1', credit: 2 },
+    { courseNumber: 'X2', teachingClassId: 'TC-X2', mode: 'grab', startAt: scheduledAt, term: '2026-2027学年 第1学期', credit: 2 },
   ];
   const mixed = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks: mixedTasks } });
   assert.equal(mixed.status, 200);
@@ -1012,6 +1132,26 @@ test('学分和抢课分组随档案保存，阻止跨组、拆组预约与过�
   assert.ok(removed.body.courses.every(item => ![a, b, c, d, e].includes(item.id)));
 });
 
+test('旧模式预约快照可以核对，任务变更仍然失效', async t => {
+  const { profileId, subsetIds, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '旧模式预约');
+  const scheduledAt = new Date(t0 + 60000).toISOString();
+  const response = await request('/api/appointment', {
+    method: 'POST', body: { profileId, confirm: true, taskIds: subsetIds, scheduledAt, mode: 'watch' },
+  });
+  assert.equal(response.status, 200);
+  const { courses, settings, appointment } = service.store.state;
+  const { dryRun, portal } = settings;
+  const { nextCheckAt, ...task } = courses[0];
+  const tasks = [{ ...task, mode: 'watch' }];
+  appointment.snapshot = crypto.createHash('sha256').update(JSON.stringify({ tasks, dryRun, portal })).digest('hex');
+  assert.deepEqual((await request('/api/appointment')).body.problems, []);
+  assert.equal(courses[0].mode, 'snip');
+  courses[0].courseName += '变更';
+  assert.equal((await request('/api/appointment')).body.problems[0].code, 'snapshot_changed');
+  await clock.fireNextAt(t0 + 60000);
+  assert.equal(startCalls.length, 0);
+});
+
 test('预约不接受全部暂停的范围，自动确认设置变化时要求重新确认', async t => {
   const { profileId, subsetIds, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '预约执行条件');
   const scheduledAt = new Date(t0 + 60000).toISOString();
@@ -1024,7 +1164,7 @@ test('预约不接受全部暂停的范围，自动确认设置变化时要求�
   assert.equal((await change('resume')).status, 200);
   assert.equal((await schedule()).status, 200);
   const changed = await request('/api/settings', {
-    method: 'PATCH', body: { watchMinSeconds: 20, watchMaxSeconds: 30, autoConfirm: false },
+    method: 'PATCH', body: { snipMinSeconds: 20, snipMaxSeconds: 30, autoConfirm: false },
   });
   assert.equal(changed.status, 200);
   await clock.fireNextAt(t0 + 60000);
@@ -1175,7 +1315,7 @@ test('批量删除目录只删本档案明确传入的快照，校验失败整�
   assert.equal(new Set(files).size, 3);
   for (const name of files) assert.ok(fs.existsSync(path.join(dir, name)), '导入的三份目录都应落盘');
   const preset = { schemaVersion: 1, kind: 'selection-preset', name: '批删预设', term: 'T', batchCode: 'B', targets: [
-    { courseNumber: '001', courseName: '虚拟课程', teachingClassId: '002', teachingClassType: 'FANKC', mode: 'watch', credits: 2, dryRun: true, hasTest: false, term: 'T' },
+    { courseNumber: '001', courseName: '虚拟课程', teachingClassId: '002', teachingClassType: 'FANKC', mode: 'snip', credits: 2, dryRun: true, hasTest: false, term: 'T' },
   ] };
   assert.equal((await request('/api/presets/import', { method: 'POST', body: { profileId, payload: preset, confirm: true } })).status, 200);
 
@@ -1262,16 +1402,16 @@ test('批量删除目录只删本档案明确传入的快照，校验失败整�
 test('预约区分抢课与蹲课：模式必须有效、只限该模式任务，旧版混合预约保持兼容', async t => {
   const { profileId, allIds, t0, clock, startCalls } = await setupClockAppointmentHarness(t, '预约模式');
   const at = new Date(t0 + 60_000).toISOString();
-  const rush = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks: [
-    { courseNumber: 'MODER1', teachingClassId: 'TC-MODER1', mode: 'rush', startAt: at },
-    { courseNumber: 'MODER2', teachingClassId: 'TC-MODER2', mode: 'rush', startAt: at },
+  const grab = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks: [
+    { courseNumber: 'MODER1', teachingClassId: 'TC-MODER1', mode: 'grab', startAt: at },
+    { courseNumber: 'MODER2', teachingClassId: 'TC-MODER2', mode: 'grab', startAt: at },
   ] } });
-  assert.equal(rush.status, 200, JSON.stringify(rush.body));
+  assert.equal(grab.status, 200, JSON.stringify(grab.body));
   // batch-add 返回的是整个任务列表，按教学班号取新增的抢课任务
-  const rushIds = ['TC-MODER1', 'TC-MODER2'].map(classId => rush.body.courses.find(item => item.teachingClassId === classId).id);
-  const watchIds = allIds;
-  assert.equal(rushIds.length, 2);
-  assert.equal(watchIds.length, 2);
+  const grabIds = ['TC-MODER1', 'TC-MODER2'].map(classId => grab.body.courses.find(item => item.teachingClassId === classId).id);
+  const snipIds = allIds;
+  assert.equal(grabIds.length, 2);
+  assert.equal(snipIds.length, 2);
   const post = body => request('/api/appointment', { method: 'POST', body: { profileId, confirm: true, scheduledAt: at, ...body } });
   const current = async () => (await request('/api/appointment')).body.appointment;
 
@@ -1282,50 +1422,356 @@ test('预约区分抢课与蹲课：模式必须有效、只限该模式任务�
   assert.equal(await current(), null, '非法模式不得静默退化成混合预约');
 
   // 2) 跨模式 taskIds 拒绝，且一份都不建
-  assert.equal((await post({ mode: 'rush', taskIds: [rushIds[0], watchIds[0]] })).status, 409);
+  assert.equal((await post({ mode: 'grab', taskIds: [grabIds[0], snipIds[0]] })).status, 409);
   assert.equal(await current(), null);
-  assert.equal((await post({ mode: 'watch', taskIds: [rushIds[0]] })).status, 409);
+  assert.equal((await post({ mode: 'snip', taskIds: [grabIds[0]] })).status, 409);
   assert.equal(await current(), null);
-  assert.equal((await post({ mode: 'rush', taskIds: ['not-a-task'] })).status, 409);
+  assert.equal((await post({ mode: 'grab', taskIds: ['not-a-task'] })).status, 409);
 
   // 3) 不传 ids 时只限定该模式；一次仅保留一份预约（后建覆盖）
-  const rushOnly = await post({ mode: 'rush' });
-  assert.equal(rushOnly.status, 200, JSON.stringify(rushOnly.body));
-  assert.deepEqual(rushOnly.body.appointment.taskIds, rushIds);
-  assert.equal(rushOnly.body.appointment.mode, 'rush');
-  const watchOnly = await post({ mode: 'snip' });
-  assert.equal(watchOnly.status, 200, JSON.stringify(watchOnly.body));
-  assert.deepEqual(watchOnly.body.appointment.taskIds, watchIds);
-  assert.equal(watchOnly.body.appointment.mode, 'watch', 'snip 存为 watch');
+  const grabOnly = await post({ mode: 'grab' });
+  assert.equal(grabOnly.status, 200, JSON.stringify(grabOnly.body));
+  assert.deepEqual(grabOnly.body.appointment.taskIds, grabIds);
+  assert.equal(grabOnly.body.appointment.mode, 'grab');
+  const snipOnly = await post({ mode: 'snip' });
+  assert.equal(snipOnly.status, 200, JSON.stringify(snipOnly.body));
+  assert.deepEqual(snipOnly.body.appointment.taskIds, snipIds);
+  assert.equal(snipOnly.body.appointment.mode, 'snip');
   const alias = await post({ mode: 'garb' });
   assert.equal(alias.status, 200);
-  assert.deepEqual(alias.body.appointment.taskIds, rushIds);
-  assert.equal(alias.body.appointment.mode, 'rush', 'garb 存为 rush');
+  assert.deepEqual(alias.body.appointment.taskIds, grabIds);
+  assert.equal(alias.body.appointment.mode, 'grab');
 
   // 4) 不传 mode：保持旧行为（可混合、可只选子集）
   const legacy = await post({});
   assert.equal(legacy.status, 200, JSON.stringify(legacy.body));
-  assert.deepEqual(legacy.body.appointment.taskIds.slice().sort(), [...rushIds, ...watchIds].sort());
+  assert.deepEqual(legacy.body.appointment.taskIds.slice().sort(), [...grabIds, ...snipIds].sort());
   assert.equal('mode' in legacy.body.appointment, false, '旧语义不写入 mode');
-  const legacySubset = await post({ taskIds: [watchIds[0]] });
+  const legacySubset = await post({ taskIds: [snipIds[0]] });
   assert.equal(legacySubset.status, 200);
-  assert.deepEqual(legacySubset.body.appointment.taskIds, [watchIds[0]]);
+  assert.deepEqual(legacySubset.body.appointment.taskIds, [snipIds[0]]);
 
   // 5) 触发时把模式一并交给引擎
-  assert.equal((await post({ mode: 'rush' })).status, 200);
+  assert.equal((await post({ mode: 'grab' })).status, 200);
   assert.equal(await clock.fireNextAt(t0 + 60_000), true);
-  assert.deepEqual(startCalls.at(-1), { taskIds: rushIds, mode: 'rush' });
+  assert.deepEqual(startCalls.at(-1), { taskIds: grabIds, mode: 'grab' });
 
   // 6) 过期重确认沿用原范围与模式，改模式被拒
   const at2 = new Date(t0 + 180_000).toISOString();
-  const watchLater = await request('/api/appointment', { method: 'POST', body: { profileId, confirm: true, scheduledAt: at2, mode: 'watch' } });
-  assert.equal(watchLater.status, 200, JSON.stringify(watchLater.body));
+  const snipLater = await request('/api/appointment', { method: 'POST', body: { profileId, confirm: true, scheduledAt: at2, mode: 'snip' } });
+  assert.equal(snipLater.status, 200, JSON.stringify(snipLater.body));
   assert.equal(await clock.fireNextAt(t0 + 180_000 + 2 * 3_600_000), true);
   const overdue = await current();
   assert.equal(overdue.status, 'expired-pending-confirm');
   const reconfirm = extra => request('/api/appointment/reconfirm', { method: 'POST', body: { profileId, confirm: true, appointmentId: overdue.id, runNow: true, ...extra } });
-  assert.equal((await reconfirm({ mode: 'rush' })).status, 409);
+  assert.equal((await reconfirm({ mode: 'grab' })).status, 409);
   const reconfirmed = await reconfirm({});
   assert.equal(reconfirmed.status, 200, JSON.stringify(reconfirmed.body));
-  assert.deepEqual(startCalls.at(-1), { taskIds: watchIds, mode: 'watch' });
+  assert.deepEqual(startCalls.at(-1), { taskIds: snipIds, mode: 'snip' });
+});
+
+test('reorder 与快速插入排序、预约失配告警、目录不一致告警都按契约工作', async () => {
+  const created = await request('/api/profiles', { method: 'POST', body: { displayName: '排序与告警', accountId: '009933' } });
+  assert.equal(created.status, 200);
+  const profileId = created.body.activeProfileId;
+  const tasks = ['A', 'B', 'C'].map(id => ({ courseNumber: 'C' + id, teachingClassId: 'TC-' + id, mode: 'snip', courseName: '虚构' + id, batchCode: 'B1' }));
+  const added = await request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks } });
+  assert.equal(added.status, 200, JSON.stringify(added.body));
+  const ids = added.body.courses.map(c => c.id);
+  assert.equal((await request('/api/courses/' + ids[0], { method: 'PATCH', body: { profileId, order: 9 } })).status, 200);
+  assert.equal((await request('/api/courses/' + ids[0], { method: 'PATCH', body: { profileId, order: 0 } })).status, 400);
+  const reordered = await request('/api/courses/reorder', { method: 'POST', body: { profileId, ids: [ids[2], ids[0], ids[1]] } });
+  assert.equal(reordered.status, 200, JSON.stringify(reordered.body));
+  const orderById = Object.fromEntries(reordered.body.courses.map(c => [c.id, c.order]));
+  assert.deepEqual([orderById[ids[2]], orderById[ids[0]], orderById[ids[1]]], [1, 2, 3]);
+  assert.equal((await request('/api/courses/reorder', { method: 'POST', body: { profileId, ids: [ids[0], ids[0]] } })).status, 400);
+  assert.equal((await request('/api/courses/reorder', { method: 'POST', body: { profileId, ids: [ids[0], 'nope'] } })).status, 409);
+  const at = new Date(Date.now() + 3600_000).toISOString();
+  const appt = await request('/api/appointment', { method: 'POST', body: { profileId, confirm: true, scheduledAt: at, taskIds: ids.slice() } });
+  assert.equal(appt.status, 200, JSON.stringify(appt.body));
+  let got = await request('/api/appointment');
+  assert.deepEqual(got.body.problems, []);
+  assert.equal((await request('/api/courses/' + ids[1], { method: 'DELETE' })).status, 200);
+  got = await request('/api/appointment');
+  assert.ok(got.body.problems.some(p => p.code === 'missing_tasks'), JSON.stringify(got.body.problems));
+  const dir = path.join(runtimeDir, 'profiles', profileId, 'catalogs');
+  fs.mkdirSync(dir, { recursive: true });
+  const catalog = { schemaVersion: 1, kind: 'course-catalog', fetchedAt: '2026-12-29T00:00:00.000Z', batchCode: 'B1', rows: [{ teachingClassId: 'TC-A', testTeachingClassId: '', courseNumber: 'NEW-CA', courseName: '新名A' }] };
+  fs.writeFileSync(path.join(dir, 'catalog-test.json'), JSON.stringify(catalog), 'utf8');
+  const check = await request('/api/courses/catalog-check?profileId=' + profileId);
+  assert.equal(check.status, 200, JSON.stringify(check.body));
+  assert.equal(check.body.staleCount, 1, JSON.stringify(check.body.items));
+  assert.equal(check.body.items[0].teachingClassId, 'TC-A');
+  assert.deepEqual(check.body.items[0].mismatches.map(m => m.field), ['courseNumber', 'courseName']);
+  assert.equal((await request('/api/courses/catalog-check?profileId=other')).status, 409);
+});
+
+test('建档必须填写本人学号（仅作与登录学号核对的提示，不拦截发送）', async () => {
+  const missing = await request('/api/profiles', { method: 'POST', body: { displayName: '缺学号' } });
+  assert.equal(missing.status, 400);
+  assert.match(missing.body.error || '', /请填写本人学号/);
+  const bad = await request('/api/profiles', { method: 'POST', body: { displayName: '乱填', accountId: 'abc' } });
+  assert.equal(bad.status, 400);
+  assert.match(bad.body.error || '', /纯数字/);
+  const ok = await request('/api/profiles', { method: 'POST', body: { displayName: '本人', accountId: '2024101762' } });
+  assert.equal(ok.status, 200);
+});
+
+test('PATCH /api/profiles/:id/info 原子更新昵称/学校/学号并做三旧值并发保护，兼容 /account-id', async () => {
+  const created = await request('/api/profiles', { method: 'POST', body: { displayName: '并发原名', accountId: '00012345', activate: true } });
+  assert.equal(created.status, 200);
+  const pid = service.store.activeProfileId;
+  await request('/api/profiles', { method: 'POST', body: { displayName: '其他档案', accountId: '00099999', activate: false } });
+  const pidOther = service.store.listProfiles().find(p => p.displayName === '其他档案').profileId;
+  assert.equal(service.store.activeProfileId, pid);
+
+  let cur = service.store.profile;
+  cur = service.store._writeProfile({
+    ...cur,
+    courses: [{ name: '保留清单课', credits: 2, category: '公选', group: '', status: '待修' }],
+    pendingVerifications: [pendingEntry({ teachingClassId: 'TC-KEEP' })],
+  });
+  service.store.profile = cur;
+
+  const closedBefore = service.agent.academicCloseCount;
+  const baseBody = { previousDisplayName: cur.displayName, previousSchool: cur.school, previousAccountId: cur.accountId };
+  service.agent.selectionSessions.set(service.store.state, {});
+  const ok = await request('/api/profiles/' + pid + '/info', {
+    method: 'PATCH',
+    body: { ...baseBody, displayName: '改后昵称', school: 'JNU', accountId: '00667788' },
+  });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.profile.displayName, '改后昵称');
+  assert.equal(ok.body.profile.accountId, '00667788');
+  assert.equal(service.agent.academicCloseCount, closedBefore + 1, '修改学号后关闭旧教务页面');
+  assert.equal(service.agent.selectionSessions.has(service.store.state), false, '修改学号后清理旧已选记录');
+  const disk = service.store.getProfile(pid);
+  assert.equal(disk.displayName, '改后昵称');
+  assert.equal(disk.school, 'JNU');
+  assert.equal(disk.accountId, '00667788');
+  assert.equal(disk.profileId, pid, 'profileId 不变');
+  assert.equal(disk.courses.length, 1);
+  assert.equal(disk.pendingVerifications.length, 1, '既有待核验记录不受 /info 影响');
+
+  for (const stale of [{ previousDisplayName: '并发原名' }, { previousSchool: '旧学校' }, { previousAccountId: '00012345' }]) {
+    const conflict = await request('/api/profiles/' + pid + '/info', {
+      method: 'PATCH',
+      body: {
+        previousDisplayName: '改后昵称', previousSchool: 'JNU', previousAccountId: '00667788',
+        ...stale, displayName: '不应写入', school: 'JNU', accountId: '00111111',
+      },
+    });
+    assert.equal(conflict.status, 409, '旧值不符必须 409: ' + JSON.stringify(stale));
+  }
+  assert.equal(service.store.getProfile(pid).accountId, '00667788', '409 后原文件未改');
+  assert.equal(service.agent.academicCloseCount, closedBefore + 1, '冲突请求保留当前教务页面');
+
+  const otherPatch = await request('/api/profiles/' + pidOther + '/info', {
+    method: 'PATCH',
+    body: { previousDisplayName: '其他档案', previousSchool: 'JNU', previousAccountId: '00099999', displayName: 'X', school: 'JNU', accountId: '00111111' },
+  });
+  assert.equal(otherPatch.status, 409, '非当前激活档案拒绝修改');
+
+  for (const bad of [{ displayName: '' }, { school: '  ' }, { accountId: 'abc' }, { previousAccountId: 12345 }]) {
+    const res = await request('/api/profiles/' + pid + '/info', {
+      method: 'PATCH',
+      body: { previousDisplayName: '改后昵称', previousSchool: 'JNU', previousAccountId: '00667788', displayName: '改后昵称', school: 'JNU', accountId: '00667788', ...bad },
+    });
+    assert.equal(res.status, 400, '非法输入必须 400: ' + JSON.stringify(bad));
+  }
+
+  const legacy = await request('/api/profiles/' + pid + '/account-id', {
+    method: 'PATCH', body: { previousAccountId: '00667788', accountId: '00778899' },
+  });
+  assert.equal(legacy.status, 200);
+  assert.equal(service.store.getProfile(pid).accountId, '00778899');
+  assert.equal(service.store.getProfile(pid).displayName, '改后昵称');
+});
+
+
+test('学分上限按规范学期分档保存、同学期覆盖并随档案隔离', async t => {
+  t.after(async () => {
+    try { await request('/api/profiles/activate', { method: 'POST', body: { profileId: 'default' } }); } catch (_) {}
+  });
+  const makeProfile = async (name, accountId) => {
+    const created = await request('/api/profiles', { method: 'POST', body: { displayName: name, accountId } });
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+    return created.body.activeProfileId;
+  };
+  const saveCredit = (profileId, creditTerm, termCreditLimit, termCredits) => request('/api/settings', {
+    method: 'PATCH',
+    body: { snipMinSeconds: 20, snipMaxSeconds: 30, profileId, creditTerm, termCreditLimit, termCredits },
+  });
+  const p1 = await makeProfile('学分上限甲', '009910');
+  assert.equal((await saveCredit(p1, '2026-2027学年 第2学期', 22, 3)).status, 200);
+  let state = await request('/api/state');
+  assert.deepEqual(state.body.settings.termCreditLimits, [{ term: '2026-2027-2', termCreditLimit: 22 }]);
+  assert.equal((await saveCredit(p1, '2026-2027学年 第一学期', 20, 0)).status, 200);
+  state = await request('/api/state');
+  assert.deepEqual(state.body.settings.termCreditLimits, [
+    { term: '2026-2027-2', termCreditLimit: 22 },
+    { term: '2026-2027-1', termCreditLimit: 20 },
+  ]);
+  assert.equal((await saveCredit(p1, '2026-2027学年 第2学期', 24.5, 4)).status, 200);
+  state = await request('/api/state');
+  assert.deepEqual(state.body.settings.termCreditLimits, [
+    { term: '2026-2027-2', termCreditLimit: 24.5 },
+    { term: '2026-2027-1', termCreditLimit: 20 },
+  ], '同学期重复核对应覆盖最高可选学分，不得出现重复学期');
+  assert.equal((await saveCredit(p1, '', null, null)).status, 200);
+  state = await request('/api/state');
+  assert.deepEqual(state.body.settings.termCreditLimits, [
+    { term: '2026-2027-2', termCreditLimit: 24.5 },
+    { term: '2026-2027-1', termCreditLimit: 20 },
+  ], '清空当前学分设置不得删除已保存的学期上限历史');
+  const p2 = await makeProfile('学分上限乙', '009911');
+  assert.equal((await saveCredit(p2, '2026-2027-2', 18.5, 1)).status, 200);
+  state = await request('/api/state');
+  assert.deepEqual(state.body.settings.termCreditLimits, [{ term: '2026-2027-2', termCreditLimit: 18.5 }], '新档案不继承其他档案历史');
+  assert.equal((await request('/api/profiles/activate', { method: 'POST', body: { profileId: p1 } })).status, 200);
+  state = await request('/api/state');
+  assert.deepEqual(state.body.settings.termCreditLimits, [
+    { term: '2026-2027-2', termCreditLimit: 24.5 },
+    { term: '2026-2027-1', termCreditLimit: 20 },
+  ], '切回原档案恢复自己的上限列表');
+  const reopened = new (require('../src/store').Store)(path.join(runtimeDir, 'state.json'));
+  assert.deepEqual(reopened.state.settings.termCreditLimits, [
+    { term: '2026-2027-2', termCreditLimit: 24.5 },
+    { term: '2026-2027-1', termCreditLimit: 20 },
+  ], '重新加载后仍保留分档上限');
+});
+
+test('外框颜色只写本机设置，切档、重启沿用，拒绝非法色号与越界颜色', async t => {
+  const { Store } = require('../src/store');
+  const reload = () => new Store(path.join(runtimeDir, 'state.json'));
+  const save = body => request('/api/appearance', { method: 'PUT', body });
+  const initial = { color: '#f9fafb', unrestricted: false };
+  assert.deepEqual((await request('/api/state')).body.appearance, initial);
+  const dark = { color: '#0011aa', unrestricted: true };
+  assert.deepEqual((await save({ color: '#0011AA', unrestricted: true, profileId: 'bogus' })).body, dark);
+  for (const body of [{ ...dark, unrestricted: false }, { ...dark, unrestricted: 'yes' },
+    { ...dark, color: '#fff' }, { ...dark, color: 'inherit' }, { color: '#ffdede', unrestricted: false },
+    { color: '#e2edf8', unrestricted: false }]) {
+    assert.equal((await save(body)).status, 400);
+  }
+  const switched = await request('/api/profiles/activate', { method: 'POST', body: { profileId: 'default' } });
+  assert.equal(switched.status, 200);
+  assert.deepEqual(switched.body.appearance, dark);
+  assert.deepEqual(reload().appearance, dark);
+  for (const swatch of require('../public/lib/appearance').SWATCHES) {
+    const choice = { color: swatch.color, unrestricted: false };
+    assert.deepEqual((await save(choice)).body, choice);
+  }
+  const light = { color: '#e3edf7', unrestricted: false };
+  assert.deepEqual((await save(light)).body, light);
+  const write = t.mock.method(service.store, '_writeAtomic', () => { throw new Error('模拟写入失败'); });
+  assert.throws(() => service.store.saveAppearance(dark), /模拟写入失败/);
+  write.mock.restore();
+  assert.deepEqual(service.store.appearance, light);
+  assert.deepEqual(reload().appearance, light);
+  assert.equal((await save(initial)).status, 200);
+  assert.deepEqual(reload().appearance, initial);
+});
+
+test('预设整组替换蹲课入队：需本人确认，按顺位绑定且失败零落盘', async t => {
+  const { profileId } = await setupClockAppointmentHarness(t, '预设替换组');
+  const rows = [
+    { courseNumber: 'REP', mode: 'snip', term: 'T1', batchCode: 'B1', teachingClassId: 'R-1' },
+    { courseNumber: 'REP', mode: 'snip', term: 'T1', batchCode: 'B1', teachingClassId: 'R-2', fallbackForOrder: 1 },
+    { courseNumber: 'REP', mode: 'snip', term: 'T1', batchCode: 'B1', teachingClassId: 'R-3', fallbackForOrder: 1 },
+  ];
+  const add = extra => request('/api/courses/batch-add', { method: 'POST', body: { profileId, tasks: rows, ...extra } });
+  const count = () => service.store.state.courses.filter(item => item.courseNumber === 'REP').length;
+  const missing = await add({});
+  assert.equal(missing.status, 409, JSON.stringify(missing.body));
+  assert.match(missing.body.error, /确认/);
+  assert.equal(count(), 0, '未确认时不落盘');
+  const mismatch = await add({ confirmReplacement: true, tasks: rows.map((row, index) => (index ? { ...row, batchCode: 'B2' } : row)) });
+  assert.ok(mismatch.status >= 400, JSON.stringify(mismatch.body));
+  assert.match(mismatch.body.error, /学期|批次|班号/);
+  assert.equal(count(), 0, '跨批次整组失败零落盘');
+  const ok = await add({ confirmReplacement: true });
+  assert.equal(ok.status, 200);
+  const created = ok.body.courses.filter(item => item.courseNumber === 'REP').sort((a, b) => a.replacement.rank - b.replacement.rank);
+  assert.deepEqual(created.map(item => item.replacement.rank), [1, 2, 3]);
+  assert.equal(new Set(created.map(item => item.replacement.group)).size, 1);
+  assert.ok(created.every(item => item.replacement.original === null && !item.fallbackForOrder));
+});
+
+test('历次成绩随档案保存：成功整体替换、失败保留旧档、学号不符与损坏不串档', async t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { profileId } = await setupClockAppointmentHarness(t, '成绩存档');
+  const file = path.join(service.store.profilesDir, profileId, 'grades.json');
+  const attemptsA = [{ term: '2024-2025-2', courseCode: 'A1', courseName: '甲课', credits: 3, score: '88', passed: true }];
+  const attemptsB = [{ term: '2025-2026-1', courseCode: 'B1', courseName: '乙课', credits: 2, score: '90', passed: true }];
+  let next = { ok: true, attempts: attemptsA, termScope: 'all' };
+  service.agent.readGradeHistory = async () => next;
+  const read = extra => request('/api/grade-history', { method: 'POST', body: { profileId, ...extra } });
+  assert.equal((await read({ accountId: '别的学号', preferSaved: true })).status, 409);
+  const saved = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+
+  const first = await read({});
+  assert.equal(first.status, 200);
+  assert.ok(first.body.savedAt);
+  assert.deepEqual(first.body.attempts.map(item => item.courseCode), ['A1']);
+  assert.equal(saved().profileId, profileId);
+  assert.deepEqual(saved().attempts.map(item => item.courseCode), ['A1']);
+
+  next = { ok: false, error: '模拟读取失败' };
+  assert.equal((await read({})).status, 409);
+  const kept = await read({ preferSaved: true });
+  assert.equal(kept.body.source, 'local');
+  assert.deepEqual(kept.body.attempts.map(item => item.courseCode), ['A1'], '失败不改动上次成功结果');
+
+  next = { ok: true, attempts: attemptsB, termScope: 'all' };
+  assert.equal((await read({})).status, 200);
+  assert.deepEqual(saved().attempts.map(item => item.courseCode), ['B1'], '新结果整体替换旧结果');
+  assert.equal(saved().attempts.length, 1, '不追加旧行');
+  assert.equal((await read({ preferSaved: true })).body.attempts[0].courseCode, 'B1');
+
+  const schoolOnly = { ok: true, attempts: [{ term: '2025-2026-1', courseCode: 'S1', courseName: '校课', credits: 1 }] };
+  next = schoolOnly;
+  fs.writeFileSync(file, JSON.stringify({ profileId, accountId: '别的学号', savedAt: new Date().toISOString(), attempts: attemptsA }), 'utf8');
+  const foreign = await read({ preferSaved: true });
+  assert.equal(foreign.body.source, 'empty', '学号不符的存档当没有记录');
+  assert.deepEqual(foreign.body.attempts, [], '本地空态不返回别人的成绩');
+  assert.equal((await read({})).status, 200);
+  assert.deepEqual(saved().attempts.map(item => item.courseCode), ['S1'], '随后按需读取并写回本人学号');
+  assert.equal(saved().accountId, service.store.profile.accountId);
+
+  fs.writeFileSync(file, '{ 坏掉的 JSON', 'utf8');
+  next = { ok: false, error: '模拟读取失败' };
+  assert.equal((await read({ preferSaved: true })).body.source, 'empty', '损坏存档按没有记录处理');
+  assert.equal(fs.readFileSync(file, 'utf8'), '{ 坏掉的 JSON', '损坏文件不被改写或删除');
+});
+
+test('部分或未知范围成绩不覆盖完整存档，响应与内存均返回保留的完整存档行并附原因', async t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { profileId } = await setupClockAppointmentHarness(t, '成绩范围保护');
+  const file = path.join(service.store.profilesDir, profileId, 'grades.json');
+  const fullRows = [
+    { term: '2024-2025-1', courseCode: 'F1', courseName: '全量甲', credits: 3, score: '88', passed: true },
+    { term: '2024-2025-2', courseCode: 'F2', courseName: '全量乙', credits: 2, score: '90', passed: true },
+  ];
+  const partialRows = [{ term: '2025-2026-1', courseCode: 'P1', courseName: '本期丙', credits: 2, score: '85', passed: true }];
+  service.agent.readGradeHistory = async () => ({ ok: true, attempts: fullRows, termScope: 'all' });
+  const read = extra => request('/api/grade-history', { method: 'POST', body: { profileId, ...extra } });
+  assert.equal((await read({})).status, 200);
+
+  for (const termScope of ['current', 'recent', 'unknown', undefined]) {
+    service.agent.readGradeHistory = async () => ({ ok: true, attempts: partialRows, ...(termScope ? { termScope } : {}) });
+    const res = await read({});
+    assert.equal(res.status, 200, String(termScope));
+    assert.equal(res.body.archiveKept, true, String(termScope));
+    assert.match(res.body.archiveNote || '', /已保留上一次完整存档/, String(termScope));
+    assert.deepEqual(res.body.attempts.map(item => item.courseCode), ['F1', 'F2'], `返回保留的完整存档行而非部分行（${termScope}）`);
+    assert.equal(res.body.termScope, 'all', '返回行对应的范围与存档一致');
+    const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(onDisk.attempts.map(item => item.courseCode), ['F1', 'F2'], '磁盘完整存档未被部分覆盖');
+    assert.equal(onDisk.termScope, 'all');
+    const local = await read({ preferSaved: true });
+    assert.deepEqual(local.body.attempts.map(item => item.courseCode), ['F1', 'F2']);
+  }
 });

@@ -14,7 +14,7 @@ test('真实时钟预约唤醒已登入的抢课循环，按绑定范围和任�
   if (!executablePath) return t.skip('未找到本机 Edge');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jnu-appointment-'));
   process.env.JNU_RUNTIME_DIR = dir;
-  const trace = require('../src/rush-trace');
+  const trace = require('../src/grab-trace');
   trace.__setNowForTests(() => trace.TRACE_DAY_START_MS + 36_000_000);
   t.after(() => trace.__resetForTests());
   const { startServer } = require('../src/server');
@@ -36,7 +36,7 @@ test('真实时钟预约唤醒已登入的抢课循环，按绑定范围和任�
   }
   const { profile } = await api('profiles', { displayName: '预约联验', accountId: '009912' });
   const { profileId } = profile;
-  await api('settings', { dryRun: false, realSubmissionConfirmed: true, watchMinSeconds: 20, watchMaxSeconds: 30 }, 'PATCH');
+  await api('settings', { dryRun: false, realSubmissionConfirmed: true, snipMinSeconds: 20, snipMaxSeconds: 30 }, 'PATCH');
   browser = await chromium.launch({ executablePath, headless: true, args: ['--no-proxy-server'] });
   const page = await browser.newPage();
   const submits = [];
@@ -76,12 +76,12 @@ test('真实时钟预约唤醒已登入的抢课循环，按绑定范围和任�
   };
   const target = Date.now() + 1200;
   const scheduledAt = new Date(target).toISOString();
-  const rush = { mode: 'rush', startAt: scheduledAt, batchCode: 'B1', submitType: 'XGXK', confirmed: true };
+  const grab = { mode: 'grab', startAt: scheduledAt, batchCode: 'B1', submitType: 'XGXK', confirmed: true };
   const { courses } = await api('courses/batch-add', { profileId, tasks: [
-    { ...rush, courseNumber: 'A', teachingClassId: 'A1' },
-    { ...rush, courseNumber: 'B', teachingClassId: 'B1', startAt: new Date(target + 1000).toISOString() },
-    { ...rush, courseNumber: 'C', teachingClassId: 'C1' },
-    { mode: 'watch', courseNumber: 'D', teachingClassId: 'D1' },
+    { ...grab, courseNumber: 'A', teachingClassId: 'A1' },
+    { ...grab, courseNumber: 'B', teachingClassId: 'B1', startAt: new Date(target + 1000).toISOString() },
+    { ...grab, courseNumber: 'C', teachingClassId: 'C1' },
+    { mode: 'snip', courseNumber: 'D', teachingClassId: 'D1' },
   ] });
   const taskIds = courses.slice(0, 2).map(c => c.id);
   await api('appointment', { profileId, confirm: true, scheduledAt, taskIds });
@@ -92,7 +92,7 @@ test('真实时钟预约唤醒已登入的抢课循环，按绑定范围和任�
   assert.ok(started[0] >= target);
   assert.deepEqual(submits.map(s => s.id), ['A1', 'B1']);
   assert.ok(submits[0].at >= target && submits[1].at >= target + 1000);
-  assert.deepEqual(endpoints, Array(2).fill(['volunteer.do', 'studentstatus.do', 'courseResult.do']).flat());
+  assert.deepEqual(endpoints, Array(2).fill(['volunteer.do', 'studentstatus.do', 'publicCourseResult.do']).flat());
   const records = fs.readFileSync(path.join(dir, trace.RECEIPT_FILE_NAME), 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(records.map(r => r.msg), [submitted, finished, submitted, finished]);
   assert.doesNotMatch(JSON.stringify(store.state), /【末尾】/);

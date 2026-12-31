@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { storedTaskMode, fallbackPlanError, sameTerm } = require('../public/lib/course-rules');
+const { storedTaskMode, fallbackPlanError, sameTerm, normalizeTerm } = require('../public/lib/course-rules');
 const { isPlainObject, ID_RE, TYPE_RE, UUID_RE, normalizeTimeString, validateCatalog, catalogFileName } = require('./catalog-schema');
 
 function requireValue(ok, message, statusCode = 400) {
@@ -35,10 +35,30 @@ function optionalTimeField(source, label, key) {
   return value;
 }
 
+function inferPresetTerm(raw, declaredTerm) {
+  if (declaredTerm && declaredTerm !== '未识别学期') return declaredTerm;
+  const list = Array.isArray(raw && raw.targets) ? raw.targets : [];
+  // 用共享 normalizeTerm 规范化后放进 Set：同义写法（2026-2027-2 与「2026-2027学年 第2学期」）算同一学期，
+  // 出现第二个不同学期立刻拒绝，避免对长清单做两两比较。
+  const normalized = new Set();
+  for (const item of list) {
+    const value = readText(item && item.term, '目标学期', true);
+    if (!value || value === '未识别学期') continue;
+    const code = normalizeTerm(value);
+    if (!code) continue;
+    normalized.add(code);
+    requireValue(normalized.size === 1, '目标学期不一致，请先统一学期后再保存预设');
+  }
+  if (!normalized.size) return declaredTerm;
+  return [...normalized][0];
+}
 function normalizePreset(raw) {
   requireValue(isPlainObject(raw) && [1, 2].includes(raw.schemaVersion) && raw.kind === 'selection-preset', '需要 selection-preset v1 或 v2');
   const name = readText(raw.name, '预设名称');
-  const term = readText(raw.term, '学期');
+  // 学期以任务为准：预设没写学期时，从目标推断；目标跨学期则直接拒绝，避免把半年混进一个预设。
+  const declaredTerm = readText(raw.term, '学期', true);
+  const term = inferPresetTerm(raw, declaredTerm);
+  requireValue(term, '请先确认预设学期（可由任务自动带出）');
   const batchCode = readText(raw.batchCode, '批次');
   const startAt = raw.startAt == null ? null : instant(raw.startAt);
   const presetCampus = optionalTextField(raw, '预设', 'campus');
@@ -168,7 +188,8 @@ function createLibrary(store) {
 
   function state() {
     if (owner !== store.activeProfileId) refresh();
-    return { catalogs, presets };
+    const catalogPresetId = presets.find(item => item.presetId === store.state.catalogPresetId)?.presetId || '';
+    return { catalogs, presets, catalogPresetId };
   }
 
   function register(app, changed) {
@@ -180,6 +201,18 @@ function createLibrary(store) {
     });
     app.get('/api/catalogs', (req, res) => res.json({ items: catalogs }));
     app.get('/api/presets', (req, res) => res.json({ items: presets }));
+    app.put('/api/presets/selection/current', (req, res) => {
+      const { presetId } = req.body;
+      if (presetId !== '') findPreset(presetId);
+      const previous = store.state.catalogPresetId;
+      store.state.catalogPresetId = presetId;
+      try { store.save(); }
+      catch (error) {
+        store.state.catalogPresetId = previous;
+        throw error;
+      }
+      res.json({ catalogPresetId: presetId });
+    });
 
     function locateCatalog(id) {
       const entry = catalogs.find(item => item.catalogId === id);
@@ -266,9 +299,12 @@ function createLibrary(store) {
       }
       if (req.path.endsWith('/import')) requireValue(req.body.confirm === true, '请确认导入预设');
       const previous = req.method === 'PUT' ? findPreset(req.params.id) : null;
+      if (previous && req.body.expectedUpdatedAt !== undefined) {
+        requireValue(previous.updatedAt === req.body.expectedUpdatedAt, '预设已更新，请重新打开后核对', 409);
+      }
       if (previous && preset.presetId) requireValue(preset.presetId === previous.presetId, '预设 ID 不匹配', 409);
       preset.presetId = previous?.presetId || randomUUID();
-      preset.updatedAt = new Date().toISOString();
+      preset.updatedAt = new Date(Math.max(Date.now(), previous ? Date.parse(previous.updatedAt) + 1 : 0)).toISOString();
       preset.createdAt = previous?.createdAt || preset.updatedAt;
       store._writeAtomic(path.join(folder('presets'), preset.presetId + '.json'), JSON.stringify(preset));
       presets = [preset, ...presets.filter(item => item.presetId !== preset.presetId)];
@@ -307,4 +343,4 @@ function createLibrary(store) {
   return { register, state, saveCatalog };
 }
 
-module.exports = { createLibrary, instant, requireValue };
+module.exports = { createLibrary, instant, requireValue, normalizePreset };

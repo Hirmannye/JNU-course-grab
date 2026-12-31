@@ -1,0 +1,389 @@
+/* 学业历史五视图与学期×真实课程群二维表（#1905 五表切换、#2039 历史修读对照）
+   口径样式沿用 114 用户定稿：表头无色；未通过只标课程名/学分/成绩/绩点四格（#FFC7CE 底 + #9C0006 字）。 */
+
+.modal-box:has(.grade-views) { width: min(1240px, 97vw); max-height: 94vh; }
+
+.grade-views {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 13px;
+  color: #1f2937;
+}
+
+.grade-views .gv-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding-bottom: 2px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.grade-views .gv-tab {
+  appearance: none;
+  background: #ffffff;
+  color: #334155;
+  border: 1px solid #cfd6e0;
+  border-radius: 7px;
+  padding: 6px 12px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 18px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.grade-views .gv-tab:hover { background: #f8fafc; border-color: #94a3b8; }
+.grade-views .gv-tab:focus-visible { outline: 2px solid #2f6fed; outline-offset: 2px; }
+.grade-views .gv-tab.is-active {
+  background: #eaf2ff;
+  color: #1d4ed8;
+  border-color: #2f6fed;
+}
+
+.grade-views .gv-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.grade-views .gv-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #475569;
+}
+.grade-views .gv-missing-inline { color: #92400e; }
+.grade-views .gv-dim-warning { font-weight: 600; color: #334155; }
+.grade-views .gv-section-title { margin: 6px 0 0; font-size: 13px; font-weight: 700; color: #1f2937; }
+
+.grade-views .gv-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.grade-views .gv-stat {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  min-width: 0;
+}
+.grade-views .gv-stat-label { font-size: 12px; color: #64748b; }
+.grade-views .gv-stat-value { font-size: 14px; font-weight: 700; color: #111827; }
+.grade-views .gv-stat.is-missing { border-color: #fdba74; background: #fffbeb; }
+.grade-views .gv-stat.is-missing .gv-stat-value { color: #9a3412; font-size: 12px; }
+
+.grade-views .gv-missing,
+.grade-views .grade-view-missing {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid #fdba74;
+  background: #fff7ed;
+  color: #9a3412;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.grade-views .gv-missing b { color: #7c2d12; }
+
+.grade-views .gv-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+/* 114 表头无色约定 */
+.grade-views .gv-table { margin: 0; width: 100%; border-collapse: collapse; }
+.grade-views .gv-table thead th {
+  background: #ffffff;
+  color: #1f2937;
+  font-weight: 700;
+  font-size: 12px;
+  white-space: nowrap;
+  border-bottom: 1px solid #cbd5e1;
+  padding: 7px 8px;
+  text-align: left;
+}
+.grade-views .gv-table tbody td,
+.grade-views .gv-table tfoot td {
+  padding: 6px 8px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  border-bottom: 1px solid #f1f5f9;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.grade-views .gv-table tbody tr:last-child td { border-bottom: 0; }
+.grade-views .gv-table tfoot th,
+.grade-views .gv-table tfoot td {
+  border-top: 1.5px solid #cbd5e1;
+  border-bottom: 0;
+  font-weight: 700;
+  background: #ffffff;
+  padding: 7px 8px;
+}
+.grade-views .gv-table .gv-empty-row td { text-align: center; color: #64748b; padding: 16px 8px; }
+
+/* 114 Excel「差」样式：浅红底深红字，仅未通过课程的四个指定格 */
+.grade-views .gv-table td.gv-fail-cell {
+  background: #FFC7CE;
+  color: #9C0006;
+  font-weight: 600;
+}
+
+.grade-views .gv-ok-text { color: #167344; font-weight: 600; }
+.grade-views .gv-bad-text { color: #b91c1c; font-weight: 600; }
+.grade-views .gv-warn-text { color: #b45309; font-weight: 600; }
+.grade-views .gv-info-text { color: #1d4ed8; font-weight: 600; }
+
+/* 页内并排（含窄双页）自适应：宽时多列、窄时自动单列，子项 min-width:0 保证表格内部横向滚动而不撑破页面 */
+.grade-views .gv-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.grade-views .gv-subcard { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.grade-views .gv-subcard h4 { margin: 0; font-size: 12.5px; color: #334155; }
+
+/* 二维表（学期 × 真实课程群） */
+.grade-views #gradeMatrixTable { font-variant-numeric: tabular-nums; }
+.grade-views #gradeMatrixTable tbody th.gv-row-head {
+  background: #ffffff;
+  color: #1f2937;
+  font-weight: 600;
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid #f1f5f9;
+  white-space: nowrap;
+}
+.grade-views #gradeMatrixTable .gv-num-cell { text-align: right; }
+.grade-views #gradeMatrixTable .gv-total-col { text-align: right; font-weight: 700; color: #111827; }
+.grade-views #gradeMatrixTable .gv-grand-total { text-align: right; font-weight: 800; color: #1d4ed8; }
+.grade-views #gradeMatrixTable thead th:not(:first-child) { text-align: right; min-width: 74px; }
+.grade-views #gradeMatrixTable thead th:first-child { position: sticky; left: 0; z-index: 1; background: #ffffff; box-sizing: border-box; width: 120px; white-space: nowrap; }
+.grade-views #gradeMatrixTable tbody th.gv-row-head { position: sticky; left: 0; z-index: 1; }
+.grade-views #gradeMatrixTable tfoot th { position: sticky; left: 0; z-index: 1; white-space: nowrap; }
+.grade-views .gv-missing-cell { color: #9a3412; font-weight: 600; background: #fff7ed; }
+
+@media (max-width: 640px) {
+  .grade-views .gv-tab { padding: 5px 8px; font-size: 12px; }
+  .grade-views .gv-stat { padding: 5px 8px; gap: 6px; }
+}
+.grade-views .gv-source-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid #bfdbfe;
+  background: #f0f7ff;
+  color: #1e40af;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.grade-views .gv-source-banner b { font-weight: 700; color: #1d4ed8; }
+.grade-views .gv-source-banner span { color: #334155; }
+
+.grade-views #gradeMatrixTable tfoot > tr > * {
+  border-top: 1.5px solid #cbd5e1;
+  border-bottom: 0;
+}
+.grade-views #gradeMatrixTable tfoot > tr[data-matrix-summary="selected"] > *,
+.grade-views #gradeMatrixTable tfoot > tr[data-matrix-summary="required"] > * {
+  font-weight: 600;
+  color: #334155;
+  background: #fbfcfe;
+}
+.grade-views #gradeMatrixTable tfoot > tr[data-matrix-summary="selected"] > * {
+  border-top: 1.5px solid #cbd5e1;
+}
+.grade-views #gradeMatrixTable tfoot > tr[data-matrix-summary="passed"] > th {
+  background: #ffffff;
+}
+
+.grade-views .gv-th-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.grade-views .gv-filter-btn {
+  appearance: none;
+  display: inline-block;
+  vertical-align: middle;
+  margin-left: 3px;
+  line-height: 18px;
+  text-align: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: #64748b;
+  cursor: pointer;
+  flex: none;
+}
+.grade-views .gv-filter-btn:hover:not(:disabled) {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #1e40af;
+}
+.grade-views .gv-filter-btn:focus-visible { outline: 2px solid #2f6fed; outline-offset: 1px; }
+.grade-views .gv-filter-btn.is-active {
+  color: #1d4ed8;
+  background: #eaf2ff;
+  border-color: #bfdbfe;
+}
+.grade-views .gv-filter-btn:disabled { opacity: .4; cursor: default; }
+.grade-views .gv-filter-svg { vertical-align: middle; }
+
+.grade-views .gv-filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 24px;
+  font-size: 12px;
+  color: #475569;
+}
+.grade-views .gv-filter-summary { line-height: 1.4; }
+.grade-views .gv-clear-filters {
+  appearance: none;
+  background: #ffffff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.grade-views .gv-clear-filters:hover { background: #eff6ff; }
+.grade-views .gv-clear-filters:focus-visible { outline: 2px solid #2f6fed; outline-offset: 1px; }
+.grade-views .gv-clear-filters[hidden] { display: none; }
+
+.gv-filter-pop {
+  position: fixed;
+  left: 0;
+  top: 0;
+  transform: translate3d(var(--gv-fx, 0px), var(--gv-fy, 0px), 0);
+  z-index: 1500;
+  width: min(300px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 10px;
+  background: #ffffff;
+  color: #1f2937;
+  border: 1px solid #cfd6e0;
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, .18), 0 2px 8px rgba(15, 23, 42, .08);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.gv-filter-pop .gv-filter-pop-head { margin-bottom: 8px; }
+.gv-filter-pop .gv-filter-pop-head strong { font-size: 13px; color: #111827; }
+.gv-filter-pop .gv-filter-search {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border: 1px solid #cfd6e0;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12.5px;
+  color: #111827;
+  background: #ffffff;
+}
+.gv-filter-pop .gv-filter-search:focus { outline: 2px solid #2f6fed; outline-offset: 0; border-color: #2f6fed; }
+.gv-filter-pop .gv-filter-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 6px;
+}
+.gv-filter-pop .gv-filter-tool-btn {
+  appearance: none;
+  background: #ffffff;
+  color: #334155;
+  border: 1px solid #d5dce6;
+  border-radius: 5px;
+  padding: 2px 8px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.gv-filter-pop .gv-filter-tool-btn:hover { background: #f8fafc; }
+.gv-filter-pop .gv-filter-selected-count { margin-left: auto; font-size: 12px; color: #64748b; }
+.gv-filter-pop .gv-filter-options {
+  max-height: 210px;
+  overflow-y: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 3px 6px;
+  background: #ffffff;
+}
+.gv-filter-pop .gv-filter-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 2px;
+  cursor: pointer;
+  min-width: 0;
+}
+.gv-filter-pop .gv-filter-opt:hover { background: #f8fafc; }
+.gv-filter-pop .gv-filter-opt input { margin: 0; flex: none; }
+.gv-filter-pop .gv-filter-opt-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gv-filter-pop .gv-filter-no-match { margin: 6px 2px; color: #64748b; font-size: 12px; }
+.gv-filter-pop .gv-filter-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+.gv-filter-pop .gv-filter-reset,
+.gv-filter-pop .gv-filter-ok {
+  appearance: none;
+  border-radius: 6px;
+  padding: 5px 12px;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.gv-filter-pop .gv-filter-reset {
+  background: #ffffff;
+  color: #334155;
+  border: 1px solid #cfd6e0;
+}
+.gv-filter-pop .gv-filter-reset:hover { background: #f8fafc; }
+.gv-filter-pop .gv-filter-ok {
+  background: #2f6fed;
+  color: #ffffff;
+  border: 1px solid #2f6fed;
+}
+.gv-filter-pop .gv-filter-ok:hover { background: #2563eb; border-color: #2563eb; }
+.gv-filter-pop .gv-filter-reset:focus-visible,
+.gv-filter-pop .gv-filter-ok:focus-visible,
+.gv-filter-pop .gv-filter-tool-btn:focus-visible { outline: 2px solid #2f6fed; outline-offset: 2px; }

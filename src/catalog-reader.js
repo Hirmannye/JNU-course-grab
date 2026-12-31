@@ -116,7 +116,7 @@ async function readContextInPage({ pathPrefix }) {
 
 // 供 page.evaluate 序列化执行的页内实现：所有分页参数必须由调用方显式传入。
 // 这里不保存任何默认值，避免出现模块常量之外的第二份业务取值。
-async function fetchCatalogPagesInPage({ pathPrefix, batchCode, teachingClassType, campus, term, pageSize, maxPages, concurrency } = {}) {
+async function fetchCatalogPagesInPage({ pathPrefix, batchCode, teachingClassType, campus, term, pageSize, maxPages, concurrency, snipQuery } = {}) {
   const PAGE = Math.floor(Number(pageSize));
   const MAXP = Math.floor(Number(maxPages));
   const WORKERS = Math.floor(Number(concurrency));
@@ -171,6 +171,7 @@ async function fetchCatalogPagesInPage({ pathPrefix, batchCode, teachingClassTyp
       const res = await fetch(location.origin + base + path, {
         method: options.method || 'GET', headers, body, credentials: 'include', cache: 'no-store', redirect: 'manual', signal: ctrl.signal,
       });
+      if (snipQuery && res.status >= 400 && res.status !== 401) throw new Error('余量查询失败 HTTP ' + res.status);
       if (res.type === 'opaqueredirect' || res.status === 0 || res.status === 302 || res.status === 401) {
         const err = new Error('登录态已失效（被重定向到统一认证），请重新登录'); err.code = 'AUTH'; throw err;
       }
@@ -222,13 +223,21 @@ async function fetchCatalogPagesInPage({ pathPrefix, batchCode, teachingClassTyp
       : ['/elective/queryCourse.do', '/elective/publicCourse.do'];
     else endpoints = ['/elective/programCourse.do', '/elective/queryCourse.do'];
     const studentCode = sstr(d.code || info.code);
+    if (snipQuery && (studentCode !== sstr(info.code) || (!selectedBatch && bc !== sstr(cur.code)) || isMajor !== snipQuery.isMajor)) {
+      return { ok: false, error: '请核对登录身份、批次和主辅修标记' };
+    }
     function settingFor(p) {
       const data = { studentCode, campus: campusCode, electiveBatchCode: bc, isMajor, teachingClassType: type };
-      if (type === 'QXKC') data.queryContent = '';
-      else { data.checkConflict = ''; data.checkCapacity = ''; data.queryContent = ''; }
+      if (type !== 'QXKC') { data.checkConflict = ''; data.checkCapacity = ''; }
+      data.queryContent = snipQuery?.courseNumber || '';
       return JSON.stringify({ data, pageSize: String(PAGE), pageNumber: String(p), order: '' });
     }
     let endpoint = endpoints[0];
+    if (snipQuery) {
+      const result = await api(endpoint, { method: 'POST', form: { querySetting: settingFor(0) } });
+      if (sstr(result?.code) !== '1') return { ok: false, error: sstr(result?.msg) || '余量查询失败' };
+      return { ok: true, rows: result.dataList, total: result.totalCount };
+    }
     let first = null;
     let fallback = null;
     let lastError = '';
@@ -342,6 +351,30 @@ function flattenItems(list, out) {
   });
 }
 
+// 第一志愿人数和已选人数含义不同。只用完整结果中的唯一满员班跳过页面搜索。
+function snipFullMatches(result, course) {
+  if (!Array.isArray(result.rows) || !/^[0-9]+$/.test(String(result.total)) || Number(result.total) !== result.rows.length) return null;
+  const rows = [];
+  flattenItems(result.rows, rows);
+  const matches = rows.filter(row => idText(row.teachingClassID ?? row.teachingClassId) === course.teachingClassId);
+  if (matches.length !== 1) return null;
+  const [row] = matches;
+  if (idText(row.courseNumber) !== course.courseNumber || !idText(row.courseName) ||
+      (row.campus && idText(row.campus) !== course.campus) ||
+      (row.electiveBatchCode && idText(row.electiveBatchCode) !== course.batchCode) ||
+      (row.batchCode && idText(row.batchCode) !== course.batchCode) ||
+      (row.isMajor != null && idText(row.isMajor) !== course.isMajor) ||
+      (row.term && idText(row.term) !== course.term) ||
+      (row.teachingClassType && row.teachingClassType !== course.teachingClassType) ||
+      truthy(row.hasTest) || row.testTeachingClassID || row.testTeachingClassId || row.testClasses?.length ||
+      truthy(row.selected) || truthy(row.isChoose) || truthy(row.inQuene) || truthy(row.canSelect) ||
+      !['0', 'false'].includes(idText(row.isConflict)) || !['', 'null'].includes(idText(row.conflictDesc))) return null;
+  const capacity = idText(row.classCapacity);
+  if (idText(row.isFull) !== '1' || !/^[1-9][0-9]*$/.test(capacity) || idText(row.numberOfSelected) !== capacity) return null;
+  return [{ courseNumber: course.courseNumber, teachingClassId: course.teachingClassId, courseName: idText(row.courseName),
+    capacityText: capacity + '/' + capacity, isFull: true, fullFlag: '1', choiceVisible: false, alreadySelected: false }];
+}
+
 function normalizeTestClasses(rawRow) {
   const list = Array.isArray(rawRow.testClasses) ? rawRow.testClasses : [];
   const out = [];
@@ -415,7 +448,8 @@ function buildCatalogFromPages(raw) {
     if (!ID_RE.test(courseNumber) || !ID_RE.test(teachingClassId) || (testTeachingClassId && !ID_RE.test(testTeachingClassId))) { skipped++; return; }
     const testClasses = normalizeTestClasses(r);
     const hasTest = truthy(r.hasTest) || !!testTeachingClassId || testClasses.length > 0;
-    const key = teachingClassId + '|' + testTeachingClassId;
+    // 去重键与保存校验保持一致：课号 + 教学班 + 实验班，不含课名。
+    const key = JSON.stringify([courseNumber, teachingClassId, testTeachingClassId]);
     if (seen.has(key)) { duplicates++; return; }
     seen.add(key);
     const qtype = idText(r.queryType) || type || 'TJKC';
@@ -426,6 +460,7 @@ function buildCatalogFromPages(raw) {
     rows.push({
       courseNumber,
       courseName: idText(r.courseName) || courseNumber,
+      ...(idText(r.courseNatureName) ? { courseNatureName: idText(r.courseNatureName) } : {}),
       teachingClassId,
       testTeachingClassId,
       batchCode,
@@ -480,4 +515,185 @@ function buildCatalogFromPages(raw) {
   return { ok: true, catalog, batches: raw.context?.batches };
 }
 
-module.exports = { PAGE_SIZE, MAX_PAGES, MAX_ROWS, CONCURRENCY, KNOWN_TYPES, TYPE_LABELS, readContextInPage, readCatalogInPage, fetchCatalogPagesInPage, buildCatalogFromPages };
+module.exports = { PAGE_SIZE, MAX_PAGES, MAX_ROWS, CONCURRENCY, KNOWN_TYPES, TYPE_LABELS, readContextInPage, readCatalogInPage, fetchCatalogPagesInPage, buildCatalogFromPages, snipFullMatches, readSelectionTimetableInPage, findTimetableRows, buildSelectionTimetableRows };
+
+// 学校可将表头和课块分开渲染，按可见文字的坐标还原星期列和行。
+function readSelectionTimetableInPage() {
+  const clean = value => value.replace(/[\u200b\ufeff]/g, '').replace(/[－–—]/g, '-').trim();
+  const body = document.body.innerText.trim();
+  if (/^[{\[]/.test(body)) return { json: JSON.parse(body) };
+  const text = clean(body);
+  const term = text.match(/\d{4}\s*-\s*\d{4}\s*学年\s*第\s*[一二三123]\s*学期/)?.[0].replace(/\s/g, '');
+  const fail = reason => ({ error: reason + '，已保留本地课表' });
+  if (!term || !text.includes('课表')) return fail('未识别学校课表标题或学期');
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  const headers = [];
+  const parts = [];
+  let bottom = Infinity;
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    const value = clean(node.data);
+    if (!value) continue;
+    range.selectNodeContents(node);
+    const rect = range.getBoundingClientRect();
+    if (!rect.width || !rect.height || getComputedStyle(node.parentElement).visibility !== 'visible') continue;
+    if (value.includes('未安排时间课程')) bottom = Math.min(bottom, rect.top);
+    const day = value.match(/^(?:星期|周)\s*([一二三四五六日天])$/);
+    const x = rect.left + rect.width / 2;
+    if (day) {
+      const cell = node.parentElement.closest('th,td');
+      headers.push({ day: day[1], x, bounds: cell?.getBoundingClientRect(), y: rect.bottom });
+    } else {
+      parts.push({ value, x, y: rect.top + rect.height / 2, left: rect.left, element: node.parentElement });
+    }
+  }
+  headers.sort((a, b) => a.x - b.x);
+  if (!/^一二三四五六[日天]$/.test(headers.map(h => h.day).join(''))) return fail('未识别完整的周一至周日表头');
+  const TIME_LINE = /^(\d[\d,，、\-\s]*周(?:[（(][单双]周?[)）])?)\s*第?(\d+)(?:\s*-\s*(\d+))?节$/;
+  const mergeLines = list => {
+    const lines = [];
+    for (const [i, part] of list.entries()) {
+      const sameLine = i && Math.abs(part.y - list[i - 1].y) < 2;
+      const splitTime = /周(?:[（(][单双]周?[)）])?$/.test(lines.at(-1)) && /^第?\d+(?:\s*-\s*\d+)?节$/.test(part.value);
+      if (sameLine || splitTime) lines[lines.length - 1] += part.value;
+      else lines.push(part.value);
+    }
+    return lines;
+  };
+  const courses = new Map();
+  for (const [column, { day, bounds, x, y }] of headers.entries()) {
+    const gapBefore = column ? x - headers[column - 1].x : headers[1].x - x;
+    const gapAfter = column < 6 ? headers[column + 1].x - x : gapBefore;
+    const left = bounds?.left ?? x - gapBefore / 2;
+    const right = bounds?.right ?? x + gapAfter / 2;
+    const items = parts.filter(p => p.x >= left && p.x < right && p.y >= y && p.y < bottom);
+    items.sort((a, b) => a.y - b.y || a.left - b.left);
+    if (!items.length) continue;
+    // 表格 td / 网格 article 本身是一个课块容器，内部可含多组完整课程；其他布局按单时段容器上溯。
+    const inColumn = node => {
+      const box = node?.getBoundingClientRect?.();
+      return Boolean(box && box.width && box.height && box.left >= left - 2 && box.right <= right + 2);
+    };
+    const blockRoot = part => {
+      const cell = part.element?.closest('td, article');
+      if (cell && inColumn(cell)) return cell;
+      let root = part.element || null;
+      for (let parent = root?.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        if (!inColumn(parent)) break;
+        const inside = items.filter(other => parent.contains(other.element));
+        if (mergeLines(inside).filter(line => TIME_LINE.test(line)).length > 1) break;
+        root = parent;
+      }
+      return root;
+    };
+    const blocks = new Map();
+    for (const part of items) {
+      const root = blockRoot(part);
+      if (!blocks.has(root)) blocks.set(root, []);
+      blocks.get(root).push(part);
+    }
+    for (const blockParts of blocks.values()) {
+      const lines = mergeLines(blockParts);
+      const times = [];
+      for (const [index, line] of lines.entries()) {
+        const time = line.match(TIME_LINE);
+        if (time) times.push({ index, time });
+      }
+      if (!times.length || times[0].index !== 1) return fail('周' + day + '的课程名称或时段未识别');
+      for (const [i, { index, time }] of times.entries()) {
+        const label = lines[index - 1];
+        const details = lines.slice(index + 1, times[i + 1] ? times[i + 1].index - 1 : lines.length);
+        if (!label || details.length > 2 || (i && index - times[i - 1].index < 2)) return fail('周' + day + '的课块字段不完整');
+        const row = courses.get(label) || {
+          courseName: label.replace(/[-－]\d+(?:\[.*\])?$/, ''), teacherName: details[1] || '', term, places: [],
+        };
+        const periods = '第' + time[2] + '节' + (time[3] ? '-第' + time[3] + '节' : '');
+        row.places.push([time[1], '星期' + day, periods, details[0]].filter(Boolean).join(' '));
+        courses.set(label, row);
+      }
+    }
+  }
+  const pending = text.split(/未安排时间课程/)[1]?.trim();
+  if (pending && !/^没有未安排时间的课表数据/.test(pending)) {
+    for (const label of pending.split(/\n+/)) {
+      const name = label.trim().match(/^(.+?)[-－]\d+(?:\[.*\])?$/);
+      if (!name) return fail('未安排时间课程的格式未识别');
+      if (!courses.has(label)) courses.set(label, { courseName: name[1], term, places: [] });
+    }
+  }
+  if (!courses.size) return fail('学校课表中未找到课程');
+  return { rows: [...courses.values()].map(({ places, ...row }) => ({ ...row, teachingPlace: places.join('；') })) };
+}
+
+const TIMETABLE_FIELDS = {
+  batchCode: ['batchCode', 'electiveBatchCode'],
+  courseNumber: ['courseNumber', 'courseCode', 'courseNo', 'kch', 'KCH'],
+  teachingClassId: ['teachingClassId', 'teachingClassCode', 'jxbid', 'JXBID', 'classId', 'bhid'],
+  testTeachingClassId: ['testTeachingClassId', 'sydbh', 'SYDBH'],
+  courseName: ['courseName', 'kcm', 'KCM', 'name'],
+  teacherName: ['teacherName', 'teacher', 'skjs', 'SKJS'],
+  credits: ['credits', 'credit', 'xf', 'XF'],
+  teachingPlace: ['teachingPlace', 'place', 'sksj', 'SKDD', 'skdd', 'classTime', 'time'],
+  term: ['term', 'termCode', 'xnxq', 'XNXQ', 'xq', 'semester'],
+};
+
+function timetableField(row, keys) {
+  for (const key of keys) {
+    const value = row[key];
+    if (value === null || value === undefined) continue;
+    if (typeof value !== 'string' && typeof value !== 'number') continue;
+    const text = String(value).trim();
+    if (text) return text;
+  }
+  return '';
+}
+
+// 只有一份完整的课程数组才能替换快照，拒绝分页残片和错误响应。
+function findTimetableRows(value, depth = 0) {
+  if (depth > 6 || value === null || typeof value !== 'object') return null;
+  if (value.success === false || value.ok === false || value.error) return null;
+  if (Array.isArray(value)) {
+    return value.length && value.every(row => row && typeof row === 'object' &&
+      (timetableField(row, TIMETABLE_FIELDS.courseNumber) || timetableField(row, TIMETABLE_FIELDS.teachingClassId))) ? value : null;
+  }
+  const metadata = [value, value.extParams].filter(Boolean);
+  if (metadata.some(meta => (meta.hasMore !== undefined && meta.hasMore !== false) ||
+      (meta.complete !== undefined && meta.complete !== true) ||
+      (meta.truncated !== undefined && meta.truncated !== false))) return null;
+  const totals = [value.total, value.totalCount, value.totalRows, value.extParams?.totalSize]
+    .filter(total => total !== undefined);
+  const validCount = count => (typeof count === 'string' || typeof count === 'number') &&
+    /^\d+$/.test(String(count).trim()) && Number.isSafeInteger(Number(count));
+  const countMatches = (count, expected) => validCount(count) && Number(count) === expected;
+  let rows = null;
+  for (const item of Object.values(value)) {
+    const found = findTimetableRows(item, depth + 1);
+    if (!found) continue;
+    if (rows || totals.some(total => !countMatches(total, found.length))) return null;
+    for (const { totalPages, pageNumber, pageSize } of metadata) {
+      if (totalPages === undefined && pageNumber === undefined && pageSize === undefined) continue;
+      if (!totals.length || (totalPages !== undefined && !countMatches(totalPages, 1)) ||
+          (pageNumber !== undefined && !countMatches(pageNumber, 1)) ||
+          (pageSize !== undefined && (!validCount(pageSize) || Number(pageSize) < found.length))) return null;
+    }
+    rows = found;
+  }
+  return rows;
+}
+
+function buildSelectionTimetableRows(rawRows, fallbackTerm = '') {
+  const looks = (row) => Boolean(row) && typeof row === 'object' && !Array.isArray(row) &&
+    Boolean(timetableField(row, TIMETABLE_FIELDS.courseNumber) || timetableField(row, TIMETABLE_FIELDS.courseName));
+  return (Array.isArray(rawRows) ? rawRows : []).filter(looks).map((row) => ({
+    ...(timetableField(row, TIMETABLE_FIELDS.batchCode) ? { batchCode: timetableField(row, TIMETABLE_FIELDS.batchCode) } : {}),
+    courseNumber: timetableField(row, TIMETABLE_FIELDS.courseNumber),
+    teachingClassId: timetableField(row, TIMETABLE_FIELDS.teachingClassId),
+    testTeachingClassId: timetableField(row, TIMETABLE_FIELDS.testTeachingClassId),
+    courseName: timetableField(row, TIMETABLE_FIELDS.courseName),
+    teacherName: timetableField(row, TIMETABLE_FIELDS.teacherName),
+    credits: timetableField(row, TIMETABLE_FIELDS.credits),
+    teachingPlace: timetableField(row, TIMETABLE_FIELDS.teachingPlace),
+    term: timetableField(row, TIMETABLE_FIELDS.term) || fallbackTerm || '',
+  })).filter((row) => row.courseNumber || row.courseName);
+}

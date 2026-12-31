@@ -31,22 +31,22 @@ test('mode start/stop APIs run independently, legacy APIs work, and task quick m
     while (this.running) await new Promise(resolve => setTimeout(resolve, 2));
   };
   try {
-    let res = await api(base, '/api/start', 'POST', { mode: 'watch' });
+    let res = await api(base, '/api/start', 'POST', { mode: 'snip' });
     assert.equal(res.status, 200);
-    assert.deepEqual(res.json.runtime.runningModes, ['watch']);
-    assert.equal(res.json.runtime.watchRunning, true);
-    assert.equal(res.json.runtime.rushRunning, false);
-    res = await api(base, '/api/start', 'POST', { mode: 'rush' });
+    assert.deepEqual(res.json.runtime.runningModes, ['snip']);
+    assert.equal(res.json.runtime.snipRunning, true);
+    assert.equal(res.json.runtime.grabRunning, false);
+    res = await api(base, '/api/start', 'POST', { mode: 'grab' });
     assert.equal(res.status, 200);
-    assert.deepEqual(res.json.runtime.runningModes, ['watch', 'rush']);
+    assert.deepEqual(res.json.runtime.runningModes, ['snip', 'grab']);
     assert.equal(agent.loopCalls, 1, '只创建一个调度循环');
     assert.equal(res.json.runtime.snipRunning, true);
-    assert.equal(res.json.runtime.garbRunning, true);
-    res = await api(base, '/api/stop?mode=watch', 'POST');
+    assert.equal(res.json.runtime.grabRunning, true);
+    res = await api(base, '/api/stop?mode=snip', 'POST');
     assert.equal(res.status, 200);
     assert.equal(res.json.runtime.running, true);
-    assert.deepEqual(res.json.runtime.runningModes, ['rush']);
-    res = await api(base, '/api/stop', 'POST', { mode: 'rush' });
+    assert.deepEqual(res.json.runtime.runningModes, ['grab']);
+    res = await api(base, '/api/stop', 'POST', { mode: 'grab' });
     assert.equal(res.json.runtime.running, false);
     assert.deepEqual(res.json.runtime.runningModes, []);
     res = await api(base, '/api/start', 'POST', { mode: 'bad' });
@@ -54,17 +54,17 @@ test('mode start/stop APIs run independently, legacy APIs work, and task quick m
     res = await api(base, '/api/stop?mode=bad', 'POST');
     assert.equal(res.status, 400);
     res = await api(base, '/api/start', 'POST', {});
-    assert.deepEqual(res.json.runtime.runningModes, ['watch', 'rush']);
+    assert.deepEqual(res.json.runtime.runningModes, ['snip', 'grab']);
     res = await api(base, '/api/stop', 'POST', {});
     assert.deepEqual(res.json.runtime.runningModes, []);
 
     res = await api(base, '/api/start-mode', 'POST', { mode: 'snip' });
     assert.equal(res.status, 200);
-    assert.deepEqual(res.json.runtime.runningModes, ['watch']);
-    res = await api(base, '/api/start?mode=garb', 'POST');
-    assert.equal(res.json.runtime.modes.garb.running, true);
-    res = await api(base, '/api/stop-mode', 'POST', { mode: 'garb' });
-    assert.deepEqual(res.json.runtime.runningModes, ['watch']);
+    assert.deepEqual(res.json.runtime.runningModes, ['snip']);
+    res = await api(base, '/api/start?mode=grab', 'POST');
+    assert.equal(res.json.runtime.grabRunning, true);
+    res = await api(base, '/api/stop-mode', 'POST', { mode: 'grab' });
+    assert.deepEqual(res.json.runtime.runningModes, ['snip']);
     res = await api(base, '/api/stop-mode', 'POST', { mode: 'snip' });
     assert.equal(res.status, 200);
     assert.deepEqual(res.json.runtime.runningModes, []);
@@ -81,38 +81,38 @@ test('mode start/stop APIs run independently, legacy APIs work, and task quick m
     assert.equal(created.status, 200);
     const task = created.json.courses.find(c => c.courseNumber === 'MODE1001');
     assert.ok(task);
-    res = await api(base, `/api/courses/${task.id}`, 'PATCH', { mode: 'rush' });
+    res = await api(base, `/api/courses/${task.id}`, 'PATCH', { mode: 'grab' });
     assert.equal(res.status, 400);
     assert.match(res.json.error, /startAt/);
     const startAt = new Date(Date.now() + 3600000).toISOString();
     const stored = service.store.state.courses.find(c => c.id === task.id);
     stored.status = 'checking';
-    res = await api(base, `/api/courses/${task.id}`, 'PATCH', { paused: true, mode: 'garb', startAt });
+    res = await api(base, `/api/courses/${task.id}`, 'PATCH', { paused: true, mode: 'grab', startAt });
     assert.equal(res.status, 409);
     assert.equal(stored.status, 'checking');
-    assert.equal(stored.mode, 'watch');
+    assert.equal(stored.mode, 'snip');
     stored.status = 'queued';
-    res = await api(base, `/api/courses/${task.id}`, 'PATCH', { mode: 'rush', startAt });
+    res = await api(base, `/api/courses/${task.id}`, 'PATCH', { mode: 'grab', startAt });
     assert.equal(res.status, 200);
     let switched = res.json.courses.find(c => c.id === task.id);
-    assert.equal(switched.mode, 'rush');
+    assert.equal(switched.mode, 'grab');
     assert.equal(switched.startAt, startAt);
     assert.equal(switched.status, 'scheduled');
     for (const key of ['courseNumber', 'teachingClassId', 'testTeachingClassId', 'courseName', 'batchCode', 'term', 'campus', 'isMajor', 'teachingClassType', 'credit']) {
       assert.deepEqual(switched[key], task[key], '快速切换必须保留字段 ' + key);
     }
-    res = await api(base, `/api/courses/${task.id}/mode`, 'PATCH', { mode: 'watch' });
+    res = await api(base, `/api/courses/${task.id}/mode`, 'PATCH', { mode: 'snip' });
     assert.equal(res.status, 200);
     switched = res.json.courses.find(c => c.id === task.id);
-    assert.equal(switched.mode, 'watch');
+    assert.equal(switched.mode, 'snip');
     assert.equal(switched.startAt, null);
     assert.equal(switched.status, 'queued');
     assert.equal(switched.teachingClassId, 'TCMODE-1');
     assert.equal(switched.batchCode, 'B-MODE');
 
-    const noClass = await api(base, '/api/courses', 'POST', { courseNumber: 'MODE1002', mode: 'watch' });
+    const noClass = await api(base, '/api/courses', 'POST', { courseNumber: 'MODE1002', mode: 'snip' });
     const noClassTask = noClass.json.courses.find(c => c.courseNumber === 'MODE1002');
-    res = await api(base, `/api/courses/${noClassTask.id}`, 'PATCH', { mode: 'rush', startAt });
+    res = await api(base, `/api/courses/${noClassTask.id}`, 'PATCH', { mode: 'grab', startAt });
     assert.equal(res.status, 400);
     assert.match(res.json.error, /教学班号/);
 
@@ -122,10 +122,10 @@ test('mode start/stop APIs run independently, legacy APIs work, and task quick m
     res = await api(base, `/api/courses/${task.id}`, 'PATCH', { paused: false });
     assert.equal(res.status, 200);
 
-    const watchFile = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'watch-tasks.json'), 'utf8'));
-    const rushFile = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'rush-tasks.json'), 'utf8'));
-    assert.ok(watchFile.some(c => c.id === task.id), 'watch 任务写入 watch-tasks.json');
-    assert.equal(rushFile.some(c => c.id === task.id), false);
+    const snipFile = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'snip-tasks.json'), 'utf8'));
+    const grabFile = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'grab-tasks.json'), 'utf8'));
+    assert.ok(snipFile.some(c => c.id === task.id), 'snip 任务写入 snip-tasks.json');
+    assert.equal(grabFile.some(c => c.id === task.id), false);
     const stateFile = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'state.json'), 'utf8'));
     assert.equal(stateFile.courses, undefined, 'state.json 不重复存课程任务');
   } finally {

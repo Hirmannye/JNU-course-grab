@@ -10,22 +10,17 @@
   'use strict';
 
   const CANDIDATE_STATUS = ['待修', '待重修'];
+  const MAX_FALLBACKS = 99;
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   function isObj(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
-  // v1 tasks and presets store watch/rush, including data read by older clients.
+  // Normalize legacy inputs before storing or exposing a mode.
   function storedTaskMode(value) {
     if (typeof value !== 'string') return null;
     const mode = value.trim().toLowerCase();
-    if (mode === 'snip' || mode === 'watch') return 'watch';
-    if (mode === 'garb' || mode === 'rush') return 'rush';
+    if (mode === 'snip' || mode === 'watch') return 'snip';
+    if (mode === 'grab' || mode === 'rush' || mode === 'garb') return 'grab';
     return null;
-  }
-
-  function taskModeName(value) {
-    const mode = storedTaskMode(value);
-    if (!mode) return null;
-    return mode === 'rush' ? 'garb' : 'snip';
   }
 
   function sstr(v) { return v == null ? '' : String(v); }
@@ -47,10 +42,12 @@
   function normalizeTerm(value) {
     const text = typeof value === 'string' ? value.trim() : (typeof value === 'number' && Number.isFinite(value) ? String(value) : '');
     if (!text || text === '未识别学期') return '';
-    const cn = /^(\d{4}-\d{4})\s*学年\s*第?\s*(一|二|[0-9]+)\s*学期$/.exec(text);
+    const summer = /^(\d{4})(?:年?\s*-\s*\d{4})?\s*(?:学年|年)?\s*暑(?:假|期)(?:学期)?$/.exec(text);
+    if (summer) return summer[1] + '-' + (Number(summer[1]) + 1) + '-3';
+    const cn = /^(\d{4})年?\s*-\s*(\d{4})\s*(?:学年|年)\s*第?\s*(一|二|三|[0-9]+)\s*学期$/.exec(text);
     if (cn) {
-      const idx = cn[2] === '一' ? '1' : (cn[2] === '二' ? '2' : String(Number(cn[2])));
-      return cn[1] + '-' + idx;
+      const idx = { 一: '1', 二: '2', 三: '3' }[cn[3]] || String(Number(cn[3]));
+      return cn[1] + '-' + cn[2] + '-' + idx;
     }
     const code = /^(\d{4}-\d{4})-0*([1-9]\d*)$/.exec(text);
     return code ? code[1] + '-' + code[2] : text;
@@ -500,6 +497,53 @@
   }
 
   // 备选紧跟首选，只引用本清单的顺序，不携带档案里的任务 ID。
+  function modeSwitchGroup(primary, courses) {
+    let members;
+    if (primary.mode === 'grab' && !primary.fallbackFor && Array.isArray(primary.fallbackIds)) {
+      const children = courses.filter(item => item.fallbackFor === primary.id);
+      const byId = new Map(children.map(item => [item.id, item]));
+      if (children.length !== primary.fallbackIds.length || new Set(primary.fallbackIds).size !== children.length) return null;
+      members = [primary, ...primary.fallbackIds.map(id => byId.get(id))];
+      if (members.some((item, rank) => !item || item.replacement || (rank && (item.fallbackIds?.length ||
+          (item.fallbackRank != null && item.fallbackRank !== rank))))) return null;
+    } else if (primary.mode === 'snip' && primary.replacement?.group && primary.replacement.rank === 1) {
+      members = courses.filter(item => item.replacement?.group === primary.replacement.group)
+        .sort((a, b) => a.replacement.rank - b.replacement.rank);
+      if (members.some((item, rank) => item.replacement.rank !== rank + 1 || item.replacement.original ||
+          item.replacement.review || item.replacement.originalWithdrawn || item.fallbackFor || item.fallbackIds?.length)) return null;
+    } else return null;
+    if (members.length < 2 || members.length > MAX_FALLBACKS + 1 || members.some(item =>
+      item.mode !== primary.mode || item.securedWatch || item.securedPlan || item.groupCompleted || item.creditPending ||
+      item.pendingVerification || item.needsVerification || item.verifyBeforeRetry || item.submissionInFlight ||
+      ['checking', 'verifying', 'pending-verification', 'locked'].includes(item.status))) return null;
+    return members;
+  }
+
+
+  // 静态顺序调整（预设表与活动任务表共用）：首选移动整组，备选只在自己组内换顺位；
+  // 到边界（首组再上移、末组再下移、首个备选再上移、末个备选再下移）返回 null，调用方按禁用处理。
+  function stepGroups(groups, item, delta) {
+    if (!Array.isArray(groups) || (delta !== -1 && delta !== 1)) return null;
+    const gi = groups.findIndex(group => Array.isArray(group) && group.includes(item));
+    if (gi < 0) return null;
+    const group = groups[gi];
+    const rank = group.indexOf(item);
+    const next = groups.slice();
+    if (rank === 0) {
+      const target = gi + delta;
+      if (target < 0 || target >= groups.length) return null;
+      next[gi] = groups[target];
+      next[target] = group;
+      return next;
+    }
+    const target = rank + delta;
+    if (target < 1 || target >= group.length) return null;
+    const copy = group.slice();
+    const moved = copy.splice(rank, 1)[0];
+    copy.splice(target, 0, moved);
+    next[gi] = copy;
+    return next;
+  }
   function fallbackPlanError(targets, mode) {
     if (!targets.some(t => t.fallbackForOrder !== undefined)) return '';
     let primary;
@@ -517,8 +561,13 @@
         continue;
       }
       if (!primary || target.fallbackForOrder !== primaryOrder) return '备选必须紧跟所属首选，不能嵌套或跨组';
-      if (order - primaryOrder > 3) return '每个首选最多三个备选';
-      if (storedTaskMode(mode || primary.mode) !== 'rush' || storedTaskMode(mode || target.mode) !== 'rush') return '只有抢课目标可以设置备选';
+      if (order - primaryOrder > MAX_FALLBACKS) return '每个首选最多 ' + MAX_FALLBACKS + ' 个备选';
+      const groupMode = storedTaskMode(mode || primary.mode);
+      if (!groupMode || groupMode !== storedTaskMode(mode || target.mode)) return '首选与备选必须使用同一模式';
+      if (groupMode === 'snip') {
+        if (primary.batchCode && target.batchCode && primary.batchCode !== target.batchCode) return '替换蹲课组必须使用同一批次';
+        if (primary.term && target.term && !sameTerm(primary.term, target.term)) return '替换蹲课组必须使用同一学期';
+      }
     }
     return '';
   }
@@ -603,9 +652,11 @@
       for (let j = i + 1; j < prepared.length; j++) {
         if (blockers.length >= limit) return { ok: false, blockers: blockers.slice(0, limit) };
         const a = prepared[i], b = prepared[j];
+        // 同组候选互为替代；已选课程和其他组仍参与预检。
+        if (b.t.fallbackForOrder === (a.t.fallbackForOrder || i + 1)) continue;
         // 抢课备选与其它抢课目标的互斥由执行时的满员和核验结果决定。
         if ((a.t.fallbackForOrder || b.t.fallbackForOrder) &&
-            storedTaskMode(o.mode || a.t.mode) === 'rush' && storedTaskMode(o.mode || b.t.mode) === 'rush') continue;
+            storedTaskMode(o.mode || a.t.mode) === 'grab' && storedTaskMode(o.mode || b.t.mode) === 'grab') continue;
         if (a.t.term && b.t.term && !sameTerm(a.t.term, b.t.term)) continue;
         const cn = sstr(a.t.courseNumber);
         if (cn && cn === sstr(b.t.courseNumber)) {
@@ -631,10 +682,15 @@
       .replace(/^(?:处理|选课)失败[：:,，]/, '')
       .replace(/[。！!]+$/, '')
       .replace(/[,，；;](?:请选择其他课程|无法继续选课|请另选其他教学班)$/, '');
+    if (/^(?:该|本|此|所选|您所选的?)?(?:课程|教学班|班级|课堂)?(?:超过|超出)(?:课|课程|教学班|班级|课堂)容量$/.test(text)) return true;
     const reason = text.replace(/^(?:该|本|此|所选|您所选的?)?(?:选课|课程|教学班|班级|课堂|班)/, '');
     if (/^(?:人数|容量|名额|余量|空位|座位)(?:已|已经|都|均)?(?:满员?|满额|用尽|用完|耗尽|达到上限|到达上限)$/.test(reason)) return true;
     if (/^(?:没有|无)(?:剩余)?(?:余量|名额|空位|容量)$|^(?:余量|名额|空位)(?:不足|为0|为零)$/.test(reason)) return true;
     return /^(?:已|已经)(?:满员|满额)$/.test(reason) || (reason !== text && /^(?:已|已经)?满$/.test(reason));
+  }
+
+  function isQueueBusyMessage(message) {
+    return /上次提交.{0,20}(?:还没有|尚未|没有|未)处理完/.test(sstr(message).replace(/\s+/g, ' '));
   }
 
   // ---------- 提交/核验/退避分类 ----------
@@ -649,8 +705,9 @@
     if (isCapacityRejection(m)) return 'full';
     if (/未开放|(?:不|未)在选课(?:开放)?时间|非选课时间|时间未到/.test(m)) return 'not_open';
     if (/不可选|冲突|不符合|无权限|受限|参数错误|非法|不能选|不允许|资格|专业受限/.test(m)) return 'permanent';
-    if (/已经?选(?:择|修|中|过)?(?:了)?(?:该|此|本|这)(?:门|个)?(?:课程|课|教学班)|已选过|课程已选|重复选课|不可重复选择|^(?:您)?已经?选(?:择|修|中)?[！!。]?$/.test(m)) return 'already_selected';
-    if (/排队中|正在排队|处理中|正在处理|请勿重复提交|等待处理/.test(m)) return 'processing';
+    if (/已经?选(?:择|修|中|过)?(?:了)?(?:该|此|本|这)(?:门|个)?(?:课程|课|教学班)|该课程已经存在选课结果中|已经存在选课结果|已选过|课程已选|重复选课|不可重复选择|^(?:您)?已经?选(?:择|修|中)?[！!。]?$/.test(m)) return 'already_selected';
+    if (isQueueBusyMessage(m) || /排队中|正在排队|处理中|正在处理|请勿重复提交|等待处理/.test(m)) return 'processing';
+    if (o.event === 'status' && c === '0') return 'processing';
     if (/稍后重试/.test(m)) return 'rate_limit';
     return 'temporary';
   }
@@ -777,15 +834,63 @@
     return parsed.meetings.map((m) => ({ day: m.day, weeks: m.weeks.slice(), periods: m.periods.slice(), room: sstr(m.room) }));
   }
 
+  // 同一教学班按星期与节次分桶归并周次：同教室先聚合；仅当已知教室唯一时吸收空教室，多个不同教室时保留空教室记录不猜归属。结果与输入顺序无关。
+  function mergeTimetableMeetings(input) {
+    const groups = new Map();
+    for (const m of Array.isArray(input) ? input : []) {
+      if (!m || !m.day || !m.weeks?.length || !m.periods?.length) continue;
+      const periods = m.periods.slice().sort((a, b) => a - b);
+      const key = m.day + '|' + periods.join(',');
+      if (!groups.has(key)) groups.set(key, { day: m.day, periods, items: [] });
+      groups.get(key).items.push({ weeks: m.weeks, room: sstr(m.room) });
+    }
+    const unionWeeks = lists => [...new Set(lists.flat())].sort((a, b) => a - b);
+    const out = [];
+    for (const group of groups.values()) {
+      const knownRooms = [...new Set(group.items.map(item => item.room).filter(Boolean))].sort();
+      const built = knownRooms.map(room => ({
+        day: group.day,
+        weeks: unionWeeks(group.items.filter(item => item.room === room).map(item => item.weeks)),
+        periods: group.periods,
+        room,
+      }));
+      const emptyItems = group.items.filter(item => !item.room);
+      if (emptyItems.length) {
+        const emptyWeeks = unionWeeks(emptyItems.map(item => item.weeks));
+        if (built.length === 1) {
+          built[0].weeks = [...new Set([...built[0].weeks, ...emptyWeeks])].sort((a, b) => a - b);
+        } else {
+          built.push({ day: group.day, weeks: emptyWeeks, periods: group.periods, room: '' });
+        }
+      }
+      out.push(...built);
+    }
+    return out.sort((a, b) => {
+      if (a.day !== b.day) return a.day - b.day;
+      for (let i = 0; i < Math.min(a.periods.length, b.periods.length); i++) {
+        if (a.periods[i] !== b.periods[i]) return a.periods[i] - b.periods[i];
+      }
+      if (a.periods.length !== b.periods.length) return a.periods.length - b.periods.length;
+      return a.room < b.room ? -1 : a.room > b.room ? 1 : 0;
+    });
+  }
+
   function timetableKey(course) {
     return [course.teachingClassId, course.testTeachingClassId].join('|');
   }
 
-  // 批次或学期在两边都有值且不一致时不算同一门，避免把跨学期的同名班合并。
-  function sameTimetableCourse(existing, course) {
-    if (existing.batchCode && course.batchCode && existing.batchCode !== course.batchCode) return false;
-    if (existing.term && course.term && !sameTerm(existing.term, course.term)) return false;
-    return true;
+  // 跨批合并的收紧条件：只有「双方学期都明确且相同 + 课程号不冲突 + 都不是本地编号」才认为是同一门。
+  // 目的：同一门课在选课结果里带两个 batchCode 时不重复计学分，但不能因此把跨学期或异号的班串成一门。
+  // 学分按课号去重的最终口径在 public/lib/timetable.js 的 analyze 里，这里只决定课表行是否合并。
+  function sameTimetableCourse(existing, course, isLocal) {
+    if (existing.localClassId || isLocal) return false;
+    if (existing.courseNumber && course.courseNumber && existing.courseNumber !== course.courseNumber) return false;
+    if (existing.term && course.term) return sameTerm(existing.term, course.term);
+    // 有一方没写学期时：批次要么相同、要么有一方没写（未知不算冲突）。
+    // 两边都写了不同批次、又没有明确的同学期证据时一律不合并，避免跨批串课。
+    const leftBatch = existing.batchCode || '';
+    const rightBatch = course.batchCode || '';
+    return !leftBatch || !rightBatch || leftBatch === rightBatch;
   }
 
   function buildTimetableCourses(rows, catalogs) {
@@ -817,7 +922,8 @@
       const key = timetableKey(course);
       if (!map.has(key)) map.set(key, []);
       const bucket = map.get(key);
-      const existing = bucket.find((item) => sameTimetableCourse(item, course));
+      const isLocalRow = row.localClassId === true;
+      const existing = bucket.find((item) => sameTimetableCourse(item, course, isLocalRow));
       if (!existing) {
         bucket.push({
           courseNumber: course.courseNumber,
@@ -829,6 +935,7 @@
           teacherName: course.teacherName,
           credits: course.credits,
           ...(row.fallbackOnly ? { fallbackOnly: true } : {}),
+          ...(row.localClassId ? { localClassId: true } : {}),
           teachingPlace: course.teachingPlace,
           meetings: meetingsOf(course.teachingPlace),
           sources: source ? [source] : [],
@@ -845,11 +952,14 @@
           existing.credits = null;
         } else existing.credits = course.credits;
       }
-      if (!existing.meetings.length) existing.meetings = meetingsOf(existing.teachingPlace);
+      existing.meetings.push(...meetingsOf(course.teachingPlace));
       if (source && existing.sources.indexOf(source) === -1) existing.sources.push(source);
     }
     const list = [];
-    for (const bucket of map.values()) for (const item of bucket) list.push(item);
+    for (const bucket of map.values()) for (const item of bucket) {
+      item.meetings = mergeTimetableMeetings(item.meetings);
+      list.push(item);
+    }
     list.sort((a, b) => {
       const left = [a.term, a.courseNumber, a.teachingClassId, a.testTeachingClassId].join('\u0000');
       const right = [b.term, b.courseNumber, b.teachingClassId, b.testTeachingClassId].join('\u0000');
@@ -894,7 +1004,7 @@
     const groups = Array.isArray(match.group) ? match.group : [];
     if (!categories.length && !groups.length) return false;
     return (!categories.length || categories.includes(sstr(item.category).trim())) &&
-      (!groups.length || groups.includes(sstr(item.group).trim()));
+      (!groups.length || groups.map(canonicalGroupName).includes(canonicalGroupName(sstr(item.group).trim())));
   }
 
   function planningCourse(row) {
@@ -1043,7 +1153,7 @@
   }
 
   // 预览按勾选顺序排列。选中任一候选后，仅保留排在它之前的目标。
-  function planWatchRotation({ candidates = [], selected = [], anchor = null } = {}) {
+  function planSnipRotation({ candidates = [], selected = [], anchor = null } = {}) {
     const fields = ['term', 'batchCode', 'testTeachingClassId'];
     const identify = item => ({
       id: sstr(item.teachingClassId || item.id).trim(),
@@ -1106,7 +1216,7 @@
         if (seen.has(keyOf(primary))) {
           duplicates.push(primary);
           if (!children.length) continue;
-          if (!group || storedTaskMode(group[0].mode) !== 'rush') return { error: '该首选已是备选或蹲课目标，请先调整原预设' };
+          if (!group || storedTaskMode(group[0].mode) !== storedTaskMode(primary.mode)) return { error: '该首选已是备选或模式不同，请先调整原预设' };
         } else {
           group = [{ ...primary }];
           groups.push(group);
@@ -1118,7 +1228,7 @@
           if (group.slice(1).some(row => keyOf(row) === key)) duplicates.push(child);
           else if (seen.has(key)) return { error: '备选已在其它组或已是首选，请先调整原预设' };
           else {
-            if (group.length >= 4) return { error: '合并后同一首选超过三个备选，请先调整原预设' };
+            if (group.length - 1 >= MAX_FALLBACKS) return { error: '合并后同一首选超过 ' + MAX_FALLBACKS + ' 个备选，请先调整原预设' };
             group.push({ ...child });
             seen.add(key);
             added.push(child);
@@ -1142,6 +1252,25 @@
     return { targets, added, duplicates, unchanged: added.length === 0 };
   }
 
+  function selectedPresetTargets(targets, selectedOrders) {
+    const picked = [];
+    const primaryOrders = new Map();
+    for (const [index, target] of targets.entries()) {
+      if (!selectedOrders.has(index + 1)) continue;
+      const copy = { ...target, order: picked.length + 1 };
+      if (target.fallbackForOrder === undefined) {
+        primaryOrders.set(index + 1, copy.order);
+      } else {
+        copy.fallbackForOrder = primaryOrders.get(target.fallbackForOrder);
+        if (!copy.fallbackForOrder) {
+          throw new Error('第 ' + (index + 1) + ' 项备选缺少对应首选，请同时勾选其首选');
+        }
+      }
+      picked.push(copy);
+    }
+    return picked;
+  }
+
   function hasAnyPending(pendingList, course) {
     return (pendingList || []).some((p) =>
       sstr(p.batchCode) === sstr(course.batchCode) &&
@@ -1153,7 +1282,7 @@
   // courses===null 视为明细失败（池不可核实）；status 仅 '已通过'/'已选' 视为已在已修/本学期已选不重复抵扣，'未通过' 不当在读。
   function buildAcademicPlan(nodes, targets, currentCodes) {
     const DONE_STATUS = new Set(['已通过', '已选']);
-    const RETAKE_STATUS = new Set(['不及格', '需重修', '待重修']);
+    const RETAKE_STATUS = new Set(['不及格', '需重修', '待重修', '未通过', '未及格']);
     const statusText = (s) => (typeof s === 'string' ? s.trim() : '');
     const isDoneStatus = (s) => DONE_STATUS.has(statusText(s));
     const isRetakeStatus = (s) => RETAKE_STATUS.has(statusText(s));
@@ -1171,7 +1300,8 @@
       }
       return null;
     };
-    const codeOf = (item) => (isObj(item) && typeof item.courseNumber === 'string' ? item.courseNumber.trim() : '');
+    const linked = Array.isArray(nodes) && nodes.some(n => n?.courses?.some?.(c => c?.courseKey));
+    const codeOf = linked ? academicKey : item => typeof item?.courseNumber === 'string' ? item.courseNumber.trim() : '';
     const isFallback = (t) => (t.fallbackForOrder !== undefined && t.fallbackForOrder !== null)
       || (t.fallbackFor !== undefined && t.fallbackFor !== null && t.fallbackFor !== '');
     const cents = (n) => Math.round(n * 100);
@@ -1367,6 +1497,7 @@
       const retakes = Array.from(retakeMap.values());
       const passed = Array.from(passedMap.values());
       const enrolled = Array.from(enrolledMap.values()).filter(item => !passedMap.has(codeOf(item)));
+      // 规划页用全方案候选学分核对必修缺口，含本期未开课。明细或学分未知时用 null，空池为 0。
       let poolCredits = missingPool ? null : 0;
       if (poolCredits !== null) {
         let totalCents = 0;
@@ -1393,14 +1524,768 @@
     return { picked, pickedCredits, unmatched, rows };
   }
 
-  // 手选 114 student-academic-record v1 归并：有课号按 courseCode 去重；无课号逐行保留空 courseNumber 供本人参考，绝不按名抵扣。
-  function academicRecordCourses(record) {
-    if (!isObj(record) || record.schemaVersion !== 1 || record.kind !== 'student-academic-record') {
-      throw new Error('成绩记录必须是 student-academic-record v1 JSON');
+  // 学校可能复用课号及班号，同号异名分开核算。
+  function academicKey(item) {
+    const raw = item?.courseNumber ?? item?.courseCode;
+    const code = typeof raw === 'string' || Number.isFinite(raw) ? String(raw).trim() : '';
+    const name = normalizeName(item?.courseName || item?.name);
+    return code && name ? JSON.stringify([code, name]) : code;
+  }
+
+  // 未通过判定：学校明确 passed:false 或「未通过」类状态即算挂科；
+  // 缓考/缺考/未知这类结果不可判定，不推断挂科，留待核对。
+  const UNDECIDED_SCORE = /^(缓考|缺考|未考|待考|待定|未知|未出分|免修|免听|申请中|无成绩|-|—)$/;
+  function failedAttempt(a) {
+    const score = sstr(a.score).trim();
+    const zeroGpa = /^0(?:\.0+)?$/.test(sstr(a.gpa).trim());
+    // 结果不可判定（缓考/缺考/未知…）：不推断挂科，留给待核对。
+    if (UNDECIDED_SCORE.test(score) && !zeroGpa) return false;
+    if (a.passed === true) return false;
+    // 学校明确给 passed:false 就是未通过，哪怕没有数字分数。
+    if (a.passed === false) return true;
+    // 没有布尔标志时，只认文字结论或 0 绩点，不靠数字分数自行推断。
+    return zeroGpa || ['不及格', '不合格', '未通过', '未及格'].includes(score);
+  }
+
+  // 课程身份跨学期复用，班号只描述一次开班。缺号的成绩保留原行，不据此抵扣学校课程。
+  function linkAcademicCourses({ progress, attempts = [], program, recommended = [], planned = [], explicitLimits = [], currentTerm = '', currentSelectedCredits = null, selectedCourses = [] }) {
+    const nodes = progress?.nodes || [];
+    const byId = new Map(nodes.map(n => [n.id, n]));
+    const courses = new Map();
+    const groupLabel = name => /(?:必修|选修)(?:课程|课)?$/.test(name) && !/^(必修|选修)$/.test(name) ? name : '';
+    function include(item) {
+      const courseName = sstr(item.courseName || item.name).trim();
+      const courseNumber = sstr(item.courseNumber || item.courseCode).trim();
+      const key = academicKey(item) || 'plan:' + courseKey(courseName, item.credits);
+      if (!courses.has(key)) courses.set(key, {
+        courseKey: key, courseName, courseNumber, courseCode: courseNumber, credits: null,
+        category: '', group: '', knowledgeGroup: '', kind: '', status: '', nodeIds: [], planTerm: '',
+      });
+      const c = courses.get(key);
+      c.credits ??= item.credits ?? item.credit ?? null;
+      c.category ||= item.category || '';
+      c.group ||= canonicalGroupName(groupLabel(item.group) || groupLabel(item.category));
+      if (item.group && !groupLabel(item.group)) c.knowledgeGroup ||= item.group;
+      if (item.status === '已通过' || item.passed === true) c.status = '已通过';
+      else if (c.status !== '已通过' && item.status === '已选') c.status = '已选';
+      else if (!c.status && (/^(不及格|需重修|待重修|未通过|未及格)$/.test(item.status) || failedAttempt(item))) c.status = '需重修';
+      return c;
     }
-    if (!record.recordId) throw new Error('成绩记录缺少 recordId');
-    if (!Array.isArray(record.attempts)) throw new Error('成绩记录 attempts 必须是数组');
-    for (const a of record.attempts) if (!isObj(a)) throw new Error('成绩记录 attempts 元素必须是对象');
+    for (const node of nodes) {
+      const path = [];
+      for (let p = node; p && path.length < nodes.length; p = byId.get(p.parentId)) path.push(p);
+      for (const item of node.courses || []) {
+        const c = include(item);
+        c.nodeIds.push(node.id);
+        c.kind ||= path.find(p => p.kind)?.kind || '';
+        c.group ||= canonicalGroupName(groupLabel(path.find(p => groupLabel(p.name))?.name));
+        if (canonicalGroupName(node.name) !== c.group && (node.parentId || node.name?.includes('知识群'))) c.knowledgeGroup ||= node.name;
+        c.category ||= c.group || node.name;
+      }
+    }
+    for (const item of Array.isArray(program?.courses) ? program.courses : []) {
+      if (!item || item.placeholder || !(item.courseName || item.name) || /补足/.test(item.courseName || item.name)) continue;
+      const c = include(item);
+      c.planTerm = item.planTerm || item.term || '';
+      c.kind ||= item.kind || '';
+      c.inProgram = true;
+    }
+    for (const item of recommended) {
+      if (!item.courseNumber || !item.courseName) continue;
+      const c = include(item);
+      c.offered = true;
+      c.planTerm = progress?.selectionTerm || c.planTerm;
+      c.category ||= item.courseNatureName || '';
+      c.group ||= canonicalGroupName(groupLabel(c.category));
+      // 目录「已选」只代表本期选了这门（可能还在选课系统里），不等于学校已计入在读；
+      // 两者必须分开：已在读由 status=已选 承接（不再进第六表），目录已选保留行并打标记。
+      if (item.selected === true && c.status !== '已通过') c.status = '已选';
+      if (item.alreadySelected === true || item.isChoose === true) c.alreadySelected = true;
+    }
+    const byName = new Map();
+    for (const c of courses.values()) {
+      const key = courseKey(c.courseName, c.credits);
+      byName.set(key, byName.has(key) ? null : c);
+    }
+    for (const term of planned || []) for (const item of term.courses || []) {
+      if (item.placeholder) continue;
+      const c = academicKey(item) ? courses.get(academicKey(item)) : byName.get(courseKey(item.courseName, item.credits));
+      if (c) c.planTerm ||= term.term;
+    }
+    for (const item of attempts) {
+      if (!academicKey(item)) continue;
+      let c = courses.get(academicKey(item));
+      const verdict = sstr(item.status).trim();
+      const undecided = /^(缓考|缺考|未考|待考|待定|未知|未出分|申请中|无成绩)$/.test(sstr(item.score).trim());
+      if (!c && (failedAttempt(item) || item.passed === true || undecided)) {
+        // 方案池外的成绩：仍建行以免丢失。有明确必修/选修类别才定性，缺归属证据的标待核对。
+        const label = sstr(item.category || item.group || item.kind);
+        const failed = failedAttempt(item) || /^(未通过|未及格|不及格|需重修|待重修)$/.test(verdict);
+        // 有课程性质（必修/选修）才定性；缺归属证据的标待核对，避免把无关失败课硬列为必修重修。
+        const status = failed ? (/必修|选修/.test(label) ? '需重修' : '待核对') : (undecided ? '待核对' : '');
+        c = {
+          courseKey: academicKey(item), courseName: sstr(item.courseName || item.name).trim(),
+          courseNumber: sstr(item.courseNumber || item.courseCode).trim(), courseCode: sstr(item.courseNumber || item.courseCode).trim(),
+          credits: item.credits ?? item.credit ?? null, category: label,
+          group: canonicalGroupName(groupLabel(item.group) || groupLabel(item.category)), knowledgeGroup: '', kind: '',
+          status, nodeIds: [], planTerm: '', inProgram: false, unlinked: true, undecided,
+        };
+        courses.set(c.courseKey, c);
+      }
+      if (!c) continue;
+      if (undecided) c.undecided = true;
+      include(item);
+      c.group = canonicalGroupName(groupLabel(item.group) || groupLabel(item.category)) || c.group;
+    }
+    // 成绩可能新到旧排列：只要出现过通过，就以已通过为准（只对池外行有影响，正常行 include 时已处理）。
+    if ([...courses.values()].some(c => c.unlinked)) {
+      const passedKeys = new Set();
+      for (const item of attempts) if (item && item.passed === true) passedKeys.add(academicKey(item));
+      for (const key of passedKeys) {
+        const c = courses.get(key);
+        if (c && c.status !== '已通过') c.status = '已通过';
+      }
+    }
+    const linked = attempts.map(item => {
+      const key = academicKey(item);
+      const c = courses.get(key);
+      const group = canonicalGroupName(groupLabel(item.group) || groupLabel(item.category)) || c?.group || '';
+      const knowledgeGroup = item.knowledgeGroup || (canonicalGroupName(item.group) !== group && item.group) || c?.knowledgeGroup || '';
+      return { ...item, courseKey: key, group, knowledgeGroup, category: item.category || c?.category || '' };
+    });
+    const requirements = nodes.filter(n => n.requiredCredits > 0).map(n => ({
+      id: n.id, name: n.name, minCredits: n.requiredCredits, match: { group: [canonicalGroupName(n.name)].filter(Boolean) },
+    }));
+    const list = [...courses.values()];
+    const result = {
+      attempts: linked,
+      nodes: nodes.map(n => ({ ...n, courses: n.courses?.map(item => {
+        const c = courses.get(academicKey(item));
+        return c ? { ...item, courseKey: c.courseKey, status: c.status || item.status } : item;
+      }) ?? null })),
+      program: program || list.length || requirements.length ? {
+        programId: '学校学业完成 · 已知课程', totalCredits: progress?.requiredCredits, requirements, ...program, courses: list,
+      } : null,
+    };
+    // #2140：一次算好课程群三列与分学期上限，前端直接读，不再各自按课程重算。
+    result.creditSummary = programCreditColumns({ progress, program: result.program, attempts: linked, selectedCourses });
+    result.creditLimits = inferTermCreditLimit({ attempts: linked, selectedCourses, currentTerm, termCreditLimits: explicitLimits });
+    return result;
+  }
+
+  // 第六表：只回答「离毕业还差什么」，行上带足够标记供前端显示，不做任何推断。
+  // - 必修缺口：即使已列首选也保留行（含首选已把缺口补齐的情况），用 picked 标注；
+  // - 纯选修失败：不进第六表（历史记录仍保留在成绩/学业页）；
+  // - 学校已计入在读（selected/已选）与目录已选（alreadySelected）区分；
+  // - 缓考等「有明确待出分证据」的课列待核对，不当欠修。
+  function futureCourses(data, plan, selected) {
+    const pickedKeys = new Set();
+    for (const item of plan.picked || []) {
+      pickedKeys.add(academicKey(item));
+      if (item && item.courseKey) pickedKeys.add(item.courseKey);
+    }
+    const selectedKeys = new Set();
+    for (const item of selected || []) {
+      selectedKeys.add(academicKey(item));
+      if (item && item.courseKey) selectedKeys.add(item.courseKey);
+    }
+    const gaps = new Map();
+    for (const row of plan.rows) {
+      gaps.set(row.id, row.requiredCredits === 0 ? gaps.get(row.parentId) : row.remaining);
+    }
+    const all = data.program && Array.isArray(data.program.courses) ? data.program.courses : [];
+    const labelOf = c => c.kind || c.group || c.category || '';
+    const isRequired = c => /必修/.test(labelOf(c));
+    const isElective = c => /选修/.test(labelOf(c));
+    const knownStatus = c => c.status === '已通过' || c.status === '已选';
+    const result = [];
+    const priority = ['需重修', '待修必修', '推荐选修', '待核对'];
+    for (const c of all) {
+      const key = c.courseKey || academicKey(c);
+      if (knownStatus(c) || selectedKeys.has(key)) continue;
+      const nodes = Array.isArray(c.nodeIds) ? c.nodeIds : [];
+      const remainings = nodes.map(id => Number(gaps.get(id)) || 0);
+      const remaining = remainings.reduce((sum, n) => sum + Math.max(0, n), 0);
+      const short = remainings.some(n => n > 0);
+      const picked = pickedKeys.has(key) || pickedKeys.has(academicKey(c));
+      let status = c.status;
+      // 缓考/缺考等：有明确待出分证据，列待核对，不按欠修处理。
+      if (!status && c.undecided === true) status = '待核对';
+      if (!status && (nodes.length || c.inProgram) && isRequired(c)) status = '待修必修';
+      if (status === '需重修' && isElective(c)) continue;
+      if (!status && isElective(c) && !short) continue;
+      if (!status && isElective(c) && short) status = '推荐选修';
+      // 必修缺口已被首选补齐（remaining 全 0）时仍要保留，交给前端显示「待修必修 · 已列首选」。
+      if (!status && remainings.length && !short) continue;
+      if (!status && !c.offered && !c.planTerm) continue;
+      // 已列首选的推荐/待核对行不再重复列；必修与需重修仍保留。
+      if (picked && status !== '待修必修' && status !== '需重修' && status !== '待核对') continue;
+      result.push({ ...c, status: status || '待核对', picked, remaining: Math.round(remaining * 100) / 100 });
+    }
+    return result.sort((a, b) => Number(!!b.offered) - Number(!!a.offered)
+      || priority.indexOf(a.status) - priority.indexOf(b.status)
+      || Number(!!a.picked) - Number(!!b.picked));
+  }
+  function round2(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
+  }
+
+  // 学分只在「明确大于 0 的数字」时算已知；缺失或 0 当未知，不按 0 计入汇总。
+  // 允许 0 的数值：0 是「确实是 0」，缺失才是未知（null）。
+  function knownNumber(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+  }
+
+  function creditNumber(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
+  function termOf(item) {
+    return normalizeTerm(sstr(item && (item.term || item.termCode || item.semester || item.termName)).trim());
+  }
+
+  function isSummerTerm(term) {
+    return /-3$/.test(sstr(term)) || /暑/.test(sstr(term));
+  }
+
+  function factKeyOf(item) {
+    const direct = sstr(item && item.courseKey);
+    if (direct) return direct;
+    const key = academicKey(item);
+    if (key) return key;
+    const name = sstr(item && (item.courseName || item.name)).trim();
+    return name ? courseKey(name, item && item.credits) : '';
+  }
+
+  // 学校两套课程群名混用：学业完成/成绩里是「基础必修课、专业选修课、通识教育必修课」，
+  // 培养方案里常写成「基础教育必修课、专业教育选修课」。按用户口径统一取成绩那套短名，
+  // 「X教育(必修/选修)课」折叠成「X(必修/选修)课」，通识教育保持原样（没有「通识」短名）。
+  function canonicalGroupName(value) {
+    const name = sstr(value).replace(/\s+/g, '').trim();
+    if (!name) return '';
+    const folded = /^(基础|专业)教育(必修|选修)课$/.exec(name);
+    if (folded) return folded[1] + folded[2] + '课';
+    return name;
+  }
+
+  function groupNamesOf(item) {
+    const names = [];
+    for (const raw of [item && item.group, item && item.knowledgeGroup, item && item.category]) {
+      const name = canonicalGroupName(raw);
+      if (name && !names.includes(name)) names.push(name);
+    }
+    return names;
+  }
+
+  // 每门课的事实：学分/所属群/是否通过/是否选过/修读次数/首次通过学期。
+  // 三路来源合并：历次成绩（含通过未过）、方案课程池、本期在读（selectedCourses）。
+  // 「已选」只认这四类证据；方案里状态未知的课不算已选（#2148）。
+  function collectCourseFacts(input) {
+    const source = input && typeof input === 'object' ? input : {};
+    const facts = new Map();
+    const ensure = (key, seed) => {
+      if (!key) return null;
+      if (!facts.has(key)) {
+        facts.set(key, {
+          key, courseCode: '', courseName: '', credits: null, groups: [], terms: [], nodeIds: [],
+          passed: false, chosen: false, attempts: 0, firstPassTerm: '', firstPassScore: '',
+          inProgram: false, status: '', detailKnown: false,
+        });
+      }
+      const fact = facts.get(key);
+      if (seed) {
+        if (!fact.courseCode && seed.courseCode) fact.courseCode = seed.courseCode;
+        if (!fact.courseName && seed.courseName) fact.courseName = seed.courseName;
+        if (fact.credits === null && seed.credits != null) fact.credits = seed.credits;
+      }
+      return fact;
+    };
+    const addGroups = (fact, names) => {
+      for (const name of names) if (!fact.groups.includes(name)) fact.groups.push(name);
+    };
+    const codeOf = item => sstr(item && (item.courseCode || item.courseNumber)).trim();
+    const nameOf = item => sstr(item && (item.courseName || item.name)).trim();
+    for (const item of Array.isArray(source.attempts) ? source.attempts : []) {
+      if (!item || typeof item !== 'object') continue;
+      const fact = ensure(factKeyOf(item), { courseCode: codeOf(item), courseName: nameOf(item), credits: creditNumber(item.credits != null ? item.credits : item.credit) });
+      if (!fact) continue;
+      fact.chosen = true;
+      fact.attempts += 1;
+      fact.detailKnown = true;
+      addGroups(fact, groupNamesOf(item));
+      const term = termOf(item);
+      if (term && !fact.terms.includes(term)) fact.terms.push(term);
+      if (item.passed === true) {
+        fact.passed = true;
+        if (!fact.firstPassTerm || (term && term < fact.firstPassTerm)) {
+          fact.firstPassTerm = term || fact.firstPassTerm;
+          fact.firstPassScore = sstr(item.score).trim();
+        }
+      }
+    }
+    const program = source.program && typeof source.program === 'object' ? source.program : null;
+    for (const course of program && Array.isArray(program.courses) ? program.courses : []) {
+      if (!course || typeof course !== 'object') continue;
+      const fact = ensure(factKeyOf(course), { courseCode: codeOf(course), courseName: nameOf(course), credits: creditNumber(course.credits != null ? course.credits : course.credit) });
+      if (!fact) continue;
+      fact.inProgram = true;
+      fact.detailKnown = true;
+      if (Array.isArray(course.nodeIds)) for (const id of course.nodeIds) {
+        const value = String(id);
+        if (!fact.nodeIds.includes(value)) fact.nodeIds.push(value);
+      }
+      addGroups(fact, groupNamesOf(course));
+      const status = sstr(course.status).trim();
+      if (status) fact.status = status;
+      // 程序里已通过的课一定算「修过」，所以必须计入累计已选，不能只算已修。
+      if (status === '已通过') { fact.passed = true; fact.chosen = true; }
+      if (status === '已选' || course.alreadySelected === true) fact.chosen = true;
+      const term = sstr(course.planTerm).trim();
+      if (term && !fact.terms.includes(normalizeTerm(term))) fact.terms.push(normalizeTerm(term));
+    }
+    for (const course of Array.isArray(source.selectedCourses) ? source.selectedCourses : []) {
+      if (!course || typeof course !== 'object') continue;
+      const fact = ensure(factKeyOf(course), { courseCode: codeOf(course), courseName: nameOf(course), credits: creditNumber(course.credits != null ? course.credits : course.credit) });
+      if (!fact) continue;
+      fact.chosen = true;
+      fact.detailKnown = true;
+      addGroups(fact, groupNamesOf(course));
+    }
+    return [...facts.values()];
+  }
+
+  // 课程群要求：progress.nodes 优先（学校学业完成），回退 program.requirements 的 match.group。
+  // 学校学业完成汇总口径：earnedCredits 是已修，currentCredits 只是「本期已选」。
+  // 没有课程明细时，累计已选 = 已修 + 本期在读，避免出现「已选 2 < 已修 4」的矛盾。
+  function summaryCreditsOf(entry) {
+    const earned = knownNumber(entry && entry.earnedCredits);
+    const current = knownNumber(entry && entry.currentCredits);
+    if (earned === null && current === null) return { passed: 0, selected: null };
+    return {
+      passed: earned === null ? 0 : earned,
+      selected: round2((earned === null ? 0 : earned) + (current === null ? 0 : current)),
+    };
+  }
+
+  function requirementIndex(input) {
+    const source = input && typeof input === 'object' ? input : {};
+    const progress = source.progress && typeof source.progress === 'object' ? source.progress : null;
+    const program = source.program && typeof source.program === 'object' ? source.program : null;
+    const byName = new Map();
+    const parentOf = new Map();
+    const put = (name, entry) => {
+      const key = canonicalGroupName(name);
+      if (!key) return;
+      // 统一显示规范名：方案长名（基础教育必修课）折叠成成绩短名（基础必修课），一列只留一行。
+      const record = { ...entry, name: key };
+      const prev = byName.get(key);
+      if (!prev) byName.set(key, record);
+      else if (prev.requiredCredits === null && record.requiredCredits !== null) byName.set(key, record);
+    };
+    for (const node of progress && Array.isArray(progress.nodes) ? progress.nodes : []) {
+      if (!node || typeof node !== 'object') continue;
+      const id = sstr(node.id).trim();
+      if (id && node.parentId != null) parentOf.set(id, sstr(node.parentId).trim());
+      put(node.name, {
+        id, name: sstr(node.name).trim(),
+        requiredCredits: creditNumber(node.requiredCredits != null ? node.requiredCredits : node.minCredits),
+        // 学校学业完成已给的群汇总：没有明细时直接用它，有明细时以明细为准，避免重复累加。
+        earnedCredits: knownNumber(node.earnedCredits != null ? node.earnedCredits : node.passedCredits),
+        currentCredits: knownNumber(node.currentCredits != null ? node.currentCredits : node.selectedCredits),
+        kind: sstr(node.kind || node.dimension).trim(),
+        isTop: !sstr(node.parentId).trim() || sstr(node.parentId).trim() === '-1',
+      });
+    }
+    for (const req of program && Array.isArray(program.requirements) ? program.requirements : []) {
+      if (!req || typeof req !== 'object') continue;
+      const groups = req.match && Array.isArray(req.match.group) ? req.match.group : [];
+      const names = groups.length ? groups.map(sstr) : [sstr(req.name).trim()];
+      for (const name of names) {
+        put(name, {
+          id: sstr(req.id).trim(), name: sstr(name).trim(),
+          requiredCredits: creditNumber(req.minCredits),
+          earnedCredits: knownNumber(req.earnedCredits),
+          currentCredits: knownNumber(req.currentCredits),
+          kind: sstr(req.kind || req.dimension).trim(),
+          isTop: !req.subRequirements || sstr(req.dimension).trim() !== 'category',
+        });
+      }
+    }
+    return { byName, parentOf };
+  }
+
+  // 二维表课程群三列（#2140/#2148）：要求 / 已选 / 已修。
+  // - 已选 = 历次成绩实际选过（含已通过、未通过）+ 本期在读，按 courseKey 去重；方案里状态未知的课不算；
+  // - 已修 = 已通过（status=已通过 或成绩 passed:true）去重；
+  // - 要求取学校学业完成节点，回退方案要求；未知给 null，不猜 0；
+  // - 知识群同样给要求，但 totals 默认不计入（避免与所属课程群重复相加）。
+  function summarizeMatrixGroupCredits(input) {
+    const source = input && typeof input === 'object' ? input : {};
+    const columns = Array.isArray(source.columns) ? [...new Set(source.columns.map(name => canonicalGroupName(name)).filter(Boolean))] : [];
+    const facts = collectCourseFacts(source);
+    const index = requirementIndex(source);
+    const names = columns.length ? columns : [...index.byName.keys()];
+    const rows = names.map(name => {
+      const fact = index.byName.get(name) || { id: '', name, requiredCredits: null, kind: '', isTop: true };
+      const inGroup = facts.filter(item => item.groups.includes(name));
+      const passedKeys = new Set();
+      const chosenKeys = new Set();
+      let passed = 0;
+      let chosen = 0;
+      let unknownSelected = 0;
+      let unknownPassed = 0;
+      for (const item of inGroup) {
+        if (item.chosen) {
+          if (!chosenKeys.has(item.key)) {
+            chosenKeys.add(item.key);
+            if (item.credits === null) unknownSelected += 1;
+            else chosen = round2(chosen + item.credits);
+          }
+        }
+        if (item.passed) {
+          if (!passedKeys.has(item.key)) {
+            passedKeys.add(item.key);
+            if (item.credits === null) unknownPassed += 1;
+            else passed = round2(passed + item.credits);
+          }
+        }
+      }
+      const isKnowledge = /knowledge|知识群/.test(sstr(fact.kind));
+      // 有课程明细就以明细为准（避免与学校汇总重复）；没有明细时用学校给的群汇总，仍没有才算未知。
+      // 只有「已修或已选」才算有明细证据；池内只有待修/未知候选时不能把学校汇总覆盖成 0。
+      const hasDetail = inGroup.some(item => item.passed || item.chosen);
+      const summary = summaryCreditsOf(fact);
+      const passedCredits = hasDetail ? passed : summary.passed;
+      const selectedCredits = hasDetail ? chosen : summary.selected;
+      return {
+        group: name,
+        id: fact.id || '',
+        kind: fact.kind || '',
+        requiredCredits: fact.requiredCredits !== undefined ? fact.requiredCredits : null,
+        selectedCredits,
+        passedCredits,
+        unknownSelected: hasDetail ? unknownSelected : 0,
+        unknownPassed: hasDetail ? unknownPassed : 0,
+        courses: inGroup.length,
+        hasDetail,
+        fromSummary: !hasDetail && summary.selected !== null,
+        isKnowledge,
+        countsInTotal: !isKnowledge,
+      };
+    });
+    const totalRequiredList = rows.filter(row => row.countsInTotal && row.requiredCredits !== null);
+    const totalRequired = totalRequiredList.length ? round2(totalRequiredList.reduce((s, row) => s + row.requiredCredits, 0)) : null;
+    const selectedKnown = rows.filter(row => row.countsInTotal && row.selectedCredits !== null);
+    const totalSelected = selectedKnown.length ? round2(selectedKnown.reduce((s, row) => s + row.selectedCredits, 0)) : null;
+    const totalPassed = round2(rows.filter(row => row.countsInTotal).reduce((s, row) => s + row.passedCredits, 0));
+    return { rows, totalRequired, totalSelected, totalPassed };
+  }
+
+  // 分学期已选学分（#2148）：只按每学期自己的选课求和，不跨期套值、不取整。
+  // 入参：历次成绩（含通过/未过）+ 本期在读 selectedCourses + 手填 termCreditLimits。
+  function inferTermCreditLimit(input) {
+    const source = input && typeof input === 'object' ? input : {};
+    const explicit = new Map();
+    for (const item of Array.isArray(source.termCreditLimits) ? source.termCreditLimits : []) {
+      if (!item || typeof item !== 'object') continue;
+      const term = normalizeTerm(sstr(item.term || item.termCode).trim());
+      const value = creditNumber(item.termCreditLimit != null ? item.termCreditLimit : item.limit);
+      if (term && value !== null) explicit.set(term, round2(value));
+    }
+    const buckets = new Map();
+    const bucketOf = term => {
+      if (!buckets.has(term)) buckets.set(term, { term, keys: new Set(), unknownKeys: new Set(), credits: 0, retakeCredits: 0 });
+      return buckets.get(term);
+    };
+    for (const item of Array.isArray(source.attempts) ? source.attempts : []) {
+      if (!item || typeof item !== 'object') continue;
+      const term = termOf(item);
+      const key = factKeyOf(item);
+      if (!term || !key) continue;
+      const bucket = bucketOf(term);
+      if (bucket.keys.has(key) || bucket.unknownKeys.has(key)) continue;
+      const value = creditNumber(item.credits != null ? item.credits : item.credit);
+      if (value === null) bucket.unknownKeys.add(key);
+      else {
+        bucket.keys.add(key);
+        bucket.credits = round2(bucket.credits + value);
+        if (item.retake === true) bucket.retakeCredits = round2(bucket.retakeCredits + value);
+      }
+    }
+    const currentTerm = normalizeTerm(sstr(source.currentTerm || source.selectionTerm).trim());
+    for (const course of Array.isArray(source.selectedCourses) ? source.selectedCourses : []) {
+      if (!course || typeof course !== 'object') continue;
+      const key = factKeyOf(course);
+      if (!key) continue;
+      const term = termOf(course) || currentTerm;
+      if (!term) continue;
+      const bucket = bucketOf(term);
+      if (bucket.keys.has(key) || bucket.unknownKeys.has(key)) continue;
+      const value = creditNumber(course.credits != null ? course.credits : course.credit);
+      if (value === null) bucket.unknownKeys.add(key);
+      else {
+        bucket.keys.add(key);
+        bucket.credits = round2(bucket.credits + value);
+      }
+    }
+    const terms = [...buckets.values()].map(bucket => {
+      const explicitLimit = explicit.get(bucket.term);
+      const known = bucket.keys.size > 0;
+      return {
+        term: bucket.term,
+        isSummer: isSummerTerm(bucket.term),
+        courses: bucket.keys.size + bucket.unknownKeys.size,
+        credits: known ? round2(bucket.credits) : null,
+        unknownCourses: bucket.unknownKeys.size,
+        retakeCredits: round2(bucket.retakeCredits),
+        // 每期上限是该期已选总和，先求和再向上取整（不逐课取整）；手填限额优先且保留原值。
+        // 明细里的课程/已选/已修学分仍保留小数，只有「学期上限」是整数。
+        limit: explicitLimit !== undefined ? explicitLimit : (known ? Math.ceil(round2(bucket.credits)) : null),
+        limitSource: explicitLimit !== undefined ? 'explicit' : (known ? 'term-total' : 'none'),
+      };
+    }).sort((a, b) => a.term.localeCompare(b.term));
+    const byTerm = {};
+    const byTermCredits = {};
+    for (const term of terms) { byTerm[term.term] = term.limit; byTermCredits[term.term] = term.credits; }
+    const current = currentTerm ? terms.find(term => term.term === currentTerm) : null;
+    return {
+      terms,
+      byTerm,
+      byTermCredits,
+      summerTerms: terms.filter(term => term.isSummer),
+      currentTerm: currentTerm || '',
+      currentLimit: current ? current.limit : null,
+      currentLimitSource: current ? current.limitSource : 'none',
+      explicit: { used: explicit.size > 0 },
+      source: terms.length ? 'history' : 'none',
+    };
+  }
+
+  function termCreditLimits(attempts, options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    return inferTermCreditLimit({
+      attempts,
+      selectedCourses: opts.selectedCourses || (opts.currentSelectedCredits ? [{ courseKey: '__current__', credits: opts.currentSelectedCredits }] : []),
+      currentTerm: opts.currentTerm || '',
+      termCreditLimits: opts.explicitLimits || opts.termCreditLimits || [],
+    });
+  }
+
+  function programCreditColumns(input) {
+    const source = input && typeof input === 'object' ? input : {};
+    const facts = collectCourseFacts(source);
+    const index = requirementIndex(source);
+    const progress = source.progress && typeof source.progress === 'object' ? source.progress : null;
+    const nodes = progress && Array.isArray(progress.nodes) ? progress.nodes : [];
+    const requirements = [];
+    for (const [name, entry] of index.byName) {
+      if (entry.requiredCredits === null) continue;
+      requirements.push(entry);
+    }
+    // 方案外的课也有学校给的课程群（基础必修/基础选修/专业必修/专业选修/通识教育等）：
+    // 有归属就归群（要求给 null、标 observed），不要求先入方案池；没有群证据的才留在未标注桶里待核对。
+    const seenNames = new Set(requirements.map(entry => entry.name));
+    for (const item of facts) for (const name of item.groups) {
+      if (seenNames.has(name)) continue;
+      seenNames.add(name);
+      requirements.push({ id: '', name, requiredCredits: null, earnedCredits: null, currentCredits: null, kind: 'observed', isTop: true, observed: true });
+    }
+    const groups = requirements.map(entry => {
+      const inGroup = facts.filter(item => item.groups.includes(entry.name));
+      const sums = tallyFacts(inGroup);
+      // 只有「已修或已选」才算有明细证据；池内只有待修/未知候选时不能把学校汇总覆盖成 0。
+      const hasDetail = inGroup.some(item => item.passed || item.chosen);
+      const summary = summaryCreditsOf(entry);
+      const passedCredits = hasDetail ? sums.passedCredits : summary.passed;
+      const selectedCredits = hasDetail ? sums.selectedCredits : summary.selected;
+      return {
+        id: entry.id || '',
+        name: entry.name,
+        requiredCredits: entry.requiredCredits,
+        passedCredits,
+        selectedCredits,
+        remainingCredits: entry.requiredCredits === null ? null : round2(Math.max(0, entry.requiredCredits - passedCredits)),
+        unknownPassed: hasDetail ? sums.unknownPassed : 0,
+        unknownSelected: hasDetail ? sums.unknownSelected : 0,
+        courses: inGroup.length,
+        passedCourses: sums.passedCourses,
+        selectedCourses: hasDetail ? sums.selectedCourses : 0,
+        passedRows: sums.passedRows,
+        hasDetail,
+        fromSummary: !hasDetail && summary.selected !== null,
+        observed: entry.observed === true,
+        isTop: entry.isTop,
+      };
+    });
+    const covered = new Set();
+    for (const entry of requirements) for (const item of facts) if (item.groups.includes(entry.name)) covered.add(item.key);
+    const orphanFacts = facts.filter(item => !covered.has(item.key));
+    const orphan = tallyFacts(orphanFacts);
+    const all = tallyFacts(facts);
+    const topRequired = groups.filter(g => g.isTop && g.requiredCredits !== null).reduce((s, g) => s + g.requiredCredits, 0);
+    const programTotal = creditNumber(source.program && source.program.totalCredits);
+    const progressTotal = creditNumber(progress && progress.requiredCredits);
+    return {
+      groups,
+      rows: groups,
+      unknown: {
+        rows: orphan.passedRows,
+        courses: orphanFacts.length,
+        passedCredits: orphan.passedCredits,
+        selectedCredits: orphan.selectedCredits,
+        unknownPassed: orphan.unknownPassed,
+        unknownSelected: orphan.unknownSelected,
+      },
+      totals: (() => {
+        // 合计按顶层群相加（父子不重复）；没有顶层群时退回按课程去重的结果。
+        // 混合来源：有明细的群按课程 key 去重累加，只有学校汇总的群直接加各自的汇总值，
+        // 这样「有汇总的群」不会被「有成绩的群」抹掉，也不会把同一门课算两次。
+        const topGroups = groups.filter(group => group.isTop);
+        const seenPassed = new Set();
+        const seenSelected = new Set();
+        let passedSum = 0;
+        let selectedSum = 0;
+        let selectedKnown = false;
+        // 未归属任何课程群的成绩也要计入合计（它们只出现在未标注桶里，不能凭空消失）。
+        const coveredKeys = new Set();
+        for (const group of groups) for (const item of facts) if (item.groups.includes(group.name)) coveredKeys.add(item.key);
+        for (const group of topGroups) {
+          if (group.fromSummary) {
+            passedSum = round2(passedSum + group.passedCredits);
+            if (group.selectedCredits !== null) { selectedSum = round2(selectedSum + group.selectedCredits); selectedKnown = true; }
+            continue;
+          }
+          for (const item of facts) {
+            if (!item.groups.includes(group.name)) continue;
+            if (item.passed && !seenPassed.has(item.key)) {
+              seenPassed.add(item.key);
+              if (item.credits !== null) passedSum = round2(passedSum + item.credits);
+            }
+            if (item.chosen && !seenSelected.has(item.key)) {
+              seenSelected.add(item.key);
+              if (item.credits !== null) { selectedSum = round2(selectedSum + item.credits); selectedKnown = true; }
+            }
+          }
+        }
+        for (const item of facts) {
+          if (coveredKeys.has(item.key)) continue;
+          if (item.passed && !seenPassed.has(item.key)) {
+            seenPassed.add(item.key);
+            if (item.credits !== null) passedSum = round2(passedSum + item.credits);
+          }
+          if (item.chosen && !seenSelected.has(item.key)) {
+            seenSelected.add(item.key);
+            if (item.credits !== null) { selectedSum = round2(selectedSum + item.credits); selectedKnown = true; }
+          }
+        }
+        return {
+          requiredCredits: progressTotal !== null ? progressTotal : (programTotal !== null ? programTotal : (topRequired > 0 ? round2(topRequired) : null)),
+          passedCredits: passedSum,
+          selectedCredits: selectedKnown ? selectedSum : null,
+          unknownPassed: all.unknownPassed,
+          unknownSelected: all.unknownSelected,
+        };
+      })(),
+      source: requirements.length ? (index.byName.size ? 'program' : 'observed') : 'none',
+      nodeCount: nodes.length,
+    };
+  }
+
+  function tallyFacts(list) {
+    const passed = new Map();
+    const chosen = new Map();
+    const unknownPassed = new Set();
+    const unknownChosen = new Set();
+    const detail = new Map();
+    for (const item of list) {
+      if (item.passed) {
+        if (item.credits === null) unknownPassed.add(item.key);
+        else passed.set(item.key, item.credits);
+        if (!detail.has(item.key)) {
+          detail.set(item.key, {
+            courseKey: item.key,
+            courseCode: item.courseCode,
+            courseName: item.courseName,
+            credits: item.credits,
+            group: item.groups[0] || '',
+            term: item.firstPassTerm || '',
+            score: item.firstPassScore || '',
+            attempts: item.attempts,
+          });
+        }
+      }
+      if (item.chosen) {
+        if (item.credits === null) unknownChosen.add(item.key);
+        else chosen.set(item.key, item.credits);
+      }
+    }
+    const sum = map => round2([...map.values()].reduce((total, value) => total + value, 0));
+    return {
+      passedCredits: sum(passed),
+      selectedCredits: sum(chosen),
+      unknownPassed: unknownPassed.size,
+      unknownSelected: unknownChosen.size,
+      passedCourses: passed.size + unknownPassed.size,
+      selectedCourses: chosen.size + unknownChosen.size,
+      passedRows: [...detail.values()].sort((a, b) => sstr(a.term).localeCompare(sstr(b.term)) || a.courseName.localeCompare(b.courseName, 'zh-CN')),
+    };
+  }
+
+  // 已修课程清单：右栏用。按 courseKey 去重，term/成绩取最早通过那次，重修给次数。
+  function completedCourses(input) {
+    const columns = programCreditColumns(input);
+    const groups = columns.groups.map(g => ({
+      id: g.id, name: g.name, requiredCredits: g.requiredCredits, credits: g.passedCredits, rows: g.passedRows,
+    }));
+    if (columns.unknown.rows.length) {
+      groups.push({ id: '__unknown__', name: '未标注课程群', requiredCredits: null, credits: columns.unknown.passedCredits, rows: columns.unknown.rows, unknown: true });
+    }
+    const seen = new Set();
+    const rows = [];
+    for (const group of groups) for (const row of group.rows) {
+      if (!row.courseKey || seen.has(row.courseKey)) continue;
+      seen.add(row.courseKey);
+      rows.push({ ...row, credits: row.credits === null ? null : Number(row.credits) });
+    }
+    rows.sort((a, b) => sstr(a.term).localeCompare(sstr(b.term)) || a.courseName.localeCompare(b.courseName, 'zh-CN'));
+    return {
+      rows,
+      groups,
+      totalCredits: round2(rows.reduce((total, row) => total + (Number(row.credits) || 0), 0)),
+      unknownCredits: rows.filter(row => row.credits === null).length,
+    };
+  }
+
+  // 未来规划右栏：只回选中群的已修明细（零已修群留空、匹配不到标 missing）。
+  function groupPassedCourses(input, groupNames) {
+    const columns = programCreditColumns(input);
+    const wanted = Array.isArray(groupNames) ? [...new Set(groupNames.map(name => canonicalGroupName(name)).filter(Boolean))] : [];
+    const names = wanted.length ? wanted : columns.groups.filter(g => g.isTop).map(g => g.name);
+    const groups = names.map(name => {
+      const hit = columns.groups.find(g => g.name === name);
+      return hit
+        ? { name, id: hit.id, requiredCredits: hit.requiredCredits, credits: hit.passedCredits, rows: hit.passedRows, unknown: hit.unknownPassed }
+        : { name, id: '', requiredCredits: null, credits: 0, rows: [], unknown: 0, missing: true };
+    });
+    return { groups, totalCredits: round2(groups.reduce((s, g) => s + (g.credits || 0), 0)) };
+  }
+
+
+
+  function academicRecordCourses(record) {
+    if (!Array.isArray(record)) {
+      if (!isObj(record) || record.schemaVersion !== 1 || record.kind !== 'student-academic-record') {
+        throw new Error('成绩记录必须是 student-academic-record v1 JSON');
+      }
+      if (!record.recordId) throw new Error('成绩记录缺少 recordId');
+      record = record.attempts;
+    }
+    if (!Array.isArray(record)) throw new Error('成绩记录 attempts 必须是数组');
+    for (const a of record) if (!isObj(a)) throw new Error('成绩记录 attempts 元素必须是对象');
 
     const readCredits = (v) => {
       if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
@@ -1409,13 +2294,14 @@
     };
     const slots = [];
     const byCode = new Map();
-    for (const a of record.attempts) {
+    for (const a of record) {
       const rawCode = a.courseCode;
       const code = typeof rawCode === 'string' ? rawCode.trim() : (typeof rawCode === 'number' && Number.isFinite(rawCode) ? String(rawCode) : '');
-      let slot = code ? byCode.get(code) : null;
+      const key = academicKey(a);
+      let slot = code ? byCode.get(key) : null;
       if (!slot) {
         slot = { row: { courseNumber: code, courseName: '', credits: null, category: '', group: '', status: '' }, passed: false, failed: false };
-        if (code) byCode.set(code, slot);
+        if (code) byCode.set(key, slot);
         slots.push(slot);
       }
       const r = slot.row;
@@ -1424,7 +2310,7 @@
       if (!r.category) r.category = sstr(a.category).trim();
       if (!r.group) r.group = sstr(a.group).trim();
       if (a.passed === true) slot.passed = true;
-      if (a.passed === false && typeof a.score === 'number' && Number.isFinite(a.score)) slot.failed = true;
+      if (failedAttempt(a)) slot.failed = true;
     }
     return slots
       .filter(s => s.passed || s.failed)
@@ -1433,10 +2319,13 @@
 
   return {
     CANDIDATE_STATUS,
-    DEFAULT_RUSH_ACTION_GAP_MS: 300,
-    TERMINAL_TASK_STATUSES: new Set(['paused', 'manual', 'permanent-failed', 'max-attempts', 'deadline']),
+    MAX_FALLBACKS,
+    modeSwitchGroup,
+  stepGroups,
+    DEFAULT_GRAB_ACTION_GAP_MS: 300,
+    TERMINAL_TASK_STATUSES: new Set(['paused', 'manual', 'locked', 'permanent-failed', 'max-attempts', 'deadline']),
     storedTaskMode,
-    taskModeName,
+    taskModeName: storedTaskMode,
     sameTerm,
     normalizeTerm,
     UUID_RE,
@@ -1470,9 +2359,21 @@
     buildGapBoard,
     quickPickCategory,
     mergePresetTargets,
+    selectedPresetTargets,
     isCapacityRejection,
+    isQueueBusyMessage,
     scheduleRelation,
-    planWatchRotation,
+    planSnipRotation,
+    academicKey,
+    canonicalGroupName,
+    linkAcademicCourses,
+    futureCourses,
+    programCreditColumns,
+    termCreditLimits,
+    completedCourses,
+    groupPassedCourses,
+    inferTermCreditLimit,
+    summarizeMatrixGroupCredits,
     buildAcademicPlan,
     academicRecordCourses,
   };

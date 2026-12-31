@@ -1,23 +1,31 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const profileModel = require('./profile');
-const { storedTaskMode, DEFAULT_RUSH_ACTION_GAP_MS } = require('../public/lib/course-rules');
+const { DEFAULTS: DEFAULT_APPEARANCE, isLightColor } = require('../public/lib/appearance');
+const { storedTaskMode, DEFAULT_GRAB_ACTION_GAP_MS, normalizeTerm } = require('../public/lib/course-rules');
+
+const LEGACY_MODES = Object.freeze({ snip: 'watch', grab: 'rush' });
 
 const DEFAULT_SETTINGS = Object.freeze({
   portal: 'standard',
-  watchMinSeconds: 20,
-  watchMaxSeconds: 30,
-  rushActionGapMs: DEFAULT_RUSH_ACTION_GAP_MS,
+  snipMinSeconds: 20,
+  snipMaxSeconds: 30,
+  grabActionGapMs: DEFAULT_GRAB_ACTION_GAP_MS,
   autoConfirm: true,
   autoPickExperiment: false,
   dryRun: true,
   keepAlive: false,
+  disableIdentityWarning: false,
+  // 允许跳过「批次开放时间」本地等待（默认关闭）：开启后即使 course.beginTime 未到也会直接提交，
+  // 用于学校已实际开放但目录里的批次起始时间过期/不准的场景。
+  ignoreBatchOpenTime: false,
   maxAttempts: 8,
   baseBackoffMs: 1000,
   batchDeadlineAt: null,
   creditTerm: '',
   termCreditLimit: null,
   termCredits: null,
+  termCreditLimits: [],
 });
 
 const DEFAULT_STATE = {
@@ -30,7 +38,7 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-function parseRushActionGap(value) {
+function parseGrabActionGap(value) {
   const gap = typeof value === 'string' && value.trim() ? Number(value) : value;
   return Number.isFinite(gap) && gap >= 0 ? gap : null;
 }
@@ -40,21 +48,68 @@ function validCredits(value) {
     Number(value.toFixed(2)) === value;
 }
 
+function normalizeCreditValue(value) {
+  if (value === null || value === undefined || typeof value === 'boolean') return null;
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string' && !value.trim()) return null;
+  const numeric = typeof value === 'string' ? Number(value.trim()) : value;
+  return validCredits(numeric) ? numeric : null;
+}
+
 function validCreditSettings({ creditTerm, termCreditLimit, termCredits }) {
   if (creditTerm === '' && termCreditLimit === null && termCredits === null) return true;
   return typeof creditTerm === 'string' && creditTerm.trim().length > 0 && creditTerm.trim() !== '未识别学期' &&
     validCredits(termCreditLimit) && termCreditLimit > 0 && validCredits(termCredits);
 }
 
+function normalizeTermCreditLimits(input) {
+  const byTerm = new Map();
+  for (const item of Array.isArray(input) ? input : []) {
+    if (!item || typeof item !== 'object') continue;
+    const rawTerm = typeof item.term === 'string' ? item.term.trim() : '';
+    const term = rawTerm ? normalizeTerm(rawTerm) : '';
+    const limit = Number(item.termCreditLimit);
+    if (!term || term === '未识别学期' || !validCredits(limit) || limit <= 0) continue;
+    byTerm.set(term, { term, termCreditLimit: limit });
+  }
+  return [...byTerm.values()].sort((a, b) => b.term.localeCompare(a.term));
+}
+
+function upsertTermCreditLimit(list, termValue, limitValue) {
+  const current = normalizeTermCreditLimits(list);
+  const rawTerm = typeof termValue === 'string' ? termValue.trim() : '';
+  const term = rawTerm ? normalizeTerm(rawTerm) : '';
+  const limit = Number(limitValue);
+  if (!term || term === '未识别学期' || !validCredits(limit) || limit <= 0) return current;
+  const next = current.filter(item => item.term !== term);
+  next.push({ term, termCreditLimit: limit });
+  return next.sort((a, b) => b.term.localeCompare(a.term));
+}
+
+function normalizeSettingNames(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
+  const settings = { ...input };
+  for (const [legacy, current] of [
+    ['watchMinSeconds', 'snipMinSeconds'],
+    ['watchMaxSeconds', 'snipMaxSeconds'],
+    ['rushActionGapMs', 'grabActionGapMs'],
+  ]) {
+    if (settings[current] === undefined && Object.hasOwn(settings, legacy)) settings[current] = settings[legacy];
+    delete settings[legacy];
+  }
+  delete settings.rushRoundSeconds;
+  return settings;
+}
+
 function normalizeSettings(savedSettings) {
-  const source = savedSettings && typeof savedSettings === 'object' && !Array.isArray(savedSettings) ? savedSettings : {};
+  const source = normalizeSettingNames(savedSettings);
   const settings = { ...DEFAULT_SETTINGS, ...source };
   settings.portal = DEFAULT_SETTINGS.portal;
-  const min = Number(source.watchMinSeconds);
-  const max = Number(source.watchMaxSeconds);
-  settings.watchMinSeconds = Number.isFinite(min) && min > 0 ? min : DEFAULT_SETTINGS.watchMinSeconds;
-  settings.watchMaxSeconds = Number.isFinite(max) && max >= settings.watchMinSeconds ? max : DEFAULT_SETTINGS.watchMaxSeconds;
-  settings.rushActionGapMs = parseRushActionGap(source.rushActionGapMs) ?? DEFAULT_RUSH_ACTION_GAP_MS;
+  const min = Number(source.snipMinSeconds);
+  const max = Number(source.snipMaxSeconds);
+  settings.snipMinSeconds = Number.isFinite(min) && min > 0 ? min : DEFAULT_SETTINGS.snipMinSeconds;
+  settings.snipMaxSeconds = Number.isFinite(max) && max >= settings.snipMinSeconds ? max : DEFAULT_SETTINGS.snipMaxSeconds;
+  settings.grabActionGapMs = parseGrabActionGap(source.grabActionGapMs) ?? DEFAULT_GRAB_ACTION_GAP_MS;
   settings.autoConfirm = typeof source.autoConfirm === 'boolean' ? source.autoConfirm : DEFAULT_SETTINGS.autoConfirm;
   settings.autoPickExperiment = typeof source.autoPickExperiment === 'boolean' ? source.autoPickExperiment : DEFAULT_SETTINGS.autoPickExperiment;
   settings.dryRun = typeof source.dryRun === 'boolean' ? source.dryRun : DEFAULT_SETTINGS.dryRun;
@@ -64,7 +119,10 @@ function normalizeSettings(savedSettings) {
     settings.termCredits = null;
     settings.dryRun = true;
   }
+  settings.termCreditLimits = normalizeTermCreditLimits(source.termCreditLimits);
   settings.keepAlive = source.keepAlive === true;
+  settings.disableIdentityWarning = source.disableIdentityWarning === true;
+  settings.ignoreBatchOpenTime = source.ignoreBatchOpenTime === true;
   const attempts = Number(source.maxAttempts);
   settings.maxAttempts = Number.isInteger(attempts) && attempts >= 1 && attempts <= 100 ? attempts : DEFAULT_SETTINGS.maxAttempts;
   settings.maxAttemptsExplicit = source.maxAttemptsExplicit === true || (source.maxAttemptsExplicit === undefined && settings.maxAttempts !== DEFAULT_SETTINGS.maxAttempts);
@@ -74,12 +132,46 @@ function normalizeSettings(savedSettings) {
   return settings;
 }
 
-function normalizeCourseForLoad(raw) {
+function normalizeRecordMode(record) {
+  const mode = storedTaskMode(record?.mode);
+  return mode && mode !== record.mode ? { ...record, mode } : record;
+}
+
+const WITHDRAWAL_RESTART_HOLD_MESSAGE = '重启时退选结果未确认：请只读核对原课是否已退，禁止重复退选';
+
+function normalizeCoursesForLoad(courses) {
+  if (!Array.isArray(courses)) return [];
+  const interrupted = new Set(courses
+    .filter(item => item?.replacement?.group && item.replacement.withdrawalInFlight)
+    .map(item => item.replacement.group));
+  return courses.map(item => normalizeCourseForLoad(item, interrupted)).filter(Boolean);
+}
+
+function normalizeCourseForLoad(raw, interrupted = null) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const course = { ...raw };
-  if (course.mode) course.mode = storedTaskMode(course.mode) || course.mode;
-  const startMs = course.mode === 'rush' && course.startAt ? new Date(course.startAt).getTime() : NaN;
-  if (course.status === 'checking' || course.status === 'verifying' || course.submissionInFlight === true) {
+  const course = { ...normalizeRecordMode(raw) };
+  if (course.replacement && typeof course.replacement === 'object' &&
+      course.replacement.original && typeof course.replacement.original === 'object') {
+    course.replacement = {
+      ...course.replacement,
+      original: { ...course.replacement.original, credit: normalizeCreditValue(course.replacement.original.credit) },
+    };
+  }
+  const startMs = course.mode === 'grab' && course.startAt ? new Date(course.startAt).getTime() : NaN;
+  const withdrawalInFlight = course.replacement?.withdrawalInFlight;
+  if (withdrawalInFlight || interrupted?.has?.(course.replacement?.group)) {
+    // 整组暂停。仅退选发起行的在途标记属于原课，其他行已有的选课核验仍须保留。
+    if (withdrawalInFlight) {
+      course.submissionInFlight = false;
+      delete course.pendingVerification;
+      delete course.pausedFromStatus;
+    }
+    course.replacement = { ...course.replacement, review: true };
+    delete course.replacement.withdrawalInFlight;
+    course.status = 'manual';
+    course.nextCheckAt = 0;
+    course.lastResult = { ...(course.lastResult || {}), checkedAt: new Date().toISOString(), message: WITHDRAWAL_RESTART_HOLD_MESSAGE };
+  } else if (course.status === 'checking' || course.status === 'verifying' || course.submissionInFlight === true) {
     // A crash/restart during a check may have happened after a submission was sent.
     // Park it conservatively; it must be verified before any resubmission.
     if (!course.pausedFromStatus) course.pausedFromStatus = 'checking';
@@ -117,6 +209,7 @@ function normalizeState(saved) {
     if (!['settings', 'courses', 'completed'].includes(key)) state[key] = source[key];
   }
   state.settings = normalizeSettings(source.settings);
+  if (state.appointment) state.appointment = normalizeRecordMode(state.appointment);
   if (source.settings?.portal && source.settings.portal !== state.settings.portal) {
     state.settings.dryRun = true;
     if (state.appointment?.status === 'scheduled') {
@@ -127,8 +220,8 @@ function normalizeState(saved) {
       };
     }
   }
-  state.courses = (Array.isArray(source.courses) ? source.courses : []).map(normalizeCourseForLoad).filter(Boolean);
-  state.completed = Array.isArray(source.completed) ? source.completed.slice(0, 100) : [];
+  state.courses = normalizeCoursesForLoad(source.courses);
+  state.completed = Array.isArray(source.completed) ? source.completed.slice(0, 100).map(normalizeRecordMode) : [];
   return state;
 }
 
@@ -209,6 +302,13 @@ function summarizeProfile(profile, updatedAt) {
   };
 }
 
+function parseAppearance(value) {
+  const { color, unrestricted } = value || {};
+  if (typeof unrestricted !== 'boolean' || typeof color !== 'string' || !/^#[a-f0-9]{6}$/i.test(color)) return null;
+  if (!unrestricted && !isLightColor(color)) return null;
+  return { color: color.toLowerCase(), unrestricted };
+}
+
 class Store {
   constructor(filePath, options = {}) {
     this.filePath = filePath;
@@ -237,7 +337,7 @@ class Store {
   }
 
   _modeTasksPath(profileId, mode) {
-    if (!['watch', 'rush'].includes(mode)) throw new Error('mode 必须是 watch 或 rush');
+    if (!['snip', 'grab'].includes(mode)) throw new Error('mode 必须是 snip 或 grab');
     return path.join(this._workspaceDir(profileId), mode + '-tasks.json');
   }
 
@@ -246,12 +346,16 @@ class Store {
     return path.join(this.profilesDir, profileId, 'profile.json');
   }
 
-  _loadModeTasks(filePath, mode) {
+  _loadModeTasks(filePath, mode, allowLegacy = true) {
     let raw;
     try {
       raw = fs.readFileSync(filePath, 'utf8');
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
+      if (allowLegacy) {
+        const legacyPath = path.join(path.dirname(filePath), LEGACY_MODES[mode] + '-tasks.json');
+        return this._loadModeTasks(legacyPath, mode, false);
+      }
       return { exists: false, tasks: [] };
     }
     try {
@@ -262,9 +366,9 @@ class Store {
         if (!item || typeof item.id !== 'string' || !item.id.trim() || (item.mode != null && storedTaskMode(item.mode) !== mode)) {
           throw new Error(`第 ${index + 1} 个任务缺少有效 ID 或模式与文件不符`);
         }
-        return normalizeCourseForLoad({ ...item, mode });
+        return { ...item, mode };
       });
-      return { exists: true, tasks };
+      return { exists: true, tasks: normalizeCoursesForLoad(tasks) };
     } catch (error) {
       const failure = new Error(`${mode} 任务文件损坏，请检查 ${filePath} 后重试`, { cause: error });
       failure.code = 'CORRUPT_MODE_TASKS';
@@ -284,14 +388,14 @@ class Store {
       state = normalizeState(null);
     }
     const legacy = Array.isArray(state.courses) ? state.courses : [];
-    const watch = this._loadModeTasks(this._modeTasksPath(profileId, 'watch'), 'watch');
-    const rush = this._loadModeTasks(this._modeTasksPath(profileId, 'rush'), 'rush');
-    if (watch.exists || rush.exists) {
-      const legacyWatch = legacy.filter(course => (course.mode === 'rush' ? 'rush' : 'watch') === 'watch');
-      const legacyRush = legacy.filter(course => course.mode === 'rush');
+    const snip = this._loadModeTasks(this._modeTasksPath(profileId, 'snip'), 'snip');
+    const grab = this._loadModeTasks(this._modeTasksPath(profileId, 'grab'), 'grab');
+    if (snip.exists || grab.exists) {
+      const legacySnip = legacy.filter(course => course.mode !== 'grab');
+      const legacyGrab = legacy.filter(course => course.mode === 'grab');
       state.courses = [
-        ...(watch.exists ? watch.tasks : legacyWatch),
-        ...(rush.exists ? rush.tasks : legacyRush),
+        ...(snip.exists ? snip.tasks : legacySnip),
+        ...(grab.exists ? grab.tasks : legacyGrab),
       ];
     }
     return state;
@@ -315,8 +419,12 @@ class Store {
 
   load() {
     let pointerId = null;
+    this.hideDefaultWorkspace = false;
+    this.appearance = DEFAULT_APPEARANCE;
     try {
       const pointer = JSON.parse(fs.readFileSync(this.activeFile, 'utf8'));
+      this.appearance = parseAppearance(pointer?.appearance) || DEFAULT_APPEARANCE;
+      this.hideDefaultWorkspace = pointer?.hideDefaultWorkspace === true;
       if (pointer && (pointer.profileId === null || typeof pointer.profileId === 'string')) pointerId = pointer.profileId;
     } catch (error) {
       if (error.code !== 'ENOENT') console.warn(`无法读取当前档案指针，将使用默认工作区: ${error.message}`);
@@ -381,21 +489,57 @@ class Store {
     }
   }
 
-  save() {
+  activePointer(profileId, hideDefaultWorkspace = this.hideDefaultWorkspace, appearance = this.appearance) {
+    const pointer = hideDefaultWorkspace ? { profileId, hideDefaultWorkspace } : { profileId };
+    if (appearance.unrestricted || appearance.color !== DEFAULT_APPEARANCE.color) pointer.appearance = appearance;
+    return JSON.stringify(pointer, null, 2) + '\n';
+  }
+
+  saveAppearance(value) {
+    const appearance = parseAppearance(value);
+    if (!appearance) return false;
+    this._writeAtomic(this.activeFile, this.activePointer(this.activeProfileId, this.hideDefaultWorkspace, appearance));
+    this.appearance = appearance;
+    return true;
+  }
+
+  save(hideDefaultWorkspace = this.hideDefaultWorkspace) {
     const profileId = this.activeProfileId;
-    const tasks = Array.isArray(this.state.courses) ? this.state.courses : [];
-    const watchTasks = tasks.filter(course => (course.mode === 'rush' ? 'rush' : 'watch') === 'watch');
-    const rushTasks = tasks.filter(course => course.mode === 'rush');
+    const tasks = Array.isArray(this.state.courses) ? this.state.courses.map(normalizeRecordMode) : [];
+    const snipTasks = tasks.filter(course => course.mode !== 'grab');
+    const grabTasks = tasks.filter(course => course.mode === 'grab');
     const { courses: _courses, ...baseState } = this.state;
     this._writeAtomically([
-      { path: this._modeTasksPath(profileId, 'watch'), text: `${JSON.stringify(watchTasks, null, 2)}\n` },
-      { path: this._modeTasksPath(profileId, 'rush'), text: `${JSON.stringify(rushTasks, null, 2)}\n` },
+      { path: this._modeTasksPath(profileId, 'snip'), text: `${JSON.stringify(snipTasks, null, 2)}\n` },
+      { path: this._modeTasksPath(profileId, 'grab'), text: `${JSON.stringify(grabTasks, null, 2)}\n` },
       { path: this._workspacePath(profileId), text: `${JSON.stringify(baseState, null, 2)}\n` },
+      ...(hideDefaultWorkspace === this.hideDefaultWorkspace ? [] : [
+        { path: this.activeFile, text: this.activePointer(profileId, hideDefaultWorkspace) },
+      ]),
     ]);
+    this.hideDefaultWorkspace = hideDefaultWorkspace;
   }
 
   snapshot() {
     return clone(this.state);
+  }
+
+  queryTimes(profile) {
+    const file = path.join(this._workspaceDir(profile.profileId), 'query-times.json');
+    let record;
+    try { record = JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch (error) {
+      if (error.code === 'ENOENT') return {};
+      throw error;
+    }
+    if (record.profileId !== profile.profileId || record.accountId !== profile.accountId) return {};
+    return { academic: record.academic, grades: record.grades };
+  }
+
+  recordQueryTime(kind) {
+    const { profileId, accountId } = this.profile;
+    const record = { profileId, accountId, ...this.queryTimes(this.profile), [kind]: new Date().toISOString() };
+    this._writeAtomic(path.join(this._workspaceDir(profileId), 'query-times.json'), JSON.stringify(record) + '\n');
   }
 
   listProfiles() {
@@ -407,7 +551,10 @@ class Store {
         if (!profile) continue;
         let updatedAt = null;
         try { updatedAt = fs.statSync(this._profilePath(name)).mtime.toISOString(); } catch (_) {}
-        entries.push(summarizeProfile(profile, updatedAt));
+        const summary = summarizeProfile(profile, updatedAt);
+        try { summary.queryTimes = this.queryTimes(profile); }
+        catch { summary.queryTimeError = true; }
+        entries.push(summary);
       }
     } catch (error) {
       if (error.code !== 'ENOENT') console.warn(`无法读取档案目录: ${error.message}`);
@@ -426,6 +573,36 @@ class Store {
     const clean = checked.profile;
     this._writeAtomic(this._profilePath(clean.profileId), profileModel.serializeProfile(clean));
     return clean;
+  }
+
+  updateAccountId(profileId, previousAccountId, accountId) {
+    const profile = this._readProfile(profileId);
+    if (!profile || profileId !== this.activeProfileId || profile.profileId !== profileId || profile.accountId !== previousAccountId) {
+      throw Object.assign(new Error('档案或学号已变化，请重新打开修改窗口'), { statusCode: 409 });
+    }
+    this.profile = this._writeProfile({ ...profile, accountId });
+  }
+
+  updateProfileInfo(profileId, info) {
+    const opts = info && typeof info === 'object' && !Array.isArray(info) ? info : {};
+    for (const key of ['previousDisplayName', 'previousSchool', 'previousAccountId', 'displayName', 'school', 'accountId']) {
+      if (typeof opts[key] !== 'string') throw Object.assign(new Error(`${key} 必须是字符串`), { statusCode: 400 });
+    }
+    const displayName = opts.displayName.trim();
+    const school = opts.school.trim();
+    const accountId = opts.accountId.trim();
+    if (!displayName) throw Object.assign(new Error('显示名称（昵称）不能为空'), { statusCode: 400 });
+    if (!school) throw Object.assign(new Error('学校 school 不能为空'), { statusCode: 400 });
+    if (!/^[0-9]{1,20}$/.test(accountId)) throw Object.assign(new Error('学号（accountId）必须是 1–20 位纯数字，请填写本人学号'), { statusCode: 400 });
+    const profile = this._readProfile(profileId);
+    if (!profile || profileId !== this.activeProfileId || profile.profileId !== profileId
+      || profile.displayName !== opts.previousDisplayName
+      || profile.school !== opts.previousSchool
+      || profile.accountId !== opts.previousAccountId) {
+      throw Object.assign(new Error('档案信息已变化，请重新打开修改窗口'), { statusCode: 409 });
+    }
+    this.profile = this._writeProfile({ ...profile, displayName, school, accountId });
+    return this.profile;
   }
 
   createProfile(input = {}) {
@@ -481,7 +658,7 @@ class Store {
     this.save();
     const workspace = this._loadWorkspace(this._workspacePath(targetId), targetId);
     if (targetId) workspace.profileId = targetId;
-    this._writeAtomic(this.activeFile, JSON.stringify({ profileId: targetId }, null, 2) + '\n');
+    this._writeAtomic(this.activeFile, this.activePointer(targetId));
     this.activeProfileId = targetId;
     this.profile = nextProfile;
     this.state = workspace;
@@ -627,9 +804,14 @@ module.exports = {
   DEFAULT_SETTINGS,
   normalizeState,
   normalizeSettings,
+  normalizeSettingNames,
+  LEGACY_MODES,
   validCreditSettings,
   validCredits,
-  parseRushActionGap,
+  normalizeCreditValue,
+  parseGrabActionGap,
+  normalizeTermCreditLimits,
+  upsertTermCreditLimit,
   normalizeCourseForLoad,
   mergePendingVerifications,
   summarizeProfile,
