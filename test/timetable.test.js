@@ -2033,3 +2033,54 @@ test('课表同班多批次记录缺教室或子集周次时不重复占位，�
   assert.equal(withWedModel.allBlocks.length, 2, '真正新增的星期三时段仍然保留');
   assert.equal(withWedModel.stats.periodCount, 4);
 });
+
+test('课表空教室与多个已知教室并存时只在教室唯一时补全，全部输入顺序结果一致', () => {
+  const R = require('../public/lib/course-rules.js');
+  const base = { courseNumber: 'U903', teachingClassId: 'TC-U903', testTeachingClassId: '', term: '2026-2027-2', courseName: '多教室课', credits: 2 };
+  const items = [
+    { ...base, batchCode: 'B0', teachingPlace: '1-16周 星期一 第1-2节' },
+    { ...base, batchCode: 'B1', teachingPlace: '1-8周 星期一 第1-2节 A101' },
+    { ...base, batchCode: 'B2', teachingPlace: '9-16周 星期一 第1-2节 B101' },
+  ];
+  const permutations = [];
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      if (j === i) continue;
+      const k = 3 - i - j;
+      permutations.push([items[i], items[j], items[k]]);
+    }
+  }
+  assert.equal(permutations.length, 6);
+  const signatures = permutations.map(rows => {
+    const courses = R.buildTimetableCourses(rows, []);
+    assert.equal(courses.length, 1);
+    const wk10 = Timetable.analyze(courses, 10);
+    return JSON.stringify({
+      meetings: courses[0].meetings,
+      wk10Blocks: wk10.allBlocks.map(b => ({ room: b.room, startP: b.startP, endP: b.endP })).sort((a, b) => a.room < b.room ? -1 : 1),
+      wk10Periods: wk10.stats.periodCount,
+    });
+  });
+  for (let p = 1; p < signatures.length; p++) {
+    assert.equal(signatures[p], signatures[0], '第 ' + (p + 1) + ' 种排列与第 1 种排列的课次及第 10 周课块完全一致');
+  }
+  const courses = R.buildTimetableCourses(items, []);
+  const a101 = courses[0].meetings.find(m => m.room === 'A101');
+  const b101 = courses[0].meetings.find(m => m.room === 'B101');
+  assert.ok(a101 && b101);
+  assert.deepEqual(a101.weeks, [1, 2, 3, 4, 5, 6, 7, 8], 'A101 周次不被空教室扩写到 9-16 周');
+  assert.deepEqual(b101.weeks, [9, 10, 11, 12, 13, 14, 15, 16], 'B101 保持 9-16 周');
+  const wk10 = Timetable.analyze(courses, 10);
+  assert.equal(wk10.allBlocks.filter(b => b.room === 'A101').length, 0, '第 10 周不出现凭空补出的 A101 课块');
+  assert.equal(wk10.allBlocks.filter(b => b.room === 'B101').length, 1, '第 10 周保留真实 B101 课块');
+
+  // 多个已知教室同时覆盖全周次时同样不按顺序把空教室并入某一个
+  const overlapRooms = [
+    { ...base, teachingPlace: '1-16周 星期一 第1-2节' },
+    { ...base, teachingPlace: '1-16周 星期一 第1-2节 A101' },
+    { ...base, teachingPlace: '1-16周 星期一 第1-2节 B101' },
+  ];
+  const m1 = R.buildTimetableCourses(overlapRooms, [])[0].meetings;
+  const m2 = R.buildTimetableCourses([overlapRooms[2], overlapRooms[0], overlapRooms[1]], [])[0].meetings;
+  assert.deepEqual(m1, m2, '全重叠多教室下交换顺序结果仍一致');
+});

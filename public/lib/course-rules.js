@@ -834,27 +834,38 @@
     return parsed.meetings.map((m) => ({ day: m.day, weeks: m.weeks.slice(), periods: m.periods.slice(), room: sstr(m.room) }));
   }
 
-  // 同一教学班的重复课次（同星期同节次且教室不冲突）合并周次覆盖，空教室用已知教室补全；等价于 (week, period) 格子取并集。
+  // 同一教学班按星期与节次分桶归并周次：同教室先聚合；仅当已知教室唯一时吸收空教室，多个不同教室时保留空教室记录不猜归属。结果与输入顺序无关。
   function mergeTimetableMeetings(input) {
-    const list = (Array.isArray(input) ? input : []).filter(m => m && m.day && m.weeks?.length && m.periods?.length)
-      .map(m => ({ day: m.day, weeks: m.weeks.slice().sort((a, b) => a - b), periods: m.periods.slice().sort((a, b) => a - b), room: sstr(m.room) }));
-    let merged = true;
-    while (merged) {
-      merged = false;
-      outer: for (let i = 0; i < list.length; i++) {
-        for (let j = i + 1; j < list.length; j++) {
-          const a = list[i], b = list[j];
-          if (a.day !== b.day || a.periods.join(',') !== b.periods.join(',')) continue;
-          if (a.room && b.room && a.room !== b.room) continue;
-          a.weeks = [...new Set([...a.weeks, ...b.weeks])].sort((x, y) => x - y);
-          a.room = a.room || b.room;
-          list.splice(j, 1);
-          merged = true;
-          break outer;
+    const groups = new Map();
+    for (const m of Array.isArray(input) ? input : []) {
+      if (!m || !m.day || !m.weeks?.length || !m.periods?.length) continue;
+      const periods = m.periods.slice().sort((a, b) => a - b);
+      const key = m.day + '|' + periods.join(',');
+      if (!groups.has(key)) groups.set(key, { day: m.day, periods, items: [] });
+      groups.get(key).items.push({ weeks: m.weeks, room: sstr(m.room) });
+    }
+    const unionWeeks = lists => [...new Set(lists.flat())].sort((a, b) => a - b);
+    const out = [];
+    for (const group of groups.values()) {
+      const knownRooms = [...new Set(group.items.map(item => item.room).filter(Boolean))].sort();
+      const built = knownRooms.map(room => ({
+        day: group.day,
+        weeks: unionWeeks(group.items.filter(item => item.room === room).map(item => item.weeks)),
+        periods: group.periods,
+        room,
+      }));
+      const emptyItems = group.items.filter(item => !item.room);
+      if (emptyItems.length) {
+        const emptyWeeks = unionWeeks(emptyItems.map(item => item.weeks));
+        if (built.length === 1) {
+          built[0].weeks = [...new Set([...built[0].weeks, ...emptyWeeks])].sort((a, b) => a - b);
+        } else {
+          built.push({ day: group.day, weeks: emptyWeeks, periods: group.periods, room: '' });
         }
       }
+      out.push(...built);
     }
-    return list.sort((a, b) => a.day - b.day || a.periods[0] - b.periods[0] || a.weeks[0] - b.weeks[0]);
+    return out.sort((a, b) => a.day - b.day || a.periods[0] - b.periods[0] || (a.room < b.room ? -1 : a.room > b.room ? 1 : 0));
   }
 
   function timetableKey(course) {
