@@ -2797,7 +2797,8 @@ test('延迟核验命中替换目标：原课已退 originalWithdrawn 时完成�
   });
   const doneTask = makeReplacementTask('WD-YES', true);
   const notWithdrawnTask = makeReplacementTask('WD-NO', false);
-  const { agent, store } = setupAgent([doneTask, notWithdrawnTask], {
+  const unconfirmedTask = makeReplacementTask('WD-UNKNOWN', 'false');
+  const { agent, store } = setupAgent([doneTask, notWithdrawnTask, unconfirmedTask], {
     dryRun: false, autoConfirm: true, creditTerm: '2026-2027-2', termCreditLimit: 25, termCredits: 17,
   });
   agent.sessionIdentityMatchesProfile = async () => true;
@@ -2817,9 +2818,11 @@ test('延迟核验命中替换目标：原课已退 originalWithdrawn 时完成�
   assert.equal(store.state.settings.termCredits, 20, '原课退后 17 加回新课 3 学分为 20，不再停在 17');
 
   await agent.recheckPendingCourse(notWithdrawnTask, store.state);
-  assert.equal(store.state.courses.includes(notWithdrawnTask), true, '原课未退的原课未退任务保留活动表');
+  assert.equal(store.state.courses.includes(notWithdrawnTask), true, '原课未退时任务保留在活动表');
   assert.equal(notWithdrawnTask.status, 'manual', '原课未退仍转人工处理');
   assert.equal(notWithdrawnTask.replacement.review, true, '标记替换组待人工复核');
+  await agent.recheckPendingCourse(unconfirmedTask, store.state);
+  assert.equal(unconfirmedTask.status, 'manual', '字符串标记不能作为退选成功的证据');
   assert.equal(store.state.settings.termCredits, 20, '未退原课分支不虚增学分');
   assert.equal(store.state.completed.length, 1, '未退原课不产生完成记录');
 });

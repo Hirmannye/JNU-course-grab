@@ -2299,7 +2299,7 @@ class CourseAgent {
     if (runToken !== this.runSeq) return;
     if (check.stopped || stateRef !== this.store.state || !this.findStoredTask(stored) || (modeToken && !this.modeTokenValid(modeToken))) return;
     if (check.verified) {
-      const replaced = Boolean(stored.replacement?.originalWithdrawn);
+      const replaced = !!stored.replacement?.original && stored.replacement.originalWithdrawn === true;
       this.completeCourse(stored, {
         credit: check.row.credit,
         courseName: check.row.courseName || stored.courseName || '',
