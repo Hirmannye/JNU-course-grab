@@ -253,7 +253,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 └─ 导入档案预览弹窗内：可改昵称/学校/学号、“作为新档案导入”、更新预览、确认 checkbox → POST /api/profiles/import
 ```
 
-- **编辑档案信息**：显示名称、学校、本人学号（1–20 位数字，保留前导零）；学号与网页登录不一致时仅提示不拦截（编辑弹窗与选课前/提交后都会提示）。
+- **编辑档案信息**：显示名称、学校、本人学号（1–20 位数字，保留前导零）。学号核验默认开启：登录后或启动、已选同步、读取本期课表时若登录学号与档案学号不一致，弹出同一个确认框「登录学号与档案学号不一致」，按钮为「取消并返回」与「关闭检验继续」；选后者会把 `disableIdentityWarning` 置为开启并重试那次请求。开关开启后完全不核验登录学号，也不再弹窗；运行中的核验只记日志，不弹窗、不拦截。
 - **新建个人档案**（按钮“新建档案”，弹窗标题“新建个人档案”）：显示名（可选昵称）、学号（必填）、学校；成功后切到新档案。当前 `openNewProfileModal(onCreated)` 把 `onCreated` 同时作为 `onDismiss`：点“取消”会回到来源弹窗（预设/预约/清单导入），创建成功则关窗后带新档案回调。
 - **导入档案**：`POST /api/profiles/import/preview` → 可编辑资料并选择“作为新档案导入”避免覆盖 → 勾选确认 → `POST /api/profiles/import {confirm, activate}`（带 `baseFingerprint` 防并发漂移）。分享副本的学号为空，导入时由接收方填写本人资料。
 - 默认工作区未绑定个人档案时，不能编辑学号；提示先新建或导入。
@@ -447,6 +447,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 - **导入学校导出文件**：`POST /api/grade-history/import { profileId, accountId, xlsxBase64, confirm }`。`confirm:false` 只预览（`{ok:true, attempts, termScope:'all'}`，不落盘）；`confirm:true` 必须带与当前档案一致的 `accountId`，解析后原子替换 `grades.json` 并返回 `savedAt`。文件 20MB、单 ZIP 条目解压 64MB、每行 16,384 列、每工作簿 100 万个单元格（含空白补位）上限，解析失败/超限/学号不符一律不改动旧存档。
 
 <!-- /coderabbit-ai-generated:v1 -->
+- **请求体上限例外**：`/api/grade-history/import` 单独放宽到 20 MB（学校导出的完整 XLSX 常超过默认上限）；其余接口仍为 512 KB，`/api/catalogs` 为 12 MB。
 - **成功返回**：`{ok:true, attempts:[{term, courseCode, courseName, category, group, credits, score, gpa, retake, passed}]}`；`score` 保留字符串原样（无成绩列时为空，改由 `gpa` 表示）；`passed` 为 true/false/null（null 显示“待核对”，如缓考/缺考）；保留重修/补考各次尝试，不去重（仅合并相邻页边界重叠）。
 - 改号和切档时清空当前成绩视图。成功查询时间按档案单独记录。
 
