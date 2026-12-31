@@ -1036,6 +1036,7 @@ async function readExportedTable(page, { confirmedAll = false } = {}) {
   }
   if (!clicked) {
     if (typeof page.off === 'function') page.off('download', onDownload);
+    if (context && typeof context.off === 'function') context.off('page', onPage);
     return { ok: false, error: '「导出」按钮点击失败，未触发下载' };
   }
 
@@ -1073,8 +1074,12 @@ async function readExportedTable(page, { confirmedAll = false } = {}) {
   }
   const parsed = parseExportedBuffer(buffer);
   if (!parsed.ok) return parsed;
-  // 只有页面已确认在「全部」或点的是「全部」导出按钮才算全部；普通导出不得凭学期数量推断。
-  const scopeConfirmed = picked.scope === 'all' || (confirmedAll === true && liveAll);
+  // 普通导出需点击前与取得文件后两次确认页面均在「全部」，避免等待点击/下载期间切回近期被误标为全部。
+  let afterAll = false;
+  try {
+    if (typeof page.evaluate === 'function') afterAll = termControlConfirmsAll(await getSnap(page));
+  } catch (_) { afterAll = false; }
+  const scopeConfirmed = picked.scope === 'all' || (confirmedAll === true && liveAll && afterAll);
   parsed.termScope = scopeConfirmed ? 'all' : 'unknown';
   parsed.exportScope = picked.scope || (scopeConfirmed ? 'all' : '');
   parsed.buttonLabel = (picked.action ? picked.action + ' ' : '') + picked.text;

@@ -1812,3 +1812,96 @@ test('部分已选本地班号未关联时保留已选重叠待核对，缩减�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('本地班号与真实班号已选记录唯一匹配时合并课块，歧义时保留待核对', { timeout: 90_000 }, async t => {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge'); return; }
+  const rootDir = path.join(__dirname, '..');
+  const files = {
+    '/course-rules.js': path.join(rootDir, 'public/lib/course-rules.js'),
+    '/lib/timetable.js': path.join(rootDir, 'public/lib/timetable.js'),
+    '/timetable-panel.js': path.join(rootDir, 'public/lib/timetable-panel.js'),
+    '/timetable.css': path.join(rootDir, 'public/timetable.css'),
+  };
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:"><link rel="stylesheet" href="/timetable.css"></head><body>
+  <section class="workspace-page" id="timetablePage"><header class="schedule-head"><h2 id="timetableTitle">我的课表</h2><button class="btn" id="localTimetableButton" type="button">本地本期课表</button><button class="btn" id="readSelectionTimetableButton" type="button">读取本期课表</button><select id="timetablePreset"></select><label class="schedule-primary-only"><input type="checkbox" id="timetablePrimaryOnly" checked>只看首选</label><select id="timetableWeek" aria-label="课表周次"></select><span id="timetableStatus" role="status"></span><button id="exportTimetableImageButton"></button><button id="exportTimetableButton"></button><button id="printTimetableButton"></button><button id="closeTimetableButton"></button></header><div class="schedule-scroll"><h2 id="timetablePrintTitle"></h2><div class="timetable-view" id="timetableView"></div><div id="timetableUnscheduled" class="timetable-unscheduled" role="status"></div></div></section>
+  <script src="/course-rules.js"></script><script src="/lib/timetable.js"></script><script src="/timetable-panel.js"></script></body></html>`;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/' || req.url.startsWith('/?')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(html); return; }
+    if (files[req.url]) { res.writeHead(200, { 'Content-Type': req.url.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8' }); res.end(fs.readFileSync(files[req.url])); return; }
+    res.writeHead(404); res.end('not found');
+  });
+  await listenBrowserSafe(server);
+  let browser = null;
+  try {
+    browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(10000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto('http://127.0.0.1:' + server.address().port + '/');
+
+    const uniqueMatch = await page.evaluate(async () => {
+      const rowLocal = { term: '2026-2027-2', batchCode: 'B1', courseName: '合并课甲', teachingClassId: 'local-1', localClassId: true, credit: 2, teacherName: '教师甲', teachingPlace: '1-16周 星期一 第1节-第2节 模拟楼甲101' };
+      const rowReal = { term: '2026-2027-2', batchCode: 'B1', courseNumber: 'CA901', courseName: '合并课甲', teachingClassId: 'TC-901', testTeachingClassId: '', credit: 2, credits: 2, teacherName: '教师甲', teachingPlace: '1-16周 星期一 第1节-第2节 模拟楼甲101' };
+      const pNew = { term: '2026-2027-2', batchCode: 'B1', courseNumber: 'CNEW1', courseName: '新课丙', teachingClassId: 'TC-NEW', credits: 2, credit: 2, teacherName: '教师丙', teachingPlace: '1-16周 星期五 第5节-第6节 模拟楼丙301' };
+      const state = {
+        activeProfileId: 'p1',
+        settings: { creditTerm: '2026-2027-2', termCredits: 2, termCreditLimit: 10 },
+        timetableCompleteTerm: '',
+        timetableSelectedCourses: [rowLocal, rowReal],
+        presets: [{ presetId: 'p-only', name: '仅新课', term: '2026-2027-2', batchCode: 'B1', targets: [pNew] }],
+      };
+      const workbench = { state, loadedCatalogs: new Map(), fetchCatalogSummaries: async () => [], renderState() {} };
+      const panel = window.createTimetablePanel(workbench, { api: async () => ({ items: [] }), downloadFn: async () => {} });
+      panel.open('selected');
+      const until = async fn => { for (let i = 0; i < 150; i++) { if (fn()) return; await new Promise(r => setTimeout(r, 20)); } throw new Error('等待课表刷新超时'); };
+      await until(() => !document.getElementById('timetableWeek').disabled && document.getElementById('timetableStatus').textContent !== '正在核对本地目录…' && document.querySelector('[data-stat="budget"]'));
+      const selectedBlocks = document.querySelectorAll('#timetableView .tt-block').length;
+      const selectedConflicts = document.querySelectorAll('#timetableView .tt-block.is-conflict').length;
+      const creditsChip = document.querySelector('[data-stat="credits"]')?.textContent || '';
+      const sel = document.getElementById('timetablePreset');
+      sel.value = 'p-only';
+      sel.dispatchEvent(new Event('change'));
+      await until(() => document.querySelector('[data-stat="budget"]')?.textContent.includes('/ 10'));
+      return { selectedBlocks, selectedConflicts, creditsChip, budget: document.querySelector('[data-stat="budget"]').textContent };
+    });
+    assert.equal(uniqueMatch.selectedBlocks, 1, '目录缺失时按真实班号已选记录唯一核对后只渲染一个课块');
+    assert.equal(uniqueMatch.selectedConflicts, 0, '合并后不产生虚假重叠冲突');
+    assert.equal(uniqueMatch.creditsChip, '去重学分 2 分', '同一门课不重复累计显示学分');
+    assert.ok(!uniqueMatch.budget.includes('已选重叠待核对'), '本地班号已关联真实班号后不再提示该学期重叠未知');
+
+    await page.reload({ waitUntil: 'load' });
+    const ambiguous = await page.evaluate(async () => {
+      const rowLocal = { term: '2026-2027-2', batchCode: 'B1', courseName: '歧义课', teachingClassId: 'local-1', localClassId: true, credit: 2, teacherName: '教师乙', teachingPlace: '1-16周 星期三 第1节-第2节 模拟楼乙201' };
+      const rowRealA = { term: '2026-2027-2', batchCode: 'B1', courseNumber: 'CB801', courseName: '歧义课', teachingClassId: 'TC-801', credit: 2, credits: 2, teacherName: '教师乙', teachingPlace: '1-16周 星期三 第1节-第2节 模拟楼乙201' };
+      const rowRealB = { term: '2026-2027-2', batchCode: 'B1', courseNumber: 'CB801', courseName: '歧义课', teachingClassId: 'TC-802', credit: 2, credits: 2, teacherName: '教师乙', teachingPlace: '1-16周 星期三 第1节-第2节 模拟楼乙201' };
+      const pNew = { term: '2026-2027-2', batchCode: 'B1', courseNumber: 'CNEW1', courseName: '新课丙', teachingClassId: 'TC-NEW', credits: 2, credit: 2, teacherName: '教师丙', teachingPlace: '1-16周 星期五 第5节-第6节 模拟楼丙301' };
+      const state = {
+        activeProfileId: 'p1',
+        settings: { creditTerm: '2026-2027-2', termCredits: 2, termCreditLimit: 10 },
+        timetableCompleteTerm: '',
+        timetableSelectedCourses: [rowLocal, rowRealA, rowRealB],
+        presets: [{ presetId: 'p-only', name: '仅新课', term: '2026-2027-2', batchCode: 'B1', targets: [pNew] }],
+      };
+      const workbench = { state, loadedCatalogs: new Map(), fetchCatalogSummaries: async () => [], renderState() {} };
+      const panel = window.createTimetablePanel(workbench, { api: async () => ({ items: [] }), downloadFn: async () => {} });
+      panel.open('selected');
+      const until = async fn => { for (let i = 0; i < 150; i++) { if (fn()) return; await new Promise(r => setTimeout(r, 20)); } throw new Error('等待课表刷新超时'); };
+      await until(() => !document.getElementById('timetableWeek').disabled && document.getElementById('timetableStatus').textContent !== '正在核对本地目录…' && document.querySelector('[data-stat="budget"]'));
+      const selectedBlocks = document.querySelectorAll('#timetableView .tt-block').length;
+      const sel = document.getElementById('timetablePreset');
+      sel.value = 'p-only';
+      sel.dispatchEvent(new Event('change'));
+      await until(() => document.querySelector('[data-stat="budget"]')?.textContent.includes('/ 10'));
+      return { selectedBlocks, budget: document.querySelector('[data-stat="budget"]').textContent };
+    });
+    assert.equal(ambiguous.selectedBlocks, 3, '匹配到两个不同真实班号时不能强行合并本地班号记录');
+    assert.ok(ambiguous.budget.includes('已选重叠待核对'), '无法唯一匹配时继续标记已选重叠待核对');
+    assert.deepEqual(errors, [], '页面零未捕获异常');
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

@@ -524,6 +524,13 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
       enrichRowFromCatalog(copy, catalogPool);
       evidence.push(copy);
     }
+    // 真实班号的已选记录也作为补全证据：沿用同学期、教师与共同上课时段唯一匹配规则合并同一教学班。
+    const realSelectedPool = evidence.filter(item => !item.localClassId && item.teachingClassId);
+    if (realSelectedPool.length) {
+      for (const row of evidence) {
+        if (row.localClassId) enrichRowFromCatalog(row, [...catalogPool, ...realSelectedPool]);
+      }
+    }
     for (const row of presetRows) enrichRowFromCatalog(row, catalogPool);
     evidenceTerms = [...new Set(evidence.filter(e => !e.localClassId).map(e => e.term).filter(Boolean))];
     unlinkedLocalTerms = [...new Set(evidence.filter(e => e.localClassId).map(e => e.term).filter(Boolean))];

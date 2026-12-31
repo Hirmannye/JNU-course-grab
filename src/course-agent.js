@@ -404,21 +404,32 @@ async function openSelectionTimetable(frame, view) {
   const inFlightReqs = new Map();
   const doneReqs = new Map();
   const failedReqs = new Map();
+  const httpStatusByReq = new Map();
   const onRequest = request => {
     if (!['xhr', 'fetch', 'document'].includes(request.resourceType())) return;
     inFlightReqs.set(request, Date.now());
     doneReqs.delete(request);
   };
+  const onResponse = response => {
+    try {
+      const request = response.request();
+      if (request) httpStatusByReq.set(request, response.status());
+    } catch (_) {}
+  };
   const onRequestFinished = request => {
     if (!inFlightReqs.has(request)) return;
     inFlightReqs.delete(request);
+    const status = httpStatusByReq.get(request) ?? 200;
+    httpStatusByReq.delete(request);
     doneReqs.set(request, Date.now());
     const url = request.url();
+    if (status >= 400) { failedReqs.set(request, url); return; }
     for (const [failedRequest, failedUrl] of failedReqs) if (failedUrl === url) failedReqs.delete(failedRequest);
   };
   const onRequestFailed = request => {
     if (!inFlightReqs.has(request)) return;
     inFlightReqs.delete(request);
+    httpStatusByReq.delete(request);
     failedReqs.set(request, request.url());
   };
   let target;
@@ -434,6 +445,7 @@ async function openSelectionTimetable(frame, view) {
   context.on('request', onRequest);
   context.on('requestfinished', onRequestFinished);
   context.on('requestfailed', onRequestFailed);
+  context.on('response', onResponse);
   try {
     await button.asElement().click({ timeout: 5000 });
     const deadline = Date.now() + 10000;
@@ -499,9 +511,11 @@ async function openSelectionTimetable(frame, view) {
     context.off('request', onRequest);
     context.off('requestfinished', onRequestFinished);
     context.off('requestfailed', onRequestFailed);
+    context.off('response', onResponse);
     inFlightReqs.clear();
     doneReqs.clear();
     failedReqs.clear();
+    httpStatusByReq.clear();
     page.off('popup', onPopup);
     for (const item of [page, ...previous]) item.off('framenavigated', onNavigation);
     await button.dispose().catch(() => {});

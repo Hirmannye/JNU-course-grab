@@ -566,3 +566,38 @@ test('导出前重新核验当前学期范围：历史确认标记在切回近�
     assert.equal(plan.reason, 'partial');
   } finally { await context.close(); }
 });
+
+test('导出按钮暂不可点击期间切回近期，取得下载后复核标为 unknown 且不覆盖完整存档', { timeout: 60_000 }, async t => {
+  const exe = findEdgeExecutable();
+  if (!exe) return t.skip('未找到本机 Edge/Chrome');
+  const browser = await chromium.launch({ executablePath: exe, headless: true });
+  t.after(() => browser.close());
+  const { context, page } = await pageFor(browser, { initPage: 1, initTerm: 'all', withExport: true });
+  try {
+    await page.locator('#exportBtn').evaluate(button => {
+      button.onclick = () => {
+        window.__clickedWhenTerm = document.querySelector('#termTabs li.active')?.dataset.v || '';
+        const link = document.createElement('a');
+        link.download = 'grades.xls';
+        const html = '<table><tr><th>学年学期</th><th>课程名</th><th>学分</th><th>成绩</th></tr>' +
+          [1, 2].map(n => '<tr><td>2024-2025-' + n + '</td><td>近期课' + n + '</td><td>2</td><td>90</td></tr>').join('') + '</table>';
+        link.href = URL.createObjectURL(new Blob([html], { type: 'application/octet-stream' }));
+        link.click();
+      };
+    });
+    await page.evaluate(() => {
+      const btn = document.getElementById('exportBtn');
+      btn.disabled = true;
+      setTimeout(() => { document.querySelector('#termTabs li[data-v="recent"]').click(); }, 500);
+      setTimeout(() => { btn.disabled = false; }, 1000);
+    });
+    const result = await readExportedTable(page, { confirmedAll: true });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(await page.evaluate(() => window.__clickedWhenTerm), 'recent', '实际点击导出按钮时页面已切回近期');
+    assert.equal(result.termScope, 'unknown', '普通导出在点击与下载期间切回近期后不得标为 all');
+    const savedAll = { termScope: 'all', savedAt: '2026-01-01T00:00:00.000Z', attempts: Array.from({ length: 12 }, (_, i) => ({ courseName: '存档课' + i })) };
+    const plan = planGradesArchive({ saved: savedAll, incoming: result });
+    assert.equal(plan.write, false, '点击后范围改变的导出不得覆盖完整成绩存档');
+    assert.equal(plan.reason, 'partial');
+  } finally { await context.close(); }
+});

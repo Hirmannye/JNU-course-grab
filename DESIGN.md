@@ -396,8 +396,8 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 <!-- coderabbit-ai-generated-section:v1:8e3a2f55d91c4a934598c4de3365936fbc5991c815f6c8bfe626e947ef026b7a -->
 
 - 本地按钮使用 `/api/state` 中的本期已选快照与本机目录。读取按钮点击已登录选课页右侧的课表图标，等待本次点击打开的课表页或内嵌框架。直接访问 `curriculum.do` 可能返回空白。图标按课表标识或「已选课程」上方四个图标中的第二个识别，忽略悬停颜色。受控浏览器将课表页置前，选课主页继续用于后续操作。保存成功后保留当前课表，回收此前由程序打开的旧课表标签或新建的内嵌课表。读取失败时清理本次新增的课表弹页或内嵌课表，保留学校原有框架。
-- 读取器以周一至周日的可见表头定位星期列，优先按落在列内的 `td`/`article` 课块容器分组（同一容器内连续多组完整课程按顺序解析），其他布局按单时段容器上溯，再按文字显示位置组合课名、周次、节次、地点和教师；独立课块缺课名直接报错，不借用相邻课块的文字。支持表头与课块分离、跨节课和分行时段。点击课表图标前即在浏览器上下文监听 document/xhr/fetch 请求（`finally` 统一移除），确定课表框架后筛选其请求；须 `document.readyState` 为 `complete`、本课表框架在途请求为 0 且网络静默满 600ms、连续解析一致满 1.2 秒才返回 `rows`；5 秒期限仍未确认返回错误而不返回部分 `rows`。若新结果缺少将被替换的旧快照课程名且未提供匹配的有效 `shrinkToken`，保留原快照并请用户确认；数据请求失败时同样报错保留原快照。
-- `src/catalog-reader.js` 解析课表网格或结构化课程，按当前档案和学号更新 `timetableSelectedCourses`。身份变化、页面无法识别或无法确认空课表时保留原快照。结构化响应提供总数时才核对实际行数。截断或明确的分页残片保留原快照。无总数且无分页元数据的课程数组仍可读取，但无法据此确认完整性。
+- 读取器以周一至周日的可见表头定位星期列，优先按落在列内的 `td`/`article` 课块容器分组（同一容器内连续多组完整课程按顺序解析），其他布局按单时段容器上溯，再按文字显示位置组合课名、周次、节次、地点和教师；独立课块缺课名直接报错，不借用相邻课块的文字。支持表头与课块分离、跨节课和分行时段。点击课表图标前即在浏览器上下文监听 document/xhr/fetch 请求及响应状态（`finally` 统一移除并清空记录），确定课表框架后筛选其请求；响应状态 ≥400 同样记入失败请求，只有同 URL 后续成功（状态 <400）完成才清除对应失败记录；须 `document.readyState` 为 `complete`、本课表框架在途请求为 0、失败请求为 0 且网络静默满 600ms、连续解析一致满 1.2 秒才返回 `rows`；5 秒期限仍未确认返回错误而不返回部分 `rows`。若新结果缺少将被替换的旧快照课程名且未提供匹配的有效 `shrinkToken`，保留原快照并请用户确认；数据请求失败时同样报错保留原快照。
+- `src/catalog-reader.js` 解析课表网格或结构化课程，按当前档案和学号更新 `timetableSelectedCourses`。课表面板补全除目录候选外也把已有真实班号的已选记录作为证据：`localClassId` 行在目录匹配后仍带本地班号时，按同一套学期、课程、教师与共同上课时段唯一匹配规则与真实班号记录核对，唯一命中才并入该真实教学班（只显示一个课块），无法唯一匹配时保留 `localClassId` 与「已选重叠待核对」。身份变化、页面无法识别或无法确认空课表时保留原快照。结构化响应提供总数时才核对实际行数。截断或明确的分页残片保留原快照。无总数且无分页元数据的课程数组仍可读取，但无法据此确认完整性。
 
 <!-- /coderabbit-ai-generated:v1 -->
 - 记录缺学期时，按批次匹配本地课程和目录摘要，只有唯一学期时才补入。`timetable.js` 将同学期已选总分与尚未选中的首选和独立课程学分相加。仅查看预设时也核对已选明细，重叠课程只计一次。明细缺失时提示「已选重叠待核对」，显示估算下限。
@@ -449,7 +449,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 - **失败即整体失败**：重复页、页码回退、总记录数不一致、未到末页却无下一页、超安全页数 → `{ok:false, error}`，**不返回部分 attempts**。 表格读取失败时，`exportAllConfirmed` 仅向普通导出传递已经核验的「全部」状态。未确认范围的普通导出标为 `unknown`，接口回退不使用此标记。
 
 <!-- /coderabbit-ai-generated:v1 -->
-- **随档案保存**：仅确认范围 `termScope === 'all'` 的成功读取把 `attempts` 整体写入 `<档案目录>/grades.json`（`{ accountId, profileId, savedAt, termScope, attempts }`），原子替换、不做增量合并；`current`/`recent`/缺失/`unknown` 等未确认全部的范围在已有完整存档（`saved.termScope === 'all'`）时不覆盖磁盘（`planGradesArchive` 判 `write:false, reason:'partial'`），返回保留的完整存档行并带 `archiveKept:true`、`archiveNote` 说明未覆盖原因，前端状态栏展示该原因且不拿部分行替换内存完整成绩；读取失败、学号/档案不符、空结果也都不改动上次成功存档。普通导出按钮与接口回退只在表格步骤已确认「全部」（`confirmedAll`）时标 `'all'`，不凭包含学期数 ≥2 推断为全部。`POST /api/grade-history { profileId, preferSaved: true }` 只读本机：有存档返回 `source:'local'`，没有可用存档（含损坏、学号不符）返回 `{ ok:true, source:'empty', attempts:[], savedAt:null }`，**不会自动去学校读**，由前端决定是否登录后重读。
+- **随档案保存**：仅确认范围 `termScope === 'all'` 的成功读取把 `attempts` 整体写入 `<档案目录>/grades.json`（`{ accountId, profileId, savedAt, termScope, attempts }`），原子替换、不做增量合并；`current`/`recent`/缺失/`unknown` 等未确认全部的范围在已有完整存档（`saved.termScope === 'all'`）时不覆盖磁盘（`planGradesArchive` 判 `write:false, reason:'partial'`），返回保留的完整存档行并带 `archiveKept:true`、`archiveNote` 说明未覆盖原因，前端状态栏展示该原因且不拿部分行替换内存完整成绩；读取失败、学号/档案不符、空结果也都不改动上次成功存档。普通导出按钮（非「全部」专用导出按钮）在表格步骤已确认「全部」（`confirmedAll`）的基础上，还须点击前与取得下载文件后两次页面核验均确认学期控件在「全部」才标 `'all'`（任一次读取失败或不在「全部」即为 `unknown`）；接口回退只在已确认「全部」时标 `'all'`，不凭包含学期数 ≥2 推断为全部。`POST /api/grade-history { profileId, preferSaved: true }` 只读本机：有存档返回 `source:'local'`，没有可用存档（含损坏、学号不符）返回 `{ ok:true, source:'empty', attempts:[], savedAt:null }`，**不会自动去学校读**，由前端决定是否登录后重读。
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:2556ef410b3114a369ff4a456019f5d400042bae14f454e84765157a1a353e9c -->
