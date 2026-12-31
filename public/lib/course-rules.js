@@ -834,6 +834,29 @@
     return parsed.meetings.map((m) => ({ day: m.day, weeks: m.weeks.slice(), periods: m.periods.slice(), room: sstr(m.room) }));
   }
 
+  // 同一教学班的重复课次（同星期同节次且教室不冲突）合并周次覆盖，空教室用已知教室补全；等价于 (week, period) 格子取并集。
+  function mergeTimetableMeetings(input) {
+    const list = (Array.isArray(input) ? input : []).filter(m => m && m.day && m.weeks?.length && m.periods?.length)
+      .map(m => ({ day: m.day, weeks: m.weeks.slice().sort((a, b) => a - b), periods: m.periods.slice().sort((a, b) => a - b), room: sstr(m.room) }));
+    let merged = true;
+    while (merged) {
+      merged = false;
+      outer: for (let i = 0; i < list.length; i++) {
+        for (let j = i + 1; j < list.length; j++) {
+          const a = list[i], b = list[j];
+          if (a.day !== b.day || a.periods.join(',') !== b.periods.join(',')) continue;
+          if (a.room && b.room && a.room !== b.room) continue;
+          a.weeks = [...new Set([...a.weeks, ...b.weeks])].sort((x, y) => x - y);
+          a.room = a.room || b.room;
+          list.splice(j, 1);
+          merged = true;
+          break outer;
+        }
+      }
+    }
+    return list.sort((a, b) => a.day - b.day || a.periods[0] - b.periods[0] || a.weeks[0] - b.weeks[0]);
+  }
+
   function timetableKey(course) {
     return [course.teachingClassId, course.testTeachingClassId].join('|');
   }
@@ -911,18 +934,14 @@
           existing.credits = null;
         } else existing.credits = course.credits;
       }
-      const slotKey = m => [m.day, m.weeks.join(','), m.periods.join(','), m.room].join('|');
-      const knownSlots = new Set(existing.meetings.map(slotKey));
-      for (const m of meetingsOf(course.teachingPlace)) {
-        const k = slotKey(m);
-        if (knownSlots.has(k)) continue;
-        knownSlots.add(k);
-        existing.meetings.push(m);
-      }
+      existing.meetings.push(...meetingsOf(course.teachingPlace));
       if (source && existing.sources.indexOf(source) === -1) existing.sources.push(source);
     }
     const list = [];
-    for (const bucket of map.values()) for (const item of bucket) list.push(item);
+    for (const bucket of map.values()) for (const item of bucket) {
+      item.meetings = mergeTimetableMeetings(item.meetings);
+      list.push(item);
+    }
     list.sort((a, b) => {
       const left = [a.term, a.courseNumber, a.teachingClassId, a.testTeachingClassId].join('\u0000');
       const right = [b.term, b.courseNumber, b.teachingClassId, b.testTeachingClassId].join('\u0000');

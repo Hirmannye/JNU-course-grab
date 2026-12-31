@@ -2004,3 +2004,32 @@ test('本地班号并入真实班号后保留双方全部排课时段（屏幕�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('课表同班多批次记录缺教室或子集周次时不重复占位，已知教室补全且节次不翻倍', () => {
+  const R = require('../public/lib/course-rules.js');
+  const base = { courseNumber: 'U902', teachingClassId: 'TC-U902', testTeachingClassId: '', term: '2026-2027-2', courseName: '跨批重复课', credits: 2 };
+  const rows = [
+    { ...base, batchCode: 'B1', teachingPlace: '1-16周 星期一 第1-2节' },
+    { ...base, batchCode: 'B2', teachingPlace: '1-16周 星期一 第1-2节 A101' },
+    { ...base, batchCode: 'B3', teachingPlace: '1-8周 星期一 第1-2节 A101' },
+  ];
+  const courses = R.buildTimetableCourses(rows, []);
+  assert.equal(courses.length, 1, '跨批同班仍合并为一门课程');
+  assert.equal(courses[0].meetings.length, 1, '同星期同节次且教室不冲突的重复课次合并为一项');
+  assert.equal(courses[0].meetings[0].room, 'A101', '空教室用已知教室 A101 补全');
+  assert.equal(courses[0].meetings[0].weeks.length, 16, '1-16 与 1-8 周次覆盖合并为 1-16 周');
+
+  const wk1 = Timetable.analyze(courses, 1);
+  assert.equal(wk1.allBlocks.length, 1, '第 1 周只显示一个全宽课块');
+  assert.equal(wk1.allBlocks[0].lanes, 1, '唯一课块占满整列车道');
+  assert.equal(wk1.allBlocks[0].room, 'A101');
+  assert.equal(wk1.stats.periodCount, 2, '第 1 周节次数保持 2 节不翻倍成 4 节');
+  assert.equal(wk1.allBlocks[0].conflict, false, '同班课次不产生自冲突');
+  assert.equal(Timetable.analyze(courses, 0).allBlocks.length, 1, '全部周次视图也不重复显示 1-16 周与 1-8 周');
+
+  const withWed = R.buildTimetableCourses([...rows, { ...base, batchCode: 'B2', teachingPlace: '1-16周 星期三 第3节-第4节 A101' }], []);
+  assert.equal(withWed.length, 1);
+  const withWedModel = Timetable.analyze(withWed, 1);
+  assert.equal(withWedModel.allBlocks.length, 2, '真正新增的星期三时段仍然保留');
+  assert.equal(withWedModel.stats.periodCount, 4);
+});
