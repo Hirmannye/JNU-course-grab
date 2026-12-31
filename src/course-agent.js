@@ -403,15 +403,23 @@ async function openSelectionTimetable(frame, view) {
   const context = page.context();
   const inFlightReqs = new Map();
   const doneReqs = new Map();
+  const failedReqs = new Map();
   const onRequest = request => {
     if (!['xhr', 'fetch', 'document'].includes(request.resourceType())) return;
     inFlightReqs.set(request, Date.now());
     doneReqs.delete(request);
   };
-  const onRequestDone = request => {
+  const onRequestFinished = request => {
     if (!inFlightReqs.has(request)) return;
     inFlightReqs.delete(request);
     doneReqs.set(request, Date.now());
+    const url = request.url();
+    for (const [failedRequest, failedUrl] of failedReqs) if (failedUrl === url) failedReqs.delete(failedRequest);
+  };
+  const onRequestFailed = request => {
+    if (!inFlightReqs.has(request)) return;
+    inFlightReqs.delete(request);
+    failedReqs.set(request, request.url());
   };
   let target;
   const onPopup = child => {
@@ -424,8 +432,8 @@ async function openSelectionTimetable(frame, view) {
   page.on('popup', onPopup);
   for (const item of [page, ...previous]) item.on('framenavigated', onNavigation);
   context.on('request', onRequest);
-  context.on('requestfinished', onRequestDone);
-  context.on('requestfailed', onRequestDone);
+  context.on('requestfinished', onRequestFinished);
+  context.on('requestfailed', onRequestFailed);
   try {
     await button.asElement().click({ timeout: 5000 });
     const deadline = Date.now() + 10000;
@@ -460,17 +468,19 @@ async function openSelectionTimetable(frame, view) {
       if (data?.json) return data;
       const now = Date.now();
       let inFlight = 0;
+      let failedCount = 0;
       let lastNetAt = 0;
       for (const [request, startedAt] of inFlightReqs) {
         if (!isTargetRequest(request)) continue;
         if (startedAt > lastNetAt) lastNetAt = startedAt;
         inFlight += 1;
       }
+      for (const request of failedReqs.keys()) if (isTargetRequest(request)) failedCount += 1;
       for (const [request, doneAt] of doneReqs) {
         if (now - doneAt > 15000) { doneReqs.delete(request); continue; }
         if (isTargetRequest(request) && doneAt > lastNetAt) lastNetAt = doneAt;
       }
-      const netReady = inFlight === 0 && (lastNetAt === 0 || now - lastNetAt >= 600);
+      const netReady = inFlight === 0 && failedCount === 0 && (lastNetAt === 0 || now - lastNetAt >= 600);
       if (data?.rows?.length) {
         const key = JSON.stringify(data.rows);
         if (key !== lastKey) { lastKey = key; stableSince = Date.now(); }
@@ -478,6 +488,7 @@ async function openSelectionTimetable(frame, view) {
       } else { lastKey = ''; stableSince = 0; }
       last = data;
       if (Date.now() >= deadlineForRows) {
+        if (failedCount > 0) return { error: '课表数据请求失败，未能确认完整，已保留本地课表' };
         if (lastKey) return { error: '学校课表内容仍在变化或数据请求未完成，未能确认完整，已保留本地课表' };
         return last?.error ? last : { error: '课表为空或页面字段未识别，已保留本地课表' };
       }
@@ -486,10 +497,11 @@ async function openSelectionTimetable(frame, view) {
     return { error: '课表页面已跳转，请重新登录' };
   } finally {
     context.off('request', onRequest);
-    context.off('requestfinished', onRequestDone);
-    context.off('requestfailed', onRequestDone);
+    context.off('requestfinished', onRequestFinished);
+    context.off('requestfailed', onRequestFailed);
     inFlightReqs.clear();
     doneReqs.clear();
+    failedReqs.clear();
     page.off('popup', onPopup);
     for (const item of [page, ...previous]) item.off('framenavigated', onNavigation);
     await button.dispose().catch(() => {});
@@ -3528,6 +3540,10 @@ class CourseAgent {
         otherOrder.group === selectedOrder.group && otherOrder.rank < selectedOrder.rank);
       if (sameGroupHigher) {
         if (!other.securedWatch) this.holdSecuredWatch(other, selectedOrder.rank, course.courseNumber);
+        if (other.replacement?.original && other.replacement.securedRank == null) {
+          other.replacement.securedRank = other.securedRank;
+          other.replacement.original.credit = Number(other.replacement.original.credit);
+        }
         continue;
       }
       other.status = 'manual';

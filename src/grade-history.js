@@ -221,6 +221,14 @@ function chooseTermControl(snap) {
   return null;
 }
 
+function termControlConfirmsAll(snap) {
+  if (!snap) return false;
+  const term = chooseTermControl(snap);
+  if (!term) return false;
+  if (term.kind === 'select') return String(term.current) === String(term.value);
+  return term.kind === 'already-all' || Boolean(term.active && !term.recentActive);
+}
+
 function choosePageSizeNative(selects) {
   const candidates = (Array.isArray(selects) ? selects : []).filter(s => s && s.visible !== false);
   let best = null;
@@ -680,12 +688,7 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
   // 表格读不全时，已核验的学期控件只为普通导出提供范围依据，不推断接口范围。
   let exportAllConfirmed = false;
   const tableFailure = error => ({ ok: false, error, exportAllConfirmed });
-  const confirmsAll = snapshot => {
-    const term = chooseTermControl(snapshot);
-    if (!term) return false;
-    if (term.kind === 'select') return String(term.current) === String(term.value);
-    return term.kind === 'already-all' || Boolean(term.active && !term.recentActive);
-  };
+  const confirmsAll = termControlConfirmsAll;
 
   try {
     let proto = '', hostname = '', pathname = '';
@@ -1022,6 +1025,10 @@ async function readExportedTable(page, { confirmedAll = false } = {}) {
     return /getAttachmentFile|export|download/i.test(String(resp.url())) || /spreadsheetml|officedocument|xlsx|octet-stream/.test(type);
   }, { timeout: 15000 }).catch(() => null);
   const clickAt = Date.now();
+  let liveAll = false;
+  try {
+    if (typeof page.evaluate === 'function') liveAll = termControlConfirmsAll(await getSnap(page));
+  } catch (_) { liveAll = false; }
   let clicked = false;
   try { await page.click(picked.selector, { timeout: 10000 }); clicked = true; } catch (_) { clicked = false; }
   if (!clicked) {
@@ -1067,9 +1074,9 @@ async function readExportedTable(page, { confirmedAll = false } = {}) {
   const parsed = parseExportedBuffer(buffer);
   if (!parsed.ok) return parsed;
   // 只有页面已确认在「全部」或点的是「全部」导出按钮才算全部；普通导出不得凭学期数量推断。
-  const scopeConfirmed = picked.scope === 'all' || confirmedAll === true;
+  const scopeConfirmed = picked.scope === 'all' || (confirmedAll === true && liveAll);
   parsed.termScope = scopeConfirmed ? 'all' : 'unknown';
-  parsed.exportScope = picked.scope || (confirmedAll ? 'all' : '');
+  parsed.exportScope = picked.scope || (scopeConfirmed ? 'all' : '');
   parsed.buttonLabel = (picked.action ? picked.action + ' ' : '') + picked.text;
   return parsed;
 }

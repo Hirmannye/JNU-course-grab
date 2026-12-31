@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { chromium } = require('playwright-core');
-const { readGradeHistory, readGradeHistoryTable } = require('../src/grade-history');
+const { readGradeHistory, readGradeHistoryTable, readExportedTable, planGradesArchive } = require('../src/grade-history');
 
 const SCHOOL_ORIGIN = 'https://jw.jnu.edu.cn';
 const ENTRY_URL = SCHOOL_ORIGIN + '/jwapp/sys/cjcx/*default/index.do?t_s=1#/cjcx';
@@ -530,4 +530,39 @@ test('翻页失败后普通导出沿用已确认的全部学期，未确认时�
       assert.equal(result.termScope, noAllTab ? 'unknown' : 'all');
     } finally { await context.close(); }
   }
+});
+
+test('导出前重新核验当前学期范围：历史确认标记在切回近期后不生效', async t => {
+  const exe = findEdgeExecutable();
+  if (!exe) return t.skip('未找到本机 Edge/Chrome');
+  const browser = await chromium.launch({ executablePath: exe, headless: true });
+  t.after(() => browser.close());
+  const { context, page } = await pageFor(browser, { initPage: 1, initTerm: 'all', withExport: true });
+  try {
+    await page.locator('#exportBtn').evaluate(button => {
+      button.onclick = () => {
+        const link = document.createElement('a');
+        link.download = 'grades.xls';
+        const html = '<table><tr><th>学年学期</th><th>课程名</th><th>学分</th><th>成绩</th></tr>' +
+          [1, 2].map(n => '<tr><td>2024-2025-' + n + '</td><td>课程' + n + '</td><td>2</td><td>90</td></tr>').join('') + '</table>';
+        link.href = URL.createObjectURL(new Blob([html], { type: 'application/octet-stream' }));
+        link.click();
+      };
+    });
+    const onAll = await readExportedTable(page, { confirmedAll: true });
+    assert.equal(onAll.ok, true, onAll.error);
+    assert.equal(onAll.termScope, 'all', '页面仍处于全部学期时保留正常导出回退');
+
+    await page.click('#termTabs li[data-v="recent"]');
+    await page.waitForFunction(() => document.querySelector('#termTabs li[data-v="recent"]').classList.contains('active'));
+    await page.waitForFunction(() => document.getElementById('loadingMask').style.display === 'none');
+    await page.waitForTimeout(400);
+    const switched = await readExportedTable(page, { confirmedAll: true });
+    assert.equal(switched.ok, true, switched.error);
+    assert.equal(switched.termScope, 'unknown', '当前页已切回近期时历史 confirmedAll 不得把导出标为 all');
+    const savedAll = { termScope: 'all', savedAt: '2026-01-01T00:00:00.000Z', attempts: Array.from({ length: 12 }, (_, i) => ({ courseName: '存档课' + i })) };
+    const plan = planGradesArchive({ saved: savedAll, incoming: switched });
+    assert.equal(plan.write, false, '范围未确认的导出不得覆盖完整成绩存档');
+    assert.equal(plan.reason, 'partial');
+  } finally { await context.close(); }
 });

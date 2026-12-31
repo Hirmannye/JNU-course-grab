@@ -37,6 +37,7 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
   let fetchedSummaries = [];
   let summariesLoadedFor = null;
   let evidenceTerms = [];
+  let unlinkedLocalTerms = [];
   const catalogCache = new Map();
 
   week.add(new Option('全部周次', '0'));
@@ -67,6 +68,7 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
     fetchedSummaries = [];
     summariesLoadedFor = null;
     evidenceTerms = [];
+    unlinkedLocalTerms = [];
     catalogCache.clear();
     status.classList.remove('red', 'login-pending');
     view.replaceChildren();
@@ -214,11 +216,12 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
     const saved = workbench.state?.settings;
     const local = saved && currentTerm && sameTerm(saved.creditTerm, currentTerm) ? saved : null;
     const hasEvidence = currentTerm ? evidenceTerms.some(term => sameTerm(term, currentTerm)) : false;
+    const hasUnlinkedLocal = currentTerm ? unlinkedLocalTerms.some(term => sameTerm(term, currentTerm)) : false;
     return {
       hasFallbacks: courses.some(course => course.term === currentTerm && course.fallbackOnly),
       termCreditLimit: local?.termCreditLimit,
       termCredits: local?.termCredits,
-      overlapUnknown: Boolean(local && Number(local.termCredits) > 0 && !hasEvidence),
+      overlapUnknown: Boolean(local && Number(local.termCredits) > 0 && (!hasEvidence || hasUnlinkedLocal)),
     };
   }
 
@@ -523,6 +526,7 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
     }
     for (const row of presetRows) enrichRowFromCatalog(row, catalogPool);
     evidenceTerms = [...new Set(evidence.filter(e => !e.localClassId).map(e => e.term).filter(Boolean))];
+    unlinkedLocalTerms = [...new Set(evidence.filter(e => e.localClassId).map(e => e.term).filter(Boolean))];
 
     const rows = preset.value ? presetRows : evidence;
     const { creditTerm, termCredits, termCreditLimit } = settings;
@@ -666,13 +670,14 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
       let res;
       let shrinkToken = '';
       let resolved = false;
-      for (let attempt = 0; attempt < 5 && !resolved; attempt += 1) {
+      for (let attempt = 0; attempt < 6 && !resolved; attempt += 1) {
         try {
           res = await callRead(shrinkToken ? { shrinkToken } : undefined);
           resolved = true;
         } catch (error) {
           const body = error?.body;
           if (error?.status !== 409 || !body?.needsConfirmShrink || !live()) throw error;
+          if (attempt >= 5) throw new Error('课表结果多次变化，未覆盖本地课表，请重新读取');
           const missing = Array.isArray(body.missingCourses) ? body.missingCourses : [];
           const preview = missing.slice(0, 5).join('、') + (missing.length > 5 ? ' 等' : '');
           const detail = (preview ? '比本地少：' + preview + '。' : '') + '可能是页面尚未加载完整，也可能是已退课或调班。';

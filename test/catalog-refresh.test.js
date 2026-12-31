@@ -1365,3 +1365,65 @@ test('目录批次修复④：关闭重开后迟到的 read 不改新页面选�
     await service.shutdown();
   }
 });
+
+test('本期课表数据请求失败时不当作网络就绪，报错并保留原快照且回收监听器与弹页', async t => {
+  const service = await startServer(0);
+  const { agent } = service;
+  const { store } = agent;
+  let browser;
+  try {
+    const base = `http://127.0.0.1:${service.port}`;
+    await httpJson(base, '/api/profiles', 'POST', { displayName: '课表请求失败保护测试', accountId: '009967' });
+    browser = await launchEdge(t);
+    if (!browser) return;
+    const profileId = store.activeProfileId;
+    const read = () => httpJson(base, '/api/selection-timetable', 'POST', { profileId });
+    const school = await browser.newContext();
+    const url = 'https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/*default/curriculum.do';
+    const entry = url.replace('curriculum.do', 'curriculavariable.do');
+    const brokenApi = 'https://jwxk.jnu.edu.cn/xsxkapp/brokenBatch.do';
+    const menu = '<div id="cvSchoolCourse">全校课程</div><aside style="position:fixed;right:0;top:40%;width:50px;background:#374055">' +
+      '<style>aside button{display:block;width:50px;height:36px;color:black}</style>' +
+      `<button>人</button><button title="我的课表" onclick="window.open('curriculum.do?from=menu')">▦</button><button>单</button><button>换</button><div>1 已选<br>课程</div></aside>`;
+    const heads = '<tr><th>节次</th>' + [...'一二三四五六日'].map(day => '<th>周' + day + '</th>').join('') + '</tr>';
+    const body = '<h1>我的课表</h1>2026-2027学年 第2学期 1-17周<table><thead>' + heads + '</thead><tbody id="rows">' +
+      '<tr><td>1</td><td>残缺甲课-01<br>1-17周 1-2节<br>模拟楼甲<br>教师甲</td><td></td><td></td><td></td><td></td><td></td><td></td></tr></tbody></table>' +
+      '<div>未安排时间课程</div><div>没有未安排时间的课表数据。。</div>' +
+      '<script>setTimeout(() => { fetch(' + JSON.stringify(brokenApi) + ').catch(() => {}); }, 200)</script>';
+    await school.route('**/*', async route => {
+      const target = route.request().url();
+      if (target === entry) return route.fulfill({ contentType: 'text/html; charset=utf-8', body: menu });
+      if (target === brokenApi) {
+        await new Promise(resolve => setTimeout(resolve, 600));
+        return route.abort('failed');
+      }
+      if (target !== url + '?from=menu') return route.abort();
+      return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body });
+    });
+    agent.context = school;
+    agent.page = await school.newPage();
+    await agent.page.goto(entry);
+    agent.keepBrowserOpen = true;
+    agent.runtime.login = 'ok';
+    const oldCode = agent.getSessionStudentCode;
+    t.after(() => { agent.getSessionStudentCode = oldCode; });
+    agent.getSessionStudentCode = async () => '009967';
+    store.state.timetableSelectedCourses = [
+      { courseName: '原有甲课', term: '2026-2027-2', teachingClassId: 'OLD-1', teachingPlace: '1-17周 星期一 第1节-第2节 旧楼甲' },
+      { courseName: '原有乙课', term: '2026-2027-2', teachingClassId: 'OLD-2', teachingPlace: '1-17周 星期二 第3节-第4节 旧楼乙' },
+    ];
+    store.state.timetableAccountId = '009967';
+    const beforeRef = store.state.timetableSelectedCourses;
+    const baseListeners = ['request', 'requestfinished', 'requestfailed'].map(ev => school.listenerCount(ev));
+    const result = await read();
+    assert.equal(result.status, 409, '请求失败须返回 409 而非保存部分课表');
+    assert.match(result.body.error || '', /请求失败|未能确认完整/);
+    assert.equal(result.body.needsConfirmShrink, undefined, '请求失败直接报错，不走缩减覆盖确认');
+    assert.equal(store.state.timetableSelectedCourses, beforeRef, '本地原快照引用不变');
+    assert.deepEqual(['request', 'requestfinished', 'requestfailed'].map(ev => school.listenerCount(ev)), baseListeners, '失败后 context 监听器全部移除');
+    assert.equal(school.pages().length, 1, '失败后本次新开的课表弹页已回收');
+  } finally {
+    await browser?.close();
+    await service.shutdown();
+  }
+});

@@ -2826,3 +2826,45 @@ test('延迟核验命中替换目标：原课已退 originalWithdrawn 时完成�
   assert.equal(store.state.settings.termCredits, 20, '未退原课分支不虚增学分');
   assert.equal(store.state.completed.length, 1, '未退原课不产生完成记录');
 });
+
+test('手动替换组低顺位班先选中并更新原课后补齐 securedRank 可转替换准备，仍保留 H2 确认', async () => {
+  const original = { term: '2026-2027-2', batchCode: 'B1', courseNumber: 'C-SEC', courseName: '同课换班课',
+    teachingClassId: 'TC-ORIG', testTeachingClassId: '', credit: 2, isMajor: '1',
+    teacher: '教师原', teachingPlace: '1-16周 星期三 第5-6节 教室原' };
+  const a0 = grabChoice('A0', '一', {
+    mode: 'snip', courseNumber: 'C-SEC', courseName: '同课换班课', teachingClassId: 'TC-A0', batchCode: 'B1',
+    term: '2026-2027-2', credit: 2, isMajor: '1', teachingPlace: '1-16周 星期一 第1-2节 教室A',
+    replacement: { group: 'grp-manual', rank: 1, original: { ...original }, accountId: 'TEST-ACCOUNT' },
+  });
+  const a1 = grabChoice('A1', '二', {
+    mode: 'snip', courseNumber: 'C-SEC', courseName: '同课换班课', teachingClassId: 'TC-A1', batchCode: 'B1',
+    term: '2026-2027-2', credit: 2, isMajor: '1', teachingPlace: '1-16周 星期二 第3-4节 教室B',
+    replacement: { group: 'grp-manual', rank: 2, original: { ...original }, accountId: 'TEST-ACCOUNT' },
+  });
+  const { agent } = setupAgent([a0, a1], { dryRun: false, creditTerm: '2026-2027-2', termCredits: 4, termCreditLimit: 22 });
+  agent.running = true;
+  agent.runningModes.add('snip');
+  agent.beep = agent.notify = () => {};
+  const rowA1 = { term: '2026-2027-2', batchCode: 'B1', courseNumber: 'C-SEC', courseName: '同课换班课',
+    teachingClassId: 'TC-A1', testTeachingClassId: '', credit: 2, isMajor: '1', teachingPlace: a1.teachingPlace };
+  assert.equal(agent.completeCourse(a1, rowA1, true, rowA1, true), true);
+  assert.equal(a0.securedWatch, true, '高顺位 A0 先进入只读观察');
+  assert.equal(a0.replacement.original.teachingClassId, 'TC-A1', '原课已更新为本次选中的 A1');
+  assert.ok(a0.replacement.securedRank != null, '计划内已选顺位 securedRank 已初始化');
+  assert.equal(a0.replacement.securedRank, 1);
+
+  agent.checkSnipFull = async () => null;
+  agent.searchCourse = async () => ({ matches: [{
+    teachingClassId: a0.teachingClassId, courseNumber: a0.courseNumber, courseName: a0.courseName,
+    choiceVisible: true, capacityText: '49/50', fullFlag: '0', isFull: false,
+  }], totalRows: 1, pagesScanned: 1, durationMs: 1 });
+  let drops = 0;
+  let submits = 0;
+  agent.deleteOriginalByApi = async () => { drops += 1; return { ok: true }; };
+  agent.attemptEnrollment = async () => { submits += 1; return { kind: 'accepted-confirmed' }; };
+  await agent.checkSnipCourse(a0);
+  assert.equal(a0.securedWatch, undefined, 'A0 有余量时退出只读观察转入替换准备');
+  assert.match(a0.lastResult.message, /已转替换蹲课/);
+  assert.equal(drops, 0, '未经过 H2 单次风险确认不得自动退原课');
+  assert.equal(submits, 0, '转换本身不直接提交新课');
+});
