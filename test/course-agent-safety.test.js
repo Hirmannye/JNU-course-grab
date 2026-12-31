@@ -165,8 +165,8 @@ test('accepted task keeps verifying while the login differs from the profile（�
   assert.equal(/请恢复原档案|登录身份/.test(String(course.lastResult?.message || '')), false, '不得出现恢复登录身份的误导提示');
   assert.equal(identityWarns().length, 1, '提交后阶段只提示一次');
   assert.equal(identityWarns()[0].payload.level, 'warn');
-  assert.deepEqual(identityWarns()[0].payload.data, { identityWarning: true });
-  assert.match(identityWarns()[0].payload.message, /仅提示/);
+  assert.deepEqual(identityWarns()[0].payload.data, { identityWarning: true, needConfirm: true });
+  assert.match(identityWarns()[0].payload.message, /需确认是否关闭学号核验/);
   const warnJson = JSON.stringify(identityWarns().map(e => ({ message: e.payload.message, data: e.payload.data })));
   assert.equal(warnJson.includes('2024101762'), false, '日志不得写入档案学号');
   assert.equal(warnJson.includes('2024999999'), false, '日志不得写入登录学号');
@@ -1877,15 +1877,15 @@ test('替换型蹲课按顺位先选后退，身份变化、结果不全或退�
   }
 });
 
-test('侧栏设置仅关闭普通核验提示，跳过开抢等待仍保留失败退避', async () => {
+test('侧栏开关开启时强制不核验、连登录学号都不读取，跳过开抢等待仍保留失败退避', async () => {
   const task = makeGrabTask('future', { status: 'scheduled', startAt: '2030-01-01T00:00:00Z', nextCheckAt: Date.parse('2030-01-01T00:00:00Z') });
   const { agent, clock } = setupAgent([task], { disableIdentityWarning: true, ignoreBatchOpenTime: true });
   let reads = 0;
   agent.getSessionStudentCode = async () => { reads++; return 'OTHER'; };
   await agent.checkIdentityBeforeAction();
-  assert.equal(reads, 0);
-  assert.equal(await agent.sessionIdentityMatchesProfile(), false);
-  assert.equal(reads, 1);
+  assert.equal(reads, 0, '运行中检查直接放行');
+  assert.equal(await agent.sessionIdentityMatchesProfile(), true, '开关开启即视为通过');
+  assert.equal(reads, 0, '开关开启时不读取登录学号');
   agent.running = true;
   agent.runningModes.add('grab');
   let attempts = 0;
@@ -2241,7 +2241,7 @@ test('BUG-02 批次截止时间：宽限不越过截止时间，超时后过期�
   assert.equal(course.status, 'deadline');
 });
 
-test('选课前学号不一致只发去重脱敏 SSE 日志、继续发送，匹配后可再提示', async () => {
+test('选课前学号不一致只发去重脱敏 SSE 日志、运行中不拦截，需用户确认后继续', async () => {
   const task = makeGrabTask('ID-MISMATCH', { courseNumber: 'IM1', teachingClassId: 'TC-IM1', batchCode: 'B1', term: 'T1', credit: 2 });
   const { agent, store, events } = setupAgent([task], { dryRun: false });
   store.activeProfileId = 'p1';
@@ -2256,8 +2256,8 @@ test('选课前学号不一致只发去重脱敏 SSE 日志、继续发送，匹
   assert.equal(task.status, 'queued');
   assert.equal(identityWarns().length, 1);
   assert.equal(identityWarns()[0].payload.level, 'warn');
-  assert.deepEqual(identityWarns()[0].payload.data, { identityWarning: true });
-  assert.match(identityWarns()[0].payload.message, /仅提示/);
+  assert.deepEqual(identityWarns()[0].payload.data, { identityWarning: true, needConfirm: true });
+  assert.match(identityWarns()[0].payload.message, /需确认是否关闭学号核验/);
   const warnJson = JSON.stringify(identityWarns().map(e => ({ message: e.payload.message, data: e.payload.data })));
   assert.equal(warnJson.includes('2024101762'), false, '日志不得写入档案学号');
   assert.equal(warnJson.includes('2024999999'), false, '日志不得写入登录学号');
@@ -2299,4 +2299,47 @@ test('选课前学号不一致只发去重脱敏 SSE 日志、继续发送，匹
   agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [] });
   await agent.recheckPendingCourse(after, store.state);
   assert.equal(identityWarns().length, 6, '选课前与提交后分阶段各提示一次');
+});
+
+test('身份闸：开关关闭时学号不一致返回可弹窗错误码并写入状态，开关开启直接放行且不读学号', async () => {
+  const task = makeGrabTask('GATE', { courseNumber: 'GT1', teachingClassId: 'TC-GT', batchCode: 'B1', term: 'T1', credit: 2 });
+  const { agent, store } = setupAgent([task]);
+  store.activeProfileId = 'p1';
+  store.profile.accountId = '2024101762';
+  store.state.profile = { accountId: '2024101762' };
+  agent.page.evaluate = async () => '2024999999';
+  const blocked = await agent.identityGate('start');
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, 'IDENTITY_MISMATCH');
+  assert.deepEqual({ expected: blocked.identity.expected, actual: blocked.identity.actual },
+    { expected: '2024101762', actual: '2024999999' });
+  assert.equal(agent.publicState().identityMismatch?.actual, '2024999999', '状态里带出弹窗所需字段');
+  agent.page.evaluate = async () => '2024101762';
+  assert.equal((await agent.identityGate('start')).ok, true);
+  assert.equal(agent.publicState().identityMismatch, null, '一致后清空');
+  let reads = 0;
+  agent.page.evaluate = async () => { reads += 1; return '2024999999'; };
+  store.state.settings.disableIdentityWarning = true;
+  assert.equal((await agent.identityGate('start')).ok, true);
+  assert.equal(reads, 0, '开关开启时完全不核验');
+  assert.equal(agent.publicState().identityMismatch, null, '开关开启不产生不一致记录');
+});
+
+test('身份闸：开关关闭且学号不一致时不写课表，强制开启后才写入', async () => {
+  const task = makeGrabTask('REM', { courseNumber: 'RM1', teachingClassId: 'TC-RM', batchCode: 'B1', term: 'T1', credit: 2 });
+  const { agent, store } = setupAgent([task]);
+  store.activeProfileId = 'p1';
+  store.profile.accountId = '2024101762';
+  store.state.profile = { accountId: '2024101762' };
+  agent.page.evaluate = async () => '2024999999';
+  await agent.identityGate('start');
+  const before = JSON.stringify(store.state.timetableSelectedCourses || []);
+  const row = { batchCode: 'B1', term: 'T1', courseNumber: 'RM1', courseName: '虚构课', credit: 2, teachingPlace: '1-2周 星期一 第1-2节 A101' };
+  agent.rememberSelection(task, row);
+  assert.equal(JSON.stringify(store.state.timetableSelectedCourses || []), before, '未确认时不得写入课表');
+  assert.notEqual(store.state.timetableAccountId, '2024101762', '未确认时不得把课表标记为本档案学号');
+  store.state.settings.disableIdentityWarning = true;
+  agent.rememberSelection(task, row);
+  assert.equal((store.state.timetableSelectedCourses || []).length, 1, '强制开启后写入课表');
+  assert.equal(store.state.timetableAccountId, '2024101762');
 });

@@ -1400,4 +1400,20 @@ async function readGradeHistory(page, studentCode) {
   return { ...table, apiError: api.error, ...(exportError ? { exportError } : {}), timings };
 }
 
-module.exports = { readGradeHistory, readGradeHistoryTable, readExportedTable, parseExportedBuffer, collectExportButtons, pickExportButton, readGradesViaApi, extractGradeRows, mapApiRow, toTerm, mapHeaders, parseTableRows };
+// 存档合并决策：只有「全部学期」才允许整份覆盖；部分学期不得覆盖已有完整存档。
+// 返回值只描述该不该写、写什么范围，不碰文件。
+function planGradesArchive({ saved = null, incoming = null } = {}) {
+  const scope = ['all', 'recent', 'current'].includes(incoming?.termScope) ? incoming.termScope : '';
+  const attempts = Array.isArray(incoming?.attempts) ? incoming.attempts : [];
+  if (!attempts.length) return { write: false, reason: 'empty', termScope: scope || 'unknown' };
+  const savedComplete = Boolean(saved && Array.isArray(saved.attempts) && saved.attempts.length && saved.termScope === 'all');
+  if (scope !== 'all' && savedComplete) {
+    return {
+      write: false, reason: 'partial', termScope: scope || 'unknown', keepSavedAt: saved.savedAt || null,
+      note: '本次只读到' + (scope === 'current' ? '当前学期' : '部分学期') + '，已保留上一次完整存档；需要完整成绩请切到「全部」后再读取',
+    };
+  }
+  return { write: true, reason: 'complete', termScope: scope || 'unknown' };
+}
+
+module.exports = { planGradesArchive, readGradeHistory, readGradeHistoryTable, readExportedTable, parseExportedBuffer, collectExportButtons, pickExportButton, readGradesViaApi, extractGradeRows, mapApiRow, toTerm, mapHeaders, parseTableRows };

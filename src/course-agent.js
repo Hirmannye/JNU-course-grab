@@ -404,6 +404,8 @@ class CourseAgent {
     this.replacementConfirms = new Map();
     this.lateResults = [];
     this.identityWarning = null;
+    // 学号不符的结构化记录：前端据此弹「取消并返回 / 关闭学号核验后继续」。一致或开关开启时清空。
+    this.identityMismatch = null;
     this.knownSelectedRows = [];
     this.selectionSessions = new WeakMap();
     this.selectionReadSeq = 0;
@@ -495,6 +497,8 @@ class CourseAgent {
     const pending = [...this.replacementConfirms.values()].find(entry => !entry.accepted && this.currentReplacement(entry));
     return {
       ...snapshot,
+      // 学号不符时给前端弹窗用；一致或开关开启时为 null。
+      identityMismatch: this.identityMismatch,
       pendingReplacementConfirm: pending?.prompt || null,
       timetableSelectedCourses: [...timetable.values()],
       timetableSyncedBatches: timetableBatches,
@@ -1380,14 +1384,20 @@ class CourseAgent {
     }).catch(() => '');
   }
 
-  async sessionIdentityMatchesProfile(stage) {
-    if (stage && this.store.state.settings.disableIdentityWarning) return false;
-    const code = await this.getSessionStudentCode();
+  async sessionIdentityMatchesProfile(stage, frame) {
+    // 先判开关：开启即完全不核验（不读登录学号、不弹窗、直接放行）。
+    if (this.store.state.settings?.disableIdentityWarning === true) {
+      this.identityWarning = null;
+      this.identityMismatch = null;
+      return true;
+    }
+    const code = await this.getSessionStudentCode(frame);
     const profile = this.activeProfileInfo();
     const profileId = profile?.profileId || this.store.activeProfileId;
     const expected = String(profile?.accountId ?? '').trim();
     if (expected && code === expected) {
       this.identityWarning = null;
+      this.identityMismatch = null;
       return true;
     }
     // 只对连续相同的身份组合去重，切回之前的账号也要重新提示。
@@ -1395,17 +1405,30 @@ class CourseAgent {
     if (!last || last.profileId !== profileId || last.expected !== expected || last.code !== code) {
       this.identityWarning = { profileId, expected, code, stages: new Set() };
     }
+    this.identityMismatch = { profileId, expected, actual: code, forced: false, stage: stage || '', at: nowIso() };
     if (!stage || this.identityWarning.stages.has(stage)) return false;
     this.identityWarning.stages.add(stage);
     let reason = '当前登录学号与所选档案学号不一致';
     if (!expected) reason = profileId ? '当前档案未填写学号' : '当前为默认工作区，未绑定个人档案学号';
     else if (!code) reason = '无法从选课页面确认登录学号';
-    const action = stage === 'before' ? '发送' : '核验';
-    this.log('warn', reason + '，已按当前登录账号继续' + action + '（仅提示，不拦截）', { identityWarning: true });
+    this.log('warn', reason + '，需确认是否关闭学号核验后继续', { identityWarning: true, needConfirm: true });
     return false;
   }
 
+  // 启动/同步/读取前的统一身份闸：开关开启直接放行，否则不一致返回可弹窗的错误码。
+  async identityGate(stage = 'start', frame) {
+    if (this.store.state.settings?.disableIdentityWarning === true) return { ok: true };
+    if (await this.sessionIdentityMatchesProfile(stage, frame)) return { ok: true };
+    return {
+      ok: false,
+      code: 'IDENTITY_MISMATCH',
+      identity: this.identityMismatch,
+      error: '当前登录学号与档案学号不一致，请选择取消并返回或关闭学号核验后继续',
+    };
+  }
+
   async checkIdentityBeforeAction() {
+    // 运行中的检查只记录，不拦截：避免长时任务被反复打断。
     await this.sessionIdentityMatchesProfile('before');
     return true;
   }
@@ -1791,6 +1814,9 @@ class CourseAgent {
         await page.waitForFunction(() => /周\s*第?\d+.*节|未安排时间课程|^[{\[]/.test(document.body.innerText.trim()), null,
           { timeout: 5000 }).catch(() => {});
         if (page.url() !== TIMETABLE_URL) return { ok: false, error: '课表页面已跳转，请重新登录' };
+        // 读的是学校会话里的课表：学号不符且未获强制授权时不读、不写（用本站页读会话学号）。
+        const identity = await this.identityGate('timetable', page);
+        if (!identity.ok) return identity;
         const data = await page.evaluate(CatalogReader.readSelectionTimetableInPage);
         const raw = data?.rows || CatalogReader.findTimetableRows(data?.json);
         const rows = CatalogReader.buildSelectionTimetableRows(raw, CourseRules.normalizeTerm(state.settings.creditTerm));
@@ -1848,15 +1874,17 @@ class CourseAgent {
     const profile = this.activeProfileInfo();
     if (this.browserActive && !await this.enterSelectionForRead()) return { ok: false, error: '选课系统暂未就绪，请稍后重试' };
     const isCurrent = () => this.browserActive && run === this.runSeq && this.store.state === state && this.activeProfileInfo() === profile;
-    if (!isCurrent() || !await this.sessionIdentityMatchesProfile() || !isCurrent()) {
-      return { ok: false, error: '请点击“登录”并使用当前档案对应的账号' };
-    }
+    if (!isCurrent()) return { ok: false, error: '请点击“登录”并使用当前档案对应的账号' };
+    const identity = await this.identityGate('sync');
+    if (!isCurrent()) return { ok: false, error: '请点击“登录”并使用当前档案对应的账号' };
+    if (!identity.ok) return identity;
     const order = ++this.selectionReadSeq;
     const result = await this.queryCourseResults({ batchCode, teachingClassType });
     if (!result?.ok || !result.complete || !Array.isArray(result.rows)) return { ok: false, error: '已选结果读取不完整，请稍后重试' };
-    if (!isCurrent() || !await this.sessionIdentityMatchesProfile() || !isCurrent()) {
-      return { ok: false, error: '档案或登录身份已变化，请重新同步' };
-    }
+    if (!isCurrent()) return { ok: false, error: '档案或登录身份已变化，请重新同步' };
+    const identityAfter = await this.identityGate('sync-after-query');
+    if (!isCurrent()) return { ok: false, error: '档案或登录身份已变化，请重新同步' };
+    if (!identityAfter.ok) return identityAfter;
     const { synced, verified } = this.selectionSession();
     if (synced.get(batchCode) > order) return { ok: false, error: '该批次已有更新的同步结果' };
     const rows = result.rows.filter(row => row.batchCode === batchCode);
@@ -3036,6 +3064,8 @@ class CourseAgent {
       teachingPlace: result.teachingPlace || previous?.teachingPlace || course.teachingPlace || course.place,
     };
     verified.set(key, { order, row });
+    // 开关关闭且登录学号与档案学号不一致：不把学校会话结果写成本档案课表（等用户确认）。
+    if (this.store.state.settings?.disableIdentityWarning !== true && this.identityMismatch) return;
     const state = this.store.state;
     state.timetableSelectedCourses = this.timetableRows(state).filter(item => selectionKey(item) !== key).concat(row);
     // 学号变了：旧批次不属于当前档案，先清空再记新行，避免旧目录里的 selected 复活。

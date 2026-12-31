@@ -9,7 +9,8 @@ const profileModel = require('./profile');
 const { createLibrary, instant, requireValue } = require('./plan-library');
 const { validateCatalog } = require('./catalog-schema');
 const { refreshTasksFromCatalog, inspectTasksFromCatalog } = require('./catalog-refresh');
-const { parseExportedBuffer } = require('./grade-history');
+const gradeHistory = require('./grade-history');
+const { parseExportedBuffer } = gradeHistory;
 
 const ROOT = path.resolve(__dirname, '..');
 const PORT = Number(process.env.PORT || 3210);
@@ -1177,7 +1178,8 @@ function readSavedGrades(profileId) {
     if (!raw.accountId || raw.accountId !== store.profile?.accountId) return null;
     if (!validGradeAttempts(raw.attempts) || !raw.attempts.length) return null;
     const savedAt = typeof raw.savedAt === 'string' && Number.isFinite(Date.parse(raw.savedAt)) ? raw.savedAt : null;
-    return { attempts: raw.attempts, savedAt, termScope: raw.termScope || 'all' };
+    // 缺失的学期范围不能当成「全部」，否则会把部分结果误认成完整存档。
+    return { attempts: raw.attempts, savedAt, termScope: typeof raw.termScope === 'string' ? raw.termScope : '' };
   } catch (_) { return null; }
 }
 function recordQueryTime(kind) {
@@ -1258,12 +1260,20 @@ app.post('/api/grade-history', async (request, response, next) => {
       requireValue(validGradeAttempts(result.attempts), '成绩格式异常，请重新查询', 409);
       const profileId = store.activeProfileId;
       const savedAt = new Date().toISOString();
-      // 空结果不覆盖上次成功存档（可能是筛选或页面未出数据），但仍算成功读取并更新时间。
+      // 空结果、部分学期都不覆盖上次成功存档；只有「全部学期」才整份覆盖（代码兔 Major）。
+      const plan = gradeHistory.planGradesArchive({ saved: readSavedGrades(profileId), incoming: result });
       try {
-        if (!result.attempts.length) throw Object.assign(new Error('empty'), { empty: true });
-        store._writeAtomic(gradesFile(profileId), JSON.stringify({ accountId, profileId, savedAt,
-          termScope: result.termScope || 'all', attempts: result.attempts }) + '\n');
-        result.savedAt = savedAt;
+        if (!plan.write && plan.reason === 'empty') throw Object.assign(new Error('empty'), { empty: true });
+        if (!plan.write) {
+          result.archiveKept = true;
+          result.archiveNote = plan.note;
+          result.archiveTermScope = plan.termScope;
+          result.savedAt = plan.keepSavedAt;
+        } else {
+          store._writeAtomic(gradesFile(profileId), JSON.stringify({ accountId, profileId, savedAt,
+            termScope: plan.termScope, attempts: result.attempts }) + '\n');
+          result.savedAt = savedAt;
+        }
       } catch (error) {
         if (!error?.empty) result.saveError = '已读取历次成绩，但保存到本地失败，请稍后重试';
       }
@@ -1625,6 +1635,11 @@ app.post('/api/appointment/cancel', cancelAppointment);
 async function postStart(request, response, next) {
   try {
     const mode = parseModeInput(request);
+    // 学号核验闸门：开关关闭且登录学号与档案学号不一致时，返回可弹窗的错误码，不启动。
+    if (typeof agent.identityGate === 'function') {
+      const gate = await agent.identityGate('start');
+      if (!gate.ok) return response.status(409).json(gate);
+    }
     await agent.start(mode ? { mode } : {});
     sendState(response);
   } catch (error) {
@@ -1663,7 +1678,19 @@ app.post('/api/login', async (request, response, next) => {
   }
 });
 app.post('/api/start', postStart);
-app.post('/api/start-mode', (request, response, next) => postModeOnly(agent.start.bind(agent), request, response, next));
+async function postStartModeOnly(request, response, next) {
+  try {
+    const mode = parseModeInput(request);
+    if (!mode) return response.status(400).json({ error: 'mode 必须是 snip 或 grab' });
+    if (typeof agent.identityGate === 'function') {
+      const gate = await agent.identityGate('start');
+      if (!gate.ok) return response.status(409).json(gate);
+    }
+    await agent.start({ mode });
+    sendState(response);
+  } catch (error) { next(error); }
+}
+app.post('/api/start-mode', postStartModeOnly);
 app.post('/api/stop', postStop);
 app.post('/api/stop-mode', (request, response, next) => postModeOnly(agent.stop.bind(agent), request, response, next));
 
