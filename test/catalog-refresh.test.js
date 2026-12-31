@@ -247,6 +247,96 @@ test('本期课表按学校真实表格结构识别行合并课块、三节连�
   assert.equal(result.rows.filter(row => row.teachingPlace.includes('星期二')).length, 4, '周二当天 4 门');
 });
 
+test('本期课表缺课名的课块单独报错，不借用上一课教师名', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const { readSelectionTimetableInPage } = require('../src/catalog-reader');
+  const article = lines => '<article>' + lines.map(line => '<div>' + line + '</div>').join('') + '</article>';
+  const wrap = body => '<style>section{display:grid;grid-template-columns:66px repeat(7,140px);text-align:center}article{display:grid}</style>' +
+    '<h2>我的课表</h2>2026-2027学年 第2学期 1-17周' +
+    '<section><div>节次/星期</div>' + [...'一二三四五六日'].map(day => '<div>周' + day + '</div>').join('') + '</section>' +
+    '<main><section><div></div><div></div><div>' + body + '</div></section></main>' +
+    '<h3>未安排时间课程</h3><div>没有未安排时间的课表数据。。</div>';
+  // 周二列两个课块：第二块缺课名，旧实现会把上一块的教师甲当成本课课名并成功保存。
+  await page.setContent(wrap(article(['模拟课甲-01', '1-17周', '1-2节', '模拟楼甲', '教师甲']) +
+    article(['1-17周', '3-4节', '模拟楼乙', '教师乙'])));
+  const broken = await page.evaluate(readSelectionTimetableInPage);
+  assert.equal(broken.rows, undefined, '缺课名的课块不能通过校验');
+  assert.match(broken.error || '', /周二的课程名称或时段未识别/);
+  // 补回课名后两门都要完整识别，教师与地点不得互换。
+  await page.setContent(wrap(article(['模拟课甲-01', '1-17周', '1-2节', '模拟楼甲', '教师甲']) +
+    article(['模拟课乙-02', '1-17周', '3-4节', '模拟楼乙', '教师乙'])));
+  const ok = await page.evaluate(readSelectionTimetableInPage);
+  assert.equal(ok.error, undefined, ok.error);
+  assert.deepEqual(ok.rows.map(row => [row.courseName, row.teacherName]), [['模拟课甲', '教师甲'], ['模拟课乙', '教师乙']]);
+  assert.match(ok.rows[1].teachingPlace, /星期二 第3节-第4节 模拟楼乙/);
+});
+
+test('本期课表分批填入时等解析稳定后再保存，持续变化超过期限则报错保留快照', async t => {
+  const service = await startServer(0);
+  const { agent } = service;
+  const { store } = agent;
+  let browser;
+  try {
+    const base = `http://127.0.0.1:${service.port}`;
+    await httpJson(base, '/api/profiles', 'POST', { displayName: '课表分批渲染测试', accountId: '009962' });
+    browser = await launchEdge(t);
+    if (!browser) return;
+    const profileId = store.activeProfileId;
+    const endpoint = '/api/selection-timetable';
+    const read = () => httpJson(base, endpoint, 'POST', { profileId });
+    const school = await browser.newContext();
+    const url = 'https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/*default/curriculum.do';
+    const entry = url.replace('curriculum.do', 'curriculavariable.do');
+    const menu = '<div id="cvSchoolCourse">全校课程</div>' +
+      '<aside style="position:fixed;right:0;top:40%;width:50px;background:#374055">' +
+      '<style>aside button{display:block;width:50px;height:36px;color:black}</style>' +
+      '<button>人</button><button title="我的课表" onclick="window.open(\'curriculum.do?from=menu\')">▦</button>' +
+      '<button>单</button><button>换</button><div>1 已选<br>课程</div></aside>';
+    let body = '';
+    await school.route('**/*', async route => {
+      const target = route.request().url();
+      if (target === entry) return route.fulfill({ contentType: 'text/html; charset=utf-8', body: menu });
+      if (target !== url + '?from=menu') return route.abort();
+      await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body });
+    });
+    agent.context = school;
+    agent.page = await school.newPage();
+    await agent.page.goto(entry);
+    agent.keepBrowserOpen = true;
+    agent.runtime.login = 'ok';
+    const oldCode = agent.getSessionStudentCode;
+    t.after(() => { agent.getSessionStudentCode = oldCode; });
+    agent.getSessionStudentCode = async () => '009962';
+    const heads = '<tr><th colspan="2">节次</th>' + [...'一二三四五六日'].map(day => '<th>周' + day + '</th>').join('') + '</tr>';
+    const pageHead = '<h1>我的课表</h1>2026-2027学年 第2学期 1-17周<table>' + heads + '<tbody id="rows">';
+    const firstRow = '<tr><td>上午</td><td>1</td><td></td><td>首批课-01<br>1-17周 1-2节<br>模拟楼<br>教师甲</td><td></td><td></td><td></td><td></td><td></td></tr>';
+    const secondRow = '<tr><td></td><td>2</td><td></td><td></td><td></td><td>稍后课-02<br>1-17周 3-4节<br>实验楼<br>教师乙</td><td></td><td></td><td></td></tr>';
+    // 先只渲染第一门课，900ms 后才补第二门课和未安排课程；解析器必须等到内容稳定再采信。
+    body = pageHead + firstRow + '</tbody></table><div id="pending">未安排时间课程</div>' +
+      '<script>setTimeout(() => { document.getElementById("rows").insertAdjacentHTML("beforeend", ' + JSON.stringify(secondRow) + ');' +
+      ' document.getElementById("pending").insertAdjacentHTML("afterend", "<div>刷出实习-01</div>"); }, 900)</script>';
+    const staged = await read();
+    assert.equal(staged.status, 200, staged.body.error);
+    assert.deepEqual(store.state.timetableSelectedCourses.map(row => row.courseName).sort(), ['刷出实习', '首批课', '稍后课'].sort());
+    assert.equal(store.state.timetableCompleteTerm, '2026-2027-2');
+    const saved = store.state.timetableSelectedCourses;
+    // 每次解析结果都不同，5 秒期限到仍不稳定：报错并保留刚才的完整快照，不返回最后一次的部分结果。
+    body = pageHead + firstRow + '</tbody></table><div id="pending">未安排时间课程</div>' +
+      '<script>let n = 0; setInterval(() => { n += 1; document.getElementById("rows").innerHTML = "<tr><td>上午</td><td>1</td><td></td><td>变化课" + String.fromCharCode(65 + (n % 26)) + "<br>1-17周 1-2节<br>模拟楼<br>教师甲</td><td></td><td></td><td></td><td></td><td></td></tr>"; }, 200)</script>';
+    const unstable = await read();
+    assert.equal(unstable.status, 409);
+    assert.match(unstable.body.error, /仍在变化|未能确认完整/);
+    assert.equal(store.state.timetableSelectedCourses, saved);
+    assert.equal(store.state.timetableCompleteTerm, '2026-2027-2');
+  } finally {
+    await browser?.close();
+    await service.shutdown();
+  }
+});
+
 test('读取本期课表从学校页面保存跨节课和未排课，异常、换号及保存失败保留快照', async t => {
   const service = await startServer(0);
   const { agent } = service;

@@ -545,11 +545,22 @@ function readSelectionTimetableInPage() {
       const cell = node.parentElement.closest('th,td');
       headers.push({ day: day[1], x, bounds: cell?.getBoundingClientRect(), y: rect.bottom });
     } else {
-      parts.push({ value, x, y: rect.top + rect.height / 2, left: rect.left });
+      parts.push({ value, x, y: rect.top + rect.height / 2, left: rect.left, element: node.parentElement });
     }
   }
   headers.sort((a, b) => a.x - b.x);
   if (!/^一二三四五六[日天]$/.test(headers.map(h => h.day).join(''))) return fail('未识别完整的周一至周日表头');
+  const TIME_LINE = /^(\d[\d,，、\-\s]*周(?:[（(][单双]周?[)）])?)\s*第?(\d+)(?:\s*-\s*(\d+))?节$/;
+  const mergeLines = list => {
+    const lines = [];
+    for (const [i, part] of list.entries()) {
+      const sameLine = i && Math.abs(part.y - list[i - 1].y) < 2;
+      const splitTime = /周(?:[（(][单双]周?[)）])?$/.test(lines.at(-1)) && /^第?\d+(?:\s*-\s*\d+)?节$/.test(part.value);
+      if (sameLine || splitTime) lines[lines.length - 1] += part.value;
+      else lines.push(part.value);
+    }
+    return lines;
+  };
   const courses = new Map();
   for (const [column, { day, bounds, x, y }] of headers.entries()) {
     const gapBefore = column ? x - headers[column - 1].x : headers[1].x - x;
@@ -558,30 +569,44 @@ function readSelectionTimetableInPage() {
     const right = bounds?.right ?? x + gapAfter / 2;
     const items = parts.filter(p => p.x >= left && p.x < right && p.y >= y && p.y < bottom);
     items.sort((a, b) => a.y - b.y || a.left - b.left);
-    const lines = [];
-    for (const [i, part] of items.entries()) {
-      const sameLine = i && Math.abs(part.y - items[i - 1].y) < 2;
-      const splitTime = /周(?:[（(][单双]周?[)）])?$/.test(lines.at(-1)) && /^第?\d+(?:\s*-\s*\d+)?节$/.test(part.value);
-      if (sameLine || splitTime) lines[lines.length - 1] += part.value;
-      else lines.push(part.value);
+    if (!items.length) continue;
+    // 先按课块容器分组：缺课名的课块必须单独报错，不能把上一课的教师名当成本课课名。
+    const blockRoot = part => {
+      let root = part.element || null;
+      for (let parent = root?.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        const box = parent.getBoundingClientRect();
+        if (!box.width || !box.height || box.left < left - 2 || box.right > right + 2) break;
+        const inside = items.filter(other => parent.contains(other.element));
+        if (mergeLines(inside).filter(line => TIME_LINE.test(line)).length > 1) break;
+        root = parent;
+      }
+      return root;
+    };
+    const blocks = new Map();
+    for (const part of items) {
+      const root = blockRoot(part);
+      if (!blocks.has(root)) blocks.set(root, []);
+      blocks.get(root).push(part);
     }
-    if (!lines.length) continue;
-    const times = [];
-    for (const [index, line] of lines.entries()) {
-      const time = line.match(/^(\d[\d,，、\-\s]*周(?:[（(][单双]周?[)）])?)\s*第?(\d+)(?:\s*-\s*(\d+))?节$/);
-      if (time) times.push({ index, time });
-    }
-    if (!times.length || times[0].index !== 1) return fail('周' + day + '的课程名称或时段未识别');
-    for (const [i, { index, time }] of times.entries()) {
-      const label = lines[index - 1];
-      const details = lines.slice(index + 1, times[i + 1] ? times[i + 1].index - 1 : lines.length);
-      if (!label || details.length > 2 || (i && index - times[i - 1].index < 2)) return fail('周' + day + '的课块字段不完整');
-      const row = courses.get(label) || {
-        courseName: label.replace(/[-－]\d+(?:\[.*\])?$/, ''), teacherName: details[1] || '', term, places: [],
-      };
-      const periods = '第' + time[2] + '节' + (time[3] ? '-第' + time[3] + '节' : '');
-      row.places.push([time[1], '星期' + day, periods, details[0]].filter(Boolean).join(' '));
-      courses.set(label, row);
+    for (const blockParts of blocks.values()) {
+      const lines = mergeLines(blockParts);
+      const times = [];
+      for (const [index, line] of lines.entries()) {
+        const time = line.match(TIME_LINE);
+        if (time) times.push({ index, time });
+      }
+      if (!times.length || times[0].index !== 1) return fail('周' + day + '的课程名称或时段未识别');
+      for (const [i, { index, time }] of times.entries()) {
+        const label = lines[index - 1];
+        const details = lines.slice(index + 1, times[i + 1] ? times[i + 1].index - 1 : lines.length);
+        if (!label || details.length > 2 || (i && index - times[i - 1].index < 2)) return fail('周' + day + '的课块字段不完整');
+        const row = courses.get(label) || {
+          courseName: label.replace(/[-－]\d+(?:\[.*\])?$/, ''), teacherName: details[1] || '', term, places: [],
+        };
+        const periods = '第' + time[2] + '节' + (time[3] ? '-第' + time[3] + '节' : '');
+        row.places.push([time[1], '星期' + day, periods, details[0]].filter(Boolean).join(' '));
+        courses.set(label, row);
+      }
     }
   }
   const pending = text.split(/未安排时间课程/)[1]?.trim();

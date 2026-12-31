@@ -426,11 +426,24 @@ async function openSelectionTimetable(frame, view) {
     if (await target.evaluate(() => performance.getEntriesByType('navigation')[0]?.responseStatus >= 400)) {
       return { error: '学校课表页面加载失败，请确认选课系统登录状态后重试' };
     }
-    // 空表也带“未安排时间课程”标题，等到解析出课程再读取。
+    // 空表也带“未安排时间课程”标题；学校可能分批填表，连续解析一致并稳定一小段时间后才采信。
     const deadlineForRows = Date.now() + 5000;
+    let last = null;
+    let lastKey = '';
+    let stableSince = 0;
     while (isSelectionTimetable(target)) {
       const data = await target.evaluate(CatalogReader.readSelectionTimetableInPage);
-      if (data.rows || data.json || Date.now() >= deadlineForRows) return data;
+      if (data?.json) return data;
+      if (data?.rows?.length) {
+        const key = JSON.stringify(data.rows);
+        if (key !== lastKey) { lastKey = key; stableSince = Date.now(); }
+        else if (Date.now() - stableSince >= 1200) return data;
+      } else { lastKey = ''; stableSince = 0; }
+      last = data;
+      if (Date.now() >= deadlineForRows) {
+        if (lastKey) return { error: '学校课表内容仍在变化，未能确认完整，已保留本地课表' };
+        return last?.error ? last : { error: '课表为空或页面字段未识别，已保留本地课表' };
+      }
       await sleep(200);
     }
     return { error: '课表页面已跳转，请重新登录' };

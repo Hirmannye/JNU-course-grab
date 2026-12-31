@@ -4274,7 +4274,7 @@
           }
           if (!live()) return;
           const { attempts, termScope, hint, savedAt, saveError, archiveNote } = result;
-          const scope = result.archiveKept ? '本机完整存档' : ({ recent: '近期学期', current: '当前显示范围', unknown: '范围未确认' }[termScope] || '范围未确认');
+          const scope = result.archiveKept ? '本机完整存档' : ({ all: '全部学期', recent: '近期学期', current: '当前显示范围', unknown: '范围未确认' }[termScope] || '范围未确认');
           status.textContent = [scope, '共 ' + attempts.length + ' 条成绩', savedAt && formatBeijingFull(savedAt), archiveNote, hint, saveError].filter(Boolean).join(' · ');
           if (!attempts.length) return;
           const sourceLabel = this.useGradeHistory(result);
