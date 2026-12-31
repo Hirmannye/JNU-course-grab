@@ -394,7 +394,8 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 <!-- coderabbit-ai-generated-section:v1:8e3a2f55d91c4a934598c4de3365936fbc5991c815f6c8bfe626e947ef026b7a -->
 
-- 本地按钮使用 `/api/state` 中的本期已选快照与本机目录。读取按钮在受控浏览器的独立页打开选课系统的 `curriculum.do`，`src/catalog-reader.js` 解析课表网格或结构化课程。按当前档案和学号更新 `timetableSelectedCourses`。身份变化、页面无法识别或无法确认空课表时保留原快照。 结构化响应提供总数时才核对实际行数；截断或明确的分页残片不替换快照。无总数且无分页元数据的课程数组仍可读取，但无法据此确认完整性。
+- 本地按钮使用 `/api/state` 中的本期已选快照与本机目录。读取按钮点击已登录选课页右侧的课表图标，等待本次点击打开的课表页或内嵌框架。直接访问 `curriculum.do` 可能返回空白。图标按课表标识或「已选课程」上方四个图标中的第二个识别，忽略悬停颜色。读取结束后关闭本次打开的临时课表标签。
+- `src/catalog-reader.js` 解析课表网格或结构化课程，按当前档案和学号更新 `timetableSelectedCourses`。身份变化、页面无法识别或无法确认空课表时保留原快照。结构化响应提供总数时才核对实际行数。截断或明确的分页残片保留原快照。无总数且无分页元数据的课程数组仍可读取，但无法据此确认完整性。
 
 <!-- /coderabbit-ai-generated:v1 -->
 - 记录缺学期时，按批次匹配本地课程和目录摘要，只有唯一学期时才补入。`timetable.js` 将同学期已选总分与尚未选中的首选和独立课程学分相加。仅查看预设时也核对已选明细，重叠课程只计一次。明细缺失时提示「已选重叠待核对」，显示估算下限。
@@ -614,7 +615,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 | 目标 | 路径/入口 | 实现位置 |
 | --- | --- | --- |
-| 选课系统本期课表 | `https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/*default/curriculum.do` | `src/course-agent.js` 的 `readSelectionTimetable`、`src/catalog-reader.js` 的 `readSelectionTimetableInPage` |
+| 选课系统本期课表 | 选课页右侧表格图标 → `curriculum.do` | `src/course-agent.js` 的 `readSelectionTimetable`、`src/catalog-reader.js` 的 `readSelectionTimetableInPage` |
 | 选课登录/目录/已选/提交/状态 | `jwxk.jnu.edu.cn` 选课应用：`.../xsxkapp/sys/xsxkapp/elective/volunteer.do`（提交）、`.../studentstatus.do`（队列状态）、结果查询与目录分页接口 | `src/enroll-api.js`、`src/course-agent.js`、`src/catalog-reader.js` |
 | 教务首页 | `https://jw.jnu.edu.cn/` | `academic-progress.js` `academicHome` |
 | 学业完成 | `https://jw.jnu.edu.cn/jwapp/sys/xywccx/*default/index.do`（`#/xywccx`） | `academic-progress.js` `academicEntry` |

@@ -166,6 +166,12 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     assert.equal((await httpJson(base, endpoint, 'POST', {})).status, 409);
     const school = await browser.newContext();
     const url = 'https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/*default/curriculum.do';
+    const entry = url.replace('curriculum.do', 'curriculavariable.do');
+    const menu = '<div id="cvSchoolCourse">全校课程</div>' +
+      '<aside style="position:fixed;right:0;top:40%;width:50px;background:#374055">' +
+      '<style>aside button{display:block;width:50px;height:36px;color:black}</style>' +
+      `<button>人</button><button title="我的课表" onclick="window.open('curriculum.do?from=menu')">▦</button>` +
+      '<button>单</button><button>换</button><div>1 已选<br>课程</div></aside>';
     const grid =
       '<h1>我的课表</h1>2026-2027学年 第2学期 1-17周<table><tr><th colspan="2">节次</th>' +
       [...'一二三四五六日'].map(d => '<th>周' + d + '</th>').join('') +
@@ -177,23 +183,29 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     let body = grid;
     let status = 200;
     let beforeReply;
+    let directVisits = 0;
     await school.route('**/*', async route => {
-      if (route.request().url() !== url) return route.abort();
+      const target = route.request().url();
+      if (target === entry) return route.fulfill({ contentType: 'text/html; charset=utf-8', body: menu });
+      if (target === url) {
+        directVisits++;
+        return route.fulfill({ contentType: 'text/html', body: '' });
+      }
+      if (target !== url + '?from=menu') return route.abort();
       await beforeReply?.();
       await route.fulfill({ status, contentType: 'text/html; charset=utf-8', body });
     });
     agent.context = school;
     agent.page = await school.newPage();
+    await agent.page.goto(entry);
+    const popups = agent.page.listenerCount('popup');
+    const navigations = agent.page.listenerCount('framenavigated');
     agent.keepBrowserOpen = true;
     agent.runtime.login = 'ok';
-    const frame = agent.page;
-    const oldFrame = agent.catalogFrame;
     const oldCode = agent.getSessionStudentCode;
     t.after(() => {
-      agent.catalogFrame = oldFrame;
       agent.getSessionStudentCode = oldCode;
     });
-    agent.catalogFrame = async () => ({ frame });
     agent.getSessionStudentCode = async () => '009960';
     const catalog = makeMockCatalog('B-PRE', '01', 'S');
     Object.assign(catalog.rows[0], { courseName: '示例课', teacherName: '教师甲', teachingPlace: '1-17周 星期二 第1节-第2节 模拟楼' });
@@ -204,6 +216,7 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     const response = page.waitForResponse(res => res.url() === base + endpoint);
     await page.click('#readSelectionTimetableButton');
     const result = await (await response).json();
+    assert.equal(directVisits, 0, '直达会空白，必须从选课页点击课表图标');
     assert.equal(result.ok, true, result.error);
     assert.equal(result.count, 2);
     assert.equal(result.timetableCompleteTerm, '2026-2027-2');
@@ -217,8 +230,8 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     assert.equal(await page.locator('#timetableView .tt-block').count(), 2);
     assert.match(await page.textContent('#timetableUnscheduled'), /模拟实习/);
     assert.match(await page.locator('.tt-block').first().innerText(), /2 学分/);
-    assert.equal(school.pages().length, 2);
-    assert.equal(school.pages()[1].url(), url);
+    assert.equal(school.pages().length, 1, '回收临时弹页，保留选课页');
+    assert.equal(agent.page.url(), entry);
     status = 403;
     assert.equal((await read()).status, 409);
     status = 200;
@@ -230,6 +243,15 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
       assert.equal(store.state.timetableSelectedCourses, saved);
     }
     body = grid.replaceAll('示例课', '更新课');
+    await agent.page.locator('aside button').nth(1).evaluate(button => {
+      button.removeAttribute('title');
+      button.removeAttribute('onclick');
+      button.onclick = () => {
+        const child = document.createElement('iframe');
+        child.src = 'curriculum.do?from=menu';
+        document.body.append(child);
+      };
+    });
     const save = store.save;
     store.save = () => { throw Error('模拟写失败'); };
     try { assert.match((await read()).body.error, /保存失败/); } finally { store.save = save; }
@@ -247,7 +269,10 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     assert.equal((await read()).status, 409);
     assert.equal(store.state.timetableSelectedCourses, latest);
     assert.deepEqual(agent.publicState().timetableSelectedCourses, []);
-    assert.equal(school.pages().length, 2);
+    assert.equal(school.pages().length, 1);
+    assert.equal(directVisits, 0);
+    assert.equal(agent.page.listenerCount('popup'), popups);
+    assert.equal(agent.page.listenerCount('framenavigated'), navigations);
   } finally {
     await browser?.close();
     await service.shutdown();
