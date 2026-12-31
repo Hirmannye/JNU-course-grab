@@ -442,7 +442,13 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 <!-- /coderabbit-ai-generated:v1 -->
 - **真页面结构**：jqGrid 把表头与表体拆成两个 `<table>`；通过判定用「绩点」（0 不及格），「显示等级成绩」是百分制/五级制，不是分数列。
-- **失败即整体失败**：重复页、页码回退、总记录数不一致、未到末页却无下一页、超安全页数 → `{ok:false, error}`，**不返回部分 attempts**。
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:faee17458f07f997523a0e164f2a57b03e65117ecd1d9d71ec2d622f48e75121 -->
+
+- **失败即整体失败**：重复页、页码回退、总记录数不一致、未到末页却无下一页、超安全页数 → `{ok:false, error}`，**不返回部分 attempts**。 表格读取失败时，`exportAllConfirmed` 仅向普通导出传递已经核验的「全部」状态。未确认范围的普通导出标为 `unknown`，接口回退不使用此标记。
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **随档案保存**：仅确认范围 `termScope === 'all'` 的成功读取把 `attempts` 整体写入 `<档案目录>/grades.json`（`{ accountId, profileId, savedAt, termScope, attempts }`），原子替换、不做增量合并；`current`/`recent`/缺失/`unknown` 等未确认全部的范围在已有完整存档（`saved.termScope === 'all'`）时不覆盖磁盘（`planGradesArchive` 判 `write:false, reason:'partial'`），返回保留的完整存档行并带 `archiveKept:true`、`archiveNote` 说明未覆盖原因，前端状态栏展示该原因且不拿部分行替换内存完整成绩；读取失败、学号/档案不符、空结果也都不改动上次成功存档。普通导出按钮与接口回退只在表格步骤已确认「全部」（`confirmedAll`）时标 `'all'`，不凭包含学期数 ≥2 推断为全部。`POST /api/grade-history { profileId, preferSaved: true }` 只读本机：有存档返回 `source:'local'`，没有可用存档（含损坏、学号不符）返回 `{ ok:true, source:'empty', attempts:[], savedAt:null }`，**不会自动去学校读**，由前端决定是否登录后重读。
 <!-- coderabbit-ai-generated:v1 -->
 

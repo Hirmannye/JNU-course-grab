@@ -503,3 +503,31 @@ test('切换全部学期必须等新列表：迟到、内容相同、自定义�
     } finally { await context.close(); }
   }
 });
+
+test('翻页失败后普通导出沿用已确认的全部学期，未确认时不按学期数量推断', async t => {
+  const exe = findEdgeExecutable();
+  if (!exe) return t.skip('未找到本机 Edge/Chrome');
+  const browser = await chromium.launch({ executablePath: exe, headless: true });
+  t.after(() => browser.close());
+  for (const noAllTab of [false, true]) {
+    const { context, page } = await pageFor(browser, {
+      initPage: 1, withExport: true, noAllTab, lieTotalCount: 999,
+    });
+    try {
+      await page.locator('#exportBtn').evaluate(button => {
+        button.onclick = () => {
+          const link = document.createElement('a');
+          link.download = 'grades.xls';
+          const html = '<table><tr><th>学年学期</th><th>课程名</th><th>学分</th><th>成绩</th></tr>' +
+            [1, 2].map(n => '<tr><td>2024-2025-' + n + '</td><td>课程' + n + '</td><td>2</td><td>90</td></tr>').join('') + '</table>';
+          link.href = URL.createObjectURL(new Blob([html], { type: 'application/octet-stream' }));
+          link.click();
+        };
+      });
+      const result = await readGradeHistory(page, FAKE_STUDENT);
+      assert.equal(result.source, 'html', result.error);
+      assert.equal(new Set(result.attempts.map(row => row.term)).size, 2);
+      assert.equal(result.termScope, noAllTab ? 'unknown' : 'all');
+    } finally { await context.close(); }
+  }
+});

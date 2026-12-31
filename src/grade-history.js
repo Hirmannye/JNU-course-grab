@@ -677,6 +677,16 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
     return { ok: false, error: '缺少可用的成绩查询页面或完整学号参数' };
   }
 
+  // 表格读不全时，已核验的学期控件只为普通导出提供范围依据，不推断接口范围。
+  let exportAllConfirmed = false;
+  const tableFailure = error => ({ ok: false, error, exportAllConfirmed });
+  const confirmsAll = snapshot => {
+    const term = chooseTermControl(snapshot);
+    if (!term) return false;
+    if (term.kind === 'select') return String(term.current) === String(term.value);
+    return term.kind === 'already-all' || Boolean(term.active && !term.recentActive);
+  };
+
   try {
     let proto = '', hostname = '', pathname = '';
     try {
@@ -747,9 +757,10 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
       }
     }
 
+    exportAllConfirmed = confirmsAll(snap);
     // 若仍未回到第一页则显式跳回第一页
     snap = await resetToFirstPageIfNeeded(page, snap);
-    if (!snap) return { ok: false, error: '未能返回成绩第一页，请核对分页控件' };
+    if (!snap) return tableFailure('未能返回成绩第一页，请核对分页控件');
     recordPageIdentity(snap);
 
     // 每页 100：优先原生 select，兼容只提供 50 的旧页面；再兼容自定义下拉菜单
@@ -759,7 +770,7 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
       if (sizeNative.current !== sizeNative.value) {
         await applyNativeSelect(page, sizeNative.selector, sizeNative.value);
         snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, timeoutMs: 10000 });
-        if (!snap) return { ok: false, error: '切换每页 ' + sizeNative.value + ' 行后成绩列表未稳定' };
+        if (!snap) return tableFailure('切换每页 ' + sizeNative.value + ' 行后成绩列表未稳定');
       }
     } else if (snap.sizeTriggers && snap.sizeTriggers.length) {
       const trig = snap.sizeTriggers[0];
@@ -772,31 +783,29 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
           if (String(opt.text).trim() !== current) {
             await clickSelector(page, opt.selector);
             snap = await waitForSettled(page, { requirePageOne: false, requireRows: true, timeoutMs: 10000 });
-            if (!snap) return { ok: false, error: '选择每页 ' + (String(opt.text).match(/^(\d+)/) || [])[1] + ' 后成绩列表未稳定' };
+            if (!snap) return tableFailure('选择每页 ' + (String(opt.text).match(/^(\d+)/) || [])[1] + ' 后成绩列表未稳定');
           }
           const match = /^(\d+)/.exec(String(opt.text));
           desiredPageSizeText = match ? match[1] : current;
         } else if (current === '50' || current === '100') {
           desiredPageSizeText = current;
         } else {
-          return { ok: false, error: '每页行数下拉中未找到可用的 100 或 50 选项' };
+          return tableFailure('每页行数下拉中未找到可用的 100 或 50 选项');
         }
       } else {
         desiredPageSizeText = '100';
       }
     } else if (snap.pager.nextFound && !snap.pager.nextDisabled) {
-      return { ok: false, error: '未找到每页行数选择控件，已中止以防分页不全' };
+      return tableFailure('未找到每页行数选择控件，已中止以防分页不全');
     }
 
     // 切完每页后再确保第一页
     snap = await resetToFirstPageIfNeeded(page, snap);
-    if (!snap) return { ok: false, error: '调整每页行数后未能返回成绩第一页' };
+    if (!snap) return tableFailure('调整每页行数后未能返回成绩第一页');
     // 切换确认改为容错：真站点可能默认就停在「全部」，或标签样式无法识别。
     // 识别不到时按当前显示范围继续读取，并附带控件摘要，避免整次读取直接失败。
-    const term = chooseTermControl(snap);
-    const termConfirmed = Boolean(term) && (term.kind === 'already-all' ||
-      (term.kind === 'select' ? String(term.current) === String(term.value) : Boolean(term.active)));
-    if (!termConfirmed) {
+    exportAllConfirmed = confirmsAll(snap);
+    if (!exportAllConfirmed) {
       termScope = 'current';
       if (!controls.length) controls = await describeControls(page);
     }
@@ -805,7 +814,7 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
       const expected = size ? size.value : (desiredPageSizeText || snap.sizeTriggers[0]?.currentText);
       const actual = size ? size.current : snap.sizeTriggers[0]?.currentText;
       if (String(actual) !== String(expected)) {
-        return { ok: false, error: '未能确认每页 ' + expected + ' 行，请核对页数设置' };
+        return tableFailure('未能确认每页 ' + expected + ' 行，请核对页数设置');
       }
     }
     recordPageIdentity(snap);
@@ -821,7 +830,7 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
     }
     if (mapped.error) {
       const sample = (snap.table && Array.isArray(snap.table.headers) ? snap.table.headers : []).slice(0, 8).join('|');
-      return { ok: false, error: mapped.error + (sample ? '（识别到的表头：' + sample + '）' : '（页面没有可读的表头）') };
+      return tableFailure(mapped.error + (sample ? '（识别到的表头：' + sample + '）' : '（页面没有可读的表头）'));
     }
 
     const attempts = [];
@@ -834,28 +843,29 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
     while (true) {
       if (snap.loading) {
         const settled = await waitForSettled(page, { requirePageOne: false, timeoutMs: 10000 });
-        if (!settled) return { ok: false, error: '读取分页数据时页面仍在加载' };
+        if (!settled) return tableFailure('读取分页数据时页面仍在加载');
         snap = settled;
       }
       recordPageIdentity(snap);
-      if (!snap.table) return { ok: false, error: '成绩查询结果表未就绪，已中止读取' };
+      if (exportAllConfirmed && chooseTermControl(snap)) exportAllConfirmed = confirmsAll(snap);
+      if (!snap.table) return tableFailure('成绩查询结果表未就绪，已中止读取');
 
       if (snap.pager.totalCount === 0) { lastSnap = snap; break; }
       const pageParsed = parseTableRows(snap.table, mapped.map);
-      if (pageParsed.error) return { ok: false, error: pageParsed.error };
+      if (pageParsed.error) return tableFailure(pageParsed.error);
 
       // 校验页码与范围文本与行数大体一致（已知页码不等于当前预期页时不提前收）
       if (prevKeys !== null && pageParsed.keys.length && snap.pager.activePage === 1 && pageParsed.keys.length >= prevKeys.length) {
         // 翻页后页码退回 1 可能是页码未生效或请求回退
         const prevFirstKey = prevKeys[0];
         if (pageParsed.keys[0] === prevFirstKey && pageParsed.keys.length === prevKeys.length) {
-          return { ok: false, error: '分页未按预期推进（页码退回第一页），已中止' };
+          return tableFailure('分页未按预期推进（页码退回第一页），已中止');
         }
       }
 
       const pageDataSig = pageParsed.keys.join(PAGE_SEP);
       if (pageParsed.keys.length && seenPageData.has(pageDataSig)) {
-        return { ok: false, error: '分页返回了重复页面数据，已中止以防重复或漏读' };
+        return tableFailure('分页返回了重复页面数据，已中止以防重复或漏读');
       }
 
       let overlap = 0;
@@ -874,7 +884,7 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
       if (snap.pager.totalCount !== null) {
         if (expectedTotal === null) expectedTotal = snap.pager.totalCount;
         else if (expectedTotal !== snap.pager.totalCount) {
-          return { ok: false, error: '翻页过程中总记录数发生变化，已中止以防漏读' };
+          return tableFailure('翻页过程中总记录数发生变化，已中止以防漏读');
         }
       }
       seenPageData.add(pageDataSig);
@@ -885,24 +895,24 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
       const atKnownLast = (p.totalPages !== null && p.activePage !== null && p.activePage >= p.totalPages)
         || (p.rangeEnd !== null && p.totalCount !== null && p.rangeEnd >= p.totalCount && p.activePage !== 1);
       if (atKnownLast || !p.nextFound || p.nextDisabled) break;
-      if (seenPageData.size >= MAX_PAGES) return { ok: false, error: '分页数量超过安全上限，已中止' };
+      if (seenPageData.size >= MAX_PAGES) return tableFailure('分页数量超过安全上限，已中止');
 
       const beforeSig = p.text + '|' + snapRowSig(snap) + '|' + p.activePage;
       await clickNext(page, p.nextSelector);
       // 等加载遮罩消失且新页码或表格数据稳定；若迟到响应覆盖旧表也能等稳定后再收
       const nextSnap = await waitForPageAdvance(page, beforeSig);
-      if (!nextSnap) return { ok: false, error: '点击下一页后页面未响应或加载超时，已中止' };
+      if (!nextSnap) return tableFailure('点击下一页后页面未响应或加载超时，已中止');
       snap = nextSnap;
     }
 
     if (expectedTotal !== null && attempts.length !== expectedTotal) {
-      return { ok: false, error: '读取到的成绩条数与页面总记录数不一致，可能存在漏页或重复页' };
+      return tableFailure('读取到的成绩条数与页面总记录数不一致，可能存在漏页或重复页');
     }
     if (lastSnap.pager.totalPages !== null && lastSnap.pager.activePage !== null && lastSnap.pager.activePage < lastSnap.pager.totalPages) {
-      return { ok: false, error: '尚未遍历到最后一页即停止，已中止' };
+      return tableFailure('尚未遍历到最后一页即停止，已中止');
     }
 
-    // 覆盖学期数：即使没识别到学期控件，只要读到多个学期，也能说明拿到的不是「最近两学期」。
+    // 覆盖学期数仅用于提示，不作为「全部」的证据。
     const termsSeen = new Set(attempts.map(row => row.term).filter(Boolean)).size;
     // 页面上根本没有「全部」控件时，明确标为当前范围，避免误称已读取全部。
     const hasAllControl = snap.termTabs.some(t => /^(全部|全部学期|所有学期)$/.test(compact(t.text))) ||
@@ -912,7 +922,7 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
       : '未识别到学期切换控件，已按当前显示范围读取（覆盖 ' + termsSeen + ' 个学期）；如需全部成绩，请手动切到「全部」后点「重新读取」';
     return { ok: true, attempts, pageIdentity, termScope, termsSeen, ...(hint ? { hint } : {}), ...(controls.length ? { diagnostic: { controls } } : {}) };
   } catch (_) {
-    return { ok: false, error: '成绩查询页读取过程发生异常，已中止本次读取' };
+    return tableFailure('成绩查询页读取过程发生异常，已中止本次读取');
   }
 }
 
@@ -1373,7 +1383,7 @@ async function readGradeHistory(page, studentCode) {
   let exportError = '';
   if (await hasExportButton(page)) {
     stageAt = Date.now();
-    const exported = await readExportedTable(page, { confirmedAll: table?.termScope === 'all' }).catch(error => ({ ok: false, error: String((error && error.message) || error) }));
+    const exported = await readExportedTable(page, { confirmedAll: table.termScope === 'all' || table.exportAllConfirmed === true }).catch(error => ({ ok: false, error: String((error && error.message) || error) }));
     mark('export', stageAt);
     if (exported.ok && exported.attempts && exported.attempts.length) {
       timings.totalMs = Date.now() - startedAt;
