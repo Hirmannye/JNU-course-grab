@@ -570,12 +570,17 @@ function readSelectionTimetableInPage() {
     const items = parts.filter(p => p.x >= left && p.x < right && p.y >= y && p.y < bottom);
     items.sort((a, b) => a.y - b.y || a.left - b.left);
     if (!items.length) continue;
-    // 先按课块容器分组：缺课名的课块必须单独报错，不能把上一课的教师名当成本课课名。
+    // 表格 td / 网格 article 本身是一个课块容器，内部可含多组完整课程；其他布局按单时段容器上溯。
+    const inColumn = node => {
+      const box = node?.getBoundingClientRect?.();
+      return Boolean(box && box.width && box.height && box.left >= left - 2 && box.right <= right + 2);
+    };
     const blockRoot = part => {
+      const cell = part.element?.closest('td, article');
+      if (cell && inColumn(cell)) return cell;
       let root = part.element || null;
       for (let parent = root?.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
-        const box = parent.getBoundingClientRect();
-        if (!box.width || !box.height || box.left < left - 2 || box.right > right + 2) break;
+        if (!inColumn(parent)) break;
         const inside = items.filter(other => parent.contains(other.element));
         if (mergeLines(inside).filter(line => TIME_LINE.test(line)).length > 1) break;
         root = parent;

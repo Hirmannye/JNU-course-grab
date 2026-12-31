@@ -657,10 +657,40 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
       }
       if (typeof api !== 'function') throw new Error('当前环境不支持读取');
       status.textContent = '正在跳转并读取当前课表…';
-      const readRequest = () => api('/api/selection-timetable', 'POST', { profileId });
-      const res = typeof workbench.runWithIdentityRetry === 'function'
-        ? await workbench.runWithIdentityRetry(readRequest, { profileId, anchor: readButton, live })
-        : await readRequest();
+      const callRead = extra => {
+        const readRequest = () => api('/api/selection-timetable', 'POST', { profileId, ...extra });
+        return typeof workbench.runWithIdentityRetry === 'function'
+          ? workbench.runWithIdentityRetry(readRequest, { profileId, anchor: readButton, live })
+          : readRequest();
+      };
+      let res;
+      try {
+        res = await callRead();
+      } catch (error) {
+        const body = error?.body;
+        if (error?.status !== 409 || !body?.needsConfirmShrink || !live()) throw error;
+        const missing = Array.isArray(body.missingCourses) ? body.missingCourses : [];
+        const preview = missing.slice(0, 5).join('、') + (missing.length > 5 ? ' 等' : '');
+        const detail = (preview ? '比本地少：' + preview + '。' : '') + '可能是页面尚未加载完整，也可能是已退课或调班。';
+        const opts = {
+          title: '本次读取少了课程，仍要覆盖吗？',
+          detail,
+          fallbackMessage: detail,
+          anchor: readButton,
+          confirmText: '确认覆盖',
+          cancelText: '保留原课表',
+        };
+        const go = typeof workbench.confirmAction === 'function'
+          ? await workbench.confirmAction(opts.title, opts)
+          : Boolean(window.Popconfirm && typeof window.Popconfirm.show === 'function' && await window.Popconfirm.show(opts));
+        if (!live()) return;
+        if (!go) {
+          status.textContent = '已保留本地原课表，未覆盖';
+          return;
+        }
+        status.textContent = '正在按确认覆盖课表…';
+        res = await callRead({ confirmShrink: true });
+      }
       if (!live()) return;
       if (res && Array.isArray(res.timetableSelectedCourses) && res.settings && typeof workbench.renderState === 'function') {
         workbench.renderState(res);

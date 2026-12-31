@@ -1327,6 +1327,10 @@
         this.confirmIdentityMismatch(info, { fromState: true }).catch(() => {});
       },
 
+      async confirmAction(msg, opts = {}) {
+        return confirmFn(msg, opts);
+      },
+
       async runWithIdentityRetry(execute, opts = {}) {
         try {
           return await execute();

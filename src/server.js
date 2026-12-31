@@ -1131,9 +1131,9 @@ app.post('/api/selected-courses/sync', async (request, response, next) => {
 
 app.post('/api/selection-timetable', async (request, response, next) => {
   try {
-    const { profileId } = request.body || {};
+    const { profileId, confirmShrink } = request.body || {};
     requireValue(profileId && profileId === store.activeProfileId, '请核对当前档案', 409);
-    const result = await agent.readSelectionTimetable();
+    const result = await agent.readSelectionTimetable({ confirmShrink: confirmShrink === true });
     if (!result.ok) return response.status(409).json(result);
     broadcast('state', agent.publicState());
     response.json({ ...fullStatePayload(), ...result });
