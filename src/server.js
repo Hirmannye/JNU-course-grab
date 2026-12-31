@@ -532,6 +532,8 @@ app.post('/api/courses/reorder', (request, response) => {
   requireValue(new Set(ids).size === ids.length, 'ids 不能重复');
   const current = new Set(store.state.courses.map(task => task.id));
   requireValue(ids.every(id => current.has(id)), '任务已变化，请刷新后重试', 409);
+  // 保存失败要把内存里的新顺序还原，否则引擎会按未落盘的顺序继续跑。
+  const backup = store.state.courses.map(task => ({ task, order: task.order, fallbackIds: Array.isArray(task.fallbackIds) ? [...task.fallbackIds] : task.fallbackIds, fallbackFor: task.fallbackFor, fallbackRank: task.fallbackRank }));
   ids.forEach((id, index) => { const task = store.state.courses.find(item => item.id === id); if (task) task.order = index + 1; });
   // 替换组内换顺位：按提交顺序重排 replacement.rank，组与已确认原课保持不变。
   const replacementGroups = new Map();
@@ -564,7 +566,17 @@ app.post('/api/courses/reorder', (request, response) => {
     primary.fallbackIds = children.map(item => item.id);
     children.forEach((item, index) => { item.fallbackFor = primaryId; item.fallbackRank = index + 1; });
   }
-  store.save();
+  try {
+    store.save();
+  } catch (error) {
+    for (const entry of backup) {
+      entry.task.order = entry.order;
+      entry.task.fallbackIds = entry.fallbackIds;
+      entry.task.fallbackFor = entry.fallbackFor;
+      entry.task.fallbackRank = entry.fallbackRank;
+    }
+    throw error;
+  }
   broadcast('state', agent.publicState());
   sendState(response);
 });

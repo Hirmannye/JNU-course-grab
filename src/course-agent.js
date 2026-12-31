@@ -962,9 +962,13 @@ class CourseAgent {
   }
 
   snipPeerConflict(course) {
-    return this.runCourses().find(other => other !== course && this.modeOf(other) === 'snip' && !other.replacement &&
+    const peers = this.runCourses().filter(other => other !== course && this.modeOf(other) === 'snip' && !other.replacement &&
       !TERMINAL_TASK_STATUSES.has(other.status) && termMatches(other.term, course.term) &&
-      (other.courseNumber === course.courseNumber || CourseRules.scheduleRelation(course, other) === 'conflict')) || null;
+      (other.courseNumber === course.courseNumber || CourseRules.scheduleRelation(course, other) === 'conflict'));
+    if (!peers.length) return null;
+    // 冲突对象取顺位最靠前的一门，而不是数组里第一个命中的。
+    const rank = item => (Number.isFinite(Number(item.order)) ? Number(item.order) : Number.MAX_SAFE_INTEGER);
+    return peers.reduce((best, item) => (rank(item) < rank(best) ? item : best), peers[0]);
   }
 
   // 有替换时分别计算“保留原课再选目标”和“先退原课再选目标”的学分空间。

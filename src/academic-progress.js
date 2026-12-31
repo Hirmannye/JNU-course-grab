@@ -362,7 +362,11 @@ function shouldReplaceSavedProgress({ saved = null, incoming = null, profileId =
   const savedTime = progressText(saved.progress.calculatedAt);
   if (!savedTime) return true;
   const timestamp = value => Date.parse(value.replace(/[./]/g, '-').replace('T', ' '));
-  return timestamp(inTime) > timestamp(savedTime);
+  const next = timestamp(inTime);
+  const previous = timestamp(savedTime);
+  if (!Number.isFinite(next)) return false;      // 新时间不可解析：保留旧存档
+  if (!Number.isFinite(previous)) return true;   // 旧时间不可解析：有效的新时间可以替换
+  return next > previous;
 }
 
 module.exports = { readAcademicProgress, readGrades, academicPages, academicHome, academicTargets, isAcademicLogin, verifyAcademicAccount, shouldReplaceSavedProgress };

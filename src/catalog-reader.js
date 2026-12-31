@@ -448,7 +448,8 @@ function buildCatalogFromPages(raw) {
     if (!ID_RE.test(courseNumber) || !ID_RE.test(teachingClassId) || (testTeachingClassId && !ID_RE.test(testTeachingClassId))) { skipped++; return; }
     const testClasses = normalizeTestClasses(r);
     const hasTest = truthy(r.hasTest) || !!testTeachingClassId || testClasses.length > 0;
-    const key = JSON.stringify([courseNumber, idText(r.courseName), teachingClassId, testTeachingClassId]);
+    // 去重键与保存校验保持一致：课号 + 教学班 + 实验班，不含课名。
+    const key = JSON.stringify([courseNumber, teachingClassId, testTeachingClassId]);
     if (seen.has(key)) { duplicates++; return; }
     seen.add(key);
     const qtype = idText(r.queryType) || type || 'TJKC';

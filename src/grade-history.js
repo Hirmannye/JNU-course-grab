@@ -119,7 +119,8 @@ function parseTableRows(table, map) {
     if (isSkippedRow(cells)) continue;
     const cell = key => (map[key] >= 0 && map[key] < cells.length ? cells[map[key]] : '');
     const courseName = normText(cell('courseName'));
-    if (!courseName) continue;
+    // 有数据但没有课程名属于畸形表格：立刻报错，不静默丢行。
+    if (!courseName) return { error: '存在缺少课程名的成绩行，已中止读取' };
     const credits = parseCredits(cell('credits'));
     if (credits === null) return { error: '存在学分缺失或非正数的成绩行，已中止读取' };
     // 没有成绩列时用绩点；绩点 0 视为未通过（真站点用 0 表示不及格）。
