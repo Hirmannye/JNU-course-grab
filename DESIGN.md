@@ -194,7 +194,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 **弹窗：时间间隔设置（`openSettingsModal`）**
 
 - 抢课页或蹲课页工具栏「时间间隔设置」配置蹲课最短和最长间隔、抢课动作间隔及自动确认，修改后点击「保存设置」。
-- 侧栏底部「设置」提供每分钟检查登录、跳过批次和开抢时间等待、关闭普通提交学号提示、隐藏默认工作区。独立设置页支持单页和双页，每行左侧为名称与说明，右侧为即时保存的开关。保存期间锁定列表，失败恢复原值，切档后忽略上个档案的响应。跳过等待仍遵守截止时间和重试间隔。
+- 侧栏底部「设置」提供每分钟检查登录、跳过批次和开抢时间等待、强制不核验档案学号、隐藏默认工作区。独立设置页支持单页和双页，每行左侧为名称与说明，右侧为即时保存的开关。保存期间锁定列表，失败恢复原值，切档后忽略上个档案的响应。默认关闭强制不核验。开启后不读取登录学号，学校会话的已选与课表会写入当前档案。跳过等待仍遵守截止时间和重试间隔。
 - 设置页首次从 `state.appearance` 初始化外观。七张色卡和色轮共享 `public/lib/appearance.js` 的规则。色轮中心白、外圈彩色，对径色相相差 180°。默认将取色限制在 HSL 明度 91%–95%、饱和度 ≤60%，另允许默认浅灰。开启无限制调色后可调明度，关闭时自动收回到浅色范围。指针拖动实时预览，松开才保存，取消拖动恢复原色。色卡、键盘、色号和开关按操作顺序保存，失败回到最近一次成功值。
 - 关闭默认演练需 Popconfirm 气泡确认（危险红实心）；保存 → `PATCH /api/settings`。
 
@@ -415,7 +415,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 - `waitForSchoolLogin` 通过登录响应与 SSE 等待 `runtime.login` 变为 `ok`，成功后继续原查询并保留登录窗口。等待期间切档、改学号、关闭查询、停止登录、未获授权或等待满 30 分钟时取消续读。进入目录只刷新批次。查看本地存档直接读取本机文件。
 
 - **共用上下文**：`CourseAgent.ensureContext(true)` 启动持久化 Chromium（`chromium.launchPersistentContext(activeProfileDir(), …)`），选课页与教务页共用同一 context/cookie；`academicPages`（WeakSet）标记教务页，不随选课主页清理被关闭；选课登录与教务登录的凭证缓存由学校站点决定，程序不导出 cookie/token。
-- **身份校验**：`readAcademicRecord()` 读取前校验当前档案与页面登录学号；读取中若档案或登录身份变化，返回“档案或登录身份已变化，请重新查询”。普通提交的学号提示可关闭，学业查询、已选同步和替换退选仍需核对身份（`identityWarning` SSE 脱敏去重提示，不写任务字段）。
+- **身份校验**：`readAcademicRecord()` 读取前校验当前档案与页面登录学号；读取中若档案或登录身份变化，返回“档案或登录身份已变化，请重新查询”。启动、已选同步、读取本期课表和课表写入前发现身份不一致时返回 `IDENTITY_MISMATCH`，由前端弹出统一确认框。用户可取消并返回，或开启「强制不核验档案学号（危险）」后重试原操作。运行中的定时核验与提交后核验只记录脱敏日志，不弹窗、不拦截。
 - **看门狗/保活**：`src/course-agent.js` 在浏览器启动后每 60 秒触发一次看门狗；仅在引擎未运行（`!running`）且满足 `!browserActive || runtime.login === 'ok'` 时调用 `checkIdleSession()`，而 `checkIdleSession()` 先要求设置 `keepAlive`（UI：“每分钟检查登录状态”）开启并按 60 秒节流。
   - **选课浏览器活跃**：只读调用 `readCatalogContext()` 检查选课系统登录；失效时标记选课登录不可用并提示重新登入；若发现学校与本机时钟相差 ≥5 秒，记录时钟偏差诊断。
   - 仅统一认证或教务查询期间跳过选课保活。启动蹲课或抢课时进入选课系统。
@@ -447,7 +447,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 - **导入学校导出文件**：`POST /api/grade-history/import { profileId, accountId, xlsxBase64, confirm }`。`confirm:false` 只预览（`{ok:true, attempts, termScope:'all'}`，不落盘）；`confirm:true` 必须带与当前档案一致的 `accountId`，解析后原子替换 `grades.json` 并返回 `savedAt`。文件 20MB、单 ZIP 条目解压 64MB、每行 16,384 列、每工作簿 100 万个单元格（含空白补位）上限，解析失败/超限/学号不符一律不改动旧存档。
 
 <!-- /coderabbit-ai-generated:v1 -->
-- **请求体上限例外**：`/api/grade-history/import` 单独放宽到 20 MB（学校导出的完整 XLSX 常超过默认上限）；其余接口仍为 512 KB，`/api/catalogs` 为 12 MB。
+- **请求体上限例外**：`/api/grade-history/import` 的 Express JSON 请求体上限单独放宽到 28 MB，导入文件本身仍限制为 20 MB；其余接口仍为 512 KB，`/api/catalogs` 为 12 MB。
 - **成功返回**：`{ok:true, attempts:[{term, courseCode, courseName, category, group, credits, score, gpa, retake, passed}]}`；`score` 保留字符串原样（无成绩列时为空，改由 `gpa` 表示）；`passed` 为 true/false/null（null 显示“待核对”，如缓考/缺考）；保留重修/补考各次尝试，不去重（仅合并相邻页边界重叠）。
 - 改号和切档时清空当前成绩视图。成功查询时间按档案单独记录。
 
@@ -657,7 +657,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 - 每个档案独立目录；切换档案先 `agent.stop()`（停引擎、关浏览器），再切存储指针；前端清任务选择、弹窗、预览、目录缓存并重新拉取状态。
 - 所有带 `profileId` 的写接口校验 `profileId === activeProfileId`，不匹配返回 409“档案已切换，请重新核对”；`/api/catalogs`、`/api/presets`、`/api/appointment` 的非 GET 请求由 `plan-library.js` 中间件统一校验。
 - 异步读取/提交完成后校验请求代次与档案未变，否则丢弃旧响应；成绩/学业查询读取中还会在页面内复核登录身份。
-- 身份不一致：仅 toast/SSE `identityWarning` 脱敏去重提示，不拦截发送、不写入任务字段；但提交后核验、已选同步前仍核对身份，避免把他人结果当本人。
+- 身份不一致：启动、已选同步、读取本期课表和课表写入前默认拦截并返回 `IDENTITY_MISMATCH`，前端显示统一确认框。取消不改设置、不执行操作。选择关闭核验后保存 `disableIdentityWarning=true` 并重试原操作。运行中的定时核验与提交后核验只记脱敏日志，不弹窗、不拦截。
 
 ### 8.4 日志与诊断
 
@@ -683,7 +683,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | 429 限流 | 退避/稍后重试 | 遵守 Retry-After，抢课暂停全局 `next`；不并发重试 |
 | 批次已截止/未开放 | 状态 deadline/等待开放 | 截止不再提交；未开放尊重 `ignoreBatchOpenTime` 设置 |
 | 待核验 | 行内“待核验”+ 核验/清标记 | 只读重查、不重复提交；清标记需人工 confirm“已到官网核对未选上” |
-| 身份不一致 | 非阻塞提示（toast/日志） | 仍提交与核验；`identityWarning` 去重脱敏、不写任务字段 |
+| 身份不一致 | 启动、已选同步、读取本期课表和课表写入默认拦截并弹出确认框 | 取消则返回且不写入；关闭核验后保存设置并重试原操作；运行中定时核验与提交后核验只记脱敏日志 |
 | 停止/切档时在途提交 | 任务保留在途/待核验 | `submissionInFlight` 落盘；旧回包只读核对或保留为待核验，不误写新档案 |
 | 成绩读取失败/不完整 | 弹窗内错误，不显示残缺表 | 重复页、页码回退、总条数不符、未到末页等整体 `{ok:false,error}`；不返回部分 attempts；不落盘 |
 | 学业查询失败 | 回退显示本地存档并标“查询失败 · 显示本地存档” | 不覆盖旧存档；切档/重开清旧响应；无存档时仅错误提示 |
