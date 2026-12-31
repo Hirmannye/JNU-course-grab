@@ -14,6 +14,7 @@
   const MIN_DISPLAY_PERIODS = 12;
   const MAX_PERIOD = 16;
   const MAX_WEEK = 25;
+  const MAX_MEETING_WEEK = 30;
   const PALETTE_COUNT = 8;
 
   function toText(value) {
@@ -69,7 +70,7 @@
 
   function parseWeeks(value) {
     if (Array.isArray(value)) {
-      const arr = parseIntList(value, 1, MAX_WEEK, false);
+      const arr = parseIntList(value, 1, MAX_MEETING_WEEK, false);
       return arr.length ? arr : defaultWeeks();
     }
     const s = toText(value);
@@ -82,7 +83,7 @@
       const odd = parity.includes('单'), even = parity.includes('双');
       let a = Number(m[1]), b = m[2] ? Number(m[2]) : a;
       if (a > b) { const t = a; a = b; b = t; }
-      for (let w = Math.max(1, a); w <= Math.min(MAX_WEEK, b); w++) {
+      for (let w = Math.max(1, a); w <= Math.min(MAX_MEETING_WEEK, b); w++) {
         if (odd && w % 2 === 0) continue;
         if (even && w % 2 === 1) continue;
         out.add(w);

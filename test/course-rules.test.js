@@ -1432,3 +1432,16 @@ test('课表跨批合并收紧：同学期同班才合并，异号/本地编号/
   ], []);
   assert.equal(local.length, 2, '本地编号的行不参与跨批合并');
 });
+
+test('buildTimetableCourses：同班多来源合并时排课时段取并集去重且不丢学分合并', () => {
+  const base = { courseNumber: 'U901', teachingClassId: 'TC-U901', testTeachingClassId: '', term: '2026-2027-2', courseName: '并集课', teacherName: '教师甲' };
+  const merged = R.buildTimetableCourses([
+    { ...base, credits: 2, teachingPlace: '1-16周 星期一 第1节-第2节 楼甲101' },
+    { ...base, credit: 2, teachingPlace: '1-16周 星期一 第1节-第2节 楼甲101, 1-16周 星期三 第3节-第4节 楼甲302' },
+    { ...base, teachingPlace: '' },
+  ], []);
+  assert.equal(merged.length, 1, '同班记录仍合并为一门课程模型');
+  assert.equal(merged[0].credits, 2, '合并时段时保持原学分合并逻辑');
+  assert.deepEqual(merged[0].meetings.map(m => m.day), [1, 3], '共同周一时段只保留一次，并补上真实记录额外的周三时段');
+  assert.deepEqual(merged[0].meetings.map(m => m.room), ['楼甲101', '楼甲302']);
+});

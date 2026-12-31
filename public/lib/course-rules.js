@@ -911,7 +911,14 @@
           existing.credits = null;
         } else existing.credits = course.credits;
       }
-      if (!existing.meetings.length) existing.meetings = meetingsOf(existing.teachingPlace);
+      const slotKey = m => [m.day, m.weeks.join(','), m.periods.join(','), m.room].join('|');
+      const knownSlots = new Set(existing.meetings.map(slotKey));
+      for (const m of meetingsOf(course.teachingPlace)) {
+        const k = slotKey(m);
+        if (knownSlots.has(k)) continue;
+        knownSlots.add(k);
+        existing.meetings.push(m);
+      }
       if (source && existing.sources.indexOf(source) === -1) existing.sources.push(source);
     }
     const list = [];

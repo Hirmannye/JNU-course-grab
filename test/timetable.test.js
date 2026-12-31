@@ -1905,3 +1905,102 @@ test('本地班号与真实班号已选记录唯一匹配时合并课块，歧�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('课表周次解析：26 周及以后的课程不落入前 25 周，周筛选仍为 1-25 周且标签真实', () => {
+  const late = { courseNumber: 'LATE26', teachingClassId: 'LATE-1', courseName: '晚周次课', credits: 2, meetings: [{ day: 2, weeks: [26, 27, 28], periods: [3, 4], room: '夏101' }] };
+  assert.equal(Timetable.analyze([late], 1).allBlocks.length, 0, '26-28周课程不显示在第1周');
+  assert.equal(Timetable.analyze([late], 25).allBlocks.length, 0, '26-28周课程不显示在第25周');
+  const allLate = Timetable.analyze([late], 0);
+  assert.equal(allLate.allBlocks.length, 1, '全部周次仍展示晚周次课程');
+  assert.equal(allLate.allBlocks[0].shortWeeks, '26-28周', '全部周次标签保留真实周次范围');
+  assert.equal(allLate.week, 0);
+  assert.equal(Timetable.analyze([late], 26).week, 0, '周次下拉参数仍限 1-25 周');
+
+  const mixed = { courseNumber: 'MIX24', teachingClassId: 'MIX-1', courseName: '跨25周边界课', credits: 2, meetings: [{ day: 2, weeks: [24, 25, 26, 27], periods: [5, 6], room: '混101' }] };
+  assert.equal(Timetable.analyze([mixed], 23).allBlocks.length, 0);
+  assert.equal(Timetable.analyze([mixed], 24).allBlocks.length, 1);
+  assert.equal(Timetable.analyze([mixed], 25).allBlocks.length, 1);
+  assert.equal(Timetable.analyze([mixed], 0).allBlocks[0].shortWeeks, '24-27周', '跨界课程全部周次标签不被截成 24-25 周');
+
+  const early = { courseNumber: 'EARLY1', teachingClassId: 'EARLY-1', courseName: '前16周课', credits: 2, meetings: [{ day: 2, weeks: Array.from({ length: 16 }, (_, i) => i + 1), periods: [3, 4], room: '春101' }] };
+  const both = Timetable.analyze([early, late], 0);
+  assert.equal(both.conflictPairs.length, 0, '第26周以后的课不与第1-16周同节次课产生虚假周重叠冲突');
+  assert.equal(both.allBlocks.every(b => !b.conflict), true);
+});
+
+test('本地班号并入真实班号后保留双方全部排课时段（屏幕与离线导出一致）', { timeout: 90_000 }, async t => {
+  const exe = findEdge();
+  if (!exe) { t.skip('未找到本机 Edge'); return; }
+  const rootDir = path.join(__dirname, '..');
+  const files = {
+    '/course-rules.js': path.join(rootDir, 'public/lib/course-rules.js'),
+    '/lib/timetable.js': path.join(rootDir, 'public/lib/timetable.js'),
+    '/timetable-panel.js': path.join(rootDir, 'public/lib/timetable-panel.js'),
+    '/timetable.css': path.join(rootDir, 'public/timetable.css'),
+  };
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:"><link rel="stylesheet" href="/timetable.css"></head><body>
+  <section class="workspace-page" id="timetablePage"><header class="schedule-head"><h2 id="timetableTitle">我的课表</h2><button class="btn" id="localTimetableButton" type="button">本地本期课表</button><button class="btn" id="readSelectionTimetableButton" type="button">读取本期课表</button><select id="timetablePreset"></select><label class="schedule-primary-only"><input type="checkbox" id="timetablePrimaryOnly" checked>只看首选</label><select id="timetableWeek" aria-label="课表周次"></select><span id="timetableStatus" role="status"></span><button id="exportTimetableImageButton"></button><button id="exportTimetableButton"></button><button id="printTimetableButton"></button><button id="closeTimetableButton"></button></header><div class="schedule-scroll"><h2 id="timetablePrintTitle"></h2><div class="timetable-view" id="timetableView"></div><div id="timetableUnscheduled" class="timetable-unscheduled" role="status"></div></div></section>
+  <script src="/course-rules.js"></script><script src="/lib/timetable.js"></script><script src="/timetable-panel.js"></script></body></html>`;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/' || req.url.startsWith('/?')) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(html); return; }
+    if (files[req.url]) { res.writeHead(200, { 'Content-Type': req.url.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8' }); res.end(fs.readFileSync(files[req.url])); return; }
+    res.writeHead(404); res.end('not found');
+  });
+  await listenBrowserSafe(server);
+  let browser = null;
+  try {
+    browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--no-proxy-server'] });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    page.setDefaultTimeout(10000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto('http://127.0.0.1:' + server.address().port + '/');
+
+    const result = await page.evaluate(async () => {
+      const rowLocal = { term: '2026-2027-2', batchCode: 'B1', courseName: '双时段课', teachingClassId: 'local-1', localClassId: true, credit: 2, teacherName: '教师丁', teachingPlace: '1-8周 星期一 第1节-第2节 模拟楼甲101' };
+      const rowReal = { term: '2026-2027-2', batchCode: 'B1', courseNumber: 'C902', courseName: '双时段课', teachingClassId: 'TC-902', testTeachingClassId: '', credit: 2, credits: 2, teacherName: '教师丁', teachingPlace: '1-8周 星期一 第1节-第2节 模拟楼甲101, 9-16周 星期三 第3节-第4节 模拟楼甲302' };
+      let exportedHtml = '';
+      const state = {
+        activeProfileId: 'p1',
+        settings: { creditTerm: '2026-2027-2', termCredits: 2, termCreditLimit: 10 },
+        timetableCompleteTerm: '',
+        timetableSelectedCourses: [rowLocal, rowReal],
+      };
+      const workbench = { state, loadedCatalogs: new Map(), fetchCatalogSummaries: async () => [], renderState() {} };
+      const panel = window.createTimetablePanel(workbench, {
+        api: async () => ({ items: [] }),
+        downloadFn: async (name, content) => { exportedHtml = content; },
+      });
+      panel.open('selected');
+      const until = async fn => { for (let i = 0; i < 150; i++) { if (fn()) return; await new Promise(r => setTimeout(r, 20)); } throw new Error('等待课表刷新超时'); };
+      await until(() => !document.getElementById('timetableWeek').disabled && document.getElementById('timetableStatus').textContent !== '正在核对本地目录…' && document.querySelector('[data-stat="credits"]'));
+      const blocks = document.querySelectorAll('#timetableView .tt-block').length;
+      const rooms = [...document.querySelectorAll('#timetableView .tt-block .tt-b-sub')].map(el => el.textContent).sort();
+      const creditsChip = document.querySelector('[data-stat="credits"]').textContent;
+      document.getElementById('exportTimetableButton').click();
+      await until(() => exportedHtml.length > 0);
+      const m = exportedHtml.match(/decodeURIComponent\("([^"]+)"\)/);
+      const snap = JSON.parse(decodeURIComponent(m[1]));
+      const tcCourses = snap.courses.filter(c => c.teachingClassId === 'TC-902');
+      return {
+        blocks, rooms, creditsChip,
+        exportCourseCount: tcCourses.length,
+        exportDays: tcCourses.flatMap(c => c.meetings.map(x => x.day)).sort(),
+        exportWeek1Days: window.Timetable.analyze(snap.courses, 1).allBlocks.map(b => b.day),
+        exportWeek12Days: window.Timetable.analyze(snap.courses, 12).allBlocks.map(b => b.day),
+      };
+    });
+    assert.equal(result.blocks, 2, '合并后只渲染周一和周三两个真实时段，无重复周一也不丢周三');
+    assert.deepEqual(result.rooms, ['模拟楼甲101', '模拟楼甲302']);
+    assert.equal(result.creditsChip, '去重学分 2 分');
+    assert.equal(result.exportCourseCount, 1, '离线导出只含一门合并后的课程模型');
+    assert.deepEqual(result.exportDays, [1, 3], '离线导出课程模型保留周一与周三时段');
+    assert.deepEqual(result.exportWeek1Days, [1], '导出后第1周只显示周一时段');
+    assert.deepEqual(result.exportWeek12Days, [3], '导出后第12周只显示周三时段');
+    assert.deepEqual(errors, [], '页面零未捕获异常');
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
