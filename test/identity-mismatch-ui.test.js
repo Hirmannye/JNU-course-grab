@@ -23,10 +23,12 @@ async function setupPage(t) {
   const exe = findEdge();
   if (!exe) { t.skip('未找到本机 Edge'); return null; }
   const service = await startServer(0);
+  t.after(async () => {
+    await service.shutdown().catch(() => {});
+  });
   const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
   t.after(async () => {
     await browser.close().catch(() => {});
-    await service.shutdown().catch(() => {});
   });
   const base = `http://127.0.0.1:${service.port}`;
   const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
@@ -143,6 +145,7 @@ test('身份不一致弹窗：关闭检验继续后写设置并只重试同一�
   assert.deepEqual(startBodies, [{ mode: 'grab' }, { mode: 'grab' }], '重试的是同一个带原参数的请求');
   assert.equal(settingsBodies.length, 1);
   assert.equal(settingsBodies[0].disableIdentityWarning, true);
+  assert.equal(settingsBodies[0].profileId, profileId, '关闭身份核验的 PATCH 显式绑定确认时的档案');
   assert.equal((await fetchState(base)).settings.disableIdentityWarning, true, '服务端设置已落盘为强制不核验');
   assert.deepEqual(errors, []);
 });
@@ -330,5 +333,87 @@ test('替换蹲课确认气泡 danger 样式且退课说明在班号列表前；
   await page.click('#kcPopconfirm .kc-pc-cancel');
   await page.waitForFunction(() => !window.Popconfirm.isOpen());
   assert.equal(service.agent.store.state.courses.length, 0, '取消替换确认不创建任务');
+  assert.deepEqual(errors, []);
+});
+
+test('身份不一致弹窗：确认后 PATCH 到达前另一窗口切到档案 B 时服务端 409 拒绝，A/B 设置均不被关闭且不重试', { timeout: 60_000 }, async t => {
+  const ctx = await setupPage(t);
+  if (!ctx) return;
+  const { base, page, service, errors } = ctx;
+  const { profileId: profileB } = await createActiveProfile(base, page, service, '身份竞态乙', '00777');
+  const { profileId: profileA } = await createActiveProfile(base, page, service, '身份竞态甲', '00888');
+  assert.notEqual(profileA, profileB);
+  assert.equal(service.agent.store.activeProfileId, profileA);
+
+  let startCalls = 0;
+  const settingsBodies = [];
+  let switched = false;
+  await page.route('**/api/settings', async route => {
+    settingsBodies.push(route.request().postDataJSON());
+    if (!switched) {
+      switched = true;
+      const res = await fetch(base + `/api/profiles/${profileB}/activate`, { method: 'POST' });
+      assert.ok(res.ok, '模拟另一窗口在 PATCH 到达前切到档案 B');
+    }
+    await route.continue();
+  });
+  await page.route('**/api/start', async route => {
+    startCalls++;
+    await route.fulfill({
+      status: 409, contentType: 'application/json',
+      body: JSON.stringify({ ok: false, code: 'IDENTITY_MISMATCH', error: '学号不一致', identity: { profileId: profileA, expected: '00888', actual: '00994' } }),
+    });
+  });
+
+  await page.click('[aria-controls="grabTasksPage"]');
+  await page.click('#startGrabButton');
+  await assertIdentityPopup(page, '00994', '00888');
+  const patchResponsePromise = page.waitForResponse(r => r.url().includes('/api/settings') && r.request().method() === 'PATCH');
+  await page.click('#kcPopconfirm .kc-pc-confirm');
+  const patchResponse = await patchResponsePromise;
+  assert.equal(patchResponse.status(), 409, '服务端因档案已切到 B 拒绝针对 A 的 PATCH');
+  assert.equal((await patchResponse.json()).error, '档案已切换，请重新设置');
+  await page.waitForFunction(() => !window.Popconfirm.isOpen());
+  await page.waitForTimeout(300);
+
+  assert.equal(settingsBodies.length, 1, 'PATCH 只发送一次');
+  assert.equal(settingsBodies[0].profileId, profileA, 'PATCH 携带确认时的档案 A');
+  assert.equal(startCalls, 1, 'PATCH 被 409 拒绝后不重试原启动请求');
+  assert.equal(service.agent.store.activeProfileId, profileB, '服务端当前激活档案确为 B');
+  assert.equal((await fetchState(base)).settings.disableIdentityWarning, false, '档案 B 的 disableIdentityWarning 未被关闭');
+
+  const backA = await fetch(base + `/api/profiles/${profileA}/activate`, { method: 'POST' });
+  assert.ok(backA.ok);
+  assert.equal((await fetchState(base)).settings.disableIdentityWarning, false, '档案 A 的 disableIdentityWarning 也未被写入');
+  assert.deepEqual(errors, []);
+});
+
+test('身份不一致弹窗：state.identityMismatch（fromState）关闭检验继续绑定当前档案并提示停止后需重启', { timeout: 60_000 }, async t => {
+  const ctx = await setupPage(t);
+  if (!ctx) return;
+  const { base, page, service, errors } = ctx;
+  const { profileId } = await createActiveProfile(base, page, service, '身份己', '00991');
+  const settingsBodies = [];
+  await page.route('**/api/settings', async route => {
+    settingsBodies.push(route.request().postDataJSON());
+    await route.continue();
+  });
+
+  await page.evaluate(() => {
+    const app = window.jnuWorkbench;
+    app.renderState({
+      ...app.state,
+      runtime: { ...app.state.runtime, running: false },
+      identityMismatch: { profileId: app.state.activeProfileId, expected: '00991', actual: '00992', forced: false, stage: 'submit-pre-check', at: '2026-12-31T06:00:00.000Z' },
+    });
+  });
+  await assertIdentityPopup(page, '00992', '00991');
+  await page.click('#kcPopconfirm .kc-pc-confirm');
+  await page.waitForFunction(() => !window.Popconfirm.isOpen() && (document.getElementById('toast')?.textContent || '').includes('若任务已停止请重新启动'));
+
+  assert.equal(settingsBodies.length, 1);
+  assert.equal(settingsBodies[0].profileId, profileId);
+  assert.equal(settingsBodies[0].disableIdentityWarning, true);
+  assert.equal((await fetchState(base)).settings.disableIdentityWarning, true);
   assert.deepEqual(errors, []);
 });

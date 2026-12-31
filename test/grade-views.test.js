@@ -846,11 +846,13 @@ test('二维表行数摘要反映实际学期行数（直接初始化与切换�
   const exe = findEdge();
   if (!exe) { t.skip('未找到本机 Edge/Chrome，跳过浏览器用例'); return; }
   const { server, base } = await startStaticServer();
+  t.after(async () => {
+    if (server.closeAllConnections) server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
   const browser = await chromium.launch({ executablePath: exe, headless: true, chromiumSandbox: true, args: ['--no-proxy-server'] });
   t.after(async () => {
     await browser.close().catch(() => {});
-    if (server.closeAllConnections) server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
   });
   const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
   await page.goto(base, { waitUntil: 'domcontentloaded' });

@@ -1450,8 +1450,15 @@ test('timetable-panel 补全排课排除批次不一致与空实验班误配、�
       renderState: next => { window.__state = next; },
     };
     window.__panel = window.createTimetablePanel(workbench, {
-      api: async () => ({ items: window.__catalogs }),
-      downloadFn: async (name, content) => { window.__exportDownloads.push({ name, size: String(content).length }); },
+      api: async (url) => {
+        if (String(url).startsWith('/api/catalogs/')) {
+          window.__catalogRequested = true;
+          if (window.__catalogGate) await window.__catalogGate;
+          return { catalog: window.__slowCatalog };
+        }
+        return { items: window.__catalogs };
+      },
+      downloadFn: async (name, content) => { window.__exportDownloads.push({ name, size: String(content).length, hasPresetCourse: String(content).includes(encodeURIComponent('预设新课')) }); },
     });
     window.__panel.open('selected');
   });
@@ -1524,6 +1531,64 @@ test('timetable-panel 补全排课排除批次不一致与空实验班误配、�
   await page.evaluate(() => window.__releaseExportGate());
   await page.waitForFunction(() => !document.getElementById('exportTimetableButton').disabled);
   assert.equal(await page.evaluate(() => window.__exportDownloads.length), 1, '筛选条件变化后旧导出仍被取消');
+
+  // 4) 切预设时目录仍在加载：旧 HTML 导出立即失效；目录加载完成后新导出正常，内容未变 refresh 仍不取消
+  await page.evaluate(async () => {
+    window.__exportingActive = false;
+    window.__state.presets = [{
+      presetId: 'pA', name: '预设甲', term: '2026-2027-2', batchCode: 'B1',
+      targets: [{ term: '2026-2027-2', batchCode: 'B1', courseNumber: 'C500', teachingClassId: 'TC500', testTeachingClassId: '', courseName: '预设新课', credits: 2, teachingPlace: '1-16周 星期三 第3-4节' }],
+    }];
+    window.__catalogs = [{ catalogId: 'cat-slow-preset', term: '2026-2027-2', batchCode: 'B1', fetchedAt: 'f-slow-1' }];
+    window.__slowCatalog = { catalogId: 'cat-slow-preset', term: '2026-2027-2', batchCode: 'B1', fetchedAt: 'f-slow-2', rows: [
+      { courseNumber: 'C500', courseName: '预设新课', teachingClassId: 'TC500', testTeachingClassId: '', credits: 2, teachingPlace: '1-16周 星期三 第3-4节' },
+    ] };
+    await window.__panel.refresh();
+  });
+  await page.waitForFunction(() => !document.getElementById('timetableWeek').disabled && !document.getElementById('exportTimetableButton').disabled);
+  assert.equal(await page.evaluate(() => document.getElementById('timetablePreset').value), '');
+  const downloadsBeforePreset = await page.evaluate(() => window.__exportDownloads.length);
+
+  await page.evaluate(() => {
+    window.__catalogRequested = false;
+    window.__catalogGate = new Promise(resolve => { window.__releaseCatalogGate = resolve; });
+    window.__exportingActive = true;
+    window.__releaseExportGate = null;
+  });
+  await page.click('#exportTimetableButton');
+  await page.waitForFunction(() => typeof window.__releaseExportGate === 'function' && document.getElementById('exportTimetableButton').disabled);
+  await page.evaluate(() => {
+    window.__catalogs[0].fetchedAt = 'f-slow-2';
+    window.__catalogRequested = false;
+  });
+  await page.selectOption('#timetablePreset', 'pA');
+  await page.waitForFunction(() => window.__catalogRequested === true && document.getElementById('timetableWeek').disabled, null, { timeout: 5000 });
+  await page.evaluate(() => window.__releaseExportGate());
+  await page.waitForFunction(() => !document.getElementById('exportTimetableButton').disabled);
+  assert.equal(await page.evaluate(() => window.__exportDownloads.length), downloadsBeforePreset, '切预设后目录仍在加载时，切换前的 HTML 导出不得下载');
+
+  await page.evaluate(() => { window.__releaseCatalogGate(); window.__catalogGate = null; });
+  await page.waitForFunction(() => !document.getElementById('timetableWeek').disabled && document.getElementById('timetableStatus').textContent !== '正在核对本地目录…');
+  await page.evaluate(() => { window.__releaseExportGate = null; });
+  await page.click('#exportTimetableButton');
+  await page.waitForFunction(() => typeof window.__releaseExportGate === 'function' && document.getElementById('exportTimetableButton').disabled);
+  await page.evaluate(async () => { await window.__panel.refresh(); });
+  await page.evaluate(() => window.__releaseExportGate());
+  await page.waitForFunction(() => !document.getElementById('exportTimetableButton').disabled);
+  assert.equal(await page.evaluate(() => window.__exportDownloads.length), downloadsBeforePreset + 1, '新预设加载完成后内容未变的 refresh 不取消导出');
+  assert.equal(await page.evaluate(() => window.__exportDownloads[window.__exportDownloads.length - 1].hasPresetCourse), true, '新导出内容为切换后的预设课程');
+
+  await page.evaluate(() => {
+    window.__exportingActive = true;
+    window.__releaseExportGate = null;
+  });
+  await page.click('#exportTimetableButton');
+  await page.waitForFunction(() => typeof window.__releaseExportGate === 'function' && document.getElementById('exportTimetableButton').disabled);
+  await page.click('#localTimetableButton');
+  await page.evaluate(() => window.__releaseExportGate());
+  await page.waitForFunction(() => !document.getElementById('exportTimetableButton').disabled);
+  assert.equal(await page.evaluate(() => window.__exportDownloads.length), downloadsBeforePreset + 1, '切回本地本期课表也立即使旧导出失效');
+  await page.evaluate(() => { window.__exportingActive = false; });
   assert.deepEqual(errors, [], '全程零未捕获异常');
 });
 

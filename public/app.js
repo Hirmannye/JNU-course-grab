@@ -1281,6 +1281,7 @@
           try {
             const s = this.state?.settings || {};
             const next = await api('/api/settings', 'PATCH', {
+              profileId: activeId,
               portal: s.portal || 'standard',
               snipMinSeconds: Number(s.snipMinSeconds) || 20,
               snipMaxSeconds: Number(s.snipMaxSeconds) || 30,
@@ -1291,6 +1292,7 @@
             if (lifecycle.signal.aborted || generation !== profileGeneration || this.state?.activeProfileId !== activeId) return false;
             if (next && next.settings) this.renderState(next);
             else if (this.state?.settings) this.state.settings.disableIdentityWarning = true;
+            if (opts.fromState) this.toast('已关闭身份核验，设置已保存；若任务已停止请重新启动');
             return true;
           } catch (error) {
             if (!lifecycle.signal.aborted && this.state?.activeProfileId === activeId) {

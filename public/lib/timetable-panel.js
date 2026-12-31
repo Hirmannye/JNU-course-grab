@@ -569,11 +569,13 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
   week.addEventListener('change', draw);
   primaryOnlyToggle.addEventListener('change', draw);
   preset.addEventListener('change', () => {
+    viewVersion++;
     if (preset.value) week.value = '0';
     lastRows = '';
     refresh();
   });
   function showSelectedOnlyView() {
+    viewVersion++;
     preset.value = '';
     primaryOnlyToggle.checked = false;
     week.value = '0';
@@ -590,7 +592,8 @@ function createTimetablePanel(workbench, { api, downloadFn } = {}) {
     const request = viewVersion;
     const snapshot = visible;
     const snapshotTerm = currentTerm || '未识别学期';
-    const current = () => request === viewVersion && snapshot === visible;
+    const presetValue = preset.value;
+    const current = () => request === viewVersion && snapshot === visible && preset.value === presetValue;
     exporting = true;
     exportButton.disabled = true;
     if (exportImageButton) exportImageButton.disabled = true;
