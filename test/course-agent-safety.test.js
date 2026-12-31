@@ -2771,8 +2771,10 @@ test('课表读取开关关闭且读不到登录学号时前后拒绝并保留�
 
   store.state.settings.disableIdentityWarning = false;
   sessionCode = '2024101762';
+  const evalBeforeMatched = evalCount;
   const matched = await agent.readTimetableForCurrentProfile(async () => ({ ok: true, rows: ['M'] }));
   assert.equal(matched.ok, true, '开关关闭且学号一致时正常读取');
+  assert.equal(evalCount - evalBeforeMatched, 2, '课表读取前后各核验一次登录学号');
 
   sessionCode = '2024999999';
   const mismatched = await agent.readTimetableForCurrentProfile(async () => ({ ok: true }));

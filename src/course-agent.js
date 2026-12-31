@@ -1522,10 +1522,14 @@ class CourseAgent {
     if (!last || last.profileId !== profileId || last.expected !== expected || last.code !== code) {
       this.identityWarning = { profileId, expected, code, stages: new Set() };
     }
-    // 只有两边都拿得到学号才构成「不一致」；档案未填或读不到登录学号时只提示、不拦截。
+    // 课表快照按档案保存，无法确认登录学号时终止读取，其他阶段仍只提示。
     if (!expected || !code) {
       this.identityMismatch = null;
       this.selectionIdentityConflict = false;
+      if (!code && (stage === 'timetable' || stage === 'timetable-after')) {
+        this.log('warn', '无法从选课页面确认登录学号，已取消本期课表读取并保留原快照');
+        return false;
+      }
       if (!stage || this.identityWarning.stages.has(stage)) return true;
       this.identityWarning.stages.add(stage);
       this.log('warn', (!expected ? (profileId ? '当前档案未填写学号' : '当前为默认工作区，未绑定个人档案学号') : '无法从选课页面确认登录学号') + '，仅提示不拦截', { identityWarning: true });
@@ -1554,8 +1558,11 @@ class CourseAgent {
     const run = this.runSeq;
     const state = this.store.state;
     if (await this.sessionIdentityMatchesProfile(stage, frame)) return { ok: true };
-    if (run !== this.runSeq || state !== this.store.state || !this.identityMismatch) {
+    if (run !== this.runSeq || state !== this.store.state) {
       return { ok: false, error: '档案或登录身份已变化，请重新操作' };
+    }
+    if (!this.identityMismatch) {
+      return { ok: false, error: '无法从选课页面确认登录学号，已保留原课表快照，请确认登录状态后重试' };
     }
     return {
       ok: false,
@@ -1814,16 +1821,8 @@ class CourseAgent {
     const { frame, error } = await this.catalogFrame();
     if (!frame || !context) return { ok: false, error: error || '请先登录选课系统' };
     const expected = String(this.activeProfileInfo()?.accountId || '').trim();
-    const timetableGate = async stage => {
-      // 课表按档案学号落盘快照：开关关闭且读不到登录学号时前后均拒绝并保留原快照，不改动 start 的放行。
-      if (this.store.state.settings?.disableIdentityWarning !== true && !await this.getSessionStudentCode(frame)) {
-        this.log('warn', '无法从选课页面确认登录学号，已取消本期课表读取并保留原快照');
-        return { ok: false, error: '无法从选课页面确认登录学号，已保留原课表快照，请确认登录状态后重试' };
-      }
-      return this.identityGate(stage, frame);
-    };
     if (identity === 'policy') {
-      const gate = await timetableGate('timetable');
+      const gate = await this.identityGate('timetable', frame);
       if (!gate.ok) return gate;
       if (!current()) return { ok: false, error: '档案或登录身份已变化，请重新查询' };
     } else if (!expected || await this.getSessionStudentCode(frame) !== expected || !current()) {
@@ -1832,7 +1831,7 @@ class CourseAgent {
     const result = await read(frame, context, expected);
     if (!current()) return { ok: false, error: '档案或登录身份已变化，请重新查询' };
     if (identity === 'policy') {
-      const after = await timetableGate('timetable-after');
+      const after = await this.identityGate('timetable-after', frame);
       if (!after.ok) return after;
     } else if (!current() || await this.getSessionStudentCode(frame) !== expected || !current()) {
       return { ok: false, error: '档案或登录身份已变化，请重新查询' };
