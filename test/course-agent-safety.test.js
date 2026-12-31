@@ -165,8 +165,8 @@ test('accepted task keeps verifying while the login differs from the profile（�
   assert.equal(/请恢复原档案|登录身份/.test(String(course.lastResult?.message || '')), false, '不得出现恢复登录身份的误导提示');
   assert.equal(identityWarns().length, 1, '提交后阶段只提示一次');
   assert.equal(identityWarns()[0].payload.level, 'warn');
-  assert.deepEqual(identityWarns()[0].payload.data, { identityWarning: true, needConfirm: true });
-  assert.match(identityWarns()[0].payload.message, /需确认是否关闭学号核验/);
+  assert.deepEqual(identityWarns()[0].payload.data, { identityWarning: true });
+  assert.match(identityWarns()[0].payload.message, /仅提示，不拦截/);
   const warnJson = JSON.stringify(identityWarns().map(e => ({ message: e.payload.message, data: e.payload.data })));
   assert.equal(warnJson.includes('2024101762'), false, '日志不得写入档案学号');
   assert.equal(warnJson.includes('2024999999'), false, '日志不得写入登录学号');
@@ -2241,7 +2241,7 @@ test('BUG-02 批次截止时间：宽限不越过截止时间，超时后过期�
   assert.equal(course.status, 'deadline');
 });
 
-test('选课前学号不一致只发去重脱敏 SSE 日志、运行中不拦截，需用户确认后继续', async () => {
+test('选课前学号不一致只发去重脱敏 SSE 日志、运行中只提示不拦截', async () => {
   const task = makeGrabTask('ID-MISMATCH', { courseNumber: 'IM1', teachingClassId: 'TC-IM1', batchCode: 'B1', term: 'T1', credit: 2 });
   const { agent, store, events } = setupAgent([task], { dryRun: false });
   store.activeProfileId = 'p1';
@@ -2256,8 +2256,8 @@ test('选课前学号不一致只发去重脱敏 SSE 日志、运行中不拦截
   assert.equal(task.status, 'queued');
   assert.equal(identityWarns().length, 1);
   assert.equal(identityWarns()[0].payload.level, 'warn');
-  assert.deepEqual(identityWarns()[0].payload.data, { identityWarning: true, needConfirm: true });
-  assert.match(identityWarns()[0].payload.message, /需确认是否关闭学号核验/);
+  assert.deepEqual(identityWarns()[0].payload.data, { identityWarning: true });
+  assert.match(identityWarns()[0].payload.message, /仅提示，不拦截/);
   const warnJson = JSON.stringify(identityWarns().map(e => ({ message: e.payload.message, data: e.payload.data })));
   assert.equal(warnJson.includes('2024101762'), false, '日志不得写入档案学号');
   assert.equal(warnJson.includes('2024999999'), false, '日志不得写入登录学号');
