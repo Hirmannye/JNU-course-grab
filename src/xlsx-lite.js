@@ -80,7 +80,7 @@ function columnIndex(ref) {
   return index - 1;
 }
 
-function stripXmlComments(xml) {
+function prepareXml(xml) {
   return String(xml || '').replace(/<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|<\?[\s\S]*?(?:\?>|$)|<!--[\s\S]*?(?:-->|$)/g, token => {
     if (token.startsWith('<!--')) {
       if (!token.endsWith('-->')) throw new Error('工作簿 XML 注释未闭合');
@@ -88,13 +88,16 @@ function stripXmlComments(xml) {
     }
     const end = token.startsWith('<?') ? '?>' : ']]>';
     if (!token.endsWith(end)) throw new Error('工作簿 XML 节点未闭合');
-    return token;
+    if (end === '?>') return token;
+    // CDATA 是原样文本；先转义，避免后续把正文识别成标签或解码其中的实体。
+    const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };
+    return token.slice('<![CDATA['.length, -end.length).replace(/[&<>]/g, char => entities[char]);
   });
 }
 
 function parseSheet(xml, shared, budget = { remaining: MAX_CELLS }) {
   const rows = [];
-  for (const rowMatch of stripXmlComments(xml).matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
+  for (const rowMatch of prepareXml(xml).matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
     const cells = [];
     for (const cellMatch of rowMatch[1].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
       const attrs = cellMatch[1] || '';
@@ -135,7 +138,7 @@ function readXlsx(buffer) {
   const entries = readZipEntries(buffer);
   const sharedXml = readZipFile(buffer, entries, 'xl/sharedStrings.xml');
   const shared = sharedXml
-    ? [...stripXmlComments(sharedXml.toString('utf8')).matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g)].map(match => textOf(match[1]))
+    ? [...prepareXml(sharedXml.toString('utf8')).matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g)].map(match => textOf(match[1]))
     : [];
   const names = sheetNames(buffer, entries);
   const sheets = [];

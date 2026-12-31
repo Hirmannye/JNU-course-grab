@@ -187,3 +187,24 @@ test('工作簿处理指令和 CDATA 中的注释起始符不会吞掉成绩行'
   assert.equal(result.ok, true, result.error);
   assert.deepEqual(result.attempts.map(row => row.courseName), ['虚构代数', '虚构几何']);
 });
+
+test('共享和内联字符串中的 CDATA 保留文本，不被识别为 XML 标签', () => {
+  const shared = '共享 <专题> &lt; </t></si>';
+  const inline = '内联 <专题> &#65; </t></c></row>';
+  const grade = cell => '<row><c><v>2025-2026-1</v></c>' + cell +
+    '<c><v>2</v></c><c><v>90</v></c></row>';
+  const workbook = makeZip([
+    { name: 'xl/sharedStrings.xml', data: '<sst><si><t>前缀 <![CDATA[' + shared + ']]> 后缀</t></si></sst>' },
+    { name: 'xl/worksheets/sheet1.xml', data:
+      '<worksheet><sheetData><row><c><v>学年学期</v></c><c><v>课程名</v></c>' +
+      '<c><v>学分</v></c><c><v>成绩</v></c></row>' + grade('<c t="s"><v>0</v></c>') +
+      grade('<c t="inlineStr"><is><r><t>前缀 </t></r><r><t><![CDATA[' + inline +
+        ']]></t></r><r><t> 后缀</t></r></is></c>') + '</sheetData></worksheet>' },
+  ]);
+  const expected = ['前缀 ' + shared + ' 后缀', '前缀 ' + inline + ' 后缀'];
+  const rows = readXlsx(workbook).sheets[0].rows;
+  assert.deepEqual(rows.slice(1).map(row => row.slice(1)), expected.map(name => [name, '2', '90']));
+  const result = parseExportedBuffer(workbook);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(result.attempts.map(row => row.courseName), expected);
+});
