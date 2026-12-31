@@ -2772,6 +2772,77 @@ test('预设归属下拉禁止自带备选的首选直接变为他人备选，�
   assert.deepEqual(afterMove, { ids: ['TC-P', 'TC-F', 'TC-Q'], fb: [null, 1, 1] }, '无备选独立首选 Q 可正常挂到 P 下且三个目标都不丢');
 });
 
+test('预设＋备选弹窗勾选位于目标组之前的独立目标时，加进目标组而不改错组', { timeout: 60_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const restore = stubEngineLifecycle(service);
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close().catch(() => {});
+    restore();
+    await service.shutdown().catch(() => {});
+  });
+  const prof = await api(base, '/api/profiles', 'POST', { displayName: '虚构加备选分组档案', accountId: '00995544', activate: true });
+  assert.ok(prof.json.activeProfileId || service.agent.store.activeProfileId);
+  browser = await launchEdge(t);
+  if (!browser) return;
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  page.setDefaultTimeout(12000);
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
+  await page.click('#openPresetsNavButton');
+  await page.click('#presetNewButton');
+  await page.waitForSelector('#presetSelectAll');
+
+  await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    const mk = id => ({
+      courseNumber: 'C-' + id, courseName: '课' + id, teachingClassId: 'TC-' + id, mode: 'grab', credits: 2,
+      batchCode: 'B-PK', term: '2026-2027-2', teachingClassType: 'TJKC', place: '1-16周 星期二 第3节-第4节 虚构楼102',
+    });
+    ui.activePresetDraft.term = '2026-2027-2';
+    ui.activePresetDraft.batchCode = 'B-PK';
+    ui.activePresetDraft.targets = [mk('A'), mk('B'), mk('C')];
+    ui.renderPresetEditor();
+  });
+
+  // 预设 [A, B]，给 B 添加 A（A 在目标组之前）：CR 复现的旧错误结果是 B 不变、A 被并进 C
+  await page.click('[data-preset-add-fallback="1"]');
+  await page.waitForSelector('#confirmAddPresetFallbacks');
+  const firstLabel = await page.locator('.preset-fb-picker-item').first().textContent();
+  assert.ok(firstLabel.includes('预设内独立目标') && firstLabel.includes('TC-A'), `首个候选应为 A：${firstLabel}`);
+  await page.locator('[data-fb-cand="0"]').check();
+  await page.click('#confirmAddPresetFallbacks');
+
+  const after = await page.evaluate(() => {
+    const targets = window.jnuWorkbench.activePresetDraft.targets;
+    return {
+      ids: targets.map(t => t.teachingClassId),
+      fb: targets.map(t => t.fallbackForOrder ?? null),
+      order: targets.map(t => t.order),
+    };
+  });
+  assert.deepEqual(after, { ids: ['TC-B', 'TC-A', 'TC-C'], fb: [null, 1, null], order: [1, 2, 3] },
+    'A 必须加进 B 组作为 B 的备选，C 保持独立首选');
+
+  // 再验证 [A, B, C] 给 B 加 A 的原评审三元复现
+  await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    const mk = id => ({
+      courseNumber: 'C-' + id, courseName: '课' + id, teachingClassId: 'TC-' + id, mode: 'grab', credits: 2,
+      batchCode: 'B-PK', term: '2026-2027-2', teachingClassType: 'TJKC', place: '1-16周 星期二 第3节-第4节 虚构楼102',
+    });
+    ui.activePresetDraft.targets = [mk('A'), mk('B'), mk('C')];
+    ui.renderPresetTargetsTable();
+  });
+  await page.click('[data-preset-add-fallback="1"]');
+  await page.waitForSelector('#confirmAddPresetFallbacks');
+  await page.locator('[data-fb-cand="0"]').check();
+  await page.click('#confirmAddPresetFallbacks');
+  const triple = await page.evaluate(() => window.jnuWorkbench.activePresetDraft.targets.map(t => t.teachingClassId));
+  assert.deepEqual(triple, ['TC-B', 'TC-A', 'TC-C'], '[A,B,C] 给 B 添加 A 得到 [[B,A],[C]] 而非 [[B],[C,A]]');
+});
+
 test('预设勾选部分课程：全选半选、备选联动、只选首选、调序保持、不污染保存与部分加入', { timeout: 90_000 }, async t => {
   const service = await startServer(0);
   const base = `http://127.0.0.1:${service.port}`;

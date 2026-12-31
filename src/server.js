@@ -1258,7 +1258,7 @@ app.post('/api/academic-login', async (request, response, next) => {
 });
 
 let gradesRefreshSeq = 0;
-// 历次成绩：成功读取整文件替换存档；preferSaved 只读本机存档，不碰学校；读取失败一律不动旧存档。
+// 历次成绩：全部学期成功读取整文件替换存档，部分/未知范围保留完整存档并说明原因；preferSaved 只读本机，读取失败不动旧档。
 app.post('/api/grade-history', async (request, response, next) => {
   try {
     const profile = store.profile;
@@ -1279,8 +1279,9 @@ app.post('/api/grade-history', async (request, response, next) => {
       requireValue(validGradeAttempts(result.attempts), '成绩格式异常，请重新查询', 409);
       const profileId = store.activeProfileId;
       const savedAt = new Date().toISOString();
-      // 空结果、部分学期都不覆盖上次成功存档；只有「全部学期」才整份覆盖（代码兔 Major）。
-      const plan = gradeHistory.planGradesArchive({ saved: readSavedGrades(profileId), incoming: result });
+      // 空结果、部分或未知范围都不覆盖上次成功存档；只有「全部学期」才整份覆盖。
+      const savedArchive = readSavedGrades(profileId);
+      const plan = gradeHistory.planGradesArchive({ saved: savedArchive, incoming: result });
       try {
         if (!plan.write && plan.reason === 'empty') throw Object.assign(new Error('empty'), { empty: true });
         if (!plan.write) {
@@ -1288,6 +1289,11 @@ app.post('/api/grade-history', async (request, response, next) => {
           result.archiveNote = plan.note;
           result.archiveTermScope = plan.termScope;
           result.savedAt = plan.keepSavedAt;
+          // 保留完整存档时把存档内容一并返回，避免界面拿本次部分行覆盖内存中的完整成绩。
+          if (plan.reason === 'partial' && savedArchive) {
+            result.attempts = savedArchive.attempts;
+            result.termScope = savedArchive.termScope;
+          }
         } else {
           store._writeAtomic(gradesFile(profileId), JSON.stringify({ accountId, profileId, savedAt,
             termScope: plan.termScope, attempts: result.attempts }) + '\n');

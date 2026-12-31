@@ -1745,3 +1745,33 @@ test('历次成绩随档案保存：成功整体替换、失败保留旧档、�
   assert.equal((await read({ preferSaved: true })).body.source, 'empty', '损坏存档按没有记录处理');
   assert.equal(fs.readFileSync(file, 'utf8'), '{ 坏掉的 JSON', '损坏文件不被改写或删除');
 });
+
+test('部分或未知范围成绩不覆盖完整存档，响应与内存均返回保留的完整存档行并附原因', async t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { profileId } = await setupClockAppointmentHarness(t, '成绩范围保护');
+  const file = path.join(service.store.profilesDir, profileId, 'grades.json');
+  const fullRows = [
+    { term: '2024-2025-1', courseCode: 'F1', courseName: '全量甲', credits: 3, score: '88', passed: true },
+    { term: '2024-2025-2', courseCode: 'F2', courseName: '全量乙', credits: 2, score: '90', passed: true },
+  ];
+  const partialRows = [{ term: '2025-2026-1', courseCode: 'P1', courseName: '本期丙', credits: 2, score: '85', passed: true }];
+  service.agent.readGradeHistory = async () => ({ ok: true, attempts: fullRows, termScope: 'all' });
+  const read = extra => request('/api/grade-history', { method: 'POST', body: { profileId, ...extra } });
+  assert.equal((await read({})).status, 200);
+
+  for (const termScope of ['current', 'recent', 'unknown', undefined]) {
+    service.agent.readGradeHistory = async () => ({ ok: true, attempts: partialRows, ...(termScope ? { termScope } : {}) });
+    const res = await read({});
+    assert.equal(res.status, 200, String(termScope));
+    assert.equal(res.body.archiveKept, true, String(termScope));
+    assert.match(res.body.archiveNote || '', /已保留上一次完整存档/, String(termScope));
+    assert.deepEqual(res.body.attempts.map(item => item.courseCode), ['F1', 'F2'], `返回保留的完整存档行而非部分行（${termScope}）`);
+    assert.equal(res.body.termScope, 'all', '返回行对应的范围与存档一致');
+    const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(onDisk.attempts.map(item => item.courseCode), ['F1', 'F2'], '磁盘完整存档未被部分覆盖');
+    assert.equal(onDisk.termScope, 'all');
+    const local = await read({ preferSaved: true });
+    assert.deepEqual(local.body.attempts.map(item => item.courseCode), ['F1', 'F2']);
+  }
+});

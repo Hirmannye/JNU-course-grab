@@ -45,3 +45,24 @@ test('旧存档没有 termScope：视为非完整，允许部分结果写入', (
   const fresh = planGradesArchive({ saved: savedNone, incoming: { termScope: 'current', attempts: [{ courseName: 'B' }] } });
   assert.equal(fresh.write, true);
 });
+
+test('接口回退含两个学期的未确认结果标 unknown，planGradesArchive 不覆盖完整存档并说明范围未确认', async () => {
+  const { readGradesViaApi } = require('../src/grade-history');
+  const page = {
+    url: () => 'https://jw.jnu.edu.cn/jwapp/sys/cjcx/*default/index.do',
+    evaluate: async () => ({
+      status: 200,
+      text: JSON.stringify({ code: '0', datas: { xscjcx: { extParams: { totalSize: 2 }, rows: [
+        { XNM: '2025', XQM: '1', KCMC: '近期课甲', KCH: 'A01', XF: '2', CJ: '88', SFJG: '1' },
+        { XNM: '2024', XQM: '2', KCMC: '近期课乙', KCH: 'A02', XF: '3', CJ: '90', SFJG: '1' },
+      ] } } }),
+    }),
+  };
+  const incoming = await readGradesViaApi(page);
+  assert.equal(incoming.ok, true);
+  assert.equal(incoming.termScope, 'unknown');
+  const plan = planGradesArchive({ saved: savedAll, incoming });
+  assert.equal(plan.write, false);
+  assert.equal(plan.reason, 'partial');
+  assert.match(plan.note, /范围未确认的成绩.*已保留上一次完整存档/);
+});

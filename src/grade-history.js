@@ -1265,7 +1265,7 @@ function parseGradeApiPage(response, pageNumber) {
   return { rows, path, total, attempts, hasMore, last };
 }
 
-async function readGradesViaApi(page) {
+async function readGradesViaApi(page, { confirmedAll = false } = {}) {
   if (!page || typeof page.evaluate !== 'function') return { ok: false, error: '当前浏览器不可用' };
   const deadline = Date.now() + API_TIMEOUT_MS;
   const tried = [];
@@ -1322,7 +1322,7 @@ async function readGradesViaApi(page) {
       }
       if (attempts.length !== initial.total) throw new Error('未读完所有成绩分页');
       const terms = new Set(attempts.map(row => row.term));
-      return { ok: true, attempts, source: 'api', api: candidate.url, pageIdentity: 'unknown', termScope: terms.size >= 2 ? 'all' : 'recent' };
+      return { ok: true, attempts, source: 'api', api: candidate.url, pageIdentity: 'unknown', termScope: confirmedAll ? 'all' : 'unknown' };
     } catch (error) {
       tried.push(candidate.url + ' -> ' + String(error.message || error).slice(0, 60));
     }
@@ -1385,7 +1385,7 @@ async function readGradeHistory(page, studentCode) {
   stageAt = Date.now();
   let timer;
   const api = await Promise.race([
-    readGradesViaApi(page).catch(error => ({ ok: false, error: String((error && error.message) || error) })),
+    readGradesViaApi(page, { confirmedAll: table?.termScope === 'all' }).catch(error => ({ ok: false, error: String((error && error.message) || error) })),
     new Promise(resolve => { timer = setTimeout(() => resolve({ ok: false, error: '成绩接口 8 秒内无响应，已跳过' }), API_TIMEOUT_MS); }),
   ]).finally(() => clearTimeout(timer));
   mark('api', stageAt);
@@ -1411,7 +1411,7 @@ function planGradesArchive({ saved = null, incoming = null } = {}) {
   if (scope !== 'all' && savedComplete) {
     return {
       write: false, reason: 'partial', termScope: scope || 'unknown', keepSavedAt: saved.savedAt || null,
-      note: '本次只读到' + (scope === 'current' ? '当前学期' : '部分学期') + '，已保留上一次完整存档；需要完整成绩请切到「全部」后再读取',
+      note: '本次只读到' + (scope === 'current' ? '当前学期' : scope === 'recent' ? '近期学期' : '范围未确认的成绩') + '，已保留上一次完整存档；需要完整成绩请切到「全部」后再读取',
     };
   }
   return { write: true, reason: 'complete', termScope: scope || 'unknown' };

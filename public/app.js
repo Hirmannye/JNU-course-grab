@@ -4273,9 +4273,9 @@
             result = await api('/api/grade-history', 'POST', { profileId, accountId });
           }
           if (!live()) return;
-          const { attempts, termScope, hint, savedAt, saveError } = result;
-          const scope = { recent: '近期学期', current: '当前显示范围' }[termScope] || '全部学期';
-          status.textContent = [scope, '共 ' + attempts.length + ' 条成绩', savedAt && formatBeijingFull(savedAt), hint, saveError].filter(Boolean).join(' · ');
+          const { attempts, termScope, hint, savedAt, saveError, archiveNote } = result;
+          const scope = result.archiveKept ? '本机完整存档' : ({ recent: '近期学期', current: '当前显示范围', unknown: '范围未确认' }[termScope] || '范围未确认');
+          status.textContent = [scope, '共 ' + attempts.length + ' 条成绩', savedAt && formatBeijingFull(savedAt), archiveNote, hint, saveError].filter(Boolean).join(' · ');
           if (!attempts.length) return;
           const sourceLabel = this.useGradeHistory(result);
           status.textContent = sourceLabel + ' · ' + status.textContent;
@@ -4552,6 +4552,7 @@
           const attempts = Array.isArray(result.attempts) ? result.attempts : [];
           this._threeWayBusy = false;
           if (attempts.length) this.useGradeHistory(result);
+          if (result.archiveNote) status.textContent += '。' + result.archiveNote;
           if (result.saveError) status.textContent += '。' + result.saveError;
           if (!attempts.length && status.isConnected) {
             status.textContent = '未读取到成绩（0 条）' + (result.hint ? '：' + result.hint : '，请核对教务查询范围或账号');
@@ -6679,8 +6680,8 @@
             return;
           }
           const curGroups = Rules.targetGroups(draft.targets);
-          const curGroupIndex = curGroups.findIndex(g => g[0] === group[0]);
-          if (curGroupIndex < 0) { this.closeModal(); return; }
+          const targetGroupRef = curGroups.find(g => g[0] === group[0]) || null;
+          if (!targetGroupRef) { this.closeModal(); return; }
           const additionTargets = [];
           for (const cand of checked) {
             if (cand.existing) {
@@ -6689,8 +6690,10 @@
             }
             additionTargets.push(cand.target);
           }
-          const mergedGroup = [...curGroups[curGroupIndex], ...additionTargets];
-          curGroups[curGroupIndex] = mergedGroup;
+          const curTargetIndex = curGroups.indexOf(targetGroupRef);
+          if (curTargetIndex < 0) { this.closeModal(); return; }
+          const mergedGroup = [...targetGroupRef, ...additionTargets];
+          curGroups[curTargetIndex] = mergedGroup;
           draft.targets.splice(0, draft.targets.length, ...Rules.flattenTargetGroups(curGroups));
           this.closeModal();
           this.renderPresetTargetsTable();

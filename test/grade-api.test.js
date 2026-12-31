@@ -41,8 +41,11 @@ test('页面内接口读取继承会话：成功时给出 source=api 与学期�
   const result = await readGradesViaApi(page);
   assert.equal(result.ok, true, JSON.stringify(result.error || ''));
   assert.equal(result.source, 'api');
-  assert.equal(result.termScope, 'all');
+  assert.equal(result.termScope, 'unknown', '两个学期同样可能来自「最近两学期」，未确认全部时不得标 all');
   assert.equal(result.attempts.length, 2);
+  const confirmed = await readGradesViaApi(page, { confirmedAll: true });
+  assert.equal(confirmed.ok, true);
+  assert.equal(confirmed.termScope, 'all', '表格步骤已确认全部标签时才标 all');
 });
 
 test('接口与导出都不可用时回落到页面表格，并带上失败原因', async () => {
