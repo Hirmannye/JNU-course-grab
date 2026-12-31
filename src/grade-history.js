@@ -469,6 +469,7 @@ function snapshotGradePage() {
   });
 
   const termTabs = [];
+  const activeRecentTabs = [];
   for (const el of document.querySelectorAll('a, li, button, [role="tab"], span, div')) {
     if (!isVisible(el) || el.closest('table')) continue;
     const txt = clean(el.innerText || el.textContent || '').replace(/\u00a0/g, ' ').trim();
@@ -478,10 +479,15 @@ function snapshotGradePage() {
     const cls = String(el.className || '');
     const pCls = String(el.parentElement && el.parentElement.className || '');
     const active = /(^|\s)(active|current|selected|is-active|on)(\s|$)/i.test(cls) || el.getAttribute('aria-selected') === 'true' || (el.parentElement && el.tagName !== 'LI' && /(^|\s)active(\s|$)/i.test(pCls));
-    const parentText = clean(el.parentElement ? el.parentElement.innerText : '');
+    const group = el.closest('[role="tablist"], ul, ol') || el.parentElement;
+    const groupText = clean(group?.innerText || '');
     const disabled = el.getAttribute('disabled') !== null || el.getAttribute('aria-disabled') === 'true' || /disabled/.test(cls);
-    termTabs.push({ selector: cssPath(el), group: cssPath(el.parentElement), text: txt, active, siblingRecent: /最近两学期|近两学期/.test(parentText), disabled });
+    if (active && /^(最近两学期|近两学期)$/.test(txt)) activeRecentTabs.push(el);
+    termTabs.push({ selector: cssPath(el), group, text: txt, active, siblingRecent: /最近两学期|近两学期/.test(groupText), disabled });
   }
+  const termControls = termTabs.map(({ group, ...tab }) => ({
+    ...tab, recentActive: activeRecentTabs.some(recent => group?.contains(recent)),
+  }));
 
   const searchEls = Array.from(document.querySelectorAll('button, a, input[type="button"], input[type="submit"]')).filter(el => {
     if (!isVisible(el) || el.closest('table')) return false;
@@ -557,7 +563,7 @@ function snapshotGradePage() {
     studentCodes: Array.from(codes),
     table: bestTable,
     selects,
-    termTabs,
+    termTabs: termControls,
     searchButton: searchEls.length ? cssPath(searchEls[0]) : null,
     sizeTriggers: customTriggers,
     loading: loadingMasks.length > 0 || (bestTable && bestTable.selector && !!document.querySelector(bestTable.selector + '[aria-busy="true"]')) || false,
@@ -730,8 +736,7 @@ async function readGradeHistoryTable(page, studentCode, options = {}) {
           if (termCtl.kind === 'select') {
             const selected = snap.selects.find(control => control.selector === termCtl.selector);
             if (!selected || String(selected.value) !== String(termCtl.value)) return refreshFailure;
-          } else if (snap.termTabs.some(tab => tab.group === termCtl.group && tab.active &&
-              /^(最近两学期|近两学期)$/.test(tab.text))) {
+          } else if (snap.termTabs.find(tab => tab.selector === termCtl.selector)?.recentActive) {
             return refreshFailure;
           }
           // 自定义标签无法识别激活样式时，由最终范围核验按当前列表返回。

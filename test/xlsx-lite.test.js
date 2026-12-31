@@ -174,3 +174,16 @@ test('工作簿 XML 注释未闭合时拒绝解析', () => {
   const workbook = makeZip([{ name: 'xl/sharedStrings.xml', data: '<sst><!-- 未闭合注释</sst>' }]);
   assert.throws(() => readXlsx(workbook), /XML 注释未闭合/);
 });
+
+test('工作簿处理指令和 CDATA 中的注释起始符不会吞掉成绩行', () => {
+  const grade = name => '<row><c><v>2025-2026-1</v></c><c><v>' + name +
+    '</v></c><c><v>2</v></c><c><v>90</v></c></row>';
+  const workbook = makeZip([{ name: 'xl/worksheets/sheet1.xml', data:
+    '<worksheet><sheetData><row><c><v>学年学期</v></c><c><v>课程名</v></c>' +
+    '<c><v>学分</v></c><c><v>成绩</v></c></row>' + grade('虚构代数') +
+    '<?note <!-- ?>' + grade('虚构几何') + '<!-- 正常注释 -->' +
+    '</sheetData><ext><![CDATA[普通内容 <!--]]></ext></worksheet>' }]);
+  const result = parseExportedBuffer(workbook);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(result.attempts.map(row => row.courseName), ['虚构代数', '虚构几何']);
+});

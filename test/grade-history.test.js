@@ -413,6 +413,20 @@ test('缺“全部”控件按当前范围读取；重复页、总数不符仍�
     assert.equal(result.attempts, undefined);
   } finally { await stuck.context.close(); }
 
+  const nested = await pageFor(browser, { initPage: 1 });
+  try {
+    await nested.page.locator('#termTabs li[data-v="recent"]').evaluate(el => {
+      const label = document.createElement('span');
+      label.textContent = el.textContent;
+      el.replaceChildren(label);
+    });
+    await nested.page.locator('#termTabs li[data-v="all"]').evaluate(el => el.replaceWith(el.cloneNode(true)));
+    const result = await readGradeHistoryTable(nested.page, FAKE_STUDENT);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'GRADE_REFRESH_UNCONFIRMED');
+    assert.equal(result.attempts, undefined);
+  } finally { await nested.context.close(); }
+
   const b = await pageFor(browser, { repeatPage: true, initPage: 1 });
   try {
     const r = await readGradeHistoryTable(b.page, FAKE_STUDENT);

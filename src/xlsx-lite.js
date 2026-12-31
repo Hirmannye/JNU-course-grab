@@ -81,9 +81,14 @@ function columnIndex(ref) {
 }
 
 function stripXmlComments(xml) {
-  return String(xml || '').replace(/<!--[\s\S]*?(?:-->|$)/g, comment => {
-    if (!comment.endsWith('-->')) throw new Error('工作簿 XML 注释未闭合');
-    return '';
+  return String(xml || '').replace(/<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|<\?[\s\S]*?(?:\?>|$)|<!--[\s\S]*?(?:-->|$)/g, token => {
+    if (token.startsWith('<!--')) {
+      if (!token.endsWith('-->')) throw new Error('工作簿 XML 注释未闭合');
+      return '';
+    }
+    const end = token.startsWith('<?') ? '?>' : ']]>';
+    if (!token.endsWith(end)) throw new Error('工作簿 XML 节点未闭合');
+    return token;
   });
 }
 
