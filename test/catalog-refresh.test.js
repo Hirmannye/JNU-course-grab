@@ -278,10 +278,15 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     store.save = () => { throw Error('模拟写失败'); };
     try { assert.match((await read()).body.error, /保存失败/); } finally { store.save = save; }
     assert.equal(store.state.timetableSelectedCourses, saved);
+    assert.equal(await agent.page.locator('iframe').count(), 0, '保存失败回收本次新增的课表 iframe');
     body = body.replace('模拟实习-01', '没有未安排时间的课表数据。。');
     const updated = await read();
     assert.equal(updated.body.count, 1);
     assert.equal(updated.body.timetableSelectedCourses[0].courseName, '更新课');
+    assert.equal(await agent.page.locator('iframe').count(), 1, '读取成功保留本次内嵌课表 iframe 供查看');
+    body = body.replace('更新课', '再次更新课');
+    assert.equal((await read()).status, 200);
+    assert.equal(await agent.page.locator('iframe').count(), 1, '重复成功读取回收上次保留的旧 iframe，不堆积');
     const latest = store.state.timetableSelectedCourses;
     beforeReply = async () => {
       const concurrent = await read();

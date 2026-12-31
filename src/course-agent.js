@@ -398,6 +398,9 @@ async function openSelectionTimetable(frame, view) {
   if (!button) return { error: '未找到选课页右侧的课表图标，请进入选课页面后重试' };
   // 学校可能复用同名窗口，只接受本次点击后的导航。
   const previous = page.context().pages().filter(item => item !== page && academicPages.has(item) && isSelectionTimetable(item));
+  const beforeFrames = new Set(page.frames());
+  view.sourcePage = page;
+  view.beforeFrames = beforeFrames;
   let target;
   const onPopup = child => {
     if (target || view.popup) return;
@@ -417,6 +420,7 @@ async function openSelectionTimetable(frame, view) {
     }
     if (!target) return { error: '点击课表图标后未打开本期课表，请检查选课页面' };
     view.page = target.page();
+    view.targetFrame = target;
     view.previous = previous;
     await view.page.bringToFront();
     await target.waitForLoadState('domcontentloaded', { timeout: 10000 });
@@ -436,6 +440,17 @@ async function openSelectionTimetable(frame, view) {
     for (const item of [page, ...previous]) item.off('framenavigated', onNavigation);
     await button.dispose().catch(() => {});
   }
+}
+
+async function removeTimetableIframe(targetFrame) {
+  if (!targetFrame || (typeof targetFrame.isDetached === 'function' && targetFrame.isDetached())) return;
+  try {
+    const owner = targetFrame.page();
+    if (!owner || targetFrame === owner.mainFrame()) return;
+    const element = await targetFrame.frameElement();
+    if (!element) return;
+    try { await element.evaluate(node => node.remove()); } finally { await element.dispose().catch(() => {}); }
+  } catch (_) {}
 }
 
 // 仅在用户读取目录时操作轮次弹窗。登录检查、对时和后台刷新均只读。
@@ -1997,7 +2012,23 @@ class CourseAgent {
     } catch {
       return { ok: false, error: '本期课表读取失败，请核对选课系统页面后重试' };
     } finally {
-      const obsolete = view.saved ? view.previous : [view.popup];
+      const sourcePage = view.sourcePage;
+      const keepIframe = view.saved && view.targetFrame && sourcePage && view.targetFrame !== sourcePage.mainFrame()
+        ? view.targetFrame : null;
+      const newIframes = sourcePage
+        ? sourcePage.frames().filter(item => item !== sourcePage.mainFrame() && !view.beforeFrames?.has(item) &&
+          (isSelectionTimetable(item) || item === view.targetFrame))
+        : [];
+      for (const item of newIframes) {
+        if (item !== keepIframe) await removeTimetableIframe(item);
+      }
+      if (view.saved) {
+        if (this.lastTimetableIframe && this.lastTimetableIframe !== keepIframe) {
+          await removeTimetableIframe(this.lastTimetableIframe);
+        }
+        this.lastTimetableIframe = keepIframe;
+      }
+      const obsolete = view.saved ? (view.previous || []) : [view.popup];
       for (const item of obsolete) {
         if (!item || item.isClosed() || (view.saved && item === view.page)) continue;
         if (isSelectionTimetable(item) || item.url() === 'about:blank') await item.close().catch(() => {});
@@ -4621,8 +4652,69 @@ class CourseAgent {
           return this.holdReplacement(course, '确认或余量证据失效，已保留原课，请重新观察');
         }
         if (!approval) return this.requestReplacementConfirm(course, runModeToken, branch.reason);
-        const withdrawal = await this.deleteOriginalByApi(course, runModeToken, { approval, expiresAt });
-        if (!this.modeTokenValid(runModeToken) || this.findStoredTask(course) !== course) return;
+        const withdrawStateRef = this.store.state;
+        const withdrawProfileId = this.store.activeProfileId;
+        course.submissionInFlight = true;
+        course.replacement.withdrawalInFlight = {
+          startedAt: nowIso(),
+          teachingClassId: String(course.replacement.original?.teachingClassId || ''),
+          batchCode: String(course.replacement.original?.batchCode || ''),
+        };
+        try {
+          this.store.save();
+        } catch (error) {
+          course.submissionInFlight = false;
+          delete course.replacement.withdrawalInFlight;
+          course.replacement.review = true;
+          course.status = 'manual';
+          course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message: '退选状态保存失败，未发送退选，已保留原课' };
+          this.persistAndEmit();
+          return;
+        }
+        this.emit('state', this.publicState());
+        let withdrawal;
+        try {
+          withdrawal = await this.deleteOriginalByApi(course, runModeToken, { approval, expiresAt });
+        } catch (error) {
+          withdrawal = { ok: false, uncertain: true, message: (error && error.message) || '退选请求异常，结果未知' };
+        }
+        const storedWithdraw = (withdrawStateRef.courses || []).find(item => item.id === course.id) || null;
+        if (this.store.state !== withdrawStateRef) {
+          course.submissionInFlight = false;
+          if (course.replacement) delete course.replacement.withdrawalInFlight;
+          this.lateResults.push({
+            profileId: withdrawProfileId, courseId: course.id,
+            reason: '切档时在途退选未确认',
+            message: withdrawal?.ok ? '原课退选已完成，切档后未继续选目标班' : ('退选结果未知：' + (withdrawal?.message || '禁止重复退选，请在学校核对')),
+            updatedAt: nowIso(), teachingClassId: course.teachingClassId || '', testTeachingClassId: course.testTeachingClassId || '',
+            term: course.term || '', batchCode: course.batchCode || '', attempts: Number(course.attempts) || 0,
+          });
+          if (this.lateResults.length > 100) this.lateResults.shift();
+          return;
+        }
+        if (!this.modeTokenValid(runModeToken) || storedWithdraw !== course || this.findStoredTask(course) !== course) {
+          if (storedWithdraw?.replacement) {
+            const message = withdrawal?.ok
+              ? '原课已退选；任务已停止，未继续提交目标班，请人工核对目标班'
+              : ((withdrawal?.message || '原课退选未确认') + '；任务已停止，替换组已停止，请只读核对，禁止重复退选');
+            for (const item of withdrawStateRef.courses || []) {
+              if (item.replacement?.group !== storedWithdraw.replacement.group) continue;
+              item.replacement.review = true;
+              item.submissionInFlight = false;
+              item.status = 'manual';
+              item.lastResult = { ...(item.lastResult || {}), checkedAt: nowIso(), message };
+            }
+            delete storedWithdraw.replacement.withdrawalInFlight;
+            if (withdrawal?.ok) {
+              storedWithdraw.replacement.originalWithdrawn = true;
+              this.adjustTermCreditsForOriginal(storedWithdraw.replacement.original);
+            }
+            this.persistAndEmit();
+          }
+          return;
+        }
+        delete course.replacement.withdrawalInFlight;
+        course.submissionInFlight = false;
         if (!withdrawal.ok) {
           this.holdReplacement(course, (withdrawal.message || '原课退选未确认') + '；替换组已停止，请只读核对，禁止重复退选');
           return;

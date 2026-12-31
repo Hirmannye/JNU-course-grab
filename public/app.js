@@ -7034,6 +7034,8 @@
         if (!d) return;
         const profileId = this.state?.activeProfileId;
         if (!profileId) { this.toast('请先激活个人档案再保存预设', true); return; }
+        const prevTargets = Array.isArray(d.targets) ? d.targets : [];
+        const prevUnchecked = this.presetUncheckedSet(d);
         const payload = this.buildPresetPayload(d);
         if (saveAsCopy || !d.presetId || !this.getPresetsList().some(p => p.presetId === d.presetId)) {
           delete payload.presetId;
@@ -7052,8 +7054,21 @@
             if (!d.presetId) this.presetDrafts.delete('');
             this.presetDrafts.delete(res.preset.presetId);
             if (this.activePresetDraft === d) {
-              this.activePresetDraft = structuredClone(res.preset);
-              this.presetDrafts.set(res.preset.presetId, this.activePresetDraft);
+              const nextDraft = structuredClone(res.preset);
+              const targetKey = t => [t?.term || '', t?.batchCode || '', t?.courseNumber || '', t?.teachingClassId || '', t?.testTeachingClassId || ''].join('|');
+              const prevByKey = new Map();
+              for (const t of prevTargets) {
+                const key = targetKey(t);
+                if (!prevByKey.has(key)) prevByKey.set(key, []);
+                prevByKey.get(key).push(prevUnchecked.has(t));
+              }
+              const nextUnchecked = this.presetUncheckedSet(nextDraft);
+              for (const t of (Array.isArray(nextDraft.targets) ? nextDraft.targets : [])) {
+                const list = prevByKey.get(targetKey(t));
+                if (list?.length && list.shift()) nextUnchecked.add(t);
+              }
+              this.activePresetDraft = nextDraft;
+              this.presetDrafts.set(res.preset.presetId, nextDraft);
               this.selectCatalogPreset(res.preset.presetId);
             }
           }

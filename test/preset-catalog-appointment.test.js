@@ -2443,6 +2443,62 @@ test('预设子集勾选在无 activePresetDraft 时回退 undefined，有草稿
   assert.deepEqual(Object.keys(ui.activePresetDraft.targets[0]), ['courseNumber', 'teachingClassId', 'order']);
 });
 
+test('预设保存与另存后保留未勾选子集：按目标身份迁移到新草稿目标对象', async () => {
+  const requests = [];
+  const makeTarget = (id) => ({
+    courseNumber: 'C-' + id, courseName: '课程' + id, teachingClassId: 'T-' + id, testTeachingClassId: '',
+    batchCode: 'B1', term: '2026-2027-2', teachingClassType: 'TJKC', credits: 2, mode: 'snip',
+  });
+  let serverTargets = null;
+  const ui = createWorkbench({
+    document: { getElementById: () => null },
+    window: {},
+    Rules,
+    fetchImpl: async (path, options) => {
+      const body = JSON.parse(options.body);
+      requests.push({ path, method: options.method, body });
+      const preset = { ...body.preset, presetId: body.preset.presetId || 'p-saved-' + requests.length, updatedAt: '2027-01-01T00:00:00.000Z' };
+      if (serverTargets) preset.targets = serverTargets.map(t => ({ ...t }));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ preset }) };
+    },
+  });
+  ui.state = { activeProfileId: 'p1', presets: [] };
+  ui.getPresetsList = () => ui.state.presets;
+  ui.applyBackendResult = async () => true;
+  ui.selectCatalogPreset = () => {};
+  ui.renderPresetSelect = () => {};
+  ui.renderPresetEditor = () => {};
+  ui.showPresetMsg = () => {};
+  ui.toast = () => {};
+
+  // 1) 新建保存：取消第 2 个目标，保存后 selectedPresetOrders 仍为 {1,3}
+  const draft = { name: '虚构保存勾选', term: '2026-2027-2', batchCode: 'B1', targets: [makeTarget('1'), makeTarget('2'), makeTarget('3')] };
+  ui.activePresetDraft = draft;
+  ui.handlePresetTargetCheck(1, false);
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1, 3]));
+  await ui.savePresetDraft(false);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, 'POST');
+  assert.notEqual(ui.activePresetDraft, draft, '保存后替换为新草稿对象');
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1, 3]), '新建保存后未勾选状态不丢');
+  assert.equal(ui.presetUncheckedSet(ui.activePresetDraft).size, 1);
+  assert.equal(ui.presetUncheckedSet(ui.activePresetDraft).has(ui.activePresetDraft.targets[1]), true);
+
+  // 2) 已有预设 PUT 保存：取消第 2、3 个，保存后仍只勾选第 1 个（order {1}）
+  ui.state.presets = [{ ...structuredClone(ui.activePresetDraft), presetId: ui.activePresetDraft.presetId }];
+  ui.handlePresetTargetCheck(2, false);
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1]));
+  await ui.savePresetDraft(false);
+  assert.equal(requests.at(-1).method, 'PUT');
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1]), 'PUT 保存后仍只勾选第 1 个目标');
+
+  // 3) 另存副本且服务端逆序返回：未勾选的 T-2、T-3 仍不勾选，勾选的 T-1 仍勾选（order {3}）
+  serverTargets = [...ui.activePresetDraft.targets].reverse();
+  await ui.savePresetDraft(true);
+  assert.deepEqual([...ui.selectedPresetOrders()], [3], '另存副本逆序返回时按目标身份映射勾选态');
+  assert.deepEqual(ui.activePresetDraft.targets.map(t => ui.presetUncheckedSet(ui.activePresetDraft).has(t)), [true, true, false]);
+});
+
 test('预设勾选部分课程：全选半选、备选联动、只选首选、调序保持、不污染保存与部分加入', { timeout: 90_000 }, async t => {
   const service = await startServer(0);
   const base = `http://127.0.0.1:${service.port}`;

@@ -1864,6 +1864,110 @@ test('学校返回课程已存在结果时转精确只读核验，不盲目重�
   assert.equal(course.pendingVerification.message.includes('只读') || course.pendingVerification.message.includes('复查'), true);
 });
 
+test('先退后选退选发出后停止或切档：持久化退选中标记、结果记回原档案且不继续选目标', async () => {
+  const buildH2 = () => {
+    const original = { batchCode: 'B1', term: 'T1', courseNumber: 'A', courseName: '虚构旧课', teachingClassId: 'TC-A', credit: 2, isMajor: '是', teachingPlace: '1-16周 星期五 第1-2节' };
+    const course = makeGrabTask('C-stop', {
+      mode: 'snip', batchCode: 'B1', term: 'T1', courseNumber: 'C', courseName: '虚构新课', teachingClassId: 'TC-C', credit: 2, isMajor: '是',
+      teachingPlace: '1-16周 星期五 第1-2节', replacement: { group: 'g-stop', rank: 1, original, accountId: 'TEST-ACCOUNT' },
+    });
+    const { agent, store } = setupAgent([course], { dryRun: false, creditTerm: 'T1', termCredits: 4, termCreditLimit: 5 });
+    store.activeProfileId = 'test-profile';
+    store.state.profileId = 'test-profile';
+    agent.running = true;
+    agent.runningModes.add('snip');
+    agent.refreshSnipCourseData = async () => {};
+    agent.searchCourse = async item => ({ matches: [{ teachingClassId: item.teachingClassId, courseName: '虚构课', choiceVisible: true, capacityText: '1/50' }] });
+    agent.preflightCourseExecution = async () => ({ ok: true });
+    let rows = [{ ...original }];
+    agent.knownSelectedRows = rows;
+    agent.replacementSelections = async () => ({ original: rows.find(row => row.teachingClassId === 'TC-A') || null, target: null });
+    agent.attemptEnrollment = async () => { throw new Error('不应继续提交目标班'); };
+    return { agent, store, course, original, getRows: () => rows, clearRows: () => { rows = []; agent.knownSelectedRows = []; } };
+  };
+  const approveAndRun = async (ctx, onDelete) => {
+    await ctx.agent.checkSnipCourse(ctx.course);
+    assert.ok(ctx.agent.publicState().pendingReplacementConfirm, '首次生成 H2 确认');
+    assert.equal(ctx.agent.confirmReplacement({ ...ctx.agent.publicState().pendingReplacementConfirm, accept: true }), true);
+    ctx.agent.deleteOriginalByApi = async (c, token, opts) => {
+      assert.equal(c.replacement.withdrawalInFlight != null, true, '发送退选前已写入 withdrawalInFlight 标记');
+      assert.equal(c.submissionInFlight, true, '发送退选前已置 submissionInFlight');
+      assert.ok(ctx.store.saves > 0, '发送退选前已调用 store.save 持久化');
+      return onDelete(c, token, opts);
+    };
+    await ctx.agent.checkSnipCourse(ctx.course);
+  };
+
+  // 场景 1：退选在途用户停止蹲课，回包为不确定（学校可能已退）——保留原档案 manual/review 待人工核对，不重选
+  const s1 = buildH2();
+  await approveAndRun(s1, async () => {
+    await s1.agent.stop({ mode: 'snip' });
+    s1.clearRows();
+    return { ok: false, code: 'VERIFY_UNAVAILABLE', uncertain: true, message: '退选回执成功，但已选结果无法完整核验' };
+  });
+  assert.equal(s1.course.status, 'manual');
+  assert.equal(s1.course.replacement.review, true);
+  assert.equal(s1.course.submissionInFlight, false);
+  assert.equal(s1.course.replacement.withdrawalInFlight, undefined);
+  assert.match(s1.course.lastResult.message, /任务已停止/);
+  assert.match(s1.course.lastResult.message, /禁止重复退选/);
+  assert.equal(s1.agent.replacementBlocked(s1.course), true, '停止后替换组被标记 review，不再进入自动调度');
+  assert.ok(s1.agent.activeCourses().every(item => item.id !== s1.course.id), '停止后不再选目标班');
+  assert.equal(s1.store.state.courses.includes(s1.course), true);
+
+  // 场景 2：退选实际已成功但停止发生在核验前——记录 originalWithdrawn 与扣减学分，仍不继续选目标
+  const s2 = buildH2();
+  await approveAndRun(s2, async () => {
+    s2.clearRows();
+    await s2.agent.stop({ mode: 'snip' });
+    return { ok: true, code: '1', message: '原课已退选' };
+  });
+  assert.equal(s2.course.replacement.originalWithdrawn, true, '确认退选成功时记录 originalWithdrawn');
+  assert.equal(s2.course.replacement.review, true);
+  assert.equal(s2.course.status, 'manual');
+  assert.equal(s2.course.submissionInFlight, false);
+  assert.equal(s2.course.replacement.withdrawalInFlight, undefined);
+  assert.equal(s2.store.state.settings.termCredits, 2, '原课 2 学分已退则扣减 termCredits（4->2）');
+  assert.match(s2.course.lastResult.message, /原课已退选/);
+  assert.match(s2.course.lastResult.message, /未继续提交目标班/);
+
+  // 场景 3：退选前 store.save 抛错——不发送退选，也不向外抛未捕获异常
+  const s3 = buildH2();
+  await s3.agent.checkSnipCourse(s3.course);
+  assert.equal(s3.agent.confirmReplacement({ ...s3.agent.publicState().pendingReplacementConfirm, accept: true }), true);
+  let deleteCalls = 0;
+  s3.agent.deleteOriginalByApi = async () => { deleteCalls++; return { ok: true }; };
+  const origSaveS3 = s3.store.save.bind(s3.store);
+  s3.store.save = () => {
+    if ((s3.store.state.courses || []).some(c => c.replacement?.withdrawalInFlight)) throw new Error('磁盘满模拟');
+    return origSaveS3();
+  };
+  await s3.agent.checkSnipCourse(s3.course);
+  assert.equal(deleteCalls, 0, '退选中状态无法持久化时绝不发出退选');
+  assert.equal(s3.course.replacement.review, true);
+  assert.equal(s3.course.status, 'manual');
+  assert.equal(s3.course.submissionInFlight, false);
+  assert.match(s3.course.lastResult.message, /退选状态保存失败/);
+
+  // 场景 4：退选在途切到档案 B——只记归属档案 A 的 lateResults，不污染 B 的任务列表
+  const s4 = buildH2();
+  const stateA = s4.store.state;
+  await approveAndRun(s4, async () => {
+    const courseB = makeGrabTask('B-only', { mode: 'snip', courseNumber: 'CB', teachingClassId: 'TC-B' });
+    s4.store.state = { settings: stateA.settings, courses: [courseB], completed: [], profile: { accountId: 'TEST-ACCOUNT' } };
+    s4.agent.runSeq += 1;
+    return { ok: false, code: 'NO_REPLY', uncertain: true, message: '退选请求无回应' };
+  });
+  assert.equal(s4.store.state.courses.length, 1);
+  assert.equal(s4.store.state.courses[0].id, 'B-only');
+  assert.equal(s4.store.state.courses[0].pendingVerification, undefined);
+  assert.equal(s4.store.state.courses[0].replacement, undefined);
+  assert.equal(s4.agent.lateResults.length, 1, '切档退选迟到结果记入 lateResults');
+  assert.equal(s4.agent.lateResults[0].courseId, s4.course.id);
+  assert.equal(s4.agent.lateResults[0].profileId, 'test-profile');
+  assert.match(s4.agent.lateResults[0].message, /退选/);
+});
+
 test('有替换高风险分支先退原课再选目标，成功后学分重算', async () => {
   const original = { batchCode: 'B1', term: 'T1', courseNumber: 'A', teachingClassId: 'TC-A', credit: 2, teachingPlace: '1-16周 星期五 第1-2节' };
   const course = makeGrabTask('C', {
