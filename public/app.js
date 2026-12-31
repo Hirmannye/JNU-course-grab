@@ -7060,8 +7060,8 @@
               const nextDraft = structuredClone(res.preset);
               const currentUnchecked = this.presetUncheckedSet(d);
               const uncheckedKeys = new Set();
-              for (const target of prevTargets) {
-                if (currentUnchecked.has(target)) uncheckedKeys.add(keyByTarget.get(target));
+              for (const [target, key] of keyByTarget) {
+                if (currentUnchecked.has(target)) uncheckedKeys.add(key);
               }
               const nextUnchecked = this.presetUncheckedSet(nextDraft);
               for (const target of nextDraft.targets || []) {

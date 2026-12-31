@@ -660,7 +660,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 - 每个档案独立目录；切换档案先 `agent.stop()`（停引擎、关浏览器），再切存储指针；前端清任务选择、弹窗、预览、目录缓存并重新拉取状态。
 - 所有带 `profileId` 的写接口校验 `profileId === activeProfileId`，不匹配返回 409“档案已切换，请重新核对”；`/api/catalogs`、`/api/presets`、`/api/appointment` 的非 GET 请求由 `plan-library.js` 中间件统一校验。
 - 异步读取/提交完成后校验请求代次与档案未变，否则丢弃旧响应；成绩/学业查询读取中还会在页面内复核登录身份。
-- 启动任务、同步已选和读取本期课表时，检测到异号默认返回 HTTP 409 `IDENTITY_MISMATCH`。前端在当前档案内确认，保存设置时携带 `profileId`。档案未填学号或暂时读不到登录学号时仅提示。
+- 启动任务、同步已选和读取本期课表时，检测到异号默认返回 HTTP 409 `IDENTITY_MISMATCH`。前端在当前档案内确认，保存设置时携带 `profileId`。启动任务与同步已选阶段，档案未填学号或暂时读不到登录学号时仅提示（不阻塞启动）；读取本期课表在 `disableIdentityWarning` 关闭时若读不到登录学号（缺失或读取失败），读前与读后检查均返回 HTTP 409 普通错误（非 `IDENTITY_MISMATCH`）并保留原课表快照、不写快照，开启开关后跳过学号检查。
 - 每次启动引擎时，所有任务共享首次提交前的学号核对标记（`awaitingFirstIdentity`）。在任一任务核对一致前，明确异号会暂停当前任务并保存原因。核对一致后，运行中再发现异号只记脱敏日志，继续核验并阻止异号结果进入课表缓存和存档。开启 `disableIdentityWarning` 后跳过上述选课身份检查。
 
 ### 8.4 日志与诊断

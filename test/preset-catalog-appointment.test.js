@@ -2613,6 +2613,52 @@ test('预设保存在途勾选变更：按响应时最新勾选集合迁移，�
   );
 });
 
+test('预设保存在途移除未勾选目标：按请求前固定的 keyByTarget 恢复，响应中的该目标仍未选', async () => {
+  const { normalizePreset } = require('../src/plan-library');
+  const makeTarget = (tc) => ({
+    courseNumber: 'C-SAME', courseName: '同号课程', teachingClassId: tc, testTeachingClassId: '',
+    batchCode: 'B1', term: '2026-2027-2', teachingClassType: 'TJKC', credits: 2, mode: 'snip',
+  });
+  let releaseRequest = null;
+  const ui = createWorkbench({
+    document: { getElementById: () => null },
+    window: {},
+    Rules,
+    fetchImpl: async (path, options) => {
+      const body = JSON.parse(options.body);
+      const preset = normalizePreset(body.preset);
+      preset.presetId = preset.presetId || 'p-flight-remove';
+      await new Promise(resolve => { releaseRequest = resolve; });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ preset }) };
+    },
+  });
+  ui.state = { activeProfileId: 'p1', presets: [] };
+  ui.getPresetsList = () => ui.state.presets;
+  ui.applyBackendResult = async () => true;
+  ui.selectCatalogPreset = () => {};
+  ui.renderPresetSelect = () => {};
+  ui.renderPresetEditor = () => {};
+  ui.showPresetMsg = () => {};
+  ui.toast = () => {};
+
+  const draft = { name: '在途移除目标', term: '2026-2027-2', batchCode: 'B1', targets: [makeTarget('TA'), makeTarget('TB')] };
+  ui.activePresetDraft = draft;
+  ui.handlePresetTargetCheck(1, false);
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1]), '保存前仅勾选 TA');
+
+  const saving = ui.savePresetDraft(false);
+  assert.equal(typeof releaseRequest, 'function', '保存请求已发出并在途挂起');
+  draft.targets.splice(1, 1);
+  assert.equal(draft.targets.length, 1, '原地移除 TB，数组引用不变');
+  releaseRequest();
+  await saving;
+
+  assert.deepEqual(ui.activePresetDraft.targets.map(t => t.teachingClassId), ['TA', 'TB'], '响应含服务端请求时的 TA、TB');
+  assert.deepEqual(ui.activePresetDraft.targets.map(t => ui.presetUncheckedSet(ui.activePresetDraft).has(t)), [false, true],
+    '已从数组移除但仍在响应中的 TB 保持未选');
+  assert.deepEqual(ui.selectedPresetOrders(), new Set([1]), '随后点加入活动任务只提交 TA（order 1）');
+});
+
 test('预设勾选部分课程：全选半选、备选联动、只选首选、调序保持、不污染保存与部分加入', { timeout: 90_000 }, async t => {
   const service = await startServer(0);
   const base = `http://127.0.0.1:${service.port}`;

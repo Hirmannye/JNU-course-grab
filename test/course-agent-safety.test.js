@@ -2700,3 +2700,82 @@ test('蹲课快速查询在身份开关开启时不读学号并回退搜索，�
   assert.equal(task.status, 'dry-run-ok', task.lastResult?.message);
   assert.equal(codeReads, 0, '整个蹲课检查过程未读登录学号');
 });
+
+test('课表读取开关关闭且读不到登录学号时前后拒绝并保留原快照，start 仍放行', async () => {
+  const { agent, store } = setupAgent([], { dryRun: true, disableIdentityWarning: false });
+  store.profile = { accountId: '2024101762', profileId: 'p1' };
+  store.state.profile = { accountId: '2024101762' };
+  store.activeProfileId = 'p1';
+  store.state.timetableSelectedCourses = [
+    { batchCode: 'B1', courseNumber: 'OLD', courseName: '原有课', teachingClassId: 'OLD-1', term: '2026-2027-2', credit: 2 },
+  ];
+  store.state.timetableAccountId = '2024101762';
+  const originalSnapshot = JSON.parse(JSON.stringify(store.state.timetableSelectedCourses));
+  agent.context = { pages: () => [] };
+  agent.running = true;
+
+  let sessionCode = '';
+  let evalCount = 0;
+  let failEval = false;
+  const fakeFrame = {
+    evaluate: async () => {
+      evalCount += 1;
+      if (failEval) throw new Error('evaluate failed');
+      return sessionCode;
+    },
+  };
+  agent.catalogFrame = async () => ({ frame: fakeFrame });
+
+  assert.deepEqual(await agent.identityGate('start', fakeFrame), { ok: true }, 'start 阶段空学号仍放行');
+
+  const beforeSaves = store.saves;
+  const preResult = await agent.readSelectionTimetable();
+  assert.equal(preResult.ok, false);
+  assert.match(preResult.error, /无法从选课页面确认登录学号/);
+  assert.deepEqual(store.state.timetableSelectedCourses, originalSnapshot, '读前学号为空时原快照内容不变');
+  assert.equal(store.state.timetableAccountId, '2024101762', '不把未知课表记到档案学号名下');
+  assert.equal(store.saves, beforeSaves, '失败路径未写盘');
+  assert.equal(agent.readingTimetable, false, 'readingTimetable 已复位');
+
+  let readCalls = 0;
+  const preDirect = await agent.readTimetableForCurrentProfile(async () => { readCalls += 1; return { ok: true }; });
+  assert.equal(preDirect.ok, false);
+  assert.equal(readCalls, 0, '读前即拒绝，未执行页面解析回调');
+
+  failEval = true;
+  sessionCode = '2024101762';
+  const failEvalResult = await agent.readTimetableForCurrentProfile(async () => { readCalls += 1; return { ok: true }; });
+  failEval = false;
+  assert.equal(failEvalResult.ok, false, 'evaluate 异常读不到学号同样拒绝');
+  assert.match(failEvalResult.error, /登录学号/);
+  assert.equal(readCalls, 0);
+
+  sessionCode = '2024101762';
+  const postEmpty = await agent.readTimetableForCurrentProfile(async () => {
+    readCalls += 1;
+    sessionCode = '';
+    return { ok: true, rows: [{ courseNumber: 'NEW' }] };
+  });
+  assert.equal(postEmpty.ok, false, '读取后登录学号变空也必须拒绝');
+  assert.match(postEmpty.error, /登录学号/);
+  assert.equal(readCalls, 1, '读前学号正常时执行了一次读取，读后为空被拦截');
+  assert.deepEqual(store.state.timetableSelectedCourses, originalSnapshot, '读后拒绝未改快照');
+
+  store.state.settings.disableIdentityWarning = true;
+  sessionCode = '';
+  const evalBeforeOn = evalCount;
+  const switchOn = await agent.readTimetableForCurrentProfile(async () => { readCalls += 1; return { ok: true, value: 42 }; });
+  assert.equal(switchOn.ok, true);
+  assert.equal(switchOn.value, 42);
+  assert.equal(evalCount, evalBeforeOn, '开关开启时完全不读学号');
+
+  store.state.settings.disableIdentityWarning = false;
+  sessionCode = '2024101762';
+  const matched = await agent.readTimetableForCurrentProfile(async () => ({ ok: true, rows: ['M'] }));
+  assert.equal(matched.ok, true, '开关关闭且学号一致时正常读取');
+
+  sessionCode = '2024999999';
+  const mismatched = await agent.readTimetableForCurrentProfile(async () => ({ ok: true }));
+  assert.equal(mismatched.ok, false);
+  assert.equal(mismatched.code, 'IDENTITY_MISMATCH', '可读到的异号仍走 IDENTITY_MISMATCH 弹窗确认');
+});

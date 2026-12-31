@@ -1805,7 +1805,7 @@ class CourseAgent {
     return result;
   }
 
-  // identity: 'enforce'（默认，学分/余量等共用路径必须本人）或 'policy'（课表路径，按开关与弹窗授权决定）。
+  // identity: 'enforce'（默认，学分/余量等共用路径必须本人）或 'policy'（课表路径，开关关闭须读到登录学号，异号按开关与弹窗授权）。
   async readForCurrentProfile(read, { identity = 'enforce' } = {}) {
     const context = this.context;
     const run = this.runSeq;
@@ -1814,8 +1814,16 @@ class CourseAgent {
     const { frame, error } = await this.catalogFrame();
     if (!frame || !context) return { ok: false, error: error || '请先登录选课系统' };
     const expected = String(this.activeProfileInfo()?.accountId || '').trim();
+    const timetableGate = async stage => {
+      // 课表按档案学号落盘快照：开关关闭且读不到登录学号时前后均拒绝并保留原快照，不改动 start 的放行。
+      if (this.store.state.settings?.disableIdentityWarning !== true && !await this.getSessionStudentCode(frame)) {
+        this.log('warn', '无法从选课页面确认登录学号，已取消本期课表读取并保留原快照');
+        return { ok: false, error: '无法从选课页面确认登录学号，已保留原课表快照，请确认登录状态后重试' };
+      }
+      return this.identityGate(stage, frame);
+    };
     if (identity === 'policy') {
-      const gate = await this.identityGate('timetable', frame);
+      const gate = await timetableGate('timetable');
       if (!gate.ok) return gate;
       if (!current()) return { ok: false, error: '档案或登录身份已变化，请重新查询' };
     } else if (!expected || await this.getSessionStudentCode(frame) !== expected || !current()) {
@@ -1824,7 +1832,7 @@ class CourseAgent {
     const result = await read(frame, context, expected);
     if (!current()) return { ok: false, error: '档案或登录身份已变化，请重新查询' };
     if (identity === 'policy') {
-      const after = await this.identityGate('timetable-after', frame);
+      const after = await timetableGate('timetable-after');
       if (!after.ok) return after;
     } else if (!current() || await this.getSessionStudentCode(frame) !== expected || !current()) {
       return { ok: false, error: '档案或登录身份已变化，请重新查询' };
