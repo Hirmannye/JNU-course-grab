@@ -230,7 +230,9 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     assert.equal(await page.locator('#timetableView .tt-block').count(), 2);
     assert.match(await page.textContent('#timetableUnscheduled'), /模拟实习/);
     assert.match(await page.locator('.tt-block').first().innerText(), /2 学分/);
-    assert.equal(school.pages().length, 1, '回收临时弹页，保留选课页');
+    const timetablePage = school.pages().find(candidate => candidate !== agent.page);
+    assert.ok(timetablePage && !timetablePage.isClosed(), '课表页打开后应保持存活，不能闪退回选课页');
+    assert.equal(new URL(timetablePage.url()).pathname, new URL(url).pathname);
     assert.equal(agent.page.url(), entry);
     status = 403;
     assert.equal((await read()).status, 409);
@@ -269,7 +271,7 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     assert.equal((await read()).status, 409);
     assert.equal(store.state.timetableSelectedCourses, latest);
     assert.deepEqual(agent.publicState().timetableSelectedCourses, []);
-    assert.equal(school.pages().length, 1);
+    assert.ok(timetablePage && !timetablePage.isClosed(), '读取失败或换号后仍保留已打开的课表页');
     assert.equal(directVisits, 0);
     assert.equal(agent.page.listenerCount('popup'), popups);
     assert.equal(agent.page.listenerCount('framenavigated'), navigations);
