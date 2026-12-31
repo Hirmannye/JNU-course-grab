@@ -985,7 +985,7 @@ function pickExportButton(buttons) {
 }
 
 // 导出「全部成绩查询.xlsx」：点学校自己的导出按钮（不自己拼地址、不复用固定附件 URL）。
-async function readExportedTable(page) {
+async function readExportedTable(page, { confirmedAll = false } = {}) {
   if (!page || typeof page.waitForEvent !== 'function') return { ok: false, error: '当前浏览器不支持下载事件，无法走导出' };
   const buttons = await collectExportButtons(page);
   const picked = pickExportButton(buttons);
@@ -1056,10 +1056,10 @@ async function readExportedTable(page) {
   }
   const parsed = parseExportedBuffer(buffer);
   if (!parsed.ok) return parsed;
-  const terms = new Set(parsed.attempts.map(row => row.term).filter(Boolean));
-  // 只点了「最近成绩」导出、且文件里只有一个学期时，不能当成全部。
-  parsed.termScope = picked.scope === 'all' || terms.size >= 2 ? 'all' : 'recent';
-  parsed.exportScope = picked.scope;
+  // 只有页面已确认在「全部」或点的是「全部」导出按钮才算全部；普通导出不得凭学期数量推断。
+  const scopeConfirmed = picked.scope === 'all' || confirmedAll === true;
+  parsed.termScope = scopeConfirmed ? 'all' : 'unknown';
+  parsed.exportScope = picked.scope || (confirmedAll ? 'all' : '');
   parsed.buttonLabel = (picked.action ? picked.action + ' ' : '') + picked.text;
   return parsed;
 }
@@ -1373,7 +1373,7 @@ async function readGradeHistory(page, studentCode) {
   let exportError = '';
   if (await hasExportButton(page)) {
     stageAt = Date.now();
-    const exported = await readExportedTable(page).catch(error => ({ ok: false, error: String((error && error.message) || error) }));
+    const exported = await readExportedTable(page, { confirmedAll: table?.termScope === 'all' }).catch(error => ({ ok: false, error: String((error && error.message) || error) }));
     mark('export', stageAt);
     if (exported.ok && exported.attempts && exported.attempts.length) {
       timings.totalMs = Date.now() - startedAt;

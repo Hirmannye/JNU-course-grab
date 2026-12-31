@@ -406,6 +406,9 @@ class CourseAgent {
     this.identityWarning = null;
     // 学号不符的结构化记录：前端据此弹「取消并返回 / 关闭学号核验后继续」。一致或开关开启时清空。
     this.identityMismatch = null;
+    // 仅供「是否允许把结果写成本档案课表」使用；与弹窗状态分开，运行中的检查也会更新它。
+    this.writeIdentity = null;
+    this.identityRunVerified = false;
     this.knownSelectedRows = [];
     this.selectionSessions = new WeakMap();
     this.selectionReadSeq = 0;
@@ -1391,11 +1394,13 @@ class CourseAgent {
 
   async sessionIdentityMatchesProfile(stage, frame) {
     // 这些阶段会真正改动数据，不一致时必须先让用户确认；其余阶段只提示。
-    const GATE_STAGES = new Set(['start', 'sync', 'sync-after-query', 'timetable']);
+    const GATE_STAGES = new Set(['start', 'sync', 'sync-after-query', 'timetable', 'timetable-after']);
     // 先判开关：开启即完全不核验（不读登录学号、不弹窗、直接放行）。
     if (this.store.state.settings?.disableIdentityWarning === true) {
       this.identityWarning = null;
       this.identityMismatch = null;
+      this.writeIdentity = null;
+      this.identityRunVerified = true;
       return true;
     }
     const code = await this.getSessionStudentCode(frame);
@@ -1405,6 +1410,8 @@ class CourseAgent {
     if (expected && code === expected) {
       this.identityWarning = null;
       this.identityMismatch = null;
+      this.writeIdentity = null;
+      this.identityRunVerified = true;
       return true;
     }
     // 只对连续相同的身份组合去重，切回之前的账号也要重新提示。
@@ -1424,12 +1431,16 @@ class CourseAgent {
     const advisory = Boolean(stage) && !GATE_STAGES.has(stage);
     if (advisory) {
       this.identityMismatch = null;
+      this.writeIdentity = { profileId, expected, actual: code, stage, at: nowIso() };
+      this.identityRunVerified = false;
       if (this.identityWarning.stages.has(stage)) return true;
       this.identityWarning.stages.add(stage);
       this.log('warn', '当前登录学号与所选档案学号不一致，仅提示，不拦截', { identityWarning: true });
       return true;
     }
     this.identityMismatch = { profileId, expected, actual: code, forced: false, stage: stage || '', at: nowIso() };
+    this.writeIdentity = { profileId, expected, actual: code, stage: stage || '', at: nowIso() };
+    this.identityRunVerified = false;
     if (!stage || this.identityWarning.stages.has(stage)) return false;
     this.identityWarning.stages.add(stage);
     this.log('warn', '当前登录学号与所选档案学号不一致，需确认是否关闭学号核验后继续', { identityWarning: true, needConfirm: true });
@@ -1448,9 +1459,19 @@ class CourseAgent {
     };
   }
 
-  async checkIdentityBeforeAction() {
-    // 运行中的检查只记录，不拦截：避免长时任务被反复打断。
-    await this.sessionIdentityMatchesProfile('before');
+  async checkIdentityBeforeAction(course) {
+    const matched = await this.sessionIdentityMatchesProfile('before');
+    if (matched) { this.identityRunVerified = true; return true; }
+    if (this.store.state.settings?.disableIdentityWarning === true) return true;
+    // 运行中不弹窗：冷启动还没核验过就遇到不一致时，暂停该任务，避免用别人的会话提交并写成本档案。
+    if (!this.identityRunVerified && course && typeof course === 'object') {
+      const message = '当前登录学号与档案学号不一致，已暂停该任务；请改用对应账号登录，或在设置中开启「强制不核验档案学号」';
+      if (course.status !== 'paused') { course.status = 'paused'; this.persistAndEmit(); }
+      course.lastError = message;
+      course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message };
+      this.log('warn', message, { identityWarning: true });
+      return false;
+    }
     return true;
   }
 
@@ -1675,7 +1696,8 @@ class CourseAgent {
     return result;
   }
 
-  async readForCurrentProfile(read) {
+  // identity: 'enforce'（默认，学分/余量等共用路径必须本人）或 'policy'（课表路径，按开关与弹窗授权决定）。
+  async readForCurrentProfile(read, { identity = 'enforce' } = {}) {
     const context = this.context;
     const run = this.runSeq;
     const state = this.store.state;
@@ -1683,14 +1705,27 @@ class CourseAgent {
     const { frame, error } = await this.catalogFrame();
     if (!frame || !context) return { ok: false, error: error || '请先登录选课系统' };
     const expected = String(this.activeProfileInfo()?.accountId || '').trim();
-    if (!expected || await this.getSessionStudentCode(frame) !== expected || !current()) {
+    if (identity === 'policy') {
+      const gate = await this.identityGate('timetable', frame);
+      if (!gate.ok) return gate;
+      if (!current()) return { ok: false, error: '档案或登录身份已变化，请重新查询' };
+    } else if (!expected || await this.getSessionStudentCode(frame) !== expected || !current()) {
       return { ok: false, error: '请先使用当前档案对应的账号登录选课系统' };
     }
     const result = await read(frame, context, expected);
-    if (!current() || await this.getSessionStudentCode(frame) !== expected || !current()) {
+    if (!current()) return { ok: false, error: '档案或登录身份已变化，请重新查询' };
+    if (identity === 'policy') {
+      const after = await this.identityGate('timetable-after', frame);
+      if (!after.ok) return after;
+    } else if (!current() || await this.getSessionStudentCode(frame) !== expected || !current()) {
       return { ok: false, error: '档案或登录身份已变化，请重新查询' };
     }
     return result;
+  }
+
+  // 课表读取走「按开关与弹窗授权」的身份策略，其余共用读取仍严格要求本人。
+  readTimetableForCurrentProfile(read) {
+    return this.readForCurrentProfile(read, { identity: 'policy' });
   }
 
   async closeAcademicLogin() {
@@ -1824,7 +1859,7 @@ class CourseAgent {
     const previous = state.timetableSelectedCourses;
     this.readingTimetable = true;
     try {
-      const result = await this.readForCurrentProfile(async (frame, context) => {
+      const result = await this.readTimetableForCurrentProfile(async (frame, context) => {
         const page = context.pages().find(p => academicPages.has(p) && p.url() === TIMETABLE_URL) || await context.newPage();
         academicPages.add(page);
         await page.bringToFront();
@@ -1835,9 +1870,6 @@ class CourseAgent {
         await page.waitForFunction(() => /周\s*第?\d+.*节|未安排时间课程|^[{\[]/.test(document.body.innerText.trim()), null,
           { timeout: 5000 }).catch(() => {});
         if (page.url() !== TIMETABLE_URL) return { ok: false, error: '课表页面已跳转，请重新登录' };
-        // 读的是学校会话里的课表：学号不符且未获强制授权时不读、不写（用本站页读会话学号）。
-        const identity = await this.identityGate('timetable', page);
-        if (!identity.ok) return identity;
         const data = await page.evaluate(CatalogReader.readSelectionTimetableInPage);
         const raw = data?.rows || CatalogReader.findTimetableRows(data?.json);
         const rows = CatalogReader.buildSelectionTimetableRows(raw, CourseRules.normalizeTerm(state.settings.creditTerm));
@@ -3085,8 +3117,8 @@ class CourseAgent {
       teachingPlace: result.teachingPlace || previous?.teachingPlace || course.teachingPlace || course.place,
     };
     verified.set(key, { order, row });
-    // 开关关闭且登录学号与档案学号不一致：不把学校会话结果写成本档案课表（等用户确认）。
-    if (this.store.state.settings?.disableIdentityWarning !== true && this.identityMismatch) return;
+    // 开关关闭且身份核验未通过：不把学校会话结果写成本档案课表（运行中改号也拦得住）。
+    if (this.store.state.settings?.disableIdentityWarning !== true && this.writeIdentity) return;
     const state = this.store.state;
     state.timetableSelectedCourses = this.timetableRows(state).filter(item => selectionKey(item) !== key).concat(row);
     // 学号变了：旧批次不属于当前档案，先清空再记新行，避免旧目录里的 selected 复活。
