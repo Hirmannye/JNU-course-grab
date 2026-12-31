@@ -203,12 +203,19 @@ test('selected courses sync by batch, count credits once, and discard partial or
     { batchCode: 'B', courseNumber: 'D', teachingClassId: '3', credit: null },
   ];
   agent.courseResultProvider = async () => ({ ok: true, complete: true, rows });
-  assert.deepEqual(await agent.syncSelectedCourses('B'), { ok: true, count: 2, credits: 2.5, unknown: 1 });
+  const first = await agent.syncSelectedCourses('B');
+  assert.equal(first.ok, true);
+  assert.equal(first.count, 2, '同课号只算一次');
+  assert.equal(first.credits, 2.5);
+  assert.equal(first.unknown, 1);
+  assert.equal(first.complete, true, '读到行时只查专业课端点即完整');
+  assert.deepEqual(first.sources.map(item => item.source), ['courseResult'], '有专业课结果时不再补查通识选修');
   agent.courseResultProvider = async () => ({ ok: false, complete: false, rows: [] });
+  const stripSource = list => list.map(({ source, ...rest }) => rest);
   assert.equal((await agent.syncSelectedCourses('B')).ok, false);
-  assert.deepEqual(agent.publicState().selectedCourses, rows);
+  assert.deepEqual(stripSource(agent.publicState().selectedCourses), rows);
   const restarted = new CourseAgent({ store });
-  assert.deepEqual(restarted.publicState().timetableSelectedCourses, rows);
+  assert.deepEqual(stripSource(restarted.publicState().timetableSelectedCourses), rows);
   store.profile.accountId = 'OTHER';
   assert.deepEqual(restarted.publicState().timetableSelectedCourses, []);
   store.profile.accountId = 'TEST-ACCOUNT';
@@ -310,10 +317,14 @@ test('同批次的慢同步与慢核验按查询发起顺序合并课表', async
     const a = grabChoice('A', '五');
     const { agent } = runChoices([a]);
     let release;
+    let released = false;
     const started = new Promise(resolve => {
       agent.courseResultProvider = async target => {
         const rows = target.id ? [bug02ExactRow(a)] : [];
-        if (!!target.id === verifyFirst) await new Promise(done => { release = done; resolve(); });
+        // 同步在读不到行时会补查通识选修端点，因此首个等待释放后，后续调用直接放行。
+        if (!!target.id === verifyFirst && !released) {
+          await new Promise(done => { release = () => { released = true; done(); }; resolve(); });
+        }
         return { ok: true, complete: true, rows };
       };
     });
@@ -322,7 +333,7 @@ test('同批次的慢同步与慢核验按查询发起顺序合并课表', async
     const slow = verifyFirst ? verify() : sync();
     await started;
     await (verifyFirst ? sync() : verify());
-    release();
+    if (typeof release === 'function') release();
     const summary = await slow;
     if (!verifyFirst) assert.equal(summary.count, 1, '同步摘要与当前已选课表一致');
     assert.equal(agent.publicState().selectedCourses.length, verifyFirst ? 0 : 1);

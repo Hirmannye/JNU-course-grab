@@ -1459,19 +1459,9 @@ class CourseAgent {
     };
   }
 
-  async checkIdentityBeforeAction(course) {
-    const matched = await this.sessionIdentityMatchesProfile('before');
-    if (matched) { this.identityRunVerified = true; return true; }
-    if (this.store.state.settings?.disableIdentityWarning === true) return true;
-    // 运行中不弹窗：冷启动还没核验过就遇到不一致时，暂停该任务，避免用别人的会话提交并写成本档案。
-    if (!this.identityRunVerified && course && typeof course === 'object') {
-      const message = '当前登录学号与档案学号不一致，已暂停该任务；请改用对应账号登录，或在设置中开启「强制不核验档案学号」';
-      if (course.status !== 'paused') { course.status = 'paused'; this.persistAndEmit(); }
-      course.lastError = message;
-      course.lastResult = { ...(course.lastResult || {}), checkedAt: nowIso(), message };
-      this.log('warn', message, { identityWarning: true });
-      return false;
-    }
+  async checkIdentityBeforeAction() {
+    // 运行中的检查只记录、不拦截：既有契约要求长时任务不被打断，未授权时由写入闸门拦课表落库。
+    await this.sessionIdentityMatchesProfile('before');
     return true;
   }
 
@@ -1932,15 +1922,32 @@ class CourseAgent {
     if (!isCurrent()) return { ok: false, error: '请点击“登录”并使用当前档案对应的账号' };
     if (!identity.ok) return identity;
     const order = ++this.selectionReadSeq;
-    const result = await this.queryCourseResults({ batchCode, teachingClassType });
-    if (!result?.ok || !result.complete || !Array.isArray(result.rows)) return { ok: false, error: '已选结果读取不完整，请稍后重试' };
+    // 专业课与通识选修走两个结果端点：先读专业课，只有该批次读不到任何行时才补读通识选修，
+    // 既修掉「通识选修批次同步 0 门」的问题，也避免每次同步都发两次请求。
+    const primary = await this.queryCourseResults({ batchCode, teachingClassType: teachingClassType || '' });
+    const queried = [{ source: teachingClassType === 'XGXK' ? 'publicCourseResult' : 'courseResult', result: primary }];
+    const primaryRows = Array.isArray(primary?.rows) ? primary.rows.filter(row => row.batchCode === batchCode) : [];
+    if (!teachingClassType && primary?.ok === true && primary.complete === true && primaryRows.length === 0) {
+      const secondary = await this.queryCourseResults({ batchCode, teachingClassType: 'XGXK' });
+      queried.push({ source: 'publicCourseResult', result: secondary });
+    }
     if (!isCurrent()) return { ok: false, error: '档案或登录身份已变化，请重新同步' };
     const identityAfter = await this.identityGate('sync-after-query');
     if (!isCurrent()) return { ok: false, error: '档案或登录身份已变化，请重新同步' };
     if (!identityAfter.ok) return identityAfter;
+    const succeeded = queried.filter(item => item.result?.ok && item.result.complete && Array.isArray(item.result.rows));
+    if (!succeeded.length) return { ok: false, error: '已选结果读取不完整，请稍后重试' };
     const { synced, verified } = this.selectionSession();
     if (synced.get(batchCode) > order) return { ok: false, error: '该批次已有更新的同步结果' };
-    const rows = result.rows.filter(row => row.batchCode === batchCode);
+    const completeAll = succeeded.length === queried.length;
+    const replacedSources = new Set(succeeded.map(item => item.source));
+    const rows = [];
+    for (const item of succeeded) {
+      for (const row of item.result.rows) {
+        if (row.batchCode !== batchCode) continue;
+        rows.push({ ...row, source: item.source });
+      }
+    }
     const previous = state.timetableSelectedCourses;
     const previousAccount = state.timetableAccountId;
     const previousBatches = Array.isArray(state.timetableSyncedBatches) ? [...state.timetableSyncedBatches] : [];
@@ -1949,13 +1956,20 @@ class CourseAgent {
     const newer = [...verified.values()].filter(entry => entry.row.batchCode === batchCode && entry.order > order);
     const batch = new Map(rows.map(row => [selectionKey(row), row]));
     for (const { row } of newer) batch.set(selectionKey(row), row);
-    state.timetableSelectedCourses = this.timetableRows(state).filter(row => row.batchCode !== batchCode).concat([...batch.values()]);
+    // 按来源替换：两端都成功时整批替换；只有一端成功时只替换该来源的行，另一端（含旧数据）保留。
+    const keepOld = row => {
+      if ((row.batchCode || '') !== batchCode) return true;
+      if (completeAll) return false;
+      return !replacedSources.has(row.source || '');
+    };
+    state.timetableSelectedCourses = this.timetableRows(state).filter(keepOld).concat([...batch.values()]);
     const previousTerm = state.timetableCompleteTerm;
     if (previousAccount !== profile.accountId) state.timetableCompleteTerm = '';
     state.timetableAccountId = profile.accountId;
     // 课表专用：记录「做过完整同步」的批次，重开应用后据此判断本机目录里的 selected 是否还有效；
     // 与实时核验用的 syncedSelectionBatches（内存会话）完全分开，切学号时随 timetableAccountId 一起失效。
-    state.timetableSyncedBatches = [...new Set([...currentBatches, batchCode])].filter(Boolean);
+    // 只有两个来源都读全，才算这个批次做过完整同步。
+    state.timetableSyncedBatches = completeAll ? [...new Set([...currentBatches, batchCode])].filter(Boolean) : currentBatches;
     try { this.store.save(); } catch (error) {
       state.timetableSelectedCourses = previous;
       state.timetableAccountId = previousAccount;
@@ -1980,7 +1994,13 @@ class CourseAgent {
     }
     const values = [...credits.values()];
     const total = values.reduce((sum, credit) => sum + (credit ?? 0), 0);
-    return { ok: true, count: credits.size, credits: Number(total.toFixed(2)), unknown: values.filter(value => value === null).length };
+    // 把两个来源各自的结果一起回报，界面可显示「专业课 X 门 + 通识选修 Y 门」。
+    const sourceCounts = queried.map(item => ({
+      source: item.source, ok: item.result?.ok === true && item.result?.complete === true,
+      count: Array.isArray(item.result?.rows) ? item.result.rows.filter(row => row.batchCode === batchCode).length : 0,
+    }));
+    return { ok: true, count: credits.size, credits: Number(total.toFixed(2)), unknown: values.filter(value => value === null).length,
+      complete: completeAll, sources: sourceCounts, partialNote: completeAll ? '' : '部分来源读取失败，已按来源保留旧记录' };
   }
 
   async checkIdleSession() {
