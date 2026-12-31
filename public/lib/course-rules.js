@@ -865,7 +865,14 @@
       }
       out.push(...built);
     }
-    return out.sort((a, b) => a.day - b.day || a.periods[0] - b.periods[0] || (a.room < b.room ? -1 : a.room > b.room ? 1 : 0));
+    return out.sort((a, b) => {
+      if (a.day !== b.day) return a.day - b.day;
+      for (let i = 0; i < Math.min(a.periods.length, b.periods.length); i++) {
+        if (a.periods[i] !== b.periods[i]) return a.periods[i] - b.periods[i];
+      }
+      if (a.periods.length !== b.periods.length) return a.periods.length - b.periods.length;
+      return a.room < b.room ? -1 : a.room > b.room ? 1 : 0;
+    });
   }
 
   function timetableKey(course) {

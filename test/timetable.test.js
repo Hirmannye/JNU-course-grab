@@ -2073,6 +2073,11 @@ test('课表空教室与多个已知教室并存时只在教室唯一时补全�
   const wk10 = Timetable.analyze(courses, 10);
   assert.equal(wk10.allBlocks.filter(b => b.room === 'A101').length, 0, '第 10 周不出现凭空补出的 A101 课块');
   assert.equal(wk10.allBlocks.filter(b => b.room === 'B101').length, 1, '第 10 周保留真实 B101 课块');
+  const fullWeeks = Array.from({ length: 16 }, (_, i) => i + 1);
+  assert.equal(courses[0].meetings.length, 3, '多教室并存时三个课次全部保留不丢失');
+  assert.deepEqual(courses[0].meetings.map(m => m.room), ['', 'A101', 'B101'], '课次教室集合包含空教室与两个已知教室');
+  const emptySlot = courses[0].meetings.find(m => m.room === '');
+  assert.deepEqual(emptySlot, { day: 1, weeks: fullWeeks, periods: [1, 2], room: '' }, '空教室课次完整保留第 1-16 周、星期一及第 1-2 节');
 
   // 多个已知教室同时覆盖全周次时同样不按顺序把空教室并入某一个
   const overlapRooms = [
@@ -2083,4 +2088,20 @@ test('课表空教室与多个已知教室并存时只在教室唯一时补全�
   const m1 = R.buildTimetableCourses(overlapRooms, [])[0].meetings;
   const m2 = R.buildTimetableCourses([overlapRooms[2], overlapRooms[0], overlapRooms[1]], [])[0].meetings;
   assert.deepEqual(m1, m2, '全重叠多教室下交换顺序结果仍一致');
+  assert.equal(m1.length, 3, '全重叠多教室夹具同样保留 3 个课次');
+  assert.deepEqual(m1.find(m => m.room === ''), { day: 1, weeks: fullWeeks, periods: [1, 2], room: '' }, '全重叠多教室下空教室课次完整保留');
+});
+
+test('课表同班同星期同教室且首节次相同时按完整节次集合排序，输入换序结果一致', () => {
+  const R = require('../public/lib/course-rules.js');
+  const rA = { courseNumber: 'U904', teachingClassId: 'TC-U904', testTeachingClassId: '', term: '2026-2027-2', courseName: '节次集合课', credits: 2, batchCode: 'B1', teachingPlace: '1周 星期一 第1节-第2节 A101' };
+  const rB = { courseNumber: 'U904', teachingClassId: 'TC-U904', testTeachingClassId: '', term: '2026-2027-2', courseName: '节次集合课', credits: 2, batchCode: 'B1', teachingPlace: '2周 星期一 第1、2、4节 A101' };
+  const m1 = R.buildTimetableCourses([rA, rB], [])[0].meetings;
+  const m2 = R.buildTimetableCourses([rB, rA], [])[0].meetings;
+  assert.deepEqual(m1, m2, '交换 [1,2] 与 [1,2,4] 两条记录顺序后 meetings 完全一致');
+  assert.deepEqual(m1.map(m => m.periods), [[1, 2], [1, 2, 4]]);
+  assert.deepEqual(m1.map(m => m.weeks), [[1], [2]]);
+  const t1 = Timetable.analyze(R.buildTimetableCourses([rA, rB], []), 0);
+  const t2 = Timetable.analyze(R.buildTimetableCourses([rB, rA], []), 0);
+  assert.deepEqual(t1.allBlocks.map(b => [b.startP, b.endP]), t2.allBlocks.map(b => [b.startP, b.endP]), '全部周次视图课块先后顺序也一致');
 });
