@@ -2444,6 +2444,7 @@ test('预设子集勾选在无 activePresetDraft 时回退 undefined，有草稿
 });
 
 test('预设保存与另存后保留未勾选子集：按目标身份迁移到新草稿目标对象', async () => {
+  const { normalizePreset } = require('../src/plan-library');
   const requests = [];
   const makeTarget = (id) => ({
     courseNumber: 'C-' + id, courseName: '课程' + id, teachingClassId: 'T-' + id, testTeachingClassId: '',
@@ -2457,7 +2458,8 @@ test('预设保存与另存后保留未勾选子集：按目标身份迁移到�
     fetchImpl: async (path, options) => {
       const body = JSON.parse(options.body);
       requests.push({ path, method: options.method, body });
-      const preset = { ...body.preset, presetId: body.preset.presetId || 'p-saved-' + requests.length, updatedAt: '2027-01-01T00:00:00.000Z' };
+      const preset = normalizePreset(body.preset);
+      preset.presetId ||= require('node:crypto').randomUUID();
       if (serverTargets) preset.targets = serverTargets.map(t => ({ ...t }));
       return { ok: true, status: 200, text: async () => JSON.stringify({ preset }) };
     },
@@ -2473,6 +2475,7 @@ test('预设保存与另存后保留未勾选子集：按目标身份迁移到�
 
   // 1) 新建保存：取消第 2 个目标，保存后 selectedPresetOrders 仍为 {1,3}
   const draft = { name: '虚构保存勾选', term: '2026-2027-2', batchCode: 'B1', targets: [makeTarget('1'), makeTarget('2'), makeTarget('3')] };
+  delete draft.targets[1].batchCode;
   ui.activePresetDraft = draft;
   ui.handlePresetTargetCheck(1, false);
   assert.deepEqual(ui.selectedPresetOrders(), new Set([1, 3]));

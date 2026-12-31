@@ -7055,17 +7055,13 @@
             this.presetDrafts.delete(res.preset.presetId);
             if (this.activePresetDraft === d) {
               const nextDraft = structuredClone(res.preset);
-              const targetKey = t => [t?.term || '', t?.batchCode || '', t?.courseNumber || '', t?.teachingClassId || '', t?.testTeachingClassId || ''].join('|');
-              const prevByKey = new Map();
-              for (const t of prevTargets) {
-                const key = targetKey(t);
-                if (!prevByKey.has(key)) prevByKey.set(key, []);
-                prevByKey.get(key).push(prevUnchecked.has(t));
-              }
+              // 与 normalizePreset 的去重键一致，保存后学期只在预设顶层。
+              const targetKey = t => [t.courseNumber, t.teachingClassId, t.testTeachingClassId]
+                .map(value => String(value ?? '').trim()).join('|');
+              const uncheckedKeys = new Set(prevTargets.filter(t => prevUnchecked.has(t)).map(targetKey));
               const nextUnchecked = this.presetUncheckedSet(nextDraft);
-              for (const t of (Array.isArray(nextDraft.targets) ? nextDraft.targets : [])) {
-                const list = prevByKey.get(targetKey(t));
-                if (list?.length && list.shift()) nextUnchecked.add(t);
+              for (const target of nextDraft.targets || []) {
+                if (uncheckedKeys.has(targetKey(target))) nextUnchecked.add(target);
               }
               this.activePresetDraft = nextDraft;
               this.presetDrafts.set(res.preset.presetId, nextDraft);

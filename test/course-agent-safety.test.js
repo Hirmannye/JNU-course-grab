@@ -1966,6 +1966,21 @@ test('先退后选退选发出后停止或切档：持久化退选中标记、�
   assert.equal(s4.agent.lateResults[0].courseId, s4.course.id);
   assert.equal(s4.agent.lateResults[0].profileId, 'test-profile');
   assert.match(s4.agent.lateResults[0].message, /退选/);
+
+  const s5 = buildH2();
+  await approveAndRun(s5, async () => {
+    s5.clearRows();
+    s5.agent.replacementSelections = async () => {
+      await s5.agent.stop({ mode: 'snip' });
+      return null;
+    };
+    return { ok: true };
+  });
+  assert.equal(s5.course.status, 'manual', '退选确认后在复查时停止也要留下结果');
+  assert.equal(s5.course.replacement.originalWithdrawn, true);
+  assert.equal(s5.course.replacement.withdrawalInFlight, undefined);
+  assert.equal(s5.store.state.settings.termCredits, 2);
+  assert.match(s5.course.lastResult.message, /未继续提交目标班/);
 });
 
 test('有替换高风险分支先退原课再选目标，成功后学分重算', async () => {

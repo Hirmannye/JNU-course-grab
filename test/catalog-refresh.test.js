@@ -279,14 +279,27 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     try { assert.match((await read()).body.error, /保存失败/); } finally { store.save = save; }
     assert.equal(store.state.timetableSelectedCourses, saved);
     assert.equal(await agent.page.locator('iframe').count(), 0, '保存失败回收本次新增的课表 iframe');
+    await agent.page.evaluate(() => {
+      const existing = document.createElement('iframe');
+      existing.id = 'school-owned';
+      document.body.append(existing);
+      const button = document.querySelectorAll('aside button')[1];
+      const openNew = button.onclick;
+      button.onclick = () => {
+        button.onclick = openNew;
+        existing.src = 'curriculum.do?from=menu';
+      };
+    });
+    assert.equal((await read()).status, 200);
     body = body.replace('模拟实习-01', '没有未安排时间的课表数据。。');
     const updated = await read();
     assert.equal(updated.body.count, 1);
     assert.equal(updated.body.timetableSelectedCourses[0].courseName, '更新课');
-    assert.equal(await agent.page.locator('iframe').count(), 1, '读取成功保留本次内嵌课表 iframe 供查看');
+    assert.equal(await agent.page.locator('#school-owned').count(), 1, '保留学校原有框架');
+    assert.equal(await agent.page.locator('iframe:not(#school-owned)').count(), 1, '保留本次内嵌课表');
     body = body.replace('更新课', '再次更新课');
     assert.equal((await read()).status, 200);
-    assert.equal(await agent.page.locator('iframe').count(), 1, '重复成功读取回收上次保留的旧 iframe，不堆积');
+    assert.equal(await agent.page.locator('iframe:not(#school-owned)').count(), 1, '重复成功读取回收上次保留的旧 iframe，不堆积');
     const latest = store.state.timetableSelectedCourses;
     beforeReply = async () => {
       const concurrent = await read();
@@ -296,6 +309,10 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     assert.equal((await read()).status, 409);
     assert.equal(store.state.timetableSelectedCourses, latest);
     assert.deepEqual(agent.publicState().timetableSelectedCourses, []);
+    assert.equal(await agent.page.locator('iframe:not(#school-owned)').count(), 1, '在途改号只清理本次新增的框架');
+    await agent.closeAcademicLogin();
+    assert.equal(await agent.page.locator('iframe:not(#school-owned)').count(), 0, '改号清理旧账号的课表');
+    assert.equal(await agent.page.locator('#school-owned').count(), 1);
     assert.equal(school.pages().length, 1, '切换为内嵌课表后回收旧弹页');
     assert.equal(directVisits, 0);
     assert.equal(agent.page.listenerCount('popup'), popups);

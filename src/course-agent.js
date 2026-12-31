@@ -398,9 +398,8 @@ async function openSelectionTimetable(frame, view) {
   if (!button) return { error: '未找到选课页右侧的课表图标，请进入选课页面后重试' };
   // 学校可能复用同名窗口，只接受本次点击后的导航。
   const previous = page.context().pages().filter(item => item !== page && academicPages.has(item) && isSelectionTimetable(item));
-  const beforeFrames = new Set(page.frames());
   view.sourcePage = page;
-  view.beforeFrames = beforeFrames;
+  view.beforeFrames = new Set(page.frames());
   let target;
   const onPopup = child => {
     if (target || view.popup) return;
@@ -443,7 +442,7 @@ async function openSelectionTimetable(frame, view) {
 }
 
 async function removeTimetableIframe(targetFrame) {
-  if (!targetFrame || (typeof targetFrame.isDetached === 'function' && targetFrame.isDetached())) return;
+  if (!targetFrame || targetFrame.isDetached() || !isSelectionTimetable(targetFrame)) return;
   try {
     const owner = targetFrame.page();
     if (!owner || targetFrame === owner.mainFrame()) return;
@@ -1426,6 +1425,7 @@ class CourseAgent {
       try { await this.context.clearCookies(); } catch (error) { logoutError = error; }
     }
     await this.context?.close().catch(() => {});
+    this.lastTimetableIframe = null;
     this.stoppingBrowser = false;
     this.clearBrowserSessionRestore();
     this.context = null;
@@ -1832,7 +1832,9 @@ class CourseAgent {
 
   async closeAcademicLogin() {
     const pages = this.context?.pages().filter(page => academicPages.has(page)) || [];
-    await Promise.all(pages.map(page => page.close().catch(() => {})));
+    const iframe = this.lastTimetableIframe;
+    this.lastTimetableIframe = null;
+    await Promise.all([removeTimetableIframe(iframe), ...pages.map(page => page.close().catch(() => {}))]);
   }
 
   async readAcademicRecord(read) {
@@ -2013,20 +2015,16 @@ class CourseAgent {
       return { ok: false, error: '本期课表读取失败，请核对选课系统页面后重试' };
     } finally {
       const sourcePage = view.sourcePage;
-      const keepIframe = view.saved && view.targetFrame && sourcePage && view.targetFrame !== sourcePage.mainFrame()
-        ? view.targetFrame : null;
       const newIframes = sourcePage
-        ? sourcePage.frames().filter(item => item !== sourcePage.mainFrame() && !view.beforeFrames?.has(item) &&
-          (isSelectionTimetable(item) || item === view.targetFrame))
+        ? sourcePage.frames().filter(item => !view.beforeFrames.has(item) && isSelectionTimetable(item))
         : [];
+      const keepIframe = view.saved ? view.targetFrame : null;
+      if (view.saved) {
+        if (this.lastTimetableIframe) newIframes.push(this.lastTimetableIframe);
+        this.lastTimetableIframe = newIframes.includes(keepIframe) ? keepIframe : null;
+      }
       for (const item of newIframes) {
         if (item !== keepIframe) await removeTimetableIframe(item);
-      }
-      if (view.saved) {
-        if (this.lastTimetableIframe && this.lastTimetableIframe !== keepIframe) {
-          await removeTimetableIframe(this.lastTimetableIframe);
-        }
-        this.lastTimetableIframe = keepIframe;
       }
       const obsolete = view.saved ? (view.previous || []) : [view.popup];
       for (const item of obsolete) {
@@ -4678,7 +4676,12 @@ class CourseAgent {
         } catch (error) {
           withdrawal = { ok: false, uncertain: true, message: (error && error.message) || '退选请求异常，结果未知' };
         }
-        const storedWithdraw = (withdrawStateRef.courses || []).find(item => item.id === course.id) || null;
+        // 退选后的复查也可能被停止或切档打断，直到复查结束才清除在途标记。
+        let afterDrop;
+        if (withdrawal.ok && this.store.state === withdrawStateRef && this.modeTokenValid(runModeToken) &&
+            this.findStoredTask(course) === course) {
+          afterDrop = await this.replacementSelections(course, runModeToken).catch(() => null);
+        }
         if (this.store.state !== withdrawStateRef) {
           course.submissionInFlight = false;
           if (course.replacement) delete course.replacement.withdrawalInFlight;
@@ -4692,37 +4695,18 @@ class CourseAgent {
           if (this.lateResults.length > 100) this.lateResults.shift();
           return;
         }
-        if (!this.modeTokenValid(runModeToken) || storedWithdraw !== course || this.findStoredTask(course) !== course) {
-          if (storedWithdraw?.replacement) {
-            const message = withdrawal?.ok
-              ? '原课已退选；任务已停止，未继续提交目标班，请人工核对目标班'
-              : ((withdrawal?.message || '原课退选未确认') + '；任务已停止，替换组已停止，请只读核对，禁止重复退选');
-            for (const item of withdrawStateRef.courses || []) {
-              if (item.replacement?.group !== storedWithdraw.replacement.group) continue;
-              item.replacement.review = true;
-              item.submissionInFlight = false;
-              item.status = 'manual';
-              item.lastResult = { ...(item.lastResult || {}), checkedAt: nowIso(), message };
-            }
-            delete storedWithdraw.replacement.withdrawalInFlight;
-            if (withdrawal?.ok) {
-              storedWithdraw.replacement.originalWithdrawn = true;
-              this.adjustTermCreditsForOriginal(storedWithdraw.replacement.original);
-            }
-            this.persistAndEmit();
-          }
-          return;
-        }
-        delete course.replacement.withdrawalInFlight;
-        course.submissionInFlight = false;
+        const stored = this.findStoredTask(course);
+        if (!stored?.replacement || stored.replacement.group !== approval.plan.group) return;
+        const stopped = !this.modeTokenValid(runModeToken) || stored !== course;
+        delete stored.replacement.withdrawalInFlight;
+        stored.submissionInFlight = false;
         if (!withdrawal.ok) {
-          this.holdReplacement(course, (withdrawal.message || '原课退选未确认') + '；替换组已停止，请只读核对，禁止重复退选');
-          return;
+          const reason = stopped ? '任务已停止，' : '';
+          return this.holdReplacement(stored, reason + (withdrawal.message || '原课退选未确认') + '；替换组已停止，请只读核对，禁止重复退选');
         }
-        course.replacement.originalWithdrawn = true;
-        this.adjustTermCreditsForOriginal(course.replacement.original);
-        const afterDrop = await this.replacementSelections(course, runModeToken);
-        if (!this.modeTokenValid(runModeToken) || this.findStoredTask(course) !== course) return;
+        stored.replacement.originalWithdrawn = true;
+        this.adjustTermCreditsForOriginal(stored.replacement.original);
+        if (stopped) return this.holdReplacement(stored, '原课已退选，任务已停止，未继续提交目标班，请人工核对目标班');
         if (!afterDrop || afterDrop.target || afterDrop.original) {
           this.holdReplacement(course, '原课已退选，但目标班/已选结果复核不一致，请只读核对，禁止重复退选');
           return;
