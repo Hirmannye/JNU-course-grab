@@ -203,12 +203,20 @@ test('selected courses sync by batch, count credits once, and discard partial or
     { batchCode: 'B', courseNumber: 'D', teachingClassId: '3', credit: null },
   ];
   agent.courseResultProvider = async () => ({ ok: true, complete: true, rows });
-  assert.deepEqual(await agent.syncSelectedCourses('B'), { ok: true, count: 2, credits: 2.5, unknown: 1 });
+  const first = await agent.syncSelectedCourses('B');
+  assert.equal(first.ok, true);
+  assert.equal(first.count, 2, '同课号只算一次');
+  assert.equal(first.credits, 2.5);
+  assert.equal(first.unknown, 1);
+  assert.equal(first.complete, true);
+  assert.deepEqual(first.sources.map(item => item.source), ['courseResult', 'publicCourseResult']);
+  assert.equal(agent.knownSelectedRows.length, 3, '两端返回同一教学班只保留一行');
   agent.courseResultProvider = async () => ({ ok: false, complete: false, rows: [] });
+  const stripSource = list => list.map(({ source, ...rest }) => rest);
   assert.equal((await agent.syncSelectedCourses('B')).ok, false);
-  assert.deepEqual(agent.publicState().selectedCourses, rows);
+  assert.deepEqual(stripSource(agent.publicState().selectedCourses), rows);
   const restarted = new CourseAgent({ store });
-  assert.deepEqual(restarted.publicState().timetableSelectedCourses, rows);
+  assert.deepEqual(stripSource(restarted.publicState().timetableSelectedCourses), rows);
   store.profile.accountId = 'OTHER';
   assert.deepEqual(restarted.publicState().timetableSelectedCourses, []);
   store.profile.accountId = 'TEST-ACCOUNT';
@@ -220,6 +228,76 @@ test('selected courses sync by batch, count credits once, and discard partial or
   };
   assert.equal((await agent.syncSelectedCourses('B')).ok, false);
   assert.deepEqual(agent.publicState().selectedCourses, []);
+});
+
+test('批次同步覆盖通选与混合批次，单查或缺页仅更新读全的来源', async () => {
+  const { agent, store } = setupAgent([]);
+  agent.running = true;
+  const major = { batchCode: 'B', teachingClassId: 'M', credit: 3 };
+  const elective = { batchCode: 'B', teachingClassId: 'E', credit: 2 };
+  const success = rows => ({ ok: true, complete: true, rows });
+  let majors = success([]);
+  let electives = success([elective]);
+  agent.courseResultProvider = async ({ teachingClassType }) =>
+    teachingClassType.toUpperCase() === 'XGXK' ? electives : majors;
+  const first = await agent.syncSelectedCourses('B', 'xgxk');
+  assert.equal(first.complete, false);
+  assert.equal(first.sources.length, 1);
+  assert.equal(first.sources[0].source, 'publicCourseResult');
+  assert.deepEqual(store.state.timetableSyncedBatches, []);
+  const legacy = { batchCode: 'B', teachingClassId: 'old' };
+  store.state.timetableSelectedCourses.push(legacy);
+  agent.rememberSelection({ ...elective, teachingClassId: 'V', teachingClassType: 'XGXK' }, {});
+  majors = success([major]);
+  electives = { ok: true, complete: false, rows: [] };
+  const partial = await agent.syncSelectedCourses('B');
+  assert.equal(partial.complete, false);
+  assert.match(partial.partialNote, /通选/);
+  const ids = rows => rows.map(row => row.teachingClassId).sort();
+  assert.deepEqual(ids(agent.knownSelectedRows), ['E', 'M']);
+  assert.deepEqual(ids(agent.publicState().selectedCourses), ['E', 'M', 'V']);
+  assert.deepEqual(ids(new CourseAgent({ store }).publicState().timetableSelectedCourses), ['E', 'M', 'V', 'old']);
+  assert.deepEqual(agent.publicState().syncedSelectionBatches, []);
+  electives = success([elective]);
+  assert.equal((await agent.syncSelectedCourses('B')).credits, 5);
+  assert.deepEqual(ids(store.state.timetableSelectedCourses), ['E', 'M']);
+  majors = success([]);
+  const onlyElectives = await agent.syncSelectedCourses('B');
+  assert.equal(onlyElectives.credits, 2);
+  assert.deepEqual(ids(agent.knownSelectedRows), ['E']);
+  assert.deepEqual(store.state.timetableSyncedBatches, ['B']);
+});
+
+test('跨来源替换依赖两边实时结果，缺页时不能用上次的原课判定', async () => {
+  const { agent } = setupAgent([]);
+  agent.running = true;
+  agent.replacementReady = async () => true;
+  const original = { batchCode: 'B', courseNumber: 'E', teachingClassId: '1', source: 'publicCourseResult' };
+  const target = { batchCode: 'B', courseNumber: 'M', teachingClassId: '2', teachingClassType: 'TJKC' };
+  const course = { ...target, replacement: { original } };
+  let complete = true;
+  agent.courseResultProvider = async ({ teachingClassType }) => teachingClassType === 'XGXK'
+    ? { ok: true, complete, rows: [original] } : { ok: true, complete: true, rows: [target] };
+  const pair = await agent.replacementSelections(course);
+  assert.equal(pair?.original?.teachingClassId, '1');
+  assert.equal(pair?.target?.teachingClassId, '2');
+  complete = false;
+  assert.equal(await agent.replacementSelections(course), null);
+});
+
+test('单来源同步仅阻止同来源的迟到核验，保存失败不推进顺序', async () => {
+  const { agent, store } = setupAgent([]);
+  agent.running = true;
+  const major = { batchCode: 'B', teachingClassId: 'M' };
+  const elective = { batchCode: 'B', teachingClassId: 'E', teachingClassType: 'XGXK' };
+  const delayed = { selectionOrder: ++agent.selectionReadSeq };
+  agent.courseResultProvider = async () => ({ ok: true, complete: true, rows: [] });
+  await agent.syncSelectedCourses('B', 'XGXK');
+  store.save = () => { throw Error('disk'); };
+  await assert.rejects(agent.syncSelectedCourses('B', 'TJKC'), /disk/);
+  agent.rememberSelection(elective, delayed);
+  agent.rememberSelection(major, delayed);
+  assert.deepEqual(agent.publicState().selectedCourses.map(row => row.teachingClassId), ['M']);
 });
 
 test('timetableSyncedBatches：随完整同步落盘、保存失败回滚、切学号失效', async () => {
@@ -310,10 +388,14 @@ test('同批次的慢同步与慢核验按查询发起顺序合并课表', async
     const a = grabChoice('A', '五');
     const { agent } = runChoices([a]);
     let release;
+    let released = false;
     const started = new Promise(resolve => {
       agent.courseResultProvider = async target => {
         const rows = target.id ? [bug02ExactRow(a)] : [];
-        if (!!target.id === verifyFirst) await new Promise(done => { release = done; resolve(); });
+        // 手动同步会查两个来源，只挂起第一次读取。
+        if (!!target.id === verifyFirst && !released) {
+          await new Promise(done => { release = () => { released = true; done(); }; resolve(); });
+        }
         return { ok: true, complete: true, rows };
       };
     });
@@ -322,7 +404,7 @@ test('同批次的慢同步与慢核验按查询发起顺序合并课表', async
     const slow = verifyFirst ? verify() : sync();
     await started;
     await (verifyFirst ? sync() : verify());
-    release();
+    if (typeof release === 'function') release();
     const summary = await slow;
     if (!verifyFirst) assert.equal(summary.count, 1, '同步摘要与当前已选课表一致');
     assert.equal(agent.publicState().selectedCourses.length, verifyFirst ? 0 : 1);

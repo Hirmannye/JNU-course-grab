@@ -729,6 +729,12 @@ test('Edge 保存等待检查设置，按批次同步已选课程与学分', asy
     assert.match(await page.innerText('#liveCatalogCampusInfo'), /3/);
     await page.click('#syncSelectedButton');
     await page.locator('#liveCatalogNotice').filter({ hasText: '本批次已选 1 门，已知 2.5 学分' }).waitFor();
+    agent.courseResultProvider = async ({ teachingClassType }) => ({
+      ok: true, complete: teachingClassType === 'XGXK', rows: [],
+    });
+    await page.click('#syncSelectedButton');
+    await page.locator('#liveCatalogNotice[role="alert"]').filter({ hasText: '专业课读取不完整' }).waitFor();
+    assert.doesNotMatch(await page.innerText('#liveCatalogNotice'), /本批次已选 0 门/);
     assert.match(await page.innerText('#liveCatalogStatus'), /已加载 2 个批次/, '同步已选后批次状态仍持续显示');
     await page.selectOption('#liveCatalogBatchSelect', 'B1');
     assert.match(await page.innerText('#liveCatalogStatus'), /已加载 2 个批次/, '切换批次后状态仍为已加载批次');

@@ -400,6 +400,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 <!-- /coderabbit-ai-generated:v1 -->
 - 记录缺学期时，按批次匹配本地课程和目录摘要，只有唯一学期时才补入。`timetable.js` 将同学期已选总分与尚未选中的首选和独立课程学分相加。仅查看预设时也核对已选明细，重叠课程只计一次。明细缺失时提示「已选重叠待核对」，显示估算下限。
 - 整张本期课表没有批次时，`timetableCompleteTerm` 标记整表所属学期，课表以该快照为准。按批次同步时，`timetableSyncedBatches` 记录完整同步过的批次，重启后也能识别空的同步结果。缺少整表时，可从其余批次的本机目录 `selected` 标记补充已选。实时核验使用当前会话的 `syncedSelectionBatches`。
+- 已选记录的 `source` 取 `courseResult` 或 `publicCourseResult`。按批次和来源分别判断响应先后，按批次、教学班和实验班去重。两个来源均完整才替换整批。旧记录缺少来源时，保留到同班新记录替换或整批读全为止。替换型蹲课遇到原课来源未知或与目标不同，需要同时读全两端才能判定原课和目标班是否在已选中。
 - 旧版教务课表和过往学期入口已移除。恢复说明见[教务课表归档](docs/school-timetable.md)。
 
 ---
@@ -580,7 +581,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 
 | 方法与路径 | 用途 |
 | --- | --- |
-| `POST /api/selected-courses/sync` | 查询本批次已选课（`{profileId, batchCode}`；写 `#liveCatalogNotice`） |
+| `POST /api/selected-courses/sync` | 查询本批次已选课（`{profileId, batchCode}`）。返回 `complete`、分来源结果 `sources`、提示 `partialNote` 和门数、学分摘要，显示于 `#liveCatalogNotice`。指定 `teachingClassType` 时只查对应来源。 |
 | `POST /api/term-credits` | 读取选课页学期学分/上限（`{profileId}`） |
 | `POST /api/selection-timetable` | `{profileId}` → 读取选课系统本期课表。成功返回 `{ok:true, count, ...fullStatePayload()}`，失败保留原课表并返回错误信息。课表快照仅用于显示，选退结果由实时核验确定。 |
 | `POST /api/academic-login` | 统一认证兼容入口（`{profileId}`） |
@@ -692,7 +693,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | 学分读取失败/运行中 | 弹窗状态行错误或“任务运行中…” | 运行中禁止读取/编辑/保存；无档案可手动填或清空 |
 | 目录读取失败/批次不符 | `#liveCatalogNotice`/toast 错误 | 不保存；校验返回批次与所选批次一致；可刷新批次重读 |
 | 目录不完整 | 不完整标记/原因/`#catalogIncompleteBanner` | 可浏览；加入预设/保存快照前需勾选确认，如实标记 `complete:false`/原因 |
-| 目录已选同步失败 | 公告区错误 | 需当前档案已登录；失败不改任务/预设 |
+| 目录已选同步失败 | 公告区显示未读全的来源，隐藏整批合计 | 专业课 `courseResult.do` 和通选课 `publicCourseResult.do` 分别查询。只替换读全来源的记录，两端均失败时返回 409 并保留快照。 |
 | 勾选课程含实验班未选/已选/缺课型 | 跳过并提示 | 已选跳过；实验班未选定跳过；缺课型不猜；不完整目录需确认 |
 | 预设保存冲突（409）/校验失败 | `#presetMsgBox`/toast | 乐观锁 `expectedUpdatedAt` 冲突需重开核对；校验必填项并保留草稿 |
 | 预设导入非法/取消 | 预览弹窗/toast | 先预览再确认；取消不写入；重名/防覆盖由后端校验 |

@@ -15,6 +15,10 @@ const { TERMINAL_TASK_STATUSES } = CourseRules;
 // 备选和已选互斥检查兼容学期代码与中文名称。
 const termMatches = (left, right) => left === right || CourseRules.sameTerm(left, right);
 const selectionKey = row => [row.batchCode, row.teachingClassId, row.testTeachingClassId].join('|');
+function resultSource(course) {
+  const type = course.resultEndpoint || course.teachingClassType || course.submitType || '';
+  return String(type).toUpperCase() === 'XGXK' ? 'publicCourseResult' : 'courseResult';
+}
 const DEFAULT_MAX_ATTEMPTS = 8;
 const SUBMIT_TYPE_ROTATION = ['QXKC', 'XGXK', 'FANKC', 'TJKC'];
 
@@ -527,7 +531,7 @@ class CourseAgent {
   selectionSession() {
     const state = this.store.state;
     if (!this.selectionSessions.has(state)) {
-      this.selectionSessions.set(state, { synced: new Map(), verified: new Map() });
+      this.selectionSessions.set(state, { synced: new Set(), sourceOrders: new Map(), verified: new Map() });
     }
     return this.selectionSessions.get(state);
   }
@@ -580,7 +584,7 @@ class CourseAgent {
       runningModes: runningState.runningModes,
       snipRunning: runningState.snipRunning,
       grabRunning: runningState.grabRunning,
-      selectedCourses, knownSelectedRows, syncedSelectionBatches: [...synced.keys()], pendingVerifications, lateResults: lateResults.slice(-20),
+      selectedCourses, knownSelectedRows, syncedSelectionBatches: [...synced], pendingVerifications, lateResults: lateResults.slice(-20),
     };
   }
 
@@ -1581,8 +1585,7 @@ class CourseAgent {
     }
     const prefix = '/xsxkapp/sys/xsxkapp';
     // 样本证明通识选修（XGXK）的已选结果在 publicCourseResult.do，专业课在 courseResult.do。
-    const type = String(course?.resultEndpoint || course?.teachingClassType || course?.submitType || '').toUpperCase();
-    const endpoint = type === 'XGXK' ? '/elective/publicCourseResult.do' : '/elective/courseResult.do';
+    const endpoint = '/elective/' + resultSource(course) + '.do';
     try {
       const result = await this.page.evaluate(async ({ pathPrefix, batchCode, endpoint }) => {
         const s = v => v === null || v === undefined ? '' : String(v);
@@ -1990,37 +1993,62 @@ class CourseAgent {
     const state = this.store.state;
     const run = this.runSeq;
     const profile = this.activeProfileInfo();
+    const accountId = profile?.accountId;
     if (this.browserActive && !await this.enterSelectionForRead()) return { ok: false, error: '选课系统暂未就绪，请稍后重试' };
-    const isCurrent = () => this.browserActive && run === this.runSeq && this.store.state === state && this.activeProfileInfo() === profile;
+    const isCurrent = () => this.browserActive && run === this.runSeq && this.store.state === state &&
+      this.activeProfileInfo() === profile && profile?.accountId === accountId;
     if (!isCurrent()) return { ok: false, error: '请点击“登录”并使用当前档案对应的账号' };
     const identity = await this.identityGate('sync');
     if (!isCurrent()) return { ok: false, error: '请点击“登录”并使用当前档案对应的账号' };
     if (!identity.ok) return identity;
     const order = ++this.selectionReadSeq;
-    const result = await this.queryCourseResults({ batchCode, teachingClassType });
-    if (!result?.ok || !result.complete || !Array.isArray(result.rows)) return { ok: false, error: '已选结果读取不完整，请稍后重试' };
-    if (!isCurrent()) return { ok: false, error: '档案或登录身份已变化，请重新同步' };
+    // 手动查询和跨来源替换覆盖整个批次，同来源替换只核对指定来源。
+    const sources = [];
+    const batch = new Map();
+    for (const type of teachingClassType ? [teachingClassType] : ['', 'XGXK']) {
+      const query = { batchCode, teachingClassType: type };
+      const source = resultSource(query);
+      const result = await this.queryCourseResults(query);
+      if (!isCurrent()) return { ok: false, error: '档案或登录身份已变化，请重新同步' };
+      const ok = result?.ok === true && result.complete === true && Array.isArray(result.rows);
+      const rows = ok ? result.rows.filter(row => row.batchCode === batchCode) : [];
+      sources.push({ source, ok, count: rows.length });
+      for (const row of rows) {
+        const key = selectionKey(row);
+        if (!batch.has(key)) batch.set(key, { ...row, source });
+      }
+      if (result?.auth || result?.code === '429') break;
+    }
     const identityAfter = await this.identityGate('sync-after-query');
     if (!isCurrent()) return { ok: false, error: '档案或登录身份已变化，请重新同步' };
     if (!identityAfter.ok) return identityAfter;
-    const { synced, verified } = this.selectionSession();
-    if (synced.get(batchCode) > order) return { ok: false, error: '该批次已有更新的同步结果' };
-    const rows = result.rows.filter(row => row.batchCode === batchCode);
+    const replacedSources = new Set(sources.filter(item => item.ok).map(item => item.source));
+    if (!replacedSources.size) return { ok: false, error: '已选结果读取不完整，请稍后重试' };
+    const { synced, sourceOrders, verified } = this.selectionSession();
+    const sourceKeys = [...replacedSources].map(source => batchCode + '|' + source);
+    if (sourceKeys.some(key => sourceOrders.get(key) > order)) {
+      return { ok: false, error: '该批次已有更新的同步结果' };
+    }
+    const completeAll = replacedSources.size === 2;
+    const rows = [...batch.values()];
     const previous = state.timetableSelectedCourses;
     const previousAccount = state.timetableAccountId;
     const previousBatches = Array.isArray(state.timetableSyncedBatches) ? [...state.timetableSyncedBatches] : [];
     // 归属当前学号的批次（切学号后这里就是空），必须在下面改写 timetableAccountId 之前取。
     const currentBatches = this.timetableSyncedBatches(state);
     const newer = [...verified.values()].filter(entry => entry.row.batchCode === batchCode && entry.order > order);
-    const batch = new Map(rows.map(row => [selectionKey(row), row]));
     for (const { row } of newer) batch.set(selectionKey(row), row);
-    state.timetableSelectedCourses = this.timetableRows(state).filter(row => row.batchCode !== batchCode).concat([...batch.values()]);
+    // 按来源替换：两端都成功时整批替换；只有一端成功时只替换该来源的行，另一端（含旧数据）保留。
+    const keepOld = row => {
+      if ((row.batchCode || '') !== batchCode) return true;
+      return !completeAll && !replacedSources.has(row.source) && !batch.has(selectionKey(row));
+    };
+    state.timetableSelectedCourses = this.timetableRows(state).filter(keepOld).concat([...batch.values()]);
     const previousTerm = state.timetableCompleteTerm;
     if (previousAccount !== profile.accountId) state.timetableCompleteTerm = '';
     state.timetableAccountId = profile.accountId;
-    // 课表专用：记录「做过完整同步」的批次，重开应用后据此判断本机目录里的 selected 是否还有效；
-    // 与实时核验用的 syncedSelectionBatches（内存会话）完全分开，切学号时随 timetableAccountId 一起失效。
-    state.timetableSyncedBatches = [...new Set([...currentBatches, batchCode])].filter(Boolean);
+    // 两端都读全才记录完整同步，重开后据此排除旧目录的已选标记。
+    state.timetableSyncedBatches = completeAll ? [...new Set([...currentBatches, batchCode])].filter(Boolean) : currentBatches;
     try { this.store.save(); } catch (error) {
       state.timetableSelectedCourses = previous;
       state.timetableAccountId = previousAccount;
@@ -2028,11 +2056,12 @@ class CourseAgent {
       state.timetableSyncedBatches = previousBatches;
       throw error;
     }
-    synced.set(batchCode, order);
+    for (const key of sourceKeys) sourceOrders.set(key, order);
+    if (completeAll) synced.add(batchCode);
     for (const [key, entry] of verified) {
-      if (entry.row.batchCode === batchCode && entry.order < order) verified.delete(key);
+      if (entry.order < order && !keepOld(entry.row)) verified.delete(key);
     }
-    this.knownSelectedRows = this.knownSelectedRows.filter(row => row.batchCode !== batchCode).concat(rows);
+    this.knownSelectedRows = this.knownSelectedRows.filter(keepOld).concat(rows);
     const current = this.publicState();
     this.emit('state', current);
     const credits = new Map();
@@ -2045,7 +2074,10 @@ class CourseAgent {
     }
     const values = [...credits.values()];
     const total = values.reduce((sum, credit) => sum + (credit ?? 0), 0);
-    return { ok: true, count: credits.size, credits: Number(total.toFixed(2)), unknown: values.filter(value => value === null).length };
+    const failed = sources.find(item => !item.ok);
+    const failedLabel = failed?.source === 'publicCourseResult' ? '通选课' : '专业课';
+    return { ok: true, count: credits.size, credits: Number(total.toFixed(2)), unknown: values.filter(value => value === null).length,
+      complete: completeAll, sources, partialNote: failed ? failedLabel + '读取不完整，已保留该来源旧记录，请稍后重试' : '' };
   }
 
   async checkIdleSession() {
@@ -3168,14 +3200,15 @@ class CourseAgent {
   rememberSelection(course, result) {
     // 已核验行也会合入前端课表，身份冲突时需同时保护内存和存档。
     if (this.store.state.settings?.disableIdentityWarning !== true && this.selectionIdentityConflict) return;
-    const { synced, verified } = this.selectionSession();
+    const { sourceOrders, verified } = this.selectionSession();
     const batchCode = result.batchCode || course.batchCode || '';
+    const source = resultSource(course);
     const order = result.selectionOrder ?? ++this.selectionReadSeq;
     const key = selectionKey({ ...course, batchCode });
-    if (synced.get(batchCode) > order || verified.get(key)?.order > order) return;
+    if (sourceOrders.get(batchCode + '|' + source) > order || verified.get(key)?.order > order) return;
     const previous = verified.get(key)?.row || this.knownSelectedRows.find(row => selectionKey(row) === key);
     const row = {
-      batchCode, teachingClassId: course.teachingClassId, testTeachingClassId: course.testTeachingClassId || '',
+      batchCode, source, teachingClassId: course.teachingClassId, testTeachingClassId: course.testTeachingClassId || '',
       term: result.term || previous?.term || course.term,
       courseNumber: result.courseNumber || previous?.courseNumber || course.courseNumber,
       courseName: result.courseName || previous?.courseName || course.courseName,
@@ -3228,12 +3261,15 @@ class CourseAgent {
 
   async replacementSelections(course, token) {
     if (!await this.replacementReady(course, token)) return null;
-    const result = await this.syncSelectedCourses(course.batchCode, course.teachingClassType || course.submitType || '');
-    if (!result.ok || !await this.replacementReady(course, token)) return null;
-    const rows = this.knownSelectedRows.filter(row => row.batchCode === course.batchCode);
+    const original = course.replacement.original;
+    const endpoint = resultSource(course);
+    const needBoth = original && original.source !== endpoint;
+    const type = endpoint === 'publicCourseResult' ? 'XGXK' : 'TJKC';
+    const result = await this.syncSelectedCourses(course.batchCode, needBoth ? '' : type);
+    if (!result.ok || (needBoth && !result.complete) || !await this.replacementReady(course, token)) return null;
+    const rows = this.knownSelectedRows.filter(row => row.batchCode === course.batchCode && (needBoth || row.source === endpoint));
     const matches = target => rows.find(row => row.courseNumber === target.courseNumber &&
       (!row.term || termMatches(row.term, course.term)) && CourseRules.isExactResultMatch(row, target));
-    const original = course.replacement.original;
     const target = matches(course);
     const source = original && matches(original);
     if (rows.some(row => !row.teachingClassId ||

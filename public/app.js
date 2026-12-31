@@ -3718,9 +3718,13 @@
             const syncRequest = () => api('/api/selected-courses/sync', 'POST', { profileId, batchCode });
             const summary = await this.runWithIdentityRetry(syncRequest, { profileId, anchor: syncButton, live });
             if (!liveStatus.isConnected || this.state?.activeProfileId !== profileId || batchCode !== liveBatch.value) return;
-            const text = '本批次已选 ' + summary.count + ' 门，已知 ' + summary.credits + ' 学分'
-              + (summary.unknown ? '，另有 ' + summary.unknown + ' 门学分未知' : '');
-            this._setCatalogNotice({ source: 'selected', label: '已选课：', text, kind: 'ok' });
+            const text = summary.partialNote || ('本批次已选 ' + summary.count + ' 门，已知 ' + summary.credits + ' 学分'
+              + (summary.unknown ? '，另有 ' + summary.unknown + ' 门学分未知' : ''));
+            const title = summary.sources?.map(item => {
+              const name = item.source === 'publicCourseResult' ? '通选课' : '专业课';
+              return name + (item.ok ? ' ' + item.count + ' 条' : '未读全');
+            }).join('，');
+            this._setCatalogNotice({ source: 'selected', label: '已选课：', text, title, kind: summary.complete === false ? 'error' : 'ok' });
             this.renderCatalogRows(true);
           } catch (error) {
             if (liveStatus.isConnected && this.state?.activeProfileId === profileId && batchCode === liveBatch.value) {
