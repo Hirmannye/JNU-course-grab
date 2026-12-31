@@ -150,6 +150,103 @@ test('课表直接打开时从本地目录找回已选，已选 17 分与预设 
   }
 });
 
+test('本期课表按七列显示位置识别分离表头、跨节课块和分行时段，拒绝残缺课程', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const { readSelectionTimetableInPage } = require('../src/catalog-reader');
+  const blocks = [
+    [1, 2, 4], [2, 1, 2], [2, 3, 4], [3, 3, 4],
+    [2, 6, 8], [3, 6, 8], [4, 6, 8], [5, 6, 8],
+    [1, 10, 12], [2, 10, 12], [3, 10, 12], [4, 10, 12],
+  ];
+  const grid =
+    '<style>section{display:grid;grid-template-columns:66px repeat(7, 140px);text-align:center}' +
+    'article{display:grid;align-content:center} main section{grid-auto-rows:54px}</style>' +
+    '<h2>我的课表</h2>2026-2027学年 第2学期 1-17周 虚构校区' +
+    '<section><div>节次/星期</div>' + [...'一二三四五六日'].map(day => '<div>周' + day + '</div>').join('') + '</section>' +
+    '<main><section><div style="grid-row:1/14">上午<br>下午<br>晚上</div>' +
+    blocks.map(([day, start, end], i) =>
+      '<article style="grid-column:' + (day + 1) + ';grid-row:' + start + '/' + (end + 1) + '">' +
+      '<div>模拟课' + i + '-01[分班]</div><div>1-17周</div><div>' + start + '-' + end + '节</div>' +
+      '<div>模拟楼' + i + '室</div><div>甲、乙</div></article>').join('') +
+    '</section></main><h3>未安排时间课程</h3><div>没有未安排时间的课表数据。。</div>';
+  await page.setContent(grid);
+  const result = await page.evaluate(readSelectionTimetableInPage);
+  assert.equal(result?.rows?.length, blocks.length);
+  for (const [i, [day, start, end]] of blocks.entries()) {
+    const row = result.rows.find(item => item.courseName === '模拟课' + i);
+    assert.equal(row.term, '2026-2027学年第2学期');
+    assert.equal(row.teacherName, '甲、乙');
+    assert.equal(row.teachingPlace, '1-17周 星期' + '一二三四五六日'[day - 1] + ' 第' + start + '节-第' + end + '节 模拟楼' + i + '室');
+  }
+  await page.setContent(grid.replace('1-2节', '未知节次'));
+  assert.match((await page.evaluate(readSelectionTimetableInPage)).error, /周二.*未识别/);
+});
+
+test('本期课表按学校真实表格结构识别行合并课块、三节连排与带逗号教师', async t => {
+  const browser = await launchEdge(t);
+  if (!browser) return;
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1100, height: 900 } });
+  const { readSelectionTimetableInPage } = require('../src/catalog-reader');
+  // 按 2027-01-01 实站截图复刻：单表 thead/tbody、左侧两列（时段合并 + 节次），课块用 rowspan 跨节。
+  const blocks = [
+    [1, 2, 4, '马克思主义基本原理-20', '1-17周 2-4节', '知识产权楼316室', '何涛'],
+    [1, 6, 8, '智能体技术基础-01', '6-15周 6-8节', '番禺教学大楼226室', '雷小林,龙丽蓝'],
+    [1, 10, 12, '生活中的化学-01', '1-12周 10-12节', '番禺教学大楼330室', '方梅秀,朱红兵'],
+    [2, 1, 2, '体育Ⅲ-138[男生网球]', '1-17周 1-2节', 'N网球2', '马晋思'],
+    [2, 3, 4, '中国税法与税收筹划-02', '1-17周 3-4节', '番禺教学大楼417室', '赵晓阳'],
+    [2, 6, 8, '高级财务会计Ⅰ-01', '1-12周 6-8节', '番禺教学大楼317室', '谭小平'],
+    [2, 10, 12, '投资学-03', '1-12周 10-12节', '番禺教学大楼212室', '张明亮'],
+    [3, 3, 4, '审计实务与案例-01', '1-17周 3-4节', '番禺教学大楼333室', '郭葆春'],
+    [3, 6, 8, '人工智能与会计学-01', '12-17周 6-8节', '番禺教学大楼331室', '谭有超,李晓慧'],
+    [3, 10, 12, '技术创新与孵化器-01', '1-12周 10-12节', '番禺教学大楼409室', '苏晓华'],
+    [4, 6, 8, '物流与供应链管理-02', '1-12周 6-8节', '番禺教学大楼216室', '梁桂滢'],
+    [4, 10, 12, '国际商务-01', '1-12周 10-12节', '番禺教学大楼234室', '张紫薇'],
+  ];
+  const cover = new Map();
+  for (const [day, start, end, ...lines] of blocks) {
+    for (let row = start; row <= end; row += 1) {
+      if (!cover.has(row)) cover.set(row, new Map());
+      cover.get(row).set(day, row === start ? { span: end - start + 1, lines } : null);
+    }
+  }
+  const groups = [[1, 4, '上午'], [5, 9, '下午'], [10, 13, '晚上']];
+  const body = [];
+  for (let row = 1; row <= 13; row += 1) {
+    let html = '<tr>';
+    for (const [first, last, name] of groups) if (first === row) html += '<td class=g rowspan=' + (last - first + 1) + '>' + name + '</td>';
+    html += '<td class=p>' + row + '</td>';
+    for (let day = 1; day <= 7; day += 1) {
+      const cell = cover.get(row)?.get(day);
+      // 被上一行 rowspan 覆盖的列不能再输出单元格，否则整行列会右移。
+      if (cell === null) continue;
+      html += cell ? '<td rowspan=' + cell.span + '>' + cell.lines.map(line => '<div>' + line + '</div>').join('') + '</td>' : '<td></td>';
+    }
+    body.push(html + '</tr>');
+  }
+  const pageHtml = '<!doctype html><meta charset=utf-8><style>table{border-collapse:collapse;width:960px;table-layout:fixed}' +
+    'td,th{border:1px solid #ddd;font:12px sans-serif;text-align:center;padding:0}.g{width:26px}.p{width:24px}td div{line-height:18px}</style>' +
+    '<h2>我的课表</h2><p>2026-2027学年 第2学期 1-17周 番禺校区</p>' +
+    '<table><thead><tr><th colspan=2>节次/星期</th>' + [...'一二三四五六日'].map(day => '<th>周' + day + '</th>').join('') + '</tr></thead>' +
+    '<tbody>' + body.join('') + '</tbody></table><h3>未安排时间课程</h3><p>没有未安排时间的课表数据。。</p>';
+  await page.setContent(pageHtml);
+  const result = await page.evaluate(readSelectionTimetableInPage);
+  assert.equal(result?.error, undefined, result?.error);
+  assert.equal(result.rows.length, blocks.length);
+  for (const [day, start, end, label, time, place, teacher] of blocks) {
+    const name = label.replace(/[-－]\d+(?:\[.*\])?$/, '');
+    const row = result.rows.find(item => item.courseName === name && item.teachingPlace.includes('星期' + '一二三四五六日'[day - 1]));
+    assert.ok(row, '缺少课程 ' + name);
+    assert.equal(row.term, '2026-2027学年第2学期');
+    assert.equal(row.teacherName, teacher);
+    assert.equal(row.teachingPlace, [time.split(' ')[0], '星期' + '一二三四五六日'[day - 1] + ' 第' + start + '节-第' + end + '节', place].join(' '));
+  }
+  assert.equal(result.rows.filter(row => row.teachingPlace.includes('星期二')).length, 4, '周二当天 4 门');
+});
+
 test('读取本期课表从学校页面保存跨节课和未排课，异常、换号及保存失败保留快照', async t => {
   const service = await startServer(0);
   const { agent } = service;
@@ -247,8 +344,13 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     await agent.page.locator('aside button').nth(1).evaluate(button => {
       button.onclick = () => window.open('curriculum.do?from=menu', 'schoolTimetable');
     });
-    body = grid;
-    assert.equal((await read()).status, 200);
+    body = grid.replace('<table>', '<style>table{table-layout:fixed;width:100%}</style><table>')
+      .replace('</tr><tr>', '</tr></table><table><tr>')
+      .replace('1-17周 1-2节', '<span>1-17周</span><br>1-2节');
+    const split = await read();
+    assert.equal(split.status, 200, split.body.error);
+    assert.equal(split.body.count, 2);
+    assert.deepEqual(store.state.timetableSelectedCourses, reopened.state.timetableSelectedCourses);
     assert.equal(timetablePage.isClosed(), true, '新课表保存成功后回收上次的弹页');
     const currentPage = school.pages().find(candidate => candidate !== agent.page);
     body = grid.replaceAll('示例课', '重读课');

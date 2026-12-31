@@ -517,44 +517,70 @@ function buildCatalogFromPages(raw) {
 
 module.exports = { PAGE_SIZE, MAX_PAGES, MAX_ROWS, CONCURRENCY, KNOWN_TYPES, TYPE_LABELS, readContextInPage, readCatalogInPage, fetchCatalogPagesInPage, buildCatalogFromPages, snipFullMatches, readSelectionTimetableInPage, findTimetableRows, buildSelectionTimetableRows };
 
-// 在已打开的「我的课表」里读可见内容。按表头横坐标定位星期，兼容跨行的节次和课程格。
+// 学校可将表头和课块分开渲染，按可见文字的坐标还原星期列和行。
 function readSelectionTimetableInPage() {
-  const text = document.body.innerText.trim();
-  if (/^[{\[]/.test(text)) return { json: JSON.parse(text) };
+  const clean = value => value.replace(/[\u200b\ufeff]/g, '').replace(/[－–—]/g, '-').trim();
+  const body = document.body.innerText.trim();
+  if (/^[{\[]/.test(body)) return { json: JSON.parse(body) };
+  const text = clean(body);
   const term = text.match(/\d{4}\s*-\s*\d{4}\s*学年\s*第\s*[一二三123]\s*学期/)?.[0].replace(/\s/g, '');
-  if (!term || !text.includes('课表')) return null;
-  const days = new Map();
-  const cells = [...document.querySelectorAll('th,td')].filter(cell => cell.getClientRects().length && !cell.querySelector('table'));
-  for (const cell of cells) {
-    const day = cell.innerText.trim().match(/^(?:星期|周)([一二三四五六日天])/);
-    if (day) days.set(day[1], cell);
+  const fail = reason => ({ error: reason + '，已保留本地课表' });
+  if (!term || !text.includes('课表')) return fail('未识别学校课表标题或学期');
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  const headers = [];
+  const parts = [];
+  let bottom = Infinity;
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    const value = clean(node.data);
+    if (!value) continue;
+    range.selectNodeContents(node);
+    const rect = range.getBoundingClientRect();
+    if (!rect.width || !rect.height || getComputedStyle(node.parentElement).visibility !== 'visible') continue;
+    if (value.includes('未安排时间课程')) bottom = Math.min(bottom, rect.top);
+    const day = value.match(/^(?:星期|周)\s*([一二三四五六日天])$/);
+    const x = rect.left + rect.width / 2;
+    if (day) {
+      const cell = node.parentElement.closest('th,td');
+      headers.push({ day: day[1], x, bounds: cell?.getBoundingClientRect(), y: rect.bottom });
+    } else {
+      parts.push({ value, x, y: rect.top + rect.height / 2, left: rect.left });
+    }
   }
-  if (days.size !== 7) return null;
-  const headers = [...days].map(([day, cell]) => [day, cell.getBoundingClientRect()]);
-  const table = days.get('一')?.closest('table');
+  headers.sort((a, b) => a.x - b.x);
+  if (!/^一二三四五六[日天]$/.test(headers.map(h => h.day).join(''))) return fail('未识别完整的周一至周日表头');
   const courses = new Map();
-  for (const cell of cells) {
-    if (cell.closest('table') !== table || cell.colSpan > 1) continue;
-    const rect = cell.getBoundingClientRect();
-    const center = rect.left + rect.width / 2;
-    const day = headers.find(([, header]) => center >= header.left && center < header.right && rect.top >= header.bottom);
-    const lines = cell.innerText.split(/\n+/).map(line => line.trim()).filter(Boolean);
-    if (!day || !lines.length) continue;
+  for (const [column, { day, bounds, x, y }] of headers.entries()) {
+    const gapBefore = column ? x - headers[column - 1].x : headers[1].x - x;
+    const gapAfter = column < 6 ? headers[column + 1].x - x : gapBefore;
+    const left = bounds?.left ?? x - gapBefore / 2;
+    const right = bounds?.right ?? x + gapAfter / 2;
+    const items = parts.filter(p => p.x >= left && p.x < right && p.y >= y && p.y < bottom);
+    items.sort((a, b) => a.y - b.y || a.left - b.left);
+    const lines = [];
+    for (const [i, part] of items.entries()) {
+      const sameLine = i && Math.abs(part.y - items[i - 1].y) < 2;
+      const splitTime = /周(?:[（(][单双]周?[)）])?$/.test(lines.at(-1)) && /^第?\d+(?:\s*-\s*\d+)?节$/.test(part.value);
+      if (sameLine || splitTime) lines[lines.length - 1] += part.value;
+      else lines.push(part.value);
+    }
+    if (!lines.length) continue;
     const times = [];
     for (const [index, line] of lines.entries()) {
       const time = line.match(/^(\d[\d,，、\-\s]*周(?:[（(][单双]周?[)）])?)\s*第?(\d+)(?:\s*-\s*(\d+))?节$/);
       if (time) times.push({ index, time });
     }
-    if (!times.length || times[0].index !== 1) return null;
+    if (!times.length || times[0].index !== 1) return fail('周' + day + '的课程名称或时段未识别');
     for (const [i, { index, time }] of times.entries()) {
       const label = lines[index - 1];
       const details = lines.slice(index + 1, times[i + 1] ? times[i + 1].index - 1 : lines.length);
-      if (!label || details.length > 2) return null;
+      if (!label || details.length > 2 || (i && index - times[i - 1].index < 2)) return fail('周' + day + '的课块字段不完整');
       const row = courses.get(label) || {
         courseName: label.replace(/[-－]\d+(?:\[.*\])?$/, ''), teacherName: details[1] || '', term, places: [],
       };
       const periods = '第' + time[2] + '节' + (time[3] ? '-第' + time[3] + '节' : '');
-      row.places.push([time[1], '星期' + day[0], periods, details[0]].filter(Boolean).join(' '));
+      row.places.push([time[1], '星期' + day, periods, details[0]].filter(Boolean).join(' '));
       courses.set(label, row);
     }
   }
@@ -562,11 +588,11 @@ function readSelectionTimetableInPage() {
   if (pending && !/^没有未安排时间的课表数据/.test(pending)) {
     for (const label of pending.split(/\n+/)) {
       const name = label.trim().match(/^(.+?)[-－]\d+(?:\[.*\])?$/);
-      if (!name) return null;
+      if (!name) return fail('未安排时间课程的格式未识别');
       if (!courses.has(label)) courses.set(label, { courseName: name[1], term, places: [] });
     }
   }
-  if (!courses.size) return null;
+  if (!courses.size) return fail('学校课表中未找到课程');
   return { rows: [...courses.values()].map(({ places, ...row }) => ({ ...row, teachingPlace: places.join('；') })) };
 }
 

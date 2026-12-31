@@ -430,7 +430,7 @@ async function openSelectionTimetable(frame, view) {
     const deadlineForRows = Date.now() + 5000;
     while (isSelectionTimetable(target)) {
       const data = await target.evaluate(CatalogReader.readSelectionTimetableInPage);
-      if (data || Date.now() >= deadlineForRows) return data;
+      if (data.rows || data.json || Date.now() >= deadlineForRows) return data;
       await sleep(200);
     }
     return { error: '课表页面已跳转，请重新登录' };
