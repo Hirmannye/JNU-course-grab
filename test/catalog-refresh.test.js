@@ -180,7 +180,8 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
       '<td>示例课-02<br>1-17周 1节<br>实验楼<br>教师甲</td><td></td><td></td><td></td></tr>' +
       '<tr><td>2</td><td></td><td></td><td></td><td></td><td></td><td></td></tr></table>' +
       '<div>未安排时间课程</div><div>模拟实习-01</div>';
-    let body = grid;
+    let body = '<h1>我的课表</h1><div>未安排时间课程</div>' +
+      '<script>setTimeout(() => document.body.innerHTML = ' + JSON.stringify(grid) + ', 450)</script>';
     let status = 200;
     let beforeReply;
     let directVisits = 0;
@@ -221,11 +222,10 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     assert.equal(result.count, 2);
     assert.equal(result.timetableCompleteTerm, '2026-2027-2');
     assert.equal(result.selectedCourses.length, 0);
-    const saved = store.state.timetableSelectedCourses;
     const reopened = new (require('../src/store').Store)(store.filePath);
-    assert.deepEqual(reopened.state.timetableSelectedCourses, saved);
+    assert.deepEqual(reopened.state.timetableSelectedCourses, store.state.timetableSelectedCourses);
     assert.equal(reopened.state.timetableCompleteTerm, '2026-2027-2');
-    assert.match(saved[0].teachingPlace, /星期二 第1节-第2节 模拟楼.*星期四 第1节 实验楼/);
+    assert.match(reopened.state.timetableSelectedCourses[0].teachingPlace, /星期二 第1节-第2节 模拟楼.*星期四 第1节 实验楼/);
     await page.locator('#timetableView .tt-block').nth(1).waitFor();
     assert.equal(await page.locator('#timetableView .tt-block').count(), 2);
     assert.match(await page.textContent('#timetableUnscheduled'), /模拟实习/);
@@ -234,6 +234,24 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     assert.ok(timetablePage && !timetablePage.isClosed(), '课表页打开后应保持存活，不能闪退回选课页');
     assert.equal(new URL(timetablePage.url()).pathname, new URL(url).pathname);
     assert.equal(agent.page.url(), entry);
+    await agent.keepOnlyPage(agent.page);
+    assert.equal(school.pages().length, 2);
+    await agent.page.locator('aside button').nth(1).evaluate(button => {
+      button.onclick = () => window.open('curriculum.do?from=menu', 'schoolTimetable');
+    });
+    body = grid;
+    assert.equal((await read()).status, 200);
+    assert.equal(timetablePage.isClosed(), true, '新课表保存成功后回收上次的弹页');
+    const currentPage = school.pages().find(candidate => candidate !== agent.page);
+    body = grid.replaceAll('示例课', '重读课');
+    assert.equal((await read()).status, 200);
+    assert.equal(currentPage.isClosed(), false, '复用学校同名课表窗口');
+    assert.equal(store.state.timetableSelectedCourses[0].courseName, '重读课');
+    await agent.page.locator('aside button').nth(1).evaluate(button => {
+      button.onclick = () => window.open('curriculum.do?from=menu');
+    });
+    const saved = store.state.timetableSelectedCourses;
+    assert.equal(school.pages().length, 2);
     status = 403;
     assert.equal((await read()).status, 409);
     status = 200;
@@ -244,6 +262,8 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
       assert.equal((await read()).status, 409);
       assert.equal(store.state.timetableSelectedCourses, saved);
     }
+    assert.equal(school.pages().length, 2, '失败不堆积标签页');
+    assert.equal(currentPage.isClosed(), false);
     body = grid.replaceAll('示例课', '更新课');
     await agent.page.locator('aside button').nth(1).evaluate(button => {
       button.removeAttribute('title');
@@ -271,7 +291,7 @@ test('读取本期课表从学校页面保存跨节课和未排课，异常、�
     assert.equal((await read()).status, 409);
     assert.equal(store.state.timetableSelectedCourses, latest);
     assert.deepEqual(agent.publicState().timetableSelectedCourses, []);
-    assert.ok(timetablePage && !timetablePage.isClosed(), '读取失败或换号后仍保留已打开的课表页');
+    assert.equal(school.pages().length, 1, '切换为内嵌课表后回收旧弹页');
     assert.equal(directVisits, 0);
     assert.equal(agent.page.listenerCount('popup'), popups);
     assert.equal(agent.page.listenerCount('framenavigated'), navigations);

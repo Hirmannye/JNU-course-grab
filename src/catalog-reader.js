@@ -566,6 +566,7 @@ function readSelectionTimetableInPage() {
       if (!courses.has(label)) courses.set(label, { courseName: name[1], term, places: [] });
     }
   }
+  if (!courses.size) return null;
   return { rows: [...courses.values()].map(({ places, ...row }) => ({ ...row, teachingPlace: places.join('；') })) };
 }
 

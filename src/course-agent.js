@@ -386,45 +386,55 @@ function timetableButtonInPage() {
   return matches.size === 1 ? [...matches][0] : null;
 }
 
-async function openSelectionTimetable(frame) {
+function isSelectionTimetable(target) {
+  if (!URL.canParse(target.url())) return false;
+  const url = new URL(target.url());
+  return url.origin === 'https://jwxk.jnu.edu.cn' && url.pathname === CATALOG_PATH + '/*default/curriculum.do';
+}
+
+async function openSelectionTimetable(frame, view) {
   const page = frame.page();
   const button = await frame.waitForFunction(timetableButtonInPage, null, { timeout: 3000, polling: 200 }).catch(() => null);
   if (!button) return { error: '未找到选课页右侧的课表图标，请进入选课页面后重试' };
-  const isTimetable = target => {
-    const url = new URL(target.url());
-    return url.origin === 'https://jwxk.jnu.edu.cn' && url.pathname === CATALOG_PATH + '/*default/curriculum.do';
-  };
-  let popup;
+  // 学校可能复用同名窗口，只接受本次点击后的导航。
+  const previous = page.context().pages().filter(item => item !== page && academicPages.has(item) && isSelectionTimetable(item));
   let target;
   const onPopup = child => {
-    if (child.url() !== 'about:blank' && !isTimetable(child)) return;
-    popup = child;
+    if (target || view.popup) return;
+    if (child.url() !== 'about:blank' && !isSelectionTimetable(child)) return;
+    view.popup = child;
     academicPages.add(child);
   };
-  const onNavigation = child => { if (isTimetable(child)) target = child; };
+  const onNavigation = child => { if (!target && !view.popup && isSelectionTimetable(child)) target = child; };
   page.on('popup', onPopup);
-  page.on('framenavigated', onNavigation);
+  for (const item of [page, ...previous]) item.on('framenavigated', onNavigation);
   try {
     await button.asElement().click({ timeout: 5000 });
     const deadline = Date.now() + 10000;
     while (!target && !page.isClosed() && Date.now() < deadline) {
-      if (popup && !popup.isClosed()) target = popup.frames().find(isTimetable);
+      if (view.popup && !view.popup.isClosed()) target = view.popup.frames().find(isSelectionTimetable);
       if (!target) await sleep(100);
     }
     if (!target) return { error: '点击课表图标后未打开本期课表，请检查选课页面' };
+    view.page = target.page();
+    view.previous = previous;
+    await view.page.bringToFront();
     await target.waitForLoadState('domcontentloaded', { timeout: 10000 });
     if (await target.evaluate(() => performance.getEntriesByType('navigation')[0]?.responseStatus >= 400)) {
       return { error: '学校课表页面加载失败，请确认选课系统登录状态后重试' };
     }
-    await target.waitForFunction(() => /周\s*第?\d+.*节|未安排时间课程|^[{\[]/.test(document.body?.innerText.trim()), null,
-      { timeout: 5000 }).catch(() => {});
-    if (!isTimetable(target)) return { error: '课表页面已跳转，请重新登录' };
-    return await target.evaluate(CatalogReader.readSelectionTimetableInPage);
+    // 空表也带“未安排时间课程”标题，等到解析出课程再读取。
+    const deadlineForRows = Date.now() + 5000;
+    while (isSelectionTimetable(target)) {
+      const data = await target.evaluate(CatalogReader.readSelectionTimetableInPage);
+      if (data || Date.now() >= deadlineForRows) return data;
+      await sleep(200);
+    }
+    return { error: '课表页面已跳转，请重新登录' };
   } finally {
     page.off('popup', onPopup);
-    page.off('framenavigated', onNavigation);
+    for (const item of [page, ...previous]) item.off('framenavigated', onNavigation);
     await button.dispose().catch(() => {});
-    if (popup && (isTimetable(popup) || popup.url() === 'about:blank')) await popup.close().catch(() => {});
   }
 }
 
@@ -1934,10 +1944,11 @@ class CourseAgent {
     const profileId = this.store.activeProfileId;
     const accountId = this.activeProfileInfo()?.accountId;
     const previous = state.timetableSelectedCourses;
+    const view = {};
     this.readingTimetable = true;
     try {
       const result = await this.readTimetableForCurrentProfile(async frame => {
-        const data = await openSelectionTimetable(frame);
+        const data = await openSelectionTimetable(frame, view);
         if (data?.error) return { ok: false, error: data.error };
         const raw = data?.rows || CatalogReader.findTimetableRows(data?.json);
         const rows = CatalogReader.buildSelectionTimetableRows(raw, CourseRules.normalizeTerm(state.settings.creditTerm));
@@ -1981,10 +1992,16 @@ class CourseAgent {
         Object.assign(state, before);
         return { ok: false, error: '本期课表保存失败，已保留原记录' };
       }
+      view.saved = true;
       return { ok: true, count: rows.length };
     } catch {
       return { ok: false, error: '本期课表读取失败，请核对选课系统页面后重试' };
     } finally {
+      const obsolete = view.saved ? view.previous : [view.popup];
+      for (const item of obsolete) {
+        if (!item || item.isClosed() || (view.saved && item === view.page)) continue;
+        if (isSelectionTimetable(item) || item.url() === 'about:blank') await item.close().catch(() => {});
+      }
       this.readingTimetable = false;
     }
   }
