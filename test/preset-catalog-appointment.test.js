@@ -2659,6 +2659,119 @@ test('预设保存在途移除未勾选目标：按请求前固定的 keyByTarge
   assert.deepEqual(ui.selectedPresetOrders(), new Set([1]), '随后点加入活动任务只提交 TA（order 1）');
 });
 
+test('任务排序与改顺序号响应在切档或响应档案不符时不调用 renderState，同档案正常应用', async () => {
+  const requests = [];
+  let deferredResolve = null;
+  const nextFor = profileId => ({ activeProfileId: profileId, courses: [{ id: 't1', order: 2 }, { id: 't2', order: 1 }], settings: {} });
+  const ui = createWorkbench({
+    document: { getElementById: () => null },
+    window: {},
+    Rules,
+    fetchImpl: (path) => new Promise(resolve => {
+      deferredResolve = () => resolve({ ok: true, status: 200, text: async () => JSON.stringify(lastResponse) });
+      requests.push(path);
+    }),
+  });
+  let lastResponse = nextFor('pA');
+  const rendered = [];
+  const toasts = [];
+  ui.state = { activeProfileId: 'pA', courses: [{ id: 't1', order: 1 }, { id: 't2', order: 2 }] };
+  ui.renderState = next => { rendered.push(next); };
+  ui.toast = msg => { toasts.push(msg); };
+
+  // 1) 排序在途切档到 pB：不应用 pA 响应
+  const r1 = ui.reorderTasksToIds(['t2', 't1']);
+  ui.state = { ...ui.state, activeProfileId: 'pB' };
+  lastResponse = nextFor('pA');
+  deferredResolve();
+  await r1;
+  assert.equal(rendered.length, 0, '切档后旧排序响应不 renderState');
+  assert.equal(ui.state.activeProfileId, 'pB', '当前档案不被拉回 pA');
+
+  // 2) 改顺序号在途响应档案与请求档案不符：不应用
+  ui.state = { ...ui.state, activeProfileId: 'pA' };
+  const r2 = ui.saveSingleTaskOrder('t1', 2);
+  lastResponse = nextFor('pB');
+  deferredResolve();
+  await r2;
+  assert.equal(rendered.length, 0, '响应档案非请求档案时不 renderState');
+
+  // 3) 同档案正常返回：两个入口均应用
+  lastResponse = nextFor('pA');
+  const r3 = ui.reorderTasksToIds(['t2', 't1']);
+  deferredResolve();
+  await r3;
+  lastResponse = nextFor('pA');
+  const r4 = ui.saveSingleTaskOrder('t1', 2);
+  deferredResolve();
+  await r4;
+  assert.equal(rendered.length, 2, '同档案且代次未变的响应正常 renderState');
+  assert.deepEqual(requests, ['/api/courses/reorder', '/api/courses/t1', '/api/courses/reorder', '/api/courses/t1']);
+});
+
+test('预设归属下拉禁止自带备选的首选直接变为他人备选，且不丢失原备选', { timeout: 60_000 }, async t => {
+  const service = await startServer(0);
+  const base = `http://127.0.0.1:${service.port}`;
+  const restore = stubEngineLifecycle(service);
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close().catch(() => {});
+    restore();
+    await service.shutdown().catch(() => {});
+  });
+  const prof = await api(base, '/api/profiles', 'POST', { displayName: '虚构归属下拉档案', accountId: '00996655', activate: true });
+  assert.ok(prof.json.activeProfileId || service.agent.store.activeProfileId);
+  browser = await launchEdge(t);
+  if (!browser) return;
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  page.setDefaultTimeout(12000);
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.jnuWorkbench?.state?.activeProfileId);
+  await page.click('#openPresetsNavButton');
+  await page.click('#presetNewButton');
+  await page.waitForSelector('#presetSelectAll');
+
+  await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    const mk = (id, name) => ({
+      courseNumber: 'C-' + id, courseName: name, teachingClassId: 'TC-' + id, mode: 'grab', credits: 2,
+      batchCode: 'B-G', term: '2026-2027-2', teachingClassType: 'TJKC', place: '1-16周 星期一 第1节-第2节 虚构楼101',
+    });
+    const p = mk('P', '首选P'), f = mk('F', '备选F'), q = mk('Q', '独立首选Q');
+    f.fallbackForOrder = 1;
+    ui.activePresetDraft.term = '2026-2027-2';
+    ui.activePresetDraft.batchCode = 'B-G';
+    ui.activePresetDraft.targets = [p, f, q];
+    ui.renderPresetEditor();
+  });
+
+  const selects = () => page.locator('#presetTargetsBody select[aria-label$="首选或备选归属"]');
+  assert.equal(await selects().count(), 3);
+
+  // 在首选 P（自带备选 F）下拉里选择“备选 → Q”：应被拦截并提示，原备选 F 不丢
+  const pSelect = selects().nth(0);
+  await pSelect.selectOption('1');
+  const afterBlock = await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    return {
+      ids: ui.activePresetDraft.targets.map(t => t.teachingClassId),
+      fb: ui.activePresetDraft.targets.map(t => t.fallbackForOrder ?? null),
+    };
+  });
+  assert.deepEqual(afterBlock, { ids: ['TC-P', 'TC-F', 'TC-Q'], fb: [null, 1, null] }, '自带备选首选迁移被拦截，P→F 完整保留');
+
+  // 正向对照：无备选的独立首选 Q 仍可经归属下拉变为 P 的备选
+  await selects().nth(2).selectOption('0');
+  const afterMove = await page.evaluate(() => {
+    const ui = window.jnuWorkbench;
+    return {
+      ids: ui.activePresetDraft.targets.map(t => t.teachingClassId),
+      fb: ui.activePresetDraft.targets.map(t => t.fallbackForOrder ?? null),
+    };
+  });
+  assert.deepEqual(afterMove, { ids: ['TC-P', 'TC-F', 'TC-Q'], fb: [null, 1, 1] }, '无备选独立首选 Q 可正常挂到 P 下且三个目标都不丢');
+});
+
 test('预设勾选部分课程：全选半选、备选联动、只选首选、调序保持、不污染保存与部分加入', { timeout: 90_000 }, async t => {
   const service = await startServer(0);
   const base = `http://127.0.0.1:${service.port}`;

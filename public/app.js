@@ -772,6 +772,14 @@
           select.onchange = () => {
             if (select.value === '__current') return;
             const parent = select.value === '' ? null : groups[Number(select.value)];
+            if (parent && parent !== group && !rank) {
+              const check = canJoinGroup(item, parent, parent[0]);
+              if (!check.ok) {
+                toast(check.reason, true);
+                refresh();
+                return;
+              }
+            }
             if (parent && parent !== group && parent.length - 1 >= maxFb) {
               toast('每个首选最多 ' + maxFb + ' 个备选（已达上限）', true);
               refresh();
@@ -2116,11 +2124,13 @@
       async reorderTasksToIds(ids) {
         const all = this.state?.courses || [];
         const profileId = this.state?.activeProfileId || null;
+        const generation = profileGeneration;
         if (ids.length !== all.length || new Set(ids).size !== ids.length || ids.some(id => !all.some(t => t.id === id))) {
           throw new Error('任务列表已变化，请刷新后重试排序');
         }
         if (!ids.length) return;
         const next = await api('/api/courses/reorder', 'POST', { profileId, ids });
+        if (generation !== profileGeneration || this.state?.activeProfileId !== profileId || next?.activeProfileId !== profileId) return;
         this.renderState(next);
         this.toast('已更新任务顺序');
       },
@@ -2346,7 +2356,9 @@
         }
         if (task.order === n) return;
         const profileId = this.state?.activeProfileId || null;
+        const generation = profileGeneration;
         const next = await api('/api/courses/' + encodeURIComponent(taskId), 'PATCH', { profileId, order: n });
+        if (generation !== profileGeneration || this.state?.activeProfileId !== profileId || next?.activeProfileId !== profileId) return;
         this.renderState(next);
         this.toast('已保存任务顺序号');
       },

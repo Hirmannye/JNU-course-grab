@@ -2781,3 +2781,45 @@ test('课表读取开关关闭且读不到登录学号时前后拒绝并保留�
   assert.equal(mismatched.ok, false);
   assert.equal(mismatched.code, 'IDENTITY_MISMATCH', '可读到的异号仍走 IDENTITY_MISMATCH 弹窗确认');
 });
+
+test('延迟核验命中替换目标：原课已退 originalWithdrawn 时完成并计学分，原课未退仍转人工', async () => {
+  const makeReplacementTask = (id, originalWithdrawn) => makeGrabTask(id, {
+    mode: 'snip', courseNumber: 'C-NEW', courseName: '虚构新课', teachingClassId: 'TC-' + id, testTeachingClassId: '',
+    term: '2026-2027-2', batchCode: 'B1', credit: 3, status: 'pending-verification',
+    pendingVerification: { reason: '结果延迟', term: '2026-2027-2', batchCode: 'B1', teachingClassId: 'TC-' + id, testTeachingClassId: '' },
+    replacement: {
+      group: 'g-' + id, rank: 1, originalWithdrawn,
+      original: {
+        courseNumber: 'C-OLD', courseName: '虚构原课', teachingClassId: 'TC-OLD-' + id, testTeachingClassId: '',
+        term: '2026-2027-2', batchCode: 'B1', isMajor: '1', credit: 3, teachingPlace: '1-16周 星期五 第1-2节',
+      },
+    },
+  });
+  const doneTask = makeReplacementTask('WD-YES', true);
+  const notWithdrawnTask = makeReplacementTask('WD-NO', false);
+  const { agent, store } = setupAgent([doneTask, notWithdrawnTask], {
+    dryRun: false, autoConfirm: true, creditTerm: '2026-2027-2', termCreditLimit: 25, termCredits: 17,
+  });
+  agent.sessionIdentityMatchesProfile = async () => true;
+  agent.beep = () => {};
+  agent.notify = () => {};
+  agent.verifyCourseResult = async stored => ({
+    verified: true,
+    row: {
+      batchCode: 'B1', teachingClassId: stored.teachingClassId, testTeachingClassId: '',
+      courseNumber: stored.courseNumber, courseName: stored.courseName, credit: 3, teacher: '虚构教师', term: '2026-2027-2',
+    },
+  });
+
+  await agent.recheckPendingCourse(doneTask, store.state);
+  assert.equal(store.state.courses.includes(doneTask), false, '原课已退的目标班核验后完成并移出活动表');
+  assert.equal(store.state.completed.some(item => item.id === doneTask.id), true, '生成完成记录');
+  assert.equal(store.state.settings.termCredits, 20, '原课退后 17 加回新课 3 学分为 20，不再停在 17');
+
+  await agent.recheckPendingCourse(notWithdrawnTask, store.state);
+  assert.equal(store.state.courses.includes(notWithdrawnTask), true, '原课未退的原课未退任务保留活动表');
+  assert.equal(notWithdrawnTask.status, 'manual', '原课未退仍转人工处理');
+  assert.equal(notWithdrawnTask.replacement.review, true, '标记替换组待人工复核');
+  assert.equal(store.state.settings.termCredits, 20, '未退原课分支不虚增学分');
+  assert.equal(store.state.completed.length, 1, '未退原课不产生完成记录');
+});

@@ -147,7 +147,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 │  │  ├─ 全部折叠备选 / 全部展开备选（仅本模式备选组）
 │  │  └─ 并排蹲课（抢课页）/ 并排抢课（蹲课页）→ workspace.openAdjacentPage 双页并排
 │  └─ 本模式任务行
-│     ├─ 勾选 / ↑↓ / order 输入 → 本页勾选隔离，首选整组排序、备选组内排序 POST /api/courses/reorder
+│     ├─ 勾选 / ↑↓ / order 输入 → 本页勾选隔离，首选整组排序、备选组内排序 POST /api/courses/reorder（排序与改 order 响应仅在同档案代次、当前档案与响应档案均为请求档案时 renderState）
 │     ├─ 拖拽三热区（`resolveDropZone`）：上/下边缘热区（插前 `before`/插后 `after`，2px 分割线）→ 首选整组插入或备选同组/跨组移入（备选拖到首选下缘线即成为其第 1 备选；后端 `fallbackIds` 同步更新顺位）；行中央热区（`attach`）停留满 3 秒出现绿色就绪胶囊后松手 → `assignTaskFallback` 挂入该首选备选末尾（未满松手不挂并提示，离开行取消；仅抢课页同学期可挂，蹲课页中央显示不可挂原因）
 │     ├─ 行首 `组号-优先级` 徽章（如 `1-0` 首选、`1-1` 备选；无备选也为 `G-0` 格式）
 │     ├─ 待核验行：核验 → POST /api/courses/:id/verify；清标记（确认）→ POST /api/courses/:id/clear-pending（转换按钮禁用）
@@ -334,7 +334,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
    │  │  └─ 删除（确认；危险红）→ DELETE /api/presets/:id
    │  ├─ 从当前任务导入目标 / 手动加一行 / 实验班列显隐
    │  ├─ 目标表：勾选、组序（含拖柄）、操作、课程名称、上课时间与地点、教师、学分、模式、课程号、班号、批次、课型、实验班
-   │  │  ├─ 左侧操作列按行提供改为备选、变更归属、添加备选、上移、下移和移出预设
+   │  │  ├─ 左侧操作列按行提供改为备选、变更归属、添加备选、上移、下移和移出预设（自带备选的首选不能直接改为其他首选的备选，处理器复用 `canAttachFallback` 拦截并提示先解除原备选组）
    │  │  ├─ 首选行「＋ 备选」按钮 → `openPresetFallbackPicker`（L2 弹窗：勾选预设内独立目标 / 任务表未入组候选，或手动录入教学班；连续录入保留勾选；超限拒绝）→ 插入到该首选正下方连续排 rank
    │  │  ├─ 三热区拖拽（`planEditor` + `public/lib/fallback-drag.js`，按用户 #1825 恢复中央停留挂备选）：上/下边缘热区（`before`/`after`，`edge=min(max(8,0.22h),16)`px）仅高亮 2px 分割线（`.drop-line-before` / `.drop-line-after`），松手即按线位置插入、不启动计时：首选按组块在组间移动，备选同组调序或跨组插入，备选拖到首选上缘线脱离为独立首选组、拖到首选下半区线立即插为该组第 1 备选；行中央热区（`attach`）高亮目标组（`.drop-attach-group`/`.drop-attach`）并在课程格内悬浮倒计时胶囊（`.drop-countdown`，`position:absolute` 不撑行），连续 `dragover` 同组不重置计时，满 3 秒（`.is-ready`）松手挂入该组首选备选末尾，未满松手不挂并 toast 提示，离开行 `dragleave` 或移至分割线热区立即取消；挂备选与跨组并入经 `canAttachFallback` 校验（仅同学期定时抢课、禁蹲课混入、禁首选带组并入、禁重复班号、≤99 上限），重绘/切档/`destroy()` 通过 `onCleanup` 释放计时器；`window.__fallbackHoverMs` 仅供测试缩短时长；所有落点同步连续重排 `fallbackForOrder`/`order`
    │  │  ├─ 编号与上限：`.plan-priority-badge` 显示 `组号-优先级`（首选 `G-0`、备选 `G-1..G-99`，无备选也带 `G-0`），统一上限 `Rules.MAX_FALLBACKS = 99`（共享常量），满员组禁用加号并在拖拽中央热区提示超限原因
@@ -686,7 +686,7 @@ DOM：`public/index.html` → `.app-shell` = 左侧 `.sidebar` + 右侧主区（
 | 回执显式满员 | 状态满员/转下一备选 | 仅显式容量文案触发 `capacityRejected` 放行备选；非容量文案不误切；“系统队列已满”走有界重试 |
 | 429 限流 | 退避/稍后重试 | 遵守 Retry-After，抢课暂停全局 `next`；不并发重试 |
 | 批次已截止/未开放 | 状态 deadline/等待开放 | 截止不再提交；未开放尊重 `ignoreBatchOpenTime` 设置 |
-| 待核验 | 行内“待核验”+ 核验/清标记 | 只读重查、不重复提交；清标记需人工 confirm“已到官网核对未选上” |
+| 待核验 | 行内“待核验”+ 核验/清标记 | 只读重查、不重复提交；清标记需人工 confirm“已到官网核对未选上”；先退后选已确认退原课（`originalWithdrawn`）且重查命中目标时直接完成并计入新课学分，原课未退命中目标仍转人工核对 |
 | 身份不一致 | 启动、同步已选、读课表时弹窗确认 | 首次提交前发现异号会暂停该任务，核对账号后手动恢复。后续运行中异号只记日志并保护课表 |
 | 停止/切档时在途提交 | 任务保留在途/待核验 | `submissionInFlight` 落盘；旧回包只读核对或保留为待核验，不误写新档案 |
 | 成绩读取失败/不完整 | 弹窗内错误，不显示残缺表 | 重复页、页码回退、总条数不符、未到末页等整体 `{ok:false,error}`；不返回部分 attempts；不落盘 |
